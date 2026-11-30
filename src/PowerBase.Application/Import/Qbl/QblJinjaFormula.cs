@@ -91,10 +91,9 @@ internal static class QblJinjaFormula
         // a.start.year is the field a.start, then its year, when a.start.year is no field of its own.
         if (tokens.All(t => PlainPath.IsMatch(t.Groups[2].Value) && t.Groups[1].Length == 0 && t.Groups[3].Length == 0
                 && !t.Groups[2].Value.Trim().StartsWith("time.", StringComparison.Ordinal)
-                && !IsDatePartOfAField(t.Groups[2].Value.Trim(), resolve)
-                // powerflowextraRd: a checkbox or date field written inside a text prints as Quickbase prints it (True, 2025-01-05 00:00:00+00:00);
-                // a value that is that field alone keeps its type for the field it is written to.
-                && (tokens.Count == 1 && t.Length == text.Length || resolve(t.Groups[2].Value.Trim(), out _, out var kind) is not null || kind is null or "number"))) return null;
+                && !IsDatePartOfAField(t.Groups[2].Value.Trim(), resolve))) return null;
+                // A value of plain earlier-step references (no filter, expression or statement) stays as field chips, as the user
+                // picked them in Quickbase: it never becomes a formula, whatever the field types are.
 
         var refs = new List<List<object>>();
         var pieces = new List<string>();
