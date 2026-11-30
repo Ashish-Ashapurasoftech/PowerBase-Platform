@@ -107,7 +107,7 @@ public sealed class QbSchemaService
 
         var visible = HelperFields.Visible(access.Unrestricted ? allFields : access.VisibleFields)
             .Where(f => f.Fid.HasValue)
-            .OrderBy(f => f.Fid)
+            .OrderBy(f => QbFieldShape.IsSystem(f) ? 1 : 0).ThenBy(f => f.Fid)   // live realm: built-in fields 1-5 come last
             .ToList();
 
         Dictionary<long, List<QbFieldPermission>>? perms = null;
@@ -166,5 +166,5 @@ public sealed class QbSchemaService
 
     private static string Iso(DateTime value) =>
         DateTime.SpecifyKind(value, value.Kind == DateTimeKind.Unspecified ? DateTimeKind.Utc : value.Kind)
-            .ToUniversalTime().ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'", CultureInfo.InvariantCulture);
+            .ToUniversalTime().ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", CultureInfo.InvariantCulture);
 }
