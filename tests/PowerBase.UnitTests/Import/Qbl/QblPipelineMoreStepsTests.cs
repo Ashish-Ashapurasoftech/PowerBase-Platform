@@ -243,11 +243,8 @@ public class QblPipelineMoreStepsTests
 
         Step(pipeline, "ref_ab").Config["maxResults"].Should().Be(105);
         var update = Step(pipeline, "ref_ac");
-        // powerflowextraRd: a date/time field written inside a text prints as Quickbase prints it (a UTC datetime), so the value
-        // becomes a formula reading both fields.
-        var name = Mapping(update, "Name");
-        name.Should().StartWith(PowerBase.Application.Pipelines.PipelineFormulaValue.Prefix);
-        name.Should().Contain("{{steps.ref_ab.[Email]}}").And.Contain("{{steps.ref_aa.[Date Created]}}").And.Contain("\\u002B00:00");
+        // Plain earlier-step references stay field chips, whatever the field types: never a formula.
+        Mapping(update, "Name").Should().Be("{{steps.ref_ab.[Email]}} {{steps.ref_aa.[Date Created]}}");
         Mapping(update, "TCheckbox").Should().Be("{{steps.ref_ab.[TCheckbox]}}");
         Mapping(update, "Email").Should().Be("{{steps.ref_aa.[TestUser].email}}");
         // T_Address_City sets the City part of T Address (fid_N.city).
@@ -257,6 +254,11 @@ public class QblPipelineMoreStepsTests
         cityMapping["value"].Should().Be("x");
         pipeline.Issues.Should().NotContain(i => i.Code == "PIPELINE_ADDRESS_PART_INPUT");
         pipeline.Issues.Should().NotContain(i => i.Code == "PIPELINE_REFERENCE_CLEARED");
+        // Test User is read by the update but was not among the trigger's Quickbase fields for later steps: it is added, with a note;
+        // the built-in Date Created is never added.
+        var triggerFields = ((List<object?>)Step(pipeline, "ref_aa").Config["subsequentFields"]!).OfType<PblPipelineFieldValue>().Select(f => f.Label).ToList();
+        triggerFields.Should().Contain("TestUser").And.NotContain("Date Created");
+        pipeline.Issues.Should().Contain(i => i.Code == "PIPELINE_REFERENCED_FIELD_ADDED" && i.Message.Contains("'TestUser'"));
     }
 
     [Fact]
