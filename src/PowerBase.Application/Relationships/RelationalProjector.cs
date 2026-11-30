@@ -428,6 +428,9 @@ public sealed class RelationalProjector : IRelationalProjector
             var aiDocs = await _searchService.SearchDocumentsByFilterAsync(
                 _queryContext.TenantId, parentTable.Id, $"({idClauses})", plan.SelectSlots, parentIds.Count, targetIndex, ct);
             if (aiDocs is null) return null;
+            // The index may hold only some of the table's rows (a table whose first indexing has not finished, with nothing pending in the
+            // outbox): a parent it lacks would come back blank, and every lookup through it would be blank. Any parent missing → SQL.
+            if (aiDocs.Count < parentIds.Count) return null;
 
             IReadOnlyDictionary<long, IReadOnlyDictionary<string, object?>>? sqlById = null;
             if (plan.MissingSqlFields.Count > 0)
