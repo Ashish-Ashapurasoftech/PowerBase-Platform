@@ -64,10 +64,13 @@ public sealed class SqlCacheVersionStore : ICacheVersionStore
     {
         try
         {
-            // Synchronous ADO.NET (no sync-over-async): metadata writes are rare, and the bump must be committed before the write runs.
+            // Synchronous ADO.NET: metadata writes are rare, and the bump must be committed before the write runs. The connection string
+            // is taken from the resolver's memory: every request reads the shared versions first (ReadWithAgeAsync → ResolveAsync), so
+            // it is there by the time a write bumps. Only a bump with nothing resolved yet (a background job's first write, or after the
+            // resolver's 5 minutes) waits for the control database, once.
             using var connection = tenantId == MetadataCacheGroups.GlobalTenant
                 ? _control.Create()
-                : new SqlConnection(_tenants.ResolveAsync(tenantId).GetAwaiter().GetResult());
+                : new SqlConnection(_tenants.TryResolveCached(tenantId) ?? _tenants.ResolveAsync(tenantId).GetAwaiter().GetResult());
             if (connection.State != System.Data.ConnectionState.Open) connection.Open();
             connection.Execute(BumpSql, new { grp = group });
             return true;

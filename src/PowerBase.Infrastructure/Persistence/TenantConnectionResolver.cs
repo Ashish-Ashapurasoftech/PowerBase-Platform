@@ -101,6 +101,9 @@ public class TenantConnectionResolver : ITenantConnectionResolver
         return result;
     }
 
+    public string? TryResolveCached(long tenantId) =>
+        _cache.TryGetValue($"tenant_conn_{tenantId}", out string? cached) ? cached : null;
+
     public void Invalidate(long tenantId)
     {
         _cache.Remove($"tenant_conn_{tenantId}");

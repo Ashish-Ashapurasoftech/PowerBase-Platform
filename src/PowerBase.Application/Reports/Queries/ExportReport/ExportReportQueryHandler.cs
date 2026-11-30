@@ -23,6 +23,9 @@ public class ExportReportQueryHandler
     private readonly IAzureSearchService _searchService;
     private readonly IQueryContext _queryContext;
     private readonly Compute.IMaterializedFieldState? _materialized;
+    private readonly IReportWorkerFactory? _summaryWorkers;
+    private readonly Common.Configurations.ReportSummaryOptions? _summaryOptions;
+    private readonly Microsoft.Extensions.Logging.ILogger<ExportReportQueryHandler>? _logger;
 
     /// <summary>Rows per page when the whole export is plain SQL (no calculated filter or sort left): paged, never capped.</summary>
     public const int SqlExportPageSize = 5000;
@@ -38,8 +41,14 @@ public class ExportReportQueryHandler
         Relationships.IRelationalProjector relationalProjector,
         IAzureSearchService searchService,
         IQueryContext queryContext,
-        Compute.IMaterializedFieldState? materialized = null)
+        Compute.IMaterializedFieldState? materialized = null,
+        IReportWorkerFactory? summaryWorkers = null,
+        Microsoft.Extensions.Options.IOptions<Common.Configurations.ReportSummaryOptions>? summaryOptions = null,
+        Microsoft.Extensions.Logging.ILogger<ExportReportQueryHandler>? logger = null)
     {
+        _summaryWorkers = summaryWorkers;
+        _summaryOptions = summaryOptions?.Value;
+        _logger = logger;
         _materialized = materialized;
         _reportRepo = reportRepo;
         _tableRepo = tableRepo;
@@ -300,7 +309,8 @@ public class ExportReportQueryHandler
             ? await InMemorySummarizer.SummarizeAsync(
                 _recordRepo, _relationalProjector, _formulaProjector,
                 table, rowGroupSpecs, queryAggregations, allFields,
-                summaryFilterTree, access.RestrictToCreatedBy, seriesField, seriesMode, summarySort, ct)
+                summaryFilterTree, access.RestrictToCreatedBy, seriesField, seriesMode, summarySort, ct,
+                new InMemorySummarizer.SummaryRunSettings(_logger, _summaryWorkers, _summaryOptions, Kind: "export"))
             : await _recordRepo.SummarizeAsync(
                 table, sql.RowGroups, queryAggregations, sql.Fields,
                 filterTree: summaryFilterTree, restrictToCreatedBy: access.RestrictToCreatedBy,

@@ -7,6 +7,7 @@ using Microsoft.Extensions.Options;
 using Microsoft.Extensions.Primitives;
 using PowerBase.Application.Common.Caching;
 using PowerBase.Application.Common.Configurations;
+using PowerBase.Application.Common.Diagnostics;
 using PowerBase.Application.Common.Interfaces;
 
 namespace PowerBase.Infrastructure.Services;
@@ -197,6 +198,7 @@ public sealed class MetadataCache : IMetadataCache
             {
                 using var timeout = new CancellationTokenSource(TimeSpan.FromMilliseconds(Math.Max(10, _options.L2TimeoutMs)));
                 var l2Start = System.Diagnostics.Stopwatch.GetTimestamp();
+                using var l2Scope = StageProfile.Begin("cache.L2 Redis read + decode");
                 byte[]? bytes;
                 try { bytes = await _l2!.GetAsync(l2Key, timeout.Token); }
                 finally { CacheRequestStats.L2Read(l2Start); }
@@ -221,7 +223,7 @@ public sealed class MetadataCache : IMetadataCache
         }
 
         CacheMetrics.Lookup(group, CacheMetrics.Source.Sql);
-        var value = await FromSqlAsync(factory);
+        var value = await StageProfile.TimeAsync("cache.SQL metadata load (no Redis or miss)", () => FromSqlAsync(factory));
         // Decided before the SQL read started: a version that moved less than the quarantine ago may announce a write still open, and
         // what SQL returned may be the old value — shared under the new version it would be served to every instance for hours.
         if (l2Key is not null && mayShare && value is not null)

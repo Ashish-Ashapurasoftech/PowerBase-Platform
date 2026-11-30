@@ -1,5 +1,9 @@
+using System.Diagnostics;
 using System.Globalization;
 using System.Text.Json;
+using Microsoft.Extensions.Logging;
+using PowerBase.Application.Common.Configurations;
+using PowerBase.Application.Common.Diagnostics;
 using PowerBase.Application.Common.Interfaces;
 using PowerBase.Application.Formulas;
 using PowerBase.Application.Relationships;
@@ -28,6 +32,10 @@ namespace PowerBase.Application.Reports;
 /// </summary>
 internal static class InMemorySummarizer
 {
+    /// <summary>What a caller hands the run besides the report: where to log slow runs, how to start parallel workers and with which
+    /// limits, and the label the metrics carry (<c>summary</c> for a run, <c>export</c> for an export). All optional.</summary>
+    internal sealed record SummaryRunSettings(ILogger? Logger = null, IReportWorkerFactory? Workers = null, ReportSummaryOptions? Options = null, string Kind = "summary");
+
     /// <summary>Rows read per round trip — a batch size, NOT a limit on the report: every matching record is
     /// still read. Kept well under SQL Server's 2,100-parameter cap (the relationship projector looks a batch's
     /// parents/children up with IN lists) and under the formula engine's 500-query budget per projection
@@ -67,7 +75,8 @@ internal static class InMemorySummarizer
         AppField? seriesField,
         string seriesMode,
         IReadOnlyList<SummarizeSortSpec>? sort,
-        CancellationToken ct)
+        CancellationToken ct,
+        SummaryRunSettings? settings = null)
     {
         if (groupByFields.Count == 0) return [];
 
@@ -91,41 +100,35 @@ internal static class InMemorySummarizer
         foreach (var agg in aggregations)
             specs.Add(fieldMap.TryGetValue(agg.FieldId, out var aggField) ? new AggregationSpec(aggField, agg.Function) : null);
 
-        var groups = new Dictionary<GroupKey, GroupState>(GroupKeyComparer.Instance);
-        long afterId = 0;
-        while (true)
+        // Only what this report needs is read, projected and evaluated on every batch: its group-by levels, series, aggregations and filter
+        // conditions, and what the formulas among those read. Worked out from the report and the table's own fields, nothing named here;
+        // when a formula's reads cannot be listed, `used` is null and every field is used, as before. The group, aggregation and filter
+        // lookups below still use the full list, so which values come out is not affected.
+        var used = ReportFieldPruning.UsedFids(allFields, groupByFields.Select(g => g.Field), seriesField, aggregations, filterTree, formulaProjector);
+        var readFields = ReportFieldPruning.FieldsToRead(allFields, used);
+        var projectFields = ReportFieldPruning.FieldsToProject(allFields, used);
+        var formulaFields = ReportFieldPruning.FieldsForFormulas(allFields, used);
+
+        var plan = new Plan(table, allFields, readFields, projectFields, formulaFields, physicalFilter, memoryFilter, restrictToCreatedBy, dimensions, specs);
+        var kind = settings?.Kind ?? "summary";
+        var stats = new RunStats();
+        var started = Stopwatch.GetTimestamp();
+        Dictionary<GroupKey, GroupState> groups;
+        try
         {
-            ct.ThrowIfCancellationRequested();
-            var batch = await recordRepo.ListBatchAfterIdAsync(table, allFields, afterId, BatchSize, physicalFilter, restrictToCreatedBy, ct);
-            if (batch.Count == 0) break;
-            afterId = Convert.ToInt64(batch[^1]["Id"], CultureInfo.InvariantCulture);
-
-            var relational = await relationalProjector.ProjectAsync(table, allFields, batch, ct);
-            var computed = formulaProjector.Project(allFields, batch, relational, table);
-
-            IEnumerable<(Row Row, Computed Computed)> pairs = batch.Zip(computed, (r, c) => (Row: r, Computed: c));
-            if (memoryFilter is not null)
-                pairs = FormulaFilterSorter.ApplyFormulaFilters(pairs, memoryFilter, allFields);
-
-            foreach (var (row, comp) in pairs)
-            {
-                var keys = new object?[dimensions.Count];
-                for (var d = 0; d < keys.Length; d++) keys[d] = dimensions[d].ValueOf(row, comp);
-
-                var key = new GroupKey(keys);
-                if (!groups.TryGetValue(key, out var state))
-                {
-                    state = new GroupState(keys, specs.Select(s => s?.CreateAccumulator()).ToArray());
-                    groups[key] = state;
-                }
-
-                state.Count++;
-                for (var a = 0; a < specs.Count; a++)
-                    if (state.Accumulators[a] is { } acc) acc.Add(specs[a]!.Read(row, comp));
-            }
-
-            if (batch.Count < BatchSize) break;
+            groups = await CollectGroupsAsync(recordRepo, relationalProjector, formulaProjector, plan, settings, kind, stats, ct);
         }
+        catch (OperationCanceledException)
+        {
+            FinishRun(settings, kind, stats, started, "cancelled");
+            throw;
+        }
+        catch
+        {
+            FinishRun(settings, kind, stats, started, "error");
+            throw;
+        }
+        FinishRun(settings, kind, stats, started, "ok");
 
         foreach (var g in groups.Values)
             g.Results = g.Accumulators.Select(a => a?.Result()).ToArray();
@@ -175,6 +178,194 @@ internal static class InMemorySummarizer
             result.Add(row);
         }
         return result;
+    }
+
+    // ── The run ─────────────────────────────────────────────────────────────────
+
+    /// <summary>Everything a run needs that does not change while it runs; shared by every worker (none of it keeps state).</summary>
+    private sealed record Plan(
+        AppTable Table, IReadOnlyList<AppField> AllFields, IReadOnlyList<AppField> ReadFields, IReadOnlyList<AppField> ProjectFields,
+        IReadOnlyList<AppField> FormulaFields, FilterGroup? PhysicalFilter, FilterGroup? MemoryFilter, long? RestrictToCreatedBy,
+        IReadOnlyList<Dimension> Dimensions, IReadOnlyList<AggregationSpec?> Specs);
+
+    /// <summary>What a run did, counted by every worker (so Interlocked): for the metrics and the slow-run log.</summary>
+    private sealed class RunStats
+    {
+        public long Batches, Rows, ReadWaitTicks, RelationalTicks, FormulaTicks, AccumulateTicks;
+        public int Workers = 1;
+        public static double Ms(long ticks) => ticks * 1000.0 / Stopwatch.Frequency;
+    }
+
+    private static long Since(long start) => Stopwatch.GetTimestamp() - start;
+
+    /// <summary>The groups of the whole table: one worker reading it from the start (the default), or several workers each taking id ranges.</summary>
+    private static async Task<Dictionary<GroupKey, GroupState>> CollectGroupsAsync(
+        IRecordRepository recordRepo, IRelationalProjector relationalProjector, IFormulaProjector formulaProjector,
+        Plan plan, SummaryRunSettings? settings, string kind, RunStats stats, CancellationToken ct)
+    {
+        var options = settings?.Options ?? new ReportSummaryOptions();
+        var workers = Math.Clamp(options.ParallelWorkers, 1, 8);
+        (long Min, long Max)? bounds = null;
+        var rangeIds = Math.Max(BatchSize, options.RangeIds);
+        if (workers > 1 && settings?.Workers is not null)
+            bounds = await recordRepo.GetIdBoundsAsync(plan.Table, ct);
+
+        // Only worth splitting when there are at least two ranges; a small table is read by one worker.
+        if (bounds is not { } b || b.Max - b.Min + 1 <= rangeIds)
+        {
+            var groups = new Dictionary<GroupKey, GroupState>(GroupKeyComparer.Instance);
+            await ProcessRangeAsync(recordRepo, relationalProjector, formulaProjector, plan, groups, afterId: 0, upToId: null, kind, stats, ct);
+            return groups;
+        }
+
+        var rangeCount = (b.Max - b.Min) / rangeIds + 1;
+        workers = (int)Math.Min(workers, rangeCount);
+        stats.Workers = workers;
+        long nextRange = -1;
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(ct);
+
+        var tasks = Enumerable.Range(0, workers).Select(_ => Task.Run(async () =>
+        {
+            try
+            {
+                using var worker = settings!.Workers!.Create();
+                var local = new Dictionary<GroupKey, GroupState>(GroupKeyComparer.Instance);
+                while (true)
+                {
+                    stop.Token.ThrowIfCancellationRequested();
+                    var range = Interlocked.Increment(ref nextRange);
+                    if (range >= rangeCount) return local;
+                    // Ids [lo, hi]: the batch query takes Id > afterId, so afterId is one below the range.
+                    var lo = b.Min + range * rangeIds;
+                    await ProcessRangeAsync(worker.Records, worker.Relational, worker.Formulas, plan, local, afterId: lo - 1, upToId: lo + rangeIds - 1, kind, stats, stop.Token);
+                }
+            }
+            catch
+            {
+                stop.Cancel();   // one worker failed: the others stop reading instead of finishing a result nobody will use
+                throw;
+            }
+        }, CancellationToken.None)).ToArray();
+
+        var parts = await Task.WhenAll(tasks);
+        var merged = parts[0];
+        for (var i = 1; i < parts.Length; i++)
+            foreach (var (key, state) in parts[i])
+            {
+                if (merged.TryGetValue(key, out var existing)) existing.Merge(state);
+                else merged[key] = state;
+            }
+        return merged;
+    }
+
+    /// <summary>
+    /// Reads, projects and groups the rows with Id above <paramref name="afterId"/> (and up to <paramref name="upToId"/> when set), one
+    /// batch at a time. The next batch is read while the current one is projected and grouped, so the loop pays for the slower of the
+    /// two, not their sum; at most two batches are in memory.
+    /// </summary>
+    private static async Task ProcessRangeAsync(
+        IRecordRepository records, IRelationalProjector relational, IFormulaProjector formulas, Plan plan,
+        Dictionary<GroupKey, GroupState> groups, long afterId, long? upToId, string kind, RunStats stats, CancellationToken ct)
+    {
+        using var readStop = CancellationTokenSource.CreateLinkedTokenSource(ct);
+
+        async Task<IReadOnlyList<Row>> ReadAsync(long after)
+        {
+            using var scope = StageProfile.Begin("summ.1 read batch from SQL");
+            return await records.ListBatchAfterIdAsync(plan.Table, plan.ReadFields, after, BatchSize, plan.PhysicalFilter, plan.RestrictToCreatedBy,
+                readStop.Token, upToId: upToId);
+        }
+
+        var next = ReadAsync(afterId);
+        try
+        {
+            while (true)
+            {
+                ct.ThrowIfCancellationRequested();
+                var waitStart = Stopwatch.GetTimestamp();
+                IReadOnlyList<Row> batch;
+                using (StageProfile.Begin("summ.1w wait for the read"))
+                    batch = await next;
+                var waited = Since(waitStart);
+                Interlocked.Add(ref stats.ReadWaitTicks, waited);
+                ReportMetrics.RecordStage(kind, ReportMetrics.Stage.ReadWait, waitStart);
+                if (batch.Count == 0) break;
+                var lastId = Convert.ToInt64(batch[^1]["Id"], CultureInfo.InvariantCulture);
+                var more = batch.Count >= BatchSize;
+                // The next read starts now and runs while this batch is processed.
+                next = more ? ReadAsync(lastId) : Task.FromResult<IReadOnlyList<Row>>([]);
+                Interlocked.Increment(ref stats.Batches);
+                Interlocked.Add(ref stats.Rows, batch.Count);
+
+                var t = Stopwatch.GetTimestamp();
+                IReadOnlyList<Computed> projected;
+                using (StageProfile.Begin("summ.2 relational (lookups)"))
+                    projected = await relational.ProjectAsync(plan.Table, plan.ProjectFields, batch, ct);
+                Interlocked.Add(ref stats.RelationalTicks, Since(t));
+                ReportMetrics.RecordStage(kind, ReportMetrics.Stage.Relational, t);
+
+                t = Stopwatch.GetTimestamp();
+                IReadOnlyList<Computed> computed;
+                using (StageProfile.Begin("summ.3 formulas"))
+                    computed = await formulas.ProjectAsync(plan.FormulaFields, batch, projected, plan.Table, ct);
+                Interlocked.Add(ref stats.FormulaTicks, Since(t));
+                ReportMetrics.RecordStage(kind, ReportMetrics.Stage.Formulas, t);
+
+                t = Stopwatch.GetTimestamp();
+                using (StageProfile.Begin("summ.4 filter and group"))
+                    Accumulate(plan, groups, batch, computed);
+                Interlocked.Add(ref stats.AccumulateTicks, Since(t));
+                ReportMetrics.RecordStage(kind, ReportMetrics.Stage.Accumulate, t);
+
+                if (!more) break;
+            }
+        }
+        finally
+        {
+            // A read still in flight (an error or a cancel while the batch was processed) is stopped and awaited, never left running.
+            readStop.Cancel();
+            try { await next; } catch { /* the error that matters is the one already propagating */ }
+        }
+    }
+
+    private static void Accumulate(Plan plan, Dictionary<GroupKey, GroupState> groups, IReadOnlyList<Row> batch, IReadOnlyList<Computed> computed)
+    {
+        IEnumerable<(Row Row, Computed Computed)> pairs = batch.Zip(computed, (r, c) => (Row: r, Computed: c));
+        if (plan.MemoryFilter is not null)
+            pairs = FormulaFilterSorter.ApplyFormulaFilters(pairs, plan.MemoryFilter, plan.AllFields);
+
+        foreach (var (row, comp) in pairs)
+        {
+            var keys = new object?[plan.Dimensions.Count];
+            for (var d = 0; d < keys.Length; d++) keys[d] = plan.Dimensions[d].ValueOf(row, comp);
+
+            var key = new GroupKey(keys);
+            if (!groups.TryGetValue(key, out var state))
+            {
+                state = new GroupState(keys, plan.Specs.Select(s => s?.CreateAccumulator()).ToArray());
+                groups[key] = state;
+            }
+
+            state.Count++;
+            for (var a = 0; a < plan.Specs.Count; a++)
+                if (state.Accumulators[a] is { } acc) acc.Add(plan.Specs[a]!.Read(row, comp));
+        }
+    }
+
+    /// <summary>Records the run on the report meters and, when it was slow, logs where its time went.</summary>
+    private static void FinishRun(SummaryRunSettings? settings, string kind, RunStats stats, long started, string outcome)
+    {
+        var elapsed = Stopwatch.GetElapsedTime(started);
+        var slowAfter = settings?.Options?.SlowRunSeconds ?? new ReportSummaryOptions().SlowRunSeconds;
+        var slow = slowAfter > 0 && elapsed >= TimeSpan.FromSeconds(slowAfter);
+        ReportMetrics.RecordRun(kind, outcome, elapsed, Interlocked.Read(ref stats.Rows), Interlocked.Read(ref stats.Batches), stats.Workers, slow);
+        if (!slow || settings?.Logger is not { } log) return;
+        log.LogWarning(
+            "Slow {Kind} run ({Outcome}) {Seconds:F1}s: {Rows} rows in {Batches} batches, {Workers} worker(s). Time summed over workers: " +
+            "waiting for SQL {ReadWaitSeconds:F1}s, lookups {RelationalSeconds:F1}s, formulas {FormulaSeconds:F1}s, grouping {AccumulateSeconds:F1}s",
+            kind, outcome, elapsed.TotalSeconds, Interlocked.Read(ref stats.Rows), Interlocked.Read(ref stats.Batches), stats.Workers,
+            RunStats.Ms(Interlocked.Read(ref stats.ReadWaitTicks)) / 1000, RunStats.Ms(Interlocked.Read(ref stats.RelationalTicks)) / 1000,
+            RunStats.Ms(Interlocked.Read(ref stats.FormulaTicks)) / 1000, RunStats.Ms(Interlocked.Read(ref stats.AccumulateTicks)) / 1000);
     }
 
     // ── Reading values ──────────────────────────────────────────────────────────
@@ -386,10 +577,13 @@ internal static class InMemorySummarizer
         }
     }
 
+    /// <summary>One aggregation of one group. <see cref="Merge"/> folds in the accumulator another worker built over a different set of
+    /// rows for the same group, giving what one accumulator over all of them would have (a worker only ever merges its own kind).</summary>
     private abstract class Accumulator
     {
         public abstract void Add(object? value);
         public abstract object? Result();
+        public abstract void Merge(Accumulator other);
     }
 
     /// <summary>SUM / AVG of DECIMAL(18,4)-cast values. A blank counts as 0 (in the average's denominator
@@ -417,6 +611,14 @@ internal static class InMemorySummarizer
 
         public override object? Result() =>
             _count == 0 ? null : _average ? Math.Round(_sum / _count, 6, MidpointRounding.AwayFromZero) : _sum;
+
+        // Exact: decimal sums and counts add in any order.
+        public override void Merge(Accumulator other)
+        {
+            var o = (SumAvgAccumulator)other;
+            _sum += o._sum;
+            _count += o._count;
+        }
     }
 
     /// <summary>Sample standard deviation (STDEV) by Welford's single-pass method; NULL for fewer than 2 values.</summary>
@@ -437,6 +639,20 @@ internal static class InMemorySummarizer
         }
 
         public override object? Result() => _n < 2 ? null : Math.Sqrt(_m2 / (_n - 1));
+
+        // Chan et al.'s pairwise update of (count, mean, sum of squared deviations): the same statistic as one pass over every value,
+        // up to floating-point rounding.
+        public override void Merge(Accumulator other)
+        {
+            var o = (StdDevAccumulator)other;
+            if (o._n == 0) return;
+            if (_n == 0) { _n = o._n; _mean = o._mean; _m2 = o._m2; return; }
+            var n = _n + o._n;
+            var delta = o._mean - _mean;
+            _m2 += o._m2 + delta * delta * _n * o._n / n;
+            _mean += delta * o._n / n;
+            _n = n;
+        }
     }
 
     /// <summary>PERCENTILE_CONT(0.5): the middle value, or the mean of the two middle ones.</summary>
@@ -458,6 +674,9 @@ internal static class InMemorySummarizer
                 ? (double)_values[mid]
                 : ((double)_values[mid - 1] + (double)_values[mid]) / 2d;
         }
+
+        // A median needs every value: the lists are joined (Result sorts).
+        public override void Merge(Accumulator other) => _values.AddRange(((MedianAccumulator)other)._values);
     }
 
     private enum ExtremeKind { Number, Date, Bool }
@@ -484,6 +703,13 @@ internal static class InMemorySummarizer
         }
 
         public override object? Result() => _best;
+
+        public override void Merge(Accumulator other)
+        {
+            var best = ((ExtremeAccumulator)other)._best;
+            if (best is null) return;
+            if (_best is null || (_max ? best.CompareTo(_best) > 0 : best.CompareTo(_best) < 0)) _best = best;
+        }
     }
 
     /// <summary>COUNT(DISTINCT x): blanks ignored, text compared case-insensitively like the database does.</summary>
@@ -497,6 +723,8 @@ internal static class InMemorySummarizer
         }
 
         public override object? Result() => _seen.Count;
+
+        public override void Merge(Accumulator other) => _seen.UnionWith(((DistinctAccumulator)other)._seen);
     }
 
     // ── Grouping / ordering ─────────────────────────────────────────────────────
@@ -513,6 +741,14 @@ internal static class InMemorySummarizer
         public Accumulator?[] Accumulators { get; }
         public long Count { get; set; }
         public object?[]? Results { get; set; }
+
+        /// <summary>Adds what another worker found for the same group. The group keeps the key value it saw first.</summary>
+        public void Merge(GroupState other)
+        {
+            Count += other.Count;
+            for (var a = 0; a < Accumulators.Length; a++)
+                if (Accumulators[a] is { } mine && other.Accumulators[a] is { } theirs) mine.Merge(theirs);
+        }
     }
 
     private readonly struct GroupKey

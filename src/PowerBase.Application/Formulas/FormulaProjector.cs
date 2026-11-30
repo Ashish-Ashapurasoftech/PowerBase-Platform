@@ -1,6 +1,7 @@
 using Microsoft.Extensions.Logging;
 using System.Globalization;
 using System.Text.Json;
+using PowerBase.Application.Common.Diagnostics;
 using PowerBase.Application.Common.Interfaces;
 using PowerBase.Domain.Constants;
 using PowerBase.Domain.Entities;
@@ -34,6 +35,11 @@ public sealed class FormulaProjector : IFormulaProjector
     private readonly IAppRoleRepository? _appRoleRepo;
     private readonly ILogger<FormulaProjector>? _logger;
 
+    /// <summary>App id → public id. Immutable, so kept for this projector's lifetime (one request or job scope): a report run reads it
+    /// once instead of once per batch.</summary>
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<long, Guid> _appPublicIds = new();
+    private PreloadedVariables? _preloadedVariables;
+
     public FormulaProjector(
         FormulaEngine engine, IQueryContext queryContext, IFormulaRuntimeContext runtime,
         IAppTableRepository tableRepo, IAppFieldRepository fieldRepo, IRecordRepository recordRepo,
@@ -61,30 +67,14 @@ public sealed class FormulaProjector : IFormulaProjector
         IReadOnlyList<IReadOnlyDictionary<long, object?>>? seed = null,
         AppTable? table = null)
     {
-        var formulaFields = fields.Where(f => f.Fid.HasValue && FormulaTypeMap.IsFormulaComputed(f.TypeCode, f.Settings)).ToList();
-        var hasButtonFormulas = fields.Any(f => f.Fid.HasValue && PhysicalNaming.IsActionButtonTypeCode(f.TypeCode) && !string.IsNullOrWhiteSpace(f.Settings));
-        if ((formulaFields.Count == 0 && !hasButtonFormulas) || rows.Count == 0)
+        var formulaFields = FormulaFieldsOf(fields);
+        if ((formulaFields.Count == 0 && !HasButtonFormulas(fields)) || rows.Count == 0)
             return seed ?? rows.Select(_ => EmptyMap).ToList();
 
         var schema = new AppFieldSchema(fields);
-        var variableSchema = LoadVariableSchema(fields, formulaFields, table);
+        var variableSchema = StageProfile.Time("formula.0 load app variables", () => LoadVariableSchema(fields, formulaFields, table));
 
-        // Compile each formula once; a formula with compile errors evaluates to null.
-        var compiled = new List<(long Fid, CompiledFormula? Formula)>(formulaFields.Count);
-        foreach (var f in formulaFields)
-        {
-            CompiledFormula? formula = null;
-            var exprAndType = FormulaTypeMap.ExpressionAndType(f.TypeCode, f.Settings);
-            if (exprAndType is { } et)
-            {
-                // Cached across requests (FRM-01): the key holds the expression, the field list and the variables it binds against.
-                var c = variableSchema is null or AppVariableSchema
-                    ? CompiledFormulaCache.GetOrCompile(_engine, et.Expression, schema, et.Type, variableSchema as AppVariableSchema)
-                    : _engine.Compile(et.Expression, schema, et.Type, variableSchema: variableSchema);
-                formula = c.HasErrors ? null : c;
-            }
-            compiled.Add(((long)f.Fid!.Value, formula));
-        }
+        var compiled = CompileFormulas(formulaFields, schema, variableSchema);
 
         var compiledDict = compiled.ToDictionary(c => c.Fid);
         var sorted = new List<(long Fid, CompiledFormula? Formula)>(compiled.Count);
@@ -154,14 +144,18 @@ public sealed class FormulaProjector : IFormulaProjector
             Visit(item.Fid);
         }
 
-        var options = BuildOptions(table, fields);
+        EvaluationOptions options;
+        using (StageProfile.Begin("formula.a build options"))
+            options = BuildOptions(table, fields);
         // Shared across rows so cross-table (GetRecords/…) metadata is resolved once and budgeted.
         var crossTable = new CrossTableQueryContext(_tableRepo, _fieldRepo, _recordRepo, table);
-        var fidToColMap = fields.Where(f => f.Fid.HasValue).ToDictionary(f => (long)f.Fid!.Value, f => f.PhysicalColumnName ?? string.Empty);
+        var fidToColMap = FidToColumn(fields);
 
         // UserToName/UserToEmail need the user directory, not just the id a record stores. Load every user the
-        // formulas read in one query up front instead of one blocking lookup per row.
-        PrefetchUsers(compiled, fields, fidToColMap, rows);
+        // formulas read in one query up front instead of one blocking lookup per row. Already cached when the caller used
+        // ProjectAsync: that awaits the same load before the synchronous evaluation starts.
+        using (StageProfile.Begin("formula.b prefetch users"))
+            _users?.Prefetch(UserCells(compiled, fields, fidToColMap, rows));
 
         // ── Compile ActionButton formula label/color once, reuse per row ────────────
         // Uses the same schema so formulas can reference any field on this table.
@@ -251,20 +245,100 @@ public sealed class FormulaProjector : IFormulaProjector
         return output;
     }
 
+    /// <summary>
+    /// <see cref="Project"/> for a caller that can await: everything the evaluation would otherwise wait for with a blocking call
+    /// (the app's public id, its variables, the directory entries of the users the formulas read) is loaded first, asynchronously, and
+    /// the synchronous evaluation then runs on what is already in memory. The evaluator itself is synchronous, so this is how a batch
+    /// avoids holding a thread while it waits for SQL or Redis.
+    /// </summary>
+    public async Task<IReadOnlyList<IReadOnlyDictionary<long, object?>>> ProjectAsync(
+        IReadOnlyList<AppField> fields,
+        IReadOnlyList<IReadOnlyDictionary<string, object?>> rows,
+        IReadOnlyList<IReadOnlyDictionary<long, object?>>? seed = null,
+        AppTable? table = null,
+        CancellationToken ct = default)
+    {
+        await PrepareAsync(fields, rows, table, ct);
+        return Project(fields, rows, seed, table);
+    }
+
+    private async Task PrepareAsync(IReadOnlyList<AppField> fields, IReadOnlyList<IReadOnlyDictionary<string, object?>> rows, AppTable? table, CancellationToken ct)
+    {
+        var formulaFields = FormulaFieldsOf(fields);
+        if ((formulaFields.Count == 0 && !HasButtonFormulas(fields)) || rows.Count == 0) return;
+
+        // An app's public id never changes, so once read it is kept for this projector's lifetime (the request or job scope).
+        if (table is not null && !_appPublicIds.ContainsKey(table.AppId))
+            _appPublicIds[table.AppId] = await StageProfile.TimeAsync("formula.p1 prefetch app public id", () => _appRepo.GetPublicIdByIdAsync(table.AppId, ct));
+
+        // Variables can change while a scope lives (a pipeline sets one, then re-reads), so they are handed to the very next Project
+        // call only, never kept.
+        IVariableSchema? variableSchema = null;
+        if (_variableRepo is not null && UsesVariable(formulaFields))
+        {
+            var appId = table?.AppId ?? (await _tableRepo.GetByIdAsync(fields[0].AppTableId, ct)).AppId;
+            var schema = new AppVariableSchema(await _variableRepo.ListAsync(appId, ct));
+            _preloadedVariables = new PreloadedVariables(appId, schema);
+            variableSchema = schema;
+        }
+
+        if (_users is null) return;
+        var compiled = CompileFormulas(formulaFields, new AppFieldSchema(fields), variableSchema);
+        using (StageProfile.Begin("formula.p2 prefetch users"))
+            await _users.PrefetchAsync(UserCells(compiled, fields, FidToColumn(fields), rows), ct);
+    }
+
+    private static List<AppField> FormulaFieldsOf(IReadOnlyList<AppField> fields) =>
+        fields.Where(f => f.Fid.HasValue && FormulaTypeMap.IsFormulaComputed(f.TypeCode, f.Settings)).ToList();
+
+    private static bool HasButtonFormulas(IReadOnlyList<AppField> fields) =>
+        fields.Any(f => f.Fid.HasValue && PhysicalNaming.IsActionButtonTypeCode(f.TypeCode) && !string.IsNullOrWhiteSpace(f.Settings));
+
+    private static bool UsesVariable(IReadOnlyList<AppField> formulaFields) =>
+        formulaFields.Any(f =>
+            FormulaTypeMap.ExpressionAndType(f.TypeCode, f.Settings) is { } et
+            && et.Expression.Contains("[" + VariableIdReference.Prefix, StringComparison.OrdinalIgnoreCase));
+
+    private static Dictionary<long, string> FidToColumn(IReadOnlyList<AppField> fields) =>
+        fields.Where(f => f.Fid.HasValue).ToDictionary(f => (long)f.Fid!.Value, f => f.PhysicalColumnName ?? string.Empty);
+
+    /// <summary>Compile each formula once; a formula with compile errors evaluates to null.</summary>
+    private List<(long Fid, CompiledFormula? Formula)> CompileFormulas(IReadOnlyList<AppField> formulaFields, AppFieldSchema schema, IVariableSchema? variableSchema)
+    {
+        var compiled = new List<(long Fid, CompiledFormula? Formula)>(formulaFields.Count);
+        foreach (var f in formulaFields)
+        {
+            CompiledFormula? formula = null;
+            var exprAndType = FormulaTypeMap.ExpressionAndType(f.TypeCode, f.Settings);
+            if (exprAndType is { } et)
+            {
+                // Cached across requests (FRM-01): the key holds the expression, the field list and the variables it binds against.
+                var c = variableSchema is null or AppVariableSchema
+                    ? CompiledFormulaCache.GetOrCompile(_engine, et.Expression, schema, et.Type, variableSchema as AppVariableSchema)
+                    : _engine.Compile(et.Expression, schema, et.Type, variableSchema: variableSchema);
+                formula = c.HasErrors ? null : c;
+            }
+            compiled.Add(((long)f.Fid!.Value, formula));
+        }
+        return compiled;
+    }
+
     /// <summary>The app's variables, when any formula here names one. A saved formula names a variable by id
-    /// ([var_5|Tax]), so a table with no such formula never pays for the lookup.</summary>
+    /// ([var_5|Tax]), so a table with no such formula never pays for the lookup. Taken from the preceding
+    /// <see cref="ProjectAsync"/> when it loaded them; read here, blocking, only for a caller that did not.</summary>
     private IVariableSchema? LoadVariableSchema(IReadOnlyList<AppField> fields, IReadOnlyList<AppField> formulaFields, AppTable? table)
     {
         if (_variableRepo is null) return null;
+        if (!UsesVariable(formulaFields)) return null;
 
-        var usesVariable = formulaFields.Any(f =>
-            FormulaTypeMap.ExpressionAndType(f.TypeCode, f.Settings) is { } et
-            && et.Expression.Contains("[" + VariableIdReference.Prefix, StringComparison.OrdinalIgnoreCase));
-        if (!usesVariable) return null;
+        var preloaded = Interlocked.Exchange(ref _preloadedVariables, null);
+        if (preloaded is not null && (table is null || preloaded.AppId == table.AppId)) return preloaded.Schema;
 
         var appId = table?.AppId ?? Block(_tableRepo.GetByIdAsync(fields[0].AppTableId)).AppId;
         return new AppVariableSchema(Block(_variableRepo.ListAsync(appId)));
     }
+
+    private sealed record PreloadedVariables(long AppId, AppVariableSchema Schema);
 
     public IReadOnlySet<long>? GetFormulaDependencies(IReadOnlyList<AppField> fields, IEnumerable<long> formulaFids)
     {
@@ -303,12 +377,12 @@ public sealed class FormulaProjector : IFormulaProjector
         return result;
     }
 
-    private void PrefetchUsers(
+    /// <summary>Every cell of the User / MultiUser fields the formulas read (all of them when a formula picks a field per record),
+    /// so the directory can load all the users of a batch in one query.</summary>
+    private static IEnumerable<object?> UserCells(
         IReadOnlyList<(long Fid, CompiledFormula? Formula)> compiled, IReadOnlyList<AppField> fields,
         IReadOnlyDictionary<long, string> fidToColMap, IReadOnlyList<IReadOnlyDictionary<string, object?>> rows)
     {
-        if (_users is null) return;
-
         var anyDynamic = compiled.Any(c => c.Formula is { UsesDynamicFieldReference: true });
         var referenced = compiled.Where(c => c.Formula is not null).SelectMany(c => c.Formula!.ReferencedFieldIds).ToHashSet();
         var fieldTypes = FormulaTypeMap.FieldTypesByFid(fields);
@@ -319,7 +393,7 @@ public sealed class FormulaProjector : IFormulaProjector
             if (!anyDynamic && !referenced.Contains(fid)) continue;
             // Same column resolution as RowRecordContext: the mapped physical column, else f_{fid}.
             var col = fidToColMap.TryGetValue(fid, out var mapped) && mapped.Length > 0 ? mapped : PhysicalNaming.ColumnName((int)fid);
-            _users.Prefetch(rows.Select(r => r.TryGetValue(col, out var v) ? v : null));
+            foreach (var row in rows) yield return row.TryGetValue(col, out var v) ? v : null;
         }
     }
 
@@ -336,9 +410,9 @@ public sealed class FormulaProjector : IFormulaProjector
             ? new UserRef(_queryContext.UserId.ToString(CultureInfo.InvariantCulture), _queryContext.UserEmail, _queryContext.UserName)
             : null,
         // AppID()/Dbid() surface route-usable identifiers (publicIds), so URL-formula fields can
-        // build links like /app/{AppId}/tables/{Dbid()}/records/new. Blocking here matches the
-        // existing pattern in CrossTableQueryContext (the evaluator itself is synchronous).
-        AppId = table is null ? string.Empty : Block(_appRepo.GetPublicIdByIdAsync(table.AppId)).ToString(),
+        // build links like /app/{AppId}/tables/{Dbid()}/records/new. Read once per app and kept: ProjectAsync loads it
+        // without blocking, and only a caller that did not, or an app not seen yet, waits for it here.
+        AppId = table is null ? string.Empty : AppPublicId(table.AppId).ToString(),
         TableId = table?.PublicId.ToString() ?? string.Empty,
         UrlRoot = _runtime.UrlRoot,
         ReturnUrl = _runtime.ReturnUrl,
@@ -359,6 +433,12 @@ public sealed class FormulaProjector : IFormulaProjector
             .Where(r => roleIds.Contains(r.Id))
             .Select(r => new RoleRef(r.PublicId.ToString(), r.Name))
             .ToList();
+    }
+
+    private Guid AppPublicId(long appId)
+    {
+        if (_appPublicIds.TryGetValue(appId, out var cached)) return cached;
+        return _appPublicIds[appId] = Block(_appRepo.GetPublicIdByIdAsync(appId));
     }
 
     private static T Block<T>(Task<T> task) => task.GetAwaiter().GetResult();

@@ -3,6 +3,7 @@ using System.Text.Json;
 using Dapper;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Data.SqlClient;
+using PowerBase.Application.Common.Diagnostics;
 using PowerBase.Application.Common.Interfaces;
 using PowerBase.Application.Compute;
 using PowerBase.Application.Relationships;
@@ -581,7 +582,8 @@ public class RecordRepository : TenantRepositoryBase, IRecordRepository
         FilterGroup? filterTree = null,
         long? restrictToCreatedBy = null,
         CancellationToken ct = default,
-        IReadOnlySet<long>? sqlLookupFids = null)
+        IReadOnlySet<long>? sqlLookupFids = null,
+        long? upToId = null)
     {
         var parameters = new DynamicParameters();
         parameters.Add("afterId", afterId);
@@ -594,27 +596,46 @@ public class RecordRepository : TenantRepositoryBase, IRecordRepository
                 : BuildFilterTreeWhere(filterTree, parameters, fieldLookup))
             + BuildOwnerWhere(restrictToCreatedBy, parameters);
 
+        // An id range for a worker that reads only its own slice of the table (a number, never user text).
+        var rangeWhere = "";
+        if (upToId is { } upTo)
+        {
+            parameters.Add("upToId", upTo);
+            rangeWhere = " AND Id <= @upToId";
+        }
+
         // Keyset paging (Id > @afterId) rather than OFFSET: every batch costs the same however deep into
         // the table it is, so a summary over millions of records doesn't slow down as it goes.
         var sql = $"""
             SELECT TOP (@batchSize) Id, PublicId, CreatedOn, CreatedBy, ModifiedOn, ModifiedBy{BuildFieldColumnList(fields)}
             FROM {PhysicalNaming.FullTableName(table.Id)}{ReportFromAlias(sqlLookupFids)}
-            WHERE IsDeleted = 0 AND Id > @afterId{filterWhere}
+            WHERE IsDeleted = 0 AND Id > @afterId{rangeWhere}{filterWhere}
             ORDER BY Id
             """;
 
         await using var connection = await ConnectionFactory.CreateAsync(ct);
-        using var heavySlot = await HeavyReadSlotAsync(ct);
+        using var heavySlot = await StageProfile.TimeAsync("repo.1 heavy-read gate wait", () => HeavyReadSlotAsync(ct));
         var batchCommand = new CommandDefinition(sql, parameters, commandTimeout: 0, cancellationToken: ct);
-        var rows = ReplicaIntentOfScope() is null
-            ? await connection.QueryAsync(batchCommand)
-            : await ReadDataAsync<IEnumerable<dynamic>>(c => c.QueryAsync(batchCommand), ct);
-        var mutableRows = rows.Select(r => (IDictionary<string, object?>)ToDictionary(r)).ToList();
+        var rows = await StageProfile.TimeAsync<IEnumerable<dynamic>>("repo.2 batch SQL query + fetch", async () =>
+            ReplicaIntentOfScope() is null
+                ? await connection.QueryAsync(batchCommand)
+                : await ReadDataAsync<IEnumerable<dynamic>>(c => c.QueryAsync(batchCommand), ct));
+        var mutableRows = StageProfile.Time("repo.3 rows to dictionaries", () => rows.Select(r => (IDictionary<string, object?>)ToDictionary(r)).ToList());
 
-        var enc = await GetEncryptionContextAsync(connection, table.AppId, null, ct);
-        await enc.DecryptRowsAsync(mutableRows, fields, ct);
+        var enc = await StageProfile.TimeAsync("repo.4 encryption context (SQL: meta.App)", () => GetEncryptionContextAsync(connection, table.AppId, null, ct));
+        using (StageProfile.Begin("repo.5 decrypt rows"))
+            await enc.DecryptRowsAsync(mutableRows, fields, ct);
 
         return mutableRows.Cast<IReadOnlyDictionary<string, object?>>().ToList();
+    }
+
+    public async Task<(long Min, long Max)?> GetIdBoundsAsync(AppTable table, CancellationToken ct = default)
+    {
+        // MIN/MAX of the clustered key: one seek at each end of the index, however many rows the table holds.
+        var sql = $"SELECT MIN(Id) AS MinId, MAX(Id) AS MaxId FROM {PhysicalNaming.FullTableName(table.Id)}";
+        await using var connection = await ConnectionFactory.CreateAsync(ct);
+        var row = await connection.QuerySingleAsync<(long? MinId, long? MaxId)>(new CommandDefinition(sql, cancellationToken: ct));
+        return row.MinId is { } min && row.MaxId is { } max ? (min, max) : null;
     }
 
     public async Task<IReadOnlyList<(long Id, Guid PublicId)>> ListIdsAfterIdAsync(
@@ -1262,8 +1283,9 @@ public class RecordRepository : TenantRepositoryBase, IRecordRepository
         await using var connection = await ConnectionFactory.CreateAsync(ct);
         var rows = await connection.QueryAsync(new CommandDefinition(sql, parameters, cancellationToken: ct));
 
-        var enc = await GetEncryptionContextAsync(connection, table.AppId, null, ct);
+        var enc = await StageProfile.TimeAsync("repo.p1 encryption context (parent rows)", () => GetEncryptionContextAsync(connection, table.AppId, null, ct));
 
+        using var parentConvertScope = StageProfile.Begin("repo.p2 parent rows convert + decrypt");
         foreach (var row in rows)
         {
             IReadOnlyDictionary<string, object?> dict = ToDictionary(row);

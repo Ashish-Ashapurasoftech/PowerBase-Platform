@@ -29,6 +29,18 @@ public interface IFormulaProjector
         AppTable? table = null);
 
     /// <summary>
+    /// <see cref="Project"/> for a caller that can await. The implementation loads what the evaluation would otherwise wait for with a
+    /// blocking call (app public id, app variables, the users the formulas read) first, without blocking, then evaluates on what is
+    /// in memory. Same result as <see cref="Project"/>; the default just calls it.
+    /// </summary>
+    Task<IReadOnlyList<IReadOnlyDictionary<long, object?>>> ProjectAsync(
+        IReadOnlyList<AppField> fields,
+        IReadOnlyList<IReadOnlyDictionary<string, object?>> rows,
+        IReadOnlyList<IReadOnlyDictionary<long, object?>>? seed = null,
+        AppTable? table = null,
+        CancellationToken ct = default) => Task.FromResult(Project(fields, rows, seed, table));
+
+    /// <summary>
     /// The Fids the given Formula fields read, transitively: the formulas themselves, every field they reference, and the
     /// fields those formulas (if computed) reference in turn. Lets a caller that only needs some formulas' values (a filter)
     /// know whether they depend on a Lookup / Summary / Reference, or other formulas, before paying to project those.
