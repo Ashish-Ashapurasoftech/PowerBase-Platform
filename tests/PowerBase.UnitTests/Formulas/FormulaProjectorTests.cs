@@ -118,6 +118,81 @@ public class FormulaProjectorTests
         users.Received(1).GetIdentitiesByIdsAsync(Arg.Any<IEnumerable<long>>(), Arg.Any<CancellationToken>());
     }
 
+    // ── ProjectAsync: what the evaluation would wait for is loaded first, without blocking ───────
+
+    [Fact]
+    public async Task ProjectAsync_loads_the_users_without_holding_the_thread_and_asks_the_directory_once()
+    {
+        var qc = Substitute.For<IQueryContext>();
+        var runtime = Substitute.For<IFormulaRuntimeContext>();
+        runtime.UrlRoot.Returns(string.Empty);
+        var directoryAnswer = new TaskCompletionSource<IReadOnlyDictionary<long, UserIdentity>>();
+        var users = Substitute.For<IUserRepository>();
+        users.GetIdentitiesByIdsAsync(Arg.Any<IEnumerable<long>>(), Arg.Any<CancellationToken>()).Returns(directoryAnswer.Task);
+        var sut = new FormulaProjector(
+            new FormulaEngine(), qc, runtime,
+            Substitute.For<IAppTableRepository>(), Substitute.For<IAppFieldRepository>(), Substitute.For<IRecordRepository>(),
+            Substitute.For<IAppRepository>(), userRepo: users);
+        var fields = new List<AppField>
+        {
+            Field(1, "Owner", "User"),
+            Field(2, "Who", "Formula", "{\"resultType\":\"Text\",\"expression\":\"UserToName([Owner])\"}"),
+        };
+        var rows = Rows(new Dictionary<string, object?> { [PhysicalNaming.ColumnName(1)] = 5L }, new Dictionary<string, object?> { [PhysicalNaming.ColumnName(1)] = 6L });
+
+        var pending = sut.ProjectAsync(fields, rows);
+
+        pending.IsCompleted.Should().BeFalse("the call returned while the directory had not answered: no thread is parked on it");
+        directoryAnswer.SetResult(new Dictionary<long, UserIdentity> { [5] = new("Hasim", "h@x.com"), [6] = new("Ada", "a@x.com") });
+        var result = await pending;
+
+        result[0][2].Should().Be("Hasim");
+        result[1][2].Should().Be("Ada");
+        await users.Received(1).GetIdentitiesByIdsAsync(Arg.Any<IEnumerable<long>>(), Arg.Any<CancellationToken>());
+    }
+
+    [Fact]
+    public async Task ProjectAsync_reads_the_app_public_id_once_however_many_batches_follow()
+    {
+        var qc = Substitute.For<IQueryContext>();
+        var runtime = Substitute.For<IFormulaRuntimeContext>();
+        runtime.UrlRoot.Returns(string.Empty);
+        var appId = Guid.NewGuid();
+        var apps = Substitute.For<IAppRepository>();
+        apps.GetPublicIdByIdAsync(7, Arg.Any<CancellationToken>()).Returns(appId);
+        var sut = new FormulaProjector(
+            new FormulaEngine(), qc, runtime,
+            Substitute.For<IAppTableRepository>(), Substitute.For<IAppFieldRepository>(), Substitute.For<IRecordRepository>(), apps);
+        var table = new AppTable { Id = 3, AppId = 7 };
+        var fields = new List<AppField> { Field(2, "App", "Formula", "{\"resultType\":\"Text\",\"expression\":\"AppID()\"}") };
+        var rows = Rows(new Dictionary<string, object?>());
+
+        var first = await sut.ProjectAsync(fields, rows, null, table);
+        var second = await sut.ProjectAsync(fields, rows, null, table);
+        var third = sut.Project(fields, rows, null, table);   // the synchronous entry point reuses it too
+
+        first[0][2].Should().Be(appId.ToString());
+        second[0][2].Should().Be(appId.ToString());
+        third[0][2].Should().Be(appId.ToString());
+        await apps.Received(1).GetPublicIdByIdAsync(7, Arg.Any<CancellationToken>());
+    }
+
+    [Fact]
+    public async Task ProjectAsync_gives_the_same_answer_as_Project()
+    {
+        var fields = new List<AppField>
+        {
+            Field(1, "Qty", "Number"),
+            Field(2, "Total", "Formula", "{\"resultType\":\"Number\",\"expression\":\"[Qty] * 2\"}"),
+        };
+        var rows = Rows(new Dictionary<string, object?> { [PhysicalNaming.ColumnName(1)] = 10m }, new Dictionary<string, object?> { [PhysicalNaming.ColumnName(1)] = 4m });
+
+        var sync = NewProjector().Project(fields, rows);
+        var async = await NewProjector().ProjectAsync(fields, rows);
+
+        async.Select(m => m[2]).Should().Equal(sync.Select(m => m[2]));
+    }
+
     // ── Structured stored values: how the record grid stores them vs what a formula must see ──────
 
     [Fact]

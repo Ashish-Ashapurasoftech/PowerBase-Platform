@@ -10,5 +10,11 @@ public interface ITenantConnectionResolver
     /// </summary>
     Task<string?> ResolveReadOnlyAsync(long tenantId, CancellationToken ct = default) => Task.FromResult<string?>(null);
 
+    /// <summary>
+    /// The tenant's primary connection string when it is already known in memory, else null (nothing is read). Lets synchronous callers
+    /// (a cache-version bump on a metadata write) avoid waiting on <see cref="ResolveAsync"/>, which reads the control database on a miss.
+    /// </summary>
+    string? TryResolveCached(long tenantId) => null;
+
     void Invalidate(long tenantId);
 }

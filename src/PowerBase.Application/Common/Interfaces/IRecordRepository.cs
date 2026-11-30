@@ -216,12 +216,18 @@ public interface IRecordRepository
     /// returned until a batch comes back short or empty to stream every matching record without holding them
     /// all in memory — a summary over computed (Formula) fields accumulates its groups batch by batch.</summary>
     /// <param name="sqlLookupFids">As for <see cref="ListAsync"/>: conditions on these Lookups compare the parent column in SQL.</param>
+    /// <param name="upToId">When set, only rows with Id up to and including it: lets several workers each read their own id range.</param>
     Task<IReadOnlyList<IReadOnlyDictionary<string, object?>>> ListBatchAfterIdAsync(
         AppTable table, IReadOnlyList<AppField> fields, long afterId, int batchSize,
         FilterGroup? filterTree = null,
         long? restrictToCreatedBy = null,
         CancellationToken ct = default,
-        IReadOnlySet<long>? sqlLookupFids = null);
+        IReadOnlySet<long>? sqlLookupFids = null,
+        long? upToId = null);
+
+    /// <summary>The lowest and highest Id the table's physical table holds (deleted rows included: a range, not a count), or null when
+    /// the table is empty or the repository cannot tell. Two index lookups, whatever the table's size.</summary>
+    Task<(long Min, long Max)?> GetIdBoundsAsync(AppTable table, CancellationToken ct = default) => Task.FromResult<(long Min, long Max)?>(null);
 
     /// <summary>Like <see cref="ListBatchAfterIdAsync"/> but returns only (Id, PublicId) — no field columns, no
     /// decryption — so a background delete can walk millions of matching records cheaply. The filter must be

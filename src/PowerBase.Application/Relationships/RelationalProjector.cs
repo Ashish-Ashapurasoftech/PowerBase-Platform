@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using Microsoft.Extensions.Logging;
 using System.Text.Json;
+using PowerBase.Application.Common.Diagnostics;
 using PowerBase.Application.Common.Formatting;
 using PowerBase.Application.Common.Interfaces;
 using PowerBase.Application.Formulas;
@@ -100,7 +101,8 @@ public sealed class RelationalProjector : IRelationalProjector
 
         // A Ready stored Lookup / Summary / Formula is shown from its c_ column (one query for the whole page) instead of being worked out
         // again: a summary otherwise reads its child rows on every read. Those fields are then left out of the dynamic work below.
-        var stored = await FillStoredValuesAsync(table, lookupFields.Concat(summaryFields).Concat(formulaFields).ToList(), rows, maps, ct);
+        var stored = await StageProfile.TimeAsync("rel.a stored values check",
+            () => FillStoredValuesAsync(table, lookupFields.Concat(summaryFields).Concat(formulaFields).ToList(), rows, maps, ct));
         if (stored.Count > 0)
         {
             lookupFields = lookupFields.Where(f => !stored.Contains(f.Fid!.Value)).ToList();
@@ -108,7 +110,8 @@ public sealed class RelationalProjector : IRelationalProjector
         }
 
         var clock = System.Diagnostics.Stopwatch.StartNew();
-        await ProjectReferencesAndLookupsAsync(table, referenceFields, lookupFields, rows, maps, ct);
+        using (StageProfile.Begin("rel.b references and lookups (all parents)"))
+            await ProjectReferencesAndLookupsAsync(table, referenceFields, lookupFields, rows, maps, ct);
         var referencesMs = clock.ElapsedMilliseconds;
         if (rows.Count > 2000)
             _logger?.LogWarning("[RelationalProjector] table {TableId}: {References} references + {Lookups} lookups of {Rows} rows done in {Ms} ms; now {Summaries} summaries",
@@ -186,7 +189,7 @@ public sealed class RelationalProjector : IRelationalProjector
         Dictionary<int, Relationship> relsByRefFid = new();
         if (refs.Count > 0)
         {
-            var childRels = await _relRepo.ListByChildTableAsync(childTable.Id, ct);
+            var childRels = await StageProfile.TimeAsync("rel.c child relationships (metadata)", () => _relRepo.ListByChildTableAsync(childTable.Id, ct));
             relsById = childRels.ToDictionary(r => r.Id);
             relsByRefFid = childRels.GroupBy(r => r.ReferenceFid).ToDictionary(g => g.Key, g => g.First());
         }
@@ -210,7 +213,8 @@ public sealed class RelationalProjector : IRelationalProjector
 
             var parentTableTask = _tableRepo.GetByIdAsync(parentTableId, ct);
             var parentFieldsTask = _fieldRepo.ListByTableAsync(parentTableId, ct);
-            await Task.WhenAll(parentTableTask, parentFieldsTask);
+            using (StageProfile.Begin("rel.d parent table + fields (metadata wait)"))
+                await Task.WhenAll(parentTableTask, parentFieldsTask);
             var parentTable = parentTableTask.Result;
             var parentFields = parentFieldsTask.Result;
             var parentFieldsByFid = parentFields.Where(f => f.Fid.HasValue).ToDictionary(f => f.Fid!.Value);
@@ -251,8 +255,9 @@ public sealed class RelationalProjector : IRelationalProjector
             }
 
             var sourceFids = tableLookups.Select(l => l.Settings!.SourceFid!.Value).ToList();
-            var aiAndSql = await TryLoadParentViaAiSearchAsync(
-                parentTable, parentFields, parentFieldsByFid, sourceFids, displayKeyByRefFid.Values, parentIds, ct);
+            var aiAndSql = await StageProfile.TimeAsync("rel.e parent rows via AI Search",
+                () => TryLoadParentViaAiSearchAsync(
+                    parentTable, parentFields, parentFieldsByFid, sourceFids, displayKeyByRefFid.Values, parentIds, ct));
 
             IReadOnlyDictionary<long, IReadOnlyDictionary<string, object?>> parentRows;
             IReadOnlyDictionary<long, IReadOnlyDictionary<long, object?>> parentComputed;
@@ -265,9 +270,10 @@ public sealed class RelationalProjector : IRelationalProjector
             }
             else
             {
-                parentRows = await _recordRepo.GetRowsByIdsAsync(parentTable,
-                    ParentFieldsRead(parentFields, parentFieldsByFid, sourceFids, displayKeyByRefFid.Values),
-                    parentIds, ct);
+                parentRows = await StageProfile.TimeAsync("rel.f parent rows from SQL",
+                    () => _recordRepo.GetRowsByIdsAsync(parentTable,
+                        ParentFieldsRead(parentFields, parentFieldsByFid, sourceFids, displayKeyByRefFid.Values),
+                        parentIds, ct));
 
                 // A lookup of a Formula / Lookup / Summary has no column on the parent row, so the parent
                 // rows are projected first (relational, then formulas — like a normal record read) and
@@ -498,6 +504,7 @@ public sealed class RelationalProjector : IRelationalProjector
 
         var ids = parentRows.Keys.ToList();
         var rowList = ids.Select(id => parentRows[id]).ToList();
+        using var nestedScope = StageProfile.Begin("rel.g nested projection of parent computed sources");
         _lookupDepth++;
         try
         {

@@ -165,6 +165,8 @@ public class RunReportQueryHandler
     /// <summary>This run may skip column totals (the caller has them; only the page changed).</summary>
     private bool _skipTotals;
     private readonly IMetadataCache? _cache;
+    private readonly IReportWorkerFactory? _summaryWorkers;
+    private readonly Common.Configurations.ReportSummaryOptions? _summaryOptions;
 
     /// <summary>The fields as SQL is to read them: Ready stored fields as their c_{fid} stand-ins, translated formulas as their
     /// SQL-expression stand-ins. The projectors always get the original fields.</summary>
@@ -201,8 +203,12 @@ public class RunReportQueryHandler
         IServerTiming? serverTiming = null,
         Compute.IMaterializedFieldState? materialized = null,
         IRelationshipRepository? relRepo = null,
-        IMetadataCache? cache = null)
+        IMetadataCache? cache = null,
+        IReportWorkerFactory? summaryWorkers = null,
+        Microsoft.Extensions.Options.IOptions<Common.Configurations.ReportSummaryOptions>? summaryOptions = null)
     {
+        _summaryWorkers = summaryWorkers;
+        _summaryOptions = summaryOptions?.Value;
         _cache = cache;
         _materialized = materialized;
         _relRepo = relRepo;
@@ -1679,36 +1685,16 @@ public class RunReportQueryHandler
     /// <summary>The fields the formula projector is given for a page: every non-formula field (what a formula reads) and only the formulas
     /// the report uses (<see cref="FieldsUsed"/>) — not every formula of the table, some of which read other tables per record.</summary>
     private static IReadOnlyList<AppField> FieldsForFormulas(IReadOnlyList<AppField> allFields, IReadOnlySet<long>? used) =>
-        used is null
-            ? allFields
-            : allFields.Where(f => !FormulaTypeMap.IsFormulaComputed(f.TypeCode, f.Settings) || (f.Fid.HasValue && used.Contains(f.Fid.Value))).ToList();
+        ReportFieldPruning.FieldsForFormulas(allFields, used);
 
     private static IReadOnlyList<AppField> FieldsToProject(IReadOnlyList<AppField> allFields, IReadOnlySet<long>? used) =>
-        used is null
-            ? allFields
-            : allFields.Where(f => f.TypeCode is not ("Reference" or "Lookup" or "Summary") || (f.Fid.HasValue && used.Contains(f.Fid.Value))).ToList();
+        ReportFieldPruning.FieldsToProject(allFields, used);
 
     /// <summary>The fields whose columns a table report reads (and decrypts): the stored fields it uses, the reference column
     /// each Lookup it uses pulls its value through, and the "(original)" text a Reference it uses falls back to. Every column
     /// when it uses a field whose reads can't be listed — a formula's that can't be compiled, a Report Link, an Action Button.</summary>
-    private static IReadOnlyList<AppField> FieldsToRead(IReadOnlyList<AppField> allFields, IReadOnlySet<long>? used)
-    {
-        if (used is null) return allFields;
-        var byFid = allFields.Where(f => f.Fid.HasValue).GroupBy(f => (long)f.Fid!.Value).ToDictionary(g => g.Key, g => g.First());
-        var read = new HashSet<long>(used);
-        foreach (var fid in used)
-        {
-            if (!byFid.TryGetValue(fid, out var field)) continue;
-            if (PhysicalNaming.IsComputedTypeCode(field.TypeCode) && field.TypeCode is not ("Lookup" or "Summary")
-                && !FormulaTypeMap.IsFormulaComputed(field.TypeCode, field.Settings))
-                return allFields;
-            if (field.TypeCode == "Lookup" && FormulaTypeMap.ParseLookupSettings(field.Settings)?.ReferenceFid is int referenceFid)
-                read.Add(referenceFid);
-            if (field.TypeCode == "Reference" && FormulaTypeMap.ParseReferenceSettings(field.Settings)?.OriginalFid is int originalFid)
-                read.Add(originalFid);
-        }
-        return allFields.Where(f => f.IsSystem || (f.Fid.HasValue && read.Contains(f.Fid.Value))).ToList();
-    }
+    private static IReadOnlyList<AppField> FieldsToRead(IReadOnlyList<AppField> allFields, IReadOnlySet<long>? used) =>
+        ReportFieldPruning.FieldsToRead(allFields, used);
 
     /// <summary>Columns the page shows beyond what the filter, sort and totals use, above which the in-memory report path reads the
     /// page's rows apart from the rest (<see cref="WidenPageAsync"/>).</summary>
@@ -2424,7 +2410,8 @@ public class RunReportQueryHandler
             ? await InMemorySummarizer.SummarizeAsync(
                 _recordRepo, _relationalProjector, _formulaProjector,
                 table, rowGroupSpecs, queryAggregations, allFields,
-                summaryFilterTree, access.RestrictToCreatedBy, seriesField, seriesMode, summarySort, ct)
+                summaryFilterTree, access.RestrictToCreatedBy, seriesField, seriesMode, summarySort, ct,
+                new InMemorySummarizer.SummaryRunSettings(_logger, _summaryWorkers, _summaryOptions, Kind: "summary"))
             : await _recordRepo.SummarizeAsync(
                 table, sql.RowGroups, queryAggregations, sql.Fields,
                 filterTree: summaryFilterTree, restrictToCreatedBy: access.RestrictToCreatedBy,

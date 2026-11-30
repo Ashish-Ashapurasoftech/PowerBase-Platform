@@ -158,6 +158,9 @@ builder.Services.AddCors(options =>
     });
 });
 
+// Temporary profiler (PB_PROFILE=1 only; otherwise a no-op): prints stage timings, the busiest SQL statements and cache lookups to the console.
+PowerBase.Infrastructure.Diagnostics.SqlProfiler.StartIfEnabled();
+
 // Request, SQL and HTTP dependency, and Live Metrics telemetry for Application Insights. App Service supplies
 // APPLICATIONINSIGHTS_CONNECTION_STRING; without one (local runs) nothing is added. The App Service codeless agent does not
 // instrument this .NET 8 app on Linux, so the app does it itself.
@@ -168,12 +171,23 @@ if (!string.IsNullOrWhiteSpace(azureMonitorConnection) && !azureMonitorConnectio
     builder.Services.AddOpenTelemetry().UseAzureMonitor(o =>
     {
         o.ConnectionString = azureMonitorConnection;
-        // The background workers poll SQL every few seconds; sampling keeps that volume, and the ingestion bill, down.
+        // The background workers poll SQL every few seconds; sampling keeps that volume, and the ingestion bill, down. It drops whole
+        // traces, so a slow request may have none: set ApplicationInsights:SamplingRatio to 1 for a test window, then back.
         o.SamplingRatio = builder.Configuration.GetValue("ApplicationInsights:SamplingRatio", 0.25f);
     })
-    // Cache hit/miss/bytes and report repeat counts (doc 34 §4): customMetrics in Application Insights.
-    .WithMetrics(m => m.AddMeter(PowerBase.Application.Common.Caching.CacheMetrics.MeterName));
+    // Cache hit/miss/bytes and report repeat counts (doc 34 §4), report stage timings and process memory / GC / thread-pool gauges:
+    // customMetrics in Application Insights.
+    .WithMetrics(m => m
+        .AddMeter(PowerBase.Application.Common.Caching.CacheMetrics.MeterName)
+        .AddMeter(PowerBase.Application.Common.Diagnostics.ReportMetrics.MeterName)
+        .AddMeter(PowerBase.Infrastructure.Diagnostics.ProcessMetrics.MeterName));
+
+    // SQL statement text on dependency telemetry is not switched on here: Azure.Monitor.OpenTelemetry.AspNetCore 1.3.0 carries its own
+    // copy of the SqlClient instrumentation and keeps its options internal. Adding OpenTelemetry.Instrumentation.SqlClient next to it
+    // would report every SQL call twice. Until the distro is upgraded, the statement text comes from Query Performance Insight (Azure
+    // SQL) and, for a test run, from the PB_PROFILE=1 SqlProfiler.
 }
+PowerBase.Infrastructure.Diagnostics.ProcessMetrics.Register();
 
 
 builder.Services.AddControllers();
@@ -206,6 +220,9 @@ PowerBase.API.Middleware.TenantRateLimiting.AddTenantRateLimiting(builder.Servic
 // SQL protection for the heaviest reads (whole-table scans): a few at a time per tenant DB, slowed under high Azure SQL load (doc 21).
 builder.Services.Configure<PowerBase.Application.Common.Configurations.SqlWorkloadOptions>(builder.Configuration.GetSection(PowerBase.Application.Common.Configurations.SqlWorkloadOptions.SectionName));
 builder.Services.AddSingleton<PowerBase.Infrastructure.Services.HeavyReadGovernor>();
+// In-memory summary runs: slow-run log threshold and the (off by default) parallel id-range workers. See ReportSummaryOptions.
+builder.Services.Configure<PowerBase.Application.Common.Configurations.ReportSummaryOptions>(builder.Configuration.GetSection(PowerBase.Application.Common.Configurations.ReportSummaryOptions.SectionName));
+builder.Services.AddScoped<PowerBase.Application.Reports.IReportWorkerFactory, PowerBase.Infrastructure.Services.ReportWorkerFactory>();
 // Optional L2 for the metadata cache (Azure Managed Redis, docs 23/34): MetadataCache:Redis:Host (Entra ID) or :ConnectionString. Off
 // when neither is set. SQL versions stay the authority; the environment name is in every key, so environments never share entries.
 PowerBase.Infrastructure.Services.MetadataRedisSetup.AddMetadataRedis(builder.Services, builder.Configuration, builder.Environment.EnvironmentName);
