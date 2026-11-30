@@ -66,17 +66,27 @@ public class RecordRepository : TenantRepositoryBase, IRecordRepository
         // READPAST: the rows asked for were written by THIS transaction a moment ago, so a row another save has locked cannot be one of
         // them. Without it, two saves at once (each holding a new row) scan past each other's uncommitted row and deadlock (SQL 1205)
         // on a server where READ_COMMITTED_SNAPSHOT is off; the loser must get the "must be unique" message, not a deadlock error.
-        var rows = (await connection.QueryAsync(new CommandDefinition(
-                $"SELECT Id, CreatedOn, CreatedBy, ModifiedOn, ModifiedBy{BuildFieldColumnList(fields)} FROM {PhysicalNaming.FullTableName(table.Id)} WITH (READPAST) WHERE {predicate}",
+        // The stored values as they are before this save: a value the save leaves unchanged is not checked again (a unique formula kept for
+        // new entries only may still hold an older repeat, and editing another field of that record must still save).
+        var storedColumns = string.Concat(plans.Select(p => ", " + PhysicalNaming.MaterializedColumnName(p.Plan.Fid)));
+        var stored = (await connection.QueryAsync(new CommandDefinition(
+                $"SELECT Id, CreatedOn, CreatedBy, ModifiedOn, ModifiedBy{BuildFieldColumnList(fields)}{storedColumns} FROM {PhysicalNaming.FullTableName(table.Id)} WITH (READPAST) WHERE {predicate}",
                 predicateArgs, transaction, cancellationToken: ct)))
-            .Select(r => (IReadOnlyDictionary<string, object?>)((IDictionary<string, object?>)r).ToDictionary(kv => kv.Key, kv => kv.Value is DBNull ? null : kv.Value))
+            .Select(r => (IDictionary<string, object?>)((IDictionary<string, object?>)r).ToDictionary(kv => kv.Key, kv => kv.Value is DBNull ? null : kv.Value))
             .ToList();
-        if (rows.Count == 0) return;
+        if (stored.Count == 0) return;
+        // In an encrypted app the row holds ciphertext: the formula is worked out from the plain values (decision Q6), and kept plain in c_.
+        var enc = await GetEncryptionContextAsync(connection, table.AppId, transaction, ct);
+        await enc.DecryptRowsAsync(stored, fields, ct);
+        var rows = stored.Select(r => (IReadOnlyDictionary<string, object?>)(Dictionary<string, object?>)r).ToList();
+        var rowIds = JsonSerializer.Serialize(rows.Select(r => Convert.ToInt64(r["Id"], System.Globalization.CultureInfo.InvariantCulture)));
 
         foreach (var (field, plan) in plans)
         {
             var values = UniqueFormulaEvaluator.Evaluate(plan, fields, rows);
             var column = PhysicalNaming.MaterializedColumnName(plan.Fid);
+            var label = string.IsNullOrWhiteSpace(field.Label) ? field.Name : field.Label;
+            await EnsureUniqueFormulaValuesFreeAsync(table, column, plan, values, rows, rowIds, label, transaction, ct);
             foreach (var chunk in values.Chunk(900))
             {
                 var parameters = new DynamicParameters();
@@ -98,10 +108,47 @@ public class RecordRepository : TenantRepositoryBase, IRecordRepository
                 }
                 catch (SqlException ex) when (ex.Number is 2601 or 2627)
                 {
-                    var label = string.IsNullOrWhiteSpace(field.Label) ? field.Name : field.Label;
-                    throw new ConflictException($"'{label}' must be unique — another record already has the same value.");
+                    throw UniqueFormulaConflict(label);
                 }
             }
+        }
+    }
+
+    private static ConflictException UniqueFormulaConflict(string label) =>
+        new($"'{label}' must be unique — another record already has the same value.");
+
+    /// <summary>
+    /// Refuses a unique formula value this save gives that another record already has, or that two rows of this save share. The filtered
+    /// UNIQUE index (when the column has it) is still the final authority for two saves at the same moment; this check is what enforces
+    /// uniqueness for a formula kept unique for new entries only (older repeats, so no index). A row whose value does not change is skipped.
+    /// </summary>
+    private static async Task EnsureUniqueFormulaValuesFreeAsync(AppTable table, string column, FormulaPlan plan,
+        IReadOnlyList<(long Id, object? Value)> values, IReadOnlyList<IReadOnlyDictionary<string, object?>> rows, string rowIds, string label,
+        IDbTransaction transaction, CancellationToken ct)
+    {
+        var before = rows.ToDictionary(r => Convert.ToInt64(r["Id"], System.Globalization.CultureInfo.InvariantCulture),
+            r => StoredFormulaEvaluator.Normalize(r.TryGetValue(column, out var v) ? v : null));
+        var changed = new List<object>();
+        var inThisSave = new HashSet<object>(PowerBase.Application.Fields.Common.UniqueFormulaGuard.UniqueValueComparer.Instance);
+        foreach (var (id, raw) in values)
+        {
+            if (StoredFormulaEvaluator.Normalize(StoredFormulaEvaluator.ToStored(raw, plan.ResultType)) is not { } value) continue;
+            if (!inThisSave.Add(value)) throw UniqueFormulaConflict(label);
+            var old = before.GetValueOrDefault(id);
+            if (old is null || !PowerBase.Application.Fields.Common.UniqueFormulaGuard.UniqueValueComparer.Instance.Equals(old, value))
+                changed.Add(value);
+        }
+
+        foreach (var chunk in changed.Chunk(900))
+        {
+            // READPAST, as for the rows above: a row another save holds locked is skipped instead of waited on (no deadlock); the index
+            // settles that race where it exists.
+            var taken = await transaction.Connection!.ExecuteScalarAsync<int?>(new CommandDefinition($"""
+                SELECT TOP (1) 1 FROM {PhysicalNaming.FullTableName(table.Id)} WITH (READPAST)
+                WHERE IsDeleted = 0 AND {column} IN @chunk
+                  AND Id NOT IN (SELECT k FROM OPENJSON(@rowIds) WITH (k BIGINT '$'))
+                """, new { chunk, rowIds }, transaction, cancellationToken: ct));
+            if (taken is not null) throw UniqueFormulaConflict(label);
         }
     }
 
@@ -4075,6 +4122,24 @@ public class RecordRepository : TenantRepositoryBase, IRecordRepository
         var results = distinctList.Take(limit).OrderBy(v => v).ToList();
         
         return (results, exceedsLimit);
+    }
+
+    public async Task<IReadOnlyList<IReadOnlyDictionary<string, object?>>> ReadRowsForFormulaAsync(AppTable table, IReadOnlyList<AppField> fields,
+        long afterId, int take, CancellationToken ct = default)
+    {
+        await using var connection = await ConnectionFactory.CreateAsync(ct);
+        // The same columns ApplyUniqueFormulasAsync reads for a save, so the scan and the save work the formula out from the same values.
+        var rows = await connection.QueryAsync(new CommandDefinition(
+            $"SELECT TOP (@take) Id, CreatedOn, CreatedBy, ModifiedOn, ModifiedBy{BuildFieldColumnList(fields)} " +
+            $"FROM {PhysicalNaming.FullTableName(table.Id)} WHERE IsDeleted = 0 AND Id > @afterId ORDER BY Id",
+            new { take, afterId }, commandTimeout: 300, cancellationToken: ct));
+        var list = rows
+            .Select(r => (IDictionary<string, object?>)((IDictionary<string, object?>)r).ToDictionary(kv => kv.Key, kv => kv.Value is DBNull ? null : kv.Value))
+            .ToList();
+        // In an encrypted app the formula is worked out from the plain values, as the save and the worker do.
+        var enc = await GetEncryptionContextAsync(connection, table.AppId, null, ct);
+        await enc.DecryptRowsAsync(list, fields, ct);
+        return list.Select(r => (IReadOnlyDictionary<string, object?>)(Dictionary<string, object?>)r).ToList();
     }
 
     public async Task<bool> HasDuplicatesAsync(AppTable table, AppField field, CancellationToken ct = default)

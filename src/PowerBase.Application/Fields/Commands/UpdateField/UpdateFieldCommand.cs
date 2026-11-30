@@ -21,4 +21,7 @@ public record UpdateFieldCommand(
     bool SnapshotEditable = false,
     /// <summary>Shared values; null leaves the stored flag unchanged (callers that predate the setting, e.g. imports).</summary>
     bool? IsSharedValues = null,
-    bool InitializeSnapshotForExisting = false);
+    bool InitializeSnapshotForExisting = false,
+    /// <summary>Quickbase's "Check existing entries for duplicate values" (shown under "Must be unique"). True: values already saved
+    /// that repeat refuse Unique. False: only new entries must be unique. Null: strict when Unique is being turned on, otherwise no check.</summary>
+    bool? CheckExistingForDuplicates = null);

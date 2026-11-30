@@ -374,9 +374,9 @@ public static class MaterializeRules
         // Design section 5: a unique formula must be computable inside the save, from the record alone.
         if (field.IsUnique && stored.Count > 0)
             return MaterializeDecision.Deny("A unique formula may only read fields of the same record (not lookups, summaries or other formulas).");
-        // The save computes a unique formula from the values it writes, and in an encrypted app those are already ciphertext there.
-        if (field.IsUnique && readsCiphertext)
-            return MaterializeDecision.Deny("A unique formula that reads encrypted fields is worked out on read (the save only has their ciphertext).");
+        // A unique formula that reads encrypted fields is allowed (PLAN_Formula_Field_Unique.md, decision Q6): the save decrypts the row it
+        // just wrote before working the value out (RecordRepository.ApplyUniqueFormulasAsync), as the worker does through DecryptAppId, and
+        // the value is kept plain in c_ like every stored value of an encrypted app.
 
         var decryptApp = readsCiphertext ? schema.AppIdOf(field.AppTableId) : null;
         return MaterializeDecision.Allow(new FormulaPlan(field.AppTableId, fid, field.Id, info.Expression, info.ResultType, physical, stored, field.IsUnique,

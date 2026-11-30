@@ -35,6 +35,16 @@ public class UpdateFieldCommandHandler
     private readonly FieldSnapshotJobService? _snapshotJobs;
     private readonly ILogger<UpdateFieldCommandHandler>? _logger;
     private readonly ISearchFieldJobs? _fieldJobs;
+    private readonly UniqueFormulaGuard? _uniqueFormulas;
+
+    /// <summary>The field as this update saves it, for the stored-column rules: new settings, Unique on.</summary>
+    private static AppField AsSaved(AppField existing, string? settings) => new()
+    {
+        Id = existing.Id, PublicId = existing.PublicId, AppTableId = existing.AppTableId, Fid = existing.Fid, FieldTypeId = existing.FieldTypeId,
+        TypeCode = existing.TypeCode, Name = existing.Name, Label = existing.Label, Settings = settings, IsUnique = true,
+        IsEncrypted = existing.IsEncrypted, IsSystem = existing.IsSystem, IsHidden = existing.IsHidden,
+        PhysicalColumnName = existing.PhysicalColumnName, MaterializeMode = existing.MaterializeMode,
+    };
 
     /// <summary>The Number/Currency/Percent/Rating family — the only TypeCodes a field's
     /// "Display As" Behavior Setting is allowed to switch between (see NumericDisplayAs).</summary>
@@ -58,8 +68,10 @@ public class UpdateFieldCommandHandler
         IAppVariableRepository? variableRepo = null,
         FieldSnapshotJobService? snapshotJobs = null,
         ILogger<UpdateFieldCommandHandler>? logger = null,
-        ISearchFieldJobs? fieldJobs = null)
+        ISearchFieldJobs? fieldJobs = null,
+        UniqueFormulaGuard? uniqueFormulas = null)
     {
+        _uniqueFormulas = uniqueFormulas;
         _snapshotJobs = snapshotJobs;
         _logger = logger;
         _fieldJobs = fieldJobs;
@@ -260,8 +272,21 @@ public class UpdateFieldCommandHandler
         // A calculated field has no f_ column to check or index: a unique formula is enforced on its stored c_ column (design section 5),
         // whose build checks for duplicates (and reports them) before the UNIQUE index is created.
         var uniqueOnStoredColumn = PhysicalNaming.IsComputedTypeCode(existing.TypeCode);
-        if (!uniqueOnStoredColumn)
-            await _guard.ValidateUniqueTransitionAsync(table, existing, label, isUnique, ct);
+        // Quickbase's "Check existing entries for duplicate values". A caller that does not say (older clients, imports) gets the old
+        // strict check when Unique is being turned on; a field that is already Unique is not re-checked unless asked.
+        var checkExisting = command.CheckExistingForDuplicates ?? !existing.IsUnique;
+        var keepsExistingDuplicates = !uniqueOnStoredColumn
+            && await _guard.ValidateUniqueTransitionAsync(table, existing, label, isUnique, ct, checkExisting);
+        // A unique formula is checked on its stored column: it must be one the stored-column rules can keep, and with "Check existing" its
+        // current values must not repeat. Checked when Unique is turned on and when the formula changes while it is on.
+        var uniqueFormula = isUnique && UniqueFormulaGuard.IsFormula(existing.TypeCode)
+            && (!existing.IsUnique || !string.Equals(settings, existing.Settings, StringComparison.Ordinal));
+        if (uniqueFormula)
+        {
+            if (_uniqueFormulas is null)
+                throw new ValidationException(new Dictionary<string, string[]> { ["IsUnique"] = [$"'{label}' cannot be unique here."] });
+            await _uniqueFormulas.ValidateAsync(table, AsSaved(existing, settings), tableFields, label, checkExisting, ct);
+        }
         await _guard.ValidateEncryptionTransitionAsync(table, existing, isEncrypted, ct);
 
         // Ciphertext needs a text column (see SchemaEngineService.AddColumnAsync); a field created
@@ -273,7 +298,9 @@ public class UpdateFieldCommandHandler
         // Build the physical constraint before persisting IsUnique. A failed index build must
         // not leave metadata claiming that uniqueness is enforced. Also repair fields whose
         // metadata was saved by an earlier failed attempt but whose index is missing.
-        if ((isUnique || existing.IsUnique) && !uniqueOnStoredColumn)
+        // Repeats kept on purpose (Unique for new entries only) leave the field without the index: it cannot exist over them. The
+        // save-time check still refuses new repeats, and the index is built by the first field save after the repeats are gone.
+        if ((isUnique || existing.IsUnique) && !uniqueOnStoredColumn && !keepsExistingDuplicates)
             await _schemaEngine.SetUniqueAsync(table, existing, isUnique, ct);
 
         // Save old search eligibility before UpdateAsync modifies metadata
@@ -303,6 +330,9 @@ public class UpdateFieldCommandHandler
 
             if (affected == 0)
                 throw new NotFoundException("Field", command.FieldPublicId);
+
+            if (uniqueFormula)
+                await _uniqueFormulas!.SwitchOnAsync(existing.Id, _uow.Transaction, ct);
 
             if (existing.SnapshotSourceFid != snapshotSourceFid || existing.SnapshotEditable != snapshotEditable)
                 await _fieldRepo.SetSnapshotConfigAsync(existing.Id, snapshotSourceFid, snapshotEditable, ct, _uow.Transaction);

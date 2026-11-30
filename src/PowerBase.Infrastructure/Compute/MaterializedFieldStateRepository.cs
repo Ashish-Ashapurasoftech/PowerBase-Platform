@@ -186,6 +186,35 @@ public sealed class MaterializedFieldStateRepository : TenantRepositoryBase, IMa
         WHERE af.MaterializeMode = 2 AND af.IsDeleted = 0
         """;
 
+    public async Task SwitchOnForUniqueAsync(long fieldId, IDbTransaction? transaction, CancellationToken ct = default)
+    {
+        SqlConnection? owned = null;
+        try
+        {
+            var connection = transaction?.Connection ?? (owned = await OpenConnectionAsync(ct));
+            // Off (not decided, e.g. a table below MinRecordsForStoredColumns) or Not allowed -> On, to be built. On stays as it is (the
+            // Unique change already sent it back to "not built"); Excluded is an admin's choice and is not overridden.
+            var changed = await connection.ExecuteAsync(new CommandDefinition("""
+                UPDATE meta.AppField SET MaterializeMode = @on, MaterializeState = @none, MaterializeVersion = MaterializeVersion + 1
+                WHERE Id = @fieldId AND IsDeleted = 0 AND MaterializeMode IN (@off, @notAllowed)
+                """, new { fieldId, on = MaterializeModes.On, none = MaterializeStates.None, off = MaterializeModes.Off, notAllowed = MaterializeModes.NotAllowed },
+                transaction, cancellationToken: ct));
+            if (changed > 0)
+            {
+                _cache.Remove(ReadyKey);
+                _logger?.LogInformation("Stored columns: unique formula field {FieldId} switched on to be built.", fieldId);
+            }
+        }
+        catch (SqlException ex) when (ex.Number == InvalidColumnName)
+        {
+            // migration 097 not applied yet: nothing is stored
+        }
+        finally
+        {
+            if (owned is not null) await owned.DisposeAsync();
+        }
+    }
+
     public async Task InvalidateAsync(IReadOnlyCollection<long> fieldIds, IDbTransaction? transaction, CancellationToken ct = default)
     {
         if (fieldIds.Count == 0) return;

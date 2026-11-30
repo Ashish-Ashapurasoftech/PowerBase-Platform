@@ -174,7 +174,10 @@ public sealed class RecordWriteService : IRecordWriteService
         var recordId = Convert.ToInt64(oldRecord["Id"]);
         var app = await _appRepo.GetByIdAsync(table.AppId, ct);
         var dateFormat = AppFormattingSettings.GetDateFormatString(app.Formatting);
-        await RecordConstraintValidator.ValidateAsync(table, fields, effectiveValues, _recordRepo, isCreate: false, excludeRecordId: recordId, ct, appDateFormat: dateFormat, transaction: transaction);
+        // A Unique value the edit leaves as it was is not checked again: a field made unique for new entries only (Quickbase's
+        // "Check existing entries" off) may still hold an older repeat, and editing another field of that record must still save.
+        await RecordConstraintValidator.ValidateAsync(table, fields, effectiveValues, _recordRepo, isCreate: false, excludeRecordId: recordId, ct, appDateFormat: dateFormat, transaction: transaction,
+            isDuplicate: (f, value) => existingByFid.TryGetValue(f.Fid!.Value, out var stored) && AreValuesEqual(stored, value, f.TypeCode) ? false : null);
 
         // Custom Data Rule — same formula-based save gate as record creation (see
         // CreateRecordCommandHandler), covering both plain record edits and Action Button writes

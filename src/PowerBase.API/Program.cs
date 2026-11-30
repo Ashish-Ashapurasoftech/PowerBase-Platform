@@ -675,6 +675,7 @@ builder.Services.AddScoped<DeleteFieldCommandHandler>();
 builder.Services.AddScoped<PowerBase.Application.Fields.Commands.BulkDeleteFields.BulkDeleteFieldsCommandHandler>();
 builder.Services.AddScoped<RestoreFieldVersionCommandHandler>();
 builder.Services.AddScoped<FieldSettingsGuard>();
+builder.Services.AddScoped<UniqueFormulaGuard>();
 builder.Services.AddScoped<FieldVersionService>();
 builder.Services.AddScoped<ListFieldsQueryHandler>();
 builder.Services.AddScoped<PowerBase.Application.Fields.Queries.ListFields.ListAllFieldsQueryHandler>();

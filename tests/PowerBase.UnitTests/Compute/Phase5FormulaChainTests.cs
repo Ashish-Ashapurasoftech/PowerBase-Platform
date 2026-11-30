@@ -153,12 +153,13 @@ public class Phase5FormulaChainTests
     }
 
     [Fact]
-    public void A_unique_formula_reading_an_encrypted_field_is_refused()
+    public void A_unique_formula_reading_an_encrypted_field_is_stored_with_decryption()
     {
+        // PLAN_Formula_Field_Unique.md decision Q6: the save decrypts the inputs it reads, the worker decrypts through DecryptAppId.
         var f = F(Emp, 30, "Formula_Text", "Secret key", Expr("[Secret] & \"x\""), unique: true);
         var d = Decide(Schema(f), f);
-        d.Outcome.Should().Be(MaterializeOutcome.NotAllowed);
-        d.Reason.Should().Contain("encrypted");
+        d.Outcome.Should().Be(MaterializeOutcome.Allowed);
+        d.Plan.Should().BeOfType<FormulaPlan>().Which.DecryptAppId.Should().NotBeNull();
     }
 
     [Theory]

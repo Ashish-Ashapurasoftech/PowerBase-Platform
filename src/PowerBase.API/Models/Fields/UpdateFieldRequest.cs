@@ -25,4 +25,7 @@ public record UpdateFieldRequest(
     /// <summary>Snapshot: also capture the value for every existing record (queues the background Reinitialize job).</summary>
     bool InitializeSnapshotForExisting = false,
     /// <summary>Shared values: this field's record values may be the source of another field's choices. Null = unchanged.</summary>
-    bool? IsSharedValues = null);
+    bool? IsSharedValues = null,
+    /// <summary>"Check existing entries for duplicate values" (with IsUnique). True: existing repeats refuse Unique. False: only new
+    /// entries must be unique. Null: strict when Unique is being turned on, otherwise no check.</summary>
+    bool? CheckExistingForDuplicates = null);

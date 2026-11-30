@@ -428,20 +428,18 @@ public sealed class MaterializeBuilder : TenantRepositoryBase
             if (await HasRowsUpToAsync(inputTables, watermark, ct))
                 return Done("building", result.RowsWritten, "Changes from before the build are still waiting; it is finished on the next round.");
 
-            // Design section 5: a unique formula is enforced by a filtered UNIQUE index on c_. Values that already collide refuse the build:
-            // the field is Failed (old behaviour kept) and the clashing values are reported, never silently dropped.
+            // Design section 5: a unique formula is enforced by a filtered UNIQUE index on c_ when its values allow one. Values that already
+            // repeat were accepted when Unique was turned on without "Check existing entries" (PLAN_Formula_Field_Unique.md, decision Q4: no
+            // warning on the field page): the column is still Ready, without the index, and each save refuses a NEW repeat itself
+            // (RecordRepository.EnsureUniqueFormulaValuesFreeAsync). A later rebuild adds the index once the repeats are gone.
             if (plan is FormulaPlan formula)
             {
                 if (formula.IsUnique)
                 {
                     var duplicates = await _schemaEngine.EnsureMaterializedUniqueIndexAsync(plan.TableId, plan.Fid, ct);
                     if (duplicates.Count > 0)
-                    {
-                        await Repo.MarkFailedAsync(field.Id, v, ct);
-                        var list = string.Join(", ", duplicates.Select(d => $"'{d}'"));
-                        _logger?.LogWarning("Compute: unique formula field {FieldId} has duplicate values ({Duplicates}); it is marked Failed until they are fixed.", field.Id, list);
-                        return Done("failed", result.RowsWritten, $"Duplicate values: {list}");
-                    }
+                        _logger?.LogWarning("Compute: unique formula field {FieldId} keeps older repeated values ({Duplicates}); it is stored without its " +
+                            "UNIQUE index, and saves refuse new repeats.", field.Id, string.Join(", ", duplicates.Select(d => $"'{d}'")));
                 }
                 else await _schemaEngine.DropMaterializedUniqueIndexAsync(plan.TableId, plan.Fid, ct);
             }

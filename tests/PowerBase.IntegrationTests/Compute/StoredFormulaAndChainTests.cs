@@ -285,17 +285,32 @@ public class StoredFormulaAndChainTests : IClassFixture<ComputeSqlFixture>, IAsy
     }
 
     [Fact]
-    public async Task Existing_duplicates_refuse_the_unique_build_and_the_field_is_failed()
+    public async Task Existing_duplicates_are_kept_without_the_unique_index_and_new_repeats_are_still_refused()
     {
+        // Unique turned on without "Check existing entries": older repeats stay (PLAN_Formula_Field_Unique.md, decision Q4).
         await using var conn = await OpenAsync();
         await conn.ExecuteAsync($"UPDATE data.t_{Emp} SET f_9 = N'Emp1' WHERE Id = 2");   // "Emp1 Smith" twice
         var outcomes = await Worker().Builder.BuildPendingAsync(_options, CancellationToken.None);
 
-        var unique = outcomes.Single(o => o.FieldId == _fullName);
-        unique.Outcome.Should().Be("failed");
-        unique.Reason.Should().Contain("Emp1 Smith");
-        (await StateOf(_fullName)).Should().Be(MaterializeStates.Failed);
-        (await StateOf(_annual)).Should().Be(MaterializeStates.Ready, "other fields are not affected");
+        outcomes.Single(o => o.FieldId == _fullName).Outcome.Should().Be("ready");
+        (await StateOf(_fullName)).Should().Be(MaterializeStates.Ready);
+        (await conn.ExecuteScalarAsync<int>($"SELECT COUNT(*) FROM sys.indexes WHERE name = 'UX_t_{Emp}_c_13'"))
+            .Should().Be(0, "a unique index cannot exist over the repeats");
+
+        var (factory, context, _) = Tenant();
+        var fields = (await new ComputeSchemaRepository(factory, context).LoadAsync()).FieldsOf(Emp);
+        var table = new AppTable { Id = Emp, AppId = 2 };
+        var repo = Records();
+        var repeat = () => repo.CreateAsync(table, fields, new Dictionary<long, object?> { [9] = "Emp3", [10] = "Smith", [6] = 1L });
+        await repeat.Should().ThrowAsync<ConflictException>().WithMessage("*Full name*must be unique*", "a NEW repeat is refused by the save itself");
+
+        // Editing another field of a record that holds an older repeat still saves: its formula value does not change.
+        var emp2 = await conn.ExecuteScalarAsync<Guid>($"SELECT PublicId FROM data.t_{Emp} WHERE Id = 2");
+        await repo.UpdateAsync(table, fields, emp2, new Dictionary<long, object?> { [6] = 1L });
+
+        // Making it a repeat of another existing name is still refused.
+        var rename = () => repo.UpdateAsync(table, fields, emp2, new Dictionary<long, object?> { [9] = "Emp4" });
+        await rename.Should().ThrowAsync<ConflictException>();
     }
 
     [Fact]

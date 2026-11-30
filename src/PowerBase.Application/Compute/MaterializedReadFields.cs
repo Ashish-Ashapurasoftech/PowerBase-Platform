@@ -39,6 +39,13 @@ public interface IMaterializedFieldState
     /// </summary>
     Task InvalidateAsync(IReadOnlyCollection<long> fieldIds, IDbTransaction? transaction, CancellationToken ct = default);
 
+    /// <summary>
+    /// A formula was just made unique: its stored column is where uniqueness is enforced, so the field is switched on (MaterializeMode On,
+    /// to be built) whatever its table's size (Compute:MinRecordsForStoredColumns) and also when it was refused before (the API checked the
+    /// rules for a unique formula itself). A field an admin excluded is left alone. No-op where stored columns do not exist.
+    /// </summary>
+    Task SwitchOnForUniqueAsync(long fieldId, IDbTransaction? transaction, CancellationToken ct = default) => Task.CompletedTask;
+
     /// <summary>What the field page shows about the field's stored column; null for a field that is not a Lookup / Summary / Formula.</summary>
     Task<StoredColumnStatus?> GetStatusAsync(AppField field, CancellationToken ct = default) => Task.FromResult<StoredColumnStatus?>(null);
 
