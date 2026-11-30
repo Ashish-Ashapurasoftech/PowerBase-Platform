@@ -461,8 +461,43 @@ public static class QblPipelineConverter
             // A PowerFlow whose steps name no table data source (only a Quickbase API call, rewritten to an existing table) belongs
             // to the app of that table.
             _pipeline.AppRef ??= AllSteps(_pipeline.Steps).SelectMany(s => TableValues(s.Config)).Select(t => t.AppRef).FirstOrDefault(a => !string.IsNullOrEmpty(a));
+            AddReferencedFields();
             RequireValidStart();
             return _pipeline;
+        }
+
+        private readonly Dictionary<SourceStep, List<QblFieldInfo>> _referenced = [];
+
+        /// <summary>A later step reads <paramref name="field"/> of <paramref name="step"/>.</summary>
+        internal void Referenced(SourceStep step, QblFieldInfo field)
+        {
+            if (!_referenced.TryGetValue(step, out var list)) _referenced[step] = list = [];
+            if (!list.Contains(field)) list.Add(field);
+        }
+
+        /// <summary>A field a later step reads but the Quickbase step did not list in its fields for later steps: it is added to the
+        /// step's field list, so the editor shows the reference as a field chip and the PowerFlow carries its value; a note says so.</summary>
+        private void AddReferencedFields()
+        {
+            foreach (var (source, fields) in _referenced)
+            {
+                if (source.Removed) continue;
+                var built = AllSteps(_pipeline.Steps).FirstOrDefault(s => s.RefId == source.RefId);
+                if (built is null) continue;
+                foreach (var key in new[] { "subsequentFields", "outputFields" })
+                {
+                    if (!built.Config.TryGetValue(key, out var raw) || raw is not List<object?> list) continue;
+                    var have = list.OfType<PblPipelineFieldValue>().Select(f => f.FieldRef).ToHashSet(StringComparer.Ordinal);
+                    var added = fields.Where(f => !f.IsBuiltIn && have.Add(f.FieldRef)).ToList();
+                    foreach (var f in added)
+                        list.Add(new PblPipelineFieldValue(f.AppRef, f.TableRef, f.FieldRef, f.SourceId, f.Label, f.IsBuiltIn));
+                    if (added.Count > 0)
+                        Note(source, "PIPELINE_REFERENCED_FIELD_ADDED",
+                            $"{string.Join(", ", added.Select(f => $"'{f.Label}'"))} {(added.Count == 1 ? "is" : "are")} used by a later step but not selected in Quickbase's fields for subsequent steps; added so the value is available.",
+                            changesExecution: false);
+                    break;
+                }
+            }
         }
 
         // ---- reading -----------------------------------------------------------------------------------------------------
@@ -1051,7 +1086,12 @@ public static class QblPipelineConverter
                 }
                 // The plain key of labels that share it belongs to the first of them (built-in, then lowest field id).
                 if (candidates.Count >= 1 && SameKeyInOrder(fields, wanted) is { Count: > 1 } sameKey && sameKey.All(f => f.SourceId is not null || f.IsBuiltIn))
-                    candidates = [sameKey[0]];
+                {
+                    // The step's own field list is the stronger evidence: when it holds exactly one of the fields sharing the key
+                    // ("Latest FileURL" 152 and "Latest File URL" 153, only 153 selected in Quickbase), that one is meant.
+                    var listedOne = ListedFields(owner, preferSource) is { } listedIds ? sameKey.Where(f => listedIds.Contains(f.FieldRef)).ToList() : [];
+                    candidates = listedOne.Count == 1 ? listedOne : [sameKey[0]];
+                }
                 if (candidates.Count > 1 && owner is not null && preferSource is not null && owner.DataSources.TryGetValue(preferSource, out var preferred)
                     && preferred.Properties.TryGetValue("Fields", out var raw) && raw is IEnumerable<object?> refs)
                 {
@@ -1059,6 +1099,13 @@ public static class QblPipelineConverter
                     candidates = candidates.Where(c => listed.Contains(c.FieldRef)).ToList();
                 }
                 return candidates.Count == 1 ? candidates[0] : null;
+            }
+
+            private static HashSet<string>? ListedFields(SourceStep? owner, string? source)
+            {
+                if (owner is null || source is null || !owner.DataSources.TryGetValue(source, out var ds)
+                    || !ds.Properties.TryGetValue("Fields", out var raw) || raw is not IEnumerable<object?> refs) return null;
+                return refs.OfType<QblRef>().Select(r => r["Field"]?.ToString()).OfType<string>().ToHashSet(StringComparer.Ordinal);
             }
 
             /// <summary>The fields whose label gives <paramref name="key"/>, in the order Quickbase numbers their keys: a built-in field
@@ -1314,6 +1361,7 @@ public static class QblPipelineConverter
                 }
                 if (field is null)
                     return $"field '{key}' of step '{target.Name}' ({target.Label}) was not found";
+                reader.Referenced(target, field);
                 if (keys.Length == 1)
                 {
                     parts = [prefix, Value(field), "}}"];
