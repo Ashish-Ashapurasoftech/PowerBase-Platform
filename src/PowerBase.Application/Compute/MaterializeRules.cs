@@ -202,6 +202,10 @@ public static class MaterializeRules
         }
         else if (field.TypeCode != "Lookup")
             return FormulaTypeMap.ExpressionAndType(field.TypeCode, field.Settings) is { } et ? FormulaAnalysis.StoredSqlType(et.Type) : null;
+        // A Lookup of a Reference shows the parent's raw reference value (the grand-parent's Record ID#, see RelationalProjector): a whole
+        // number, kept exactly. Only for Lookups: a Summary of a Reference is shown as its key and stays refused.
+        else if (MaterializedReadFields.ValueTypeOf(field) == "Reference")
+            return "BIGINT";
 
         return MaterializedReadFields.ValueTypeOf(field) switch
         {

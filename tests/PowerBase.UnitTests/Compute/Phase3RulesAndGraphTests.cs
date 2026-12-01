@@ -60,6 +60,42 @@ public class Phase3RulesAndGraphTests
         d.Plan.Should().BeEquivalentTo(new LookupPlan(Emp, 20, Emp * 1000 + 20, 6, Dept, 6, "f_6"));
     }
 
+    private static string TypedLookupJson(int sourceFid, string sourceType) =>
+        System.Text.Json.JsonSerializer.Serialize(new { SourceTableId = Dept, ReferenceFid = 6, SourceFid = sourceFid, SourceTypeCode = sourceType, ResultTypeCode = sourceType });
+
+    [Fact]
+    public void A_lookup_of_a_reference_is_stored_as_a_whole_number_by_the_read_code()
+    {
+        var field = F(Emp, 40, "Lookup", TypedLookupJson(11, "Reference"));
+        var d = Decide(field, Schema(field, F(Dept, 11, "Reference")));
+        d.Outcome.Should().Be(MaterializeOutcome.Allowed);
+        d.Plan.Should().BeOfType<ProjectedPlan>().Which.SqlType.Should().Be("BIGINT");
+        MaterializedReadFields.StoresExactValue(field).Should().BeTrue();
+    }
+
+    [Theory]
+    [InlineData("RichText")]
+    [InlineData("Formula_RichText")]
+    public void A_lookup_of_rich_text_is_stored_whole_by_the_read_code(string sourceType)
+    {
+        var field = F(Emp, 41, "Lookup", TypedLookupJson(12, sourceType));
+        var d = Decide(field, Schema(field, F(Dept, 12, sourceType)));
+        d.Outcome.Should().Be(MaterializeOutcome.Allowed);
+        d.Plan.Should().BeOfType<ProjectedPlan>().Which.SqlType.Should().Be("NVARCHAR(MAX)");
+    }
+
+    [Fact]
+    public void A_summary_whose_criteria_read_a_stored_reference_lookup_is_stored()
+    {
+        // Count of children whose own Reference equals the parent-side Reference pulled down by a Lookup (Sessions / Status Logs).
+        var lookup = F(Emp, 40, "Lookup", TypedLookupJson(11, "Reference"));
+        var summary = F(Dept, 30, "Summary", SummaryJson("Count", target: null, filter: Filter(fid: 13, value: null, mode: "field", valueFid: 40)));
+        var schema = Schema(lookup, summary, F(Dept, 11, "Reference"));
+        var lookupDecision = MaterializeRules.Evaluate(lookup, schema);
+        MaterializeRules.Evaluate(summary, schema, decided: k => k == new FieldKey(Emp, 40) ? lookupDecision : null)
+            .Plan.Should().BeOfType<ProjectedPlan>().Which.SqlType.Should().Be("INT");
+    }
+
     [Fact]
     public void A_lookup_of_a_system_field_reads_its_column()
     {
