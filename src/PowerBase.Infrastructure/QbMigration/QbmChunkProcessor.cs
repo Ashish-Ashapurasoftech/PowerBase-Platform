@@ -55,8 +55,8 @@ public sealed class QbmChunkProcessor(
 
             var lookups = await new QbmLookupLoader(pb, _userParents, _parentKeys, _selfKeys, createMissingUsers).LoadAsync(ctx, rows, ct);
             if (pb.MissingUsers.TakeCreated() is { Count: > 0 } created)
-                logger.LogInformation("{Table}: {Count} QuickBase user(s) without a PowerBase account added as users, status as in QuickBase (no app access, no email): {Emails}",
-                    ctx.PbTable.Name, created.Count, string.Join(", ", created));
+                logger.LogInformation("{Table}: {Count} QuickBase user(s) added to the tenant as inactive members (no app access, no email): {Emails}",
+                    ctx.PbTable.Name, created.Count, QbmSafety.MaskEmails(string.Join(", ", created)));
             var transformer = new QbValueTransformer(ctx.Mappings, lookups, ctx.Options, ctx.ReferencesByKey.Keys.ToList());
             var issues = new List<QbIssue>();
             var transformed = rows.Select(r => transformer.Transform(r, issues)).ToList();

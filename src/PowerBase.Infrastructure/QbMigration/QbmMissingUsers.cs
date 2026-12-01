@@ -9,12 +9,15 @@ namespace PowerBase.Infrastructure.QbMigration;
 /// members of the tenant. QuickBase keeps every user who ever owned or changed a record — former staff, people outside the app
 /// — so without this the owner would fall back to the migration user and Last Modified By would be empty.
 /// <list type="bullet">
-/// <item>An existing PowerBase account with that email is used as it is (its memberships are not touched).</item>
+/// <item>An existing PowerBase account with that email is used; when loading, it also gets an <b>inactive</b> membership of
+/// this tenant if it has none, so every owner belongs to the tenant (the account itself and its other tenants are not touched).</item>
 /// <item>Otherwise, when creating is allowed (loading, not validating), an account is created with no password and no email
-/// sent, plus a membership of this tenant with the tenant "User" role. Its status follows QuickBase, as for app users:
-/// Registered → active and email verified; otherwise (or when QuickBase can't be asked) inactive. No app access: in QuickBase
-/// these people aren't users of the app either.</item>
+/// sent. The account's status follows QuickBase, as for app users: Registered → active and email verified; otherwise (or when
+/// QuickBase can't be asked) inactive.</item>
 /// </list>
+/// The tenant membership is always created <b>inactive</b> with the tenant "User" role, and there is no app access: in QuickBase
+/// these people aren't users of the app, and an inactive membership means nobody can sign in to the tenant through a password
+/// reset until an administrator deliberately gives them access (e.g. adds them to an app).
 /// Safe with several workers: the account is looked up and created under a lock, so one email gets one account.
 /// Results are cached for the process.</summary>
 public sealed class QbmMissingUsers(Func<SqlConnection> control)
@@ -39,22 +42,32 @@ public sealed class QbmMissingUsers(Func<SqlConnection> control)
             else todo.Add(email);
         if (todo.Count == 0) return found;
 
+        var existing = new List<(string Email, long Id)>();
         await using (var conn = control())
             foreach (var batch in todo.Chunk(1000))
                 foreach (var (email, id) in await conn.QueryAsync<(string, long)>(new CommandDefinition(
                     "SELECT EmailNormalized, Id FROM core.[User] WHERE IsDeleted = 0 AND EmailNormalized IN @batch",
                     new { batch }, cancellationToken: ct)))
-                    found[email] = _known[email] = id;
+                    existing.Add((email, id));
 
-        if (!create) return found;
-        var toCreate = todo.Where(e => !found.ContainsKey(e)).ToList();
-        if (toCreate.Count == 0) return found;
+        if (!create)
+        {
+            foreach (var (email, id) in existing) found[email] = id; // validating: look up only, cache nothing
+            return found;
+        }
+        var toCreate = todo.Where(e => existing.All(x => x.Email != e)).ToList();
 
         // One creator at a time in this process; the SQL lock below covers other workers on other machines.
         await _gate.WaitAsync(ct);
         try
         {
             var userRole = await UserRoleAsync(tenantId, ct);
+            foreach (var (email, id) in existing)
+            {
+                if (await AddMembershipAsync(tenantId, userRole, id, addedBy, ct))
+                    _created.Enqueue($"{email} (existing account, added to the tenant)");
+                found[email] = _known[email] = id;
+            }
             foreach (var email in toCreate)
             {
                 var original = names.FirstOrDefault(n => Normalize(n.Key) == email);
@@ -92,15 +105,25 @@ public sealed class QbmMissingUsers(Func<SqlConnection> control)
                 INSERT INTO core.[User] (Email, EmailNormalized, HashedPassword, Name, FirstName, LastName, IsEmailVerified, IsActive, IsDeleted, CreatedBy)
                 OUTPUT INSERTED.Id VALUES (@email, @normalized, '', @name, @first, @last, @active, @active, 0, @addedBy)
                 """, new { email = email.Trim(), normalized, name, first, last, active, addedBy }, tx, cancellationToken: ct));
-            await conn.ExecuteAsync(new CommandDefinition("""
-                IF NOT EXISTS (SELECT 1 FROM meta.TenantUser WHERE TenantId = @tenantId AND UserId = @id)
-                    INSERT INTO meta.TenantUser (TenantId, UserId, TenantRoleId, IsOwner, IsActive, InvitedBy, CreatedBy)
-                    VALUES (@tenantId, @id, @userRole, 0, @active, @addedBy, @addedBy)
-                """, new { tenantId, id, userRole, active, addedBy }, tx, cancellationToken: ct));
-            _created.Enqueue($"{email.Trim()} ({(active ? "active" : "inactive")})");
+            await conn.ExecuteAsync(new CommandDefinition(MembershipSql, new { tenantId, id, userRole, addedBy }, tx, cancellationToken: ct));
+            _created.Enqueue($"{email.Trim()} (account {(active ? "active" : "inactive")}, as in QuickBase)");
         }
         await tx.CommitAsync(ct);
         return id.Value;
+    }
+
+    // Always inactive, tenant "User" role, never owner: see the class summary.
+    private const string MembershipSql = """
+        IF NOT EXISTS (SELECT 1 FROM meta.TenantUser WITH (UPDLOCK, HOLDLOCK) WHERE TenantId = @tenantId AND UserId = @id)
+            INSERT INTO meta.TenantUser (TenantId, UserId, TenantRoleId, IsOwner, IsActive, InvitedBy, CreatedBy)
+            VALUES (@tenantId, @id, @userRole, 0, 0, @addedBy, @addedBy)
+        """;
+
+    /// <summary>An inactive membership of this tenant for an existing account that has none; true when one was added.</summary>
+    private async Task<bool> AddMembershipAsync(long tenantId, long userRole, long id, long addedBy, CancellationToken ct)
+    {
+        await using var conn = control();
+        return await conn.ExecuteAsync(new CommandDefinition(MembershipSql, new { tenantId, id, userRole, addedBy }, cancellationToken: ct)) > 0;
     }
 
     private async Task<long> UserRoleAsync(long tenantId, CancellationToken ct)
