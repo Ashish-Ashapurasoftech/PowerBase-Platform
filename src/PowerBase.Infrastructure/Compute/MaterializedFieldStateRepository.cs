@@ -176,8 +176,10 @@ public sealed class MaterializedFieldStateRepository : TenantRepositoryBase, IMa
         SELECT af.Id, af.AppTableId, af.Fid, ft.Code AS TypeCode, af.Settings
         FROM meta.AppField af
         JOIN core.FieldType ft ON ft.Id = af.FieldTypeId
-        WHERE af.MaterializeMode = 1 AND af.MaterializeState IN (1, 2) AND af.IsDeleted = 0
+        WHERE af.MaterializeMode = 1 AND af.MaterializeState IN (1, 2, 3) AND af.IsDeleted = 0
         """;
+    // Failed (3) is a candidate too: a field whose build failed (e.g. a unique formula over repeated values, on a worker before repeats
+    // were kept) must be tried again when its definition or an input changes — otherwise re-saving it in the UI never rebuilds it.
 
     private const string RefusedSql = """
         SELECT af.Id, af.AppTableId, af.Fid, ft.Code AS TypeCode, af.Settings
