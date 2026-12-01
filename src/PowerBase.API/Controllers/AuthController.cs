@@ -173,6 +173,10 @@ public class AuthController : ControllerBase
         {
             var tenantId = queryContext.TenantId > 0 ? queryContext.TenantId : (long?)null;
             await auditRepository.RevokeSessionAsync(jwtId, queryContext.UserId, tenantId, "logout", ct);
+            // Runtime field cache (P8): the user's own cached values go soon, in the background, unless another session of theirs is live.
+            if (tenantId is long t && HttpContext?.RequestServices.GetService(typeof(PowerBase.Application.RuntimeCache.IRuntimeCacheQueue))
+                    is PowerBase.Application.RuntimeCache.IRuntimeCacheQueue runtimeQueue)
+                runtimeQueue.UserLoggedOut(t, queryContext.UserId);
         }
         return NoContent();
     }

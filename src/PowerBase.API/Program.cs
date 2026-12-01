@@ -469,6 +469,15 @@ builder.Services.AddScoped<IUserRepository, UserRepository>();
 builder.Services.AddScoped<ITenantRepository, TenantRepository>();
 builder.Services.AddScoped<ISystemRoleRepository, SystemRoleRepository>();
 builder.Services.AddScoped<IAuditRepository, AuditRepository>();
+// Application log (App Settings > Application Audit) — its own logs database, see AppLogMiddleware / migrations/logs.
+builder.Services.AddSingleton<PowerBase.Infrastructure.Persistence.LogsConnectionFactory>();
+builder.Services.AddSingleton<PowerBase.Application.AppLogs.IAppLogRepository, PowerBase.Infrastructure.AppLogs.AppLogRepository>();
+builder.Services.AddSingleton<PowerBase.Infrastructure.AppLogs.AppLogQueue>();
+builder.Services.AddSingleton<PowerBase.Application.AppLogs.IAppLogQueue>(sp => sp.GetRequiredService<PowerBase.Infrastructure.AppLogs.AppLogQueue>());
+builder.Services.AddScoped<PowerBase.Infrastructure.AppLogs.AppLogCollector>();
+builder.Services.AddScoped<PowerBase.Application.AppLogs.IAppLogCollector>(sp => sp.GetRequiredService<PowerBase.Infrastructure.AppLogs.AppLogCollector>());
+builder.Services.AddScoped<PowerBase.Application.AppLogs.AppLogQueryHandler>();
+builder.Services.AddHostedService<PowerBase.API.Workers.AppLogWriterWorker>();
 builder.Services.AddScoped<IAppFieldRepository, AppFieldRepository>();
 builder.Services.AddScoped<IFieldVersionRepository, FieldVersionRepository>();
 builder.Services.AddScoped<IFieldTypeRepository, FieldTypeRepository>();
@@ -477,10 +486,18 @@ builder.Services.AddScoped<ISearchOutbox, SearchOutboxRepository>();
 // Stored columns (c_{fid}) for Lookup/Summary/Formula: change capture only. Writes nothing until Compute:Enabled AND the tenant's
 // ComputeEnabled flag are both on; the work itself runs in PowerBase.ComputeWorker, never in the API.
 builder.Services.AddSingleton<PowerBase.Application.Common.Interfaces.IComputeSettings, PowerBase.Infrastructure.Compute.ComputeSettings>();
-builder.Services.AddScoped<PowerBase.Application.Common.Interfaces.IComputeOutbox, PowerBase.Infrastructure.Compute.ComputeOutboxRepository>();
+builder.Services.AddScoped<PowerBase.Infrastructure.Compute.ComputeOutboxRepository>();
+// Runtime field cache P6: every recorded change also feeds the runtime cache (same transaction); stored columns behave as before.
+builder.Services.AddScoped<PowerBase.Application.Common.Interfaces.IComputeOutbox, PowerBase.Infrastructure.RuntimeCache.RuntimeCaptureComputeOutbox>();
 builder.Services.AddSingleton<PowerBase.Application.Common.Interfaces.IComputeQueuePublisher, PowerBase.Infrastructure.Compute.ServiceBusComputePublisher>();
 // Read side: which stored columns are Ready (a few seconds' cache, independent of the field metadata cache) and the 12B invalidation.
 builder.Services.AddScoped<PowerBase.Application.Compute.IMaterializedFieldState, PowerBase.Infrastructure.Compute.MaterializedFieldStateRepository>();
+// Runtime field cache (PLAN_Runtime_Field_Cache.md, P5): off unless RuntimeCache:Enabled.
+builder.Services.Configure<PowerBase.Application.RuntimeCache.RuntimeCacheOptions>(builder.Configuration.GetSection(PowerBase.Application.RuntimeCache.RuntimeCacheOptions.SectionName));
+builder.Services.AddScoped<PowerBase.Application.RuntimeCache.IRuntimeFieldCacheStore, PowerBase.Infrastructure.RuntimeCache.RuntimeFieldCacheStore>();
+builder.Services.AddScoped<PowerBase.Application.RuntimeCache.RuntimeCacheBuilder>();
+builder.Services.AddSingleton<PowerBase.API.Workers.RuntimeCacheQueue>();
+builder.Services.AddSingleton<PowerBase.Application.RuntimeCache.IRuntimeCacheQueue>(sp => sp.GetRequiredService<PowerBase.API.Workers.RuntimeCacheQueue>());
 builder.Services.AddScoped<ISearchFieldJobs, SearchFieldJobRepository>();
 // Stored Lookup / Summary / Formula fields: Indexing -> Indexed once their field job is done (migrations 101 / 103).
 builder.Services.AddScoped<ISearchIndexStates, PowerBase.Infrastructure.Repositories.SearchIndexStateRepository>();
@@ -659,6 +676,10 @@ builder.Services.AddScoped<DeleteAppRoleCommandHandler>();
 builder.Services.AddScoped<UpdateAppRoleCommandHandler>();
 builder.Services.AddScoped<PowerBase.Application.Apps.Commands.SetDefaultAppRole.SetDefaultAppRoleCommandHandler>();
 builder.Services.AddScoped<PowerBase.Application.Apps.Commands.SetAppRoleHomePage.SetAppRoleHomePageCommandHandler>();
+builder.Services.AddScoped<PowerBase.Application.Apps.Queries.GetRoleUiSettings.GetRoleUiSettingsQueryHandler>();
+builder.Services.AddScoped<PowerBase.Application.Relationships.RelationshipTableAccess>();
+builder.Services.AddScoped<PowerBase.Application.Apps.Queries.GetRoleTableExclusions.GetRoleTableExclusionsQueryHandler>();
+builder.Services.AddScoped<PowerBase.Application.Apps.Commands.UpdateRoleUiSettings.UpdateRoleUiSettingsCommandHandler>();
 builder.Services.AddScoped<PowerBase.Application.Pages.Queries.ResolveHomePage.ResolveHomePageQueryHandler>();
 builder.Services.AddScoped<PowerBase.Application.Apps.Queries.GetTablePermissions.GetTablePermissionsQueryHandler>();
 builder.Services.AddScoped<PowerBase.Application.Apps.Commands.UpdateTablePermissions.UpdateTablePermissionsCommandHandler>();
@@ -738,6 +759,7 @@ builder.Services.AddScoped<PowerBase.Application.Relationships.RelationshipKeyCa
 builder.Services.AddScoped<PowerBase.Application.Relationships.IReferenceRelinkService, PowerBase.Application.Relationships.ReferenceRelinkService>();
 builder.Services.AddScoped<PowerBase.Application.Relationships.IReferenceRelinkQueue, PowerBase.Infrastructure.Repositories.ReferenceRelinkQueue>();
 builder.Services.AddHostedService<PowerBase.API.Workers.ReferenceRelinkWorker>();
+builder.Services.AddHostedService<PowerBase.API.Workers.RuntimeCacheWorker>();
 builder.Services.AddScoped<PowerBase.Application.Relationships.Queries.RelationshipQueriesHandler>();
 builder.Services.AddScoped<PowerBase.Application.Relationships.Queries.GetParentOptionsQueryHandler>();
 builder.Services.AddScoped<PowerBase.Application.Relationships.Queries.IsParentAllowedQueryHandler>();
@@ -918,6 +940,7 @@ app.UseMiddleware<PowerBase.API.QuickbaseApi.Xml.QbXmlTokenMiddleware>();
 app.UseMiddleware<JwtMiddleware>();
 app.UseMiddleware<PowerBase.API.Middleware.RequestOriginMiddleware>();
 PowerBase.API.Middleware.TenantRateLimiting.UseTenantRateLimiting(app);   // after JwtMiddleware: the tenant is known
+app.UseMiddleware<PowerBase.API.Middleware.AppLogMiddleware>();
 app.MapControllers();
 // Liveness of the search pipeline (workers, outbox backlog, search service): counts and times only, no record data. Point an uptime probe
 // or Azure Monitor availability test at it.

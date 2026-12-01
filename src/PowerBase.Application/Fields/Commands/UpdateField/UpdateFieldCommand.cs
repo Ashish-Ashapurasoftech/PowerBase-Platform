@@ -24,4 +24,6 @@ public record UpdateFieldCommand(
     bool InitializeSnapshotForExisting = false,
     /// <summary>Quickbase's "Check existing entries for duplicate values" (shown under "Must be unique"). True: values already saved
     /// that repeat refuse Unique. False: only new entries must be unique. Null: strict when Unique is being turned on, otherwise no check.</summary>
-    bool? CheckExistingForDuplicates = null);
+    bool? CheckExistingForDuplicates = null,
+    /// <summary>Help text shown with the field; null leaves it unchanged, "" clears it.</summary>
+    string? HelpText = null);

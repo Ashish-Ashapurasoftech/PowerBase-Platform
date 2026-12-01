@@ -2624,8 +2624,14 @@ public static class QblToPblConverter
             TableName = table.Name,
             SourceAppName = dataSourceRef.Replace("$DataSource_", "").Replace('_', ' ').Trim(),
             SourceTableName = ResolveScalar(recordSet, "Name") ?? recordSetRef,
+            SourceQbTableId = NullIfBlank(ResolveScalar(recordSet, "ExternalSetId"))?.Trim(),
             UpdateMode = data.GetValueOrDefault("UpdateMode")?.ToString() ?? "Destructive",
         };
+
+        // The record set's PrimaryKey is Quickbase's refresh key (Client ID, Program ID…). Only a single-column key can be carried.
+        if (recordSet.Properties.TryGetValue("PrimaryKey", out var primaryKey) && primaryKey is List<object?> keyParts && keyParts.Count == 1
+            && (keyParts[0] as QblRef)?["ConnectedColumn"] is { } keyColumnRef && columns.TryGetValue(keyColumnRef, out var keyColumn))
+            connected.RefreshKeySourceFid = keyColumn.SourceId;
 
         if (data.GetValueOrDefault("Schedule") is Dictionary<string, object?> schedule)
         {

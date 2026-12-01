@@ -51,6 +51,8 @@ public class PagedReportRunResult
     /// field and more records matched than one in-memory read holds: the order and <see cref="TotalCount"/> then cover only
     /// the first this-many records (by Record ID#). Null when they cover every matching record.</summary>
     public int? InMemoryRowLimit { get; init; }
+    /// <summary>Set when the report waits for its runtime field cache (P7): the percentage ready; nothing else is filled.</summary>
+    public int? PreparingPercent { get; init; }
     /// <summary>True when a column that opted into a total/average row has none in <see cref="Totals"/> because it couldn't
     /// be worked out exactly over every matching record (too many to read into memory, or matched by a quick search /
     /// calculated filter SQL can't repeat). Left out rather than shown covering only some records.</summary>
@@ -158,6 +160,10 @@ public class RunReportQueryHandler
     /// <summary>Stored (c_{fid}) Lookup / Summary columns: which are Ready, and the AppField ids of those this run reads in SQL.</summary>
     private readonly Compute.IMaterializedFieldState? _materialized;
     private IReadOnlySet<long> _readyFieldIds = new HashSet<long>();
+    private readonly RuntimeCache.IRuntimeFieldCacheStore? _runtimeCache;
+    private readonly RuntimeCache.IRuntimeCacheQueue? _runtimeQueue;
+    /// <summary>Runtime (never stored) fields this run reads from the background cache in SQL: Fid → CacheKey (runtime field cache, P5).</summary>
+    private IReadOnlyDictionary<int, long> _runtimeReady = new Dictionary<int, long>();
     /// <summary>Number formulas SQL computes exactly (field Id → stand-in whose column is the SQL expression), see SqlFormulaFields.</summary>
     private IReadOnlyDictionary<long, AppField> _sqlFormulaFields = new Dictionary<long, AppField>();
     /// <summary>This run may skip the COUNT query (the caller has the count; only the page changed).</summary>
@@ -172,7 +178,7 @@ public class RunReportQueryHandler
     /// <summary>The fields as SQL is to read them: Ready stored fields as their c_{fid} stand-ins, translated formulas as their
     /// SQL-expression stand-ins. The projectors always get the original fields.</summary>
     private IReadOnlyList<AppField> SqlFields(IReadOnlyList<AppField> fields) =>
-        SqlFormulaFields.Substitute(MaterializedReadFields.Substitute(fields, _readyFieldIds), _sqlFormulaFields);
+        RuntimeCache.RuntimeCacheValues.Substitute(SqlFormulaFields.Substitute(MaterializedReadFields.Substitute(fields, _readyFieldIds), _sqlFormulaFields), _runtimeReady);
     private readonly IServerTiming _timing;
 
     private static async Task<App?> WrapApp(Task<App> task) => await task;
@@ -207,13 +213,17 @@ public class RunReportQueryHandler
         IMetadataCache? cache = null,
         IReportWorkerFactory? summaryWorkers = null,
         Microsoft.Extensions.Options.IOptions<Common.Configurations.ReportSummaryOptions>? summaryOptions = null,
-        ISummaryResourceMonitor? summaryMonitor = null)
+        ISummaryResourceMonitor? summaryMonitor = null,
+        RuntimeCache.IRuntimeFieldCacheStore? runtimeCache = null,
+        RuntimeCache.IRuntimeCacheQueue? runtimeQueue = null)
     {
         _summaryWorkers = summaryWorkers;
         _summaryOptions = summaryOptions?.Value;
         _summaryMonitor = summaryMonitor;
         _cache = cache;
         _materialized = materialized;
+        _runtimeCache = runtimeCache;
+        _runtimeQueue = runtimeQueue;
         _relRepo = relRepo;
         _timing = serverTiming ?? NoServerTiming.Instance;
         _searchOutbox = searchOutbox;
@@ -246,42 +256,29 @@ public class RunReportQueryHandler
         // the access rules need the fields and run as soon as those are in.
         var appTask = _appRepo != null ? Timed<App?>("app", WrapApp(_appRepo.GetByIdAsync(table.AppId, ct))) : Task.FromResult<App?>(null);
         var fieldsTask = Timed("fields", _fieldRepo.ListByTableAsync(table.Id, ct));
-        var appPermsTask = Timed("appperms", _appUserRepo.GetUserAppPermissionsAsync(table.AppId, _queryContext.UserId, ct));
         var allFields = await fieldsTask;
         var accessTask = Timed("access", _enforcer.GetTableAccessAsync(table, allFields, ct));
-        await Task.WhenAll(appTask, appPermsTask, accessTask);
+        await Task.WhenAll(appTask, accessTask);
         var app = appTask.Result;
+
+        // Runtime field cache (P7): a report whose filter / group fields are still being cached answers "preparing" at once (HTTP 202);
+        // the client shows "please wait" and asks again. Never waits for a failed or never-started build (see RuntimeReportReadiness).
+        if (_runtimeCache is not null && _runtimeQueue is not null && _materialized is not null
+            && await RuntimeCache.RuntimeReportReadiness.PreparingPercentAsync(report, table, allFields, _queryContext.TenantId, _queryContext.UserId,
+                   _materialized, _runtimeCache, _runtimeQueue, ct) is int preparing)
+            return new PagedReportRunResult { PreparingPercent = preparing, Page = Math.Max(1, query.Page), PageSize = pageSize };
         var isAppEncrypted = app?.IsEncrypted ?? false;
         var access = accessTask.Result;
-        var appPerms = appPermsTask.Result;
         // Doc 23 §3, measure only: how often the very same question (user, report definition, every run parameter) comes again within 60 s.
         // That rate decides whether a result cache is worth building; nothing is cached here.
         CacheMetrics.ReportRun(report.ReportType ?? "Table", isAppEncrypted, ReportRepeatProbe.IsRepeat(QuestionHash(query, report)));
-        // Only genuine report designers (create or update capability) qualify for masked builder
-        // preview. ReportsRead is a viewer-level permission — those users have no design intent
-        // and must be blocked entirely when they lack table data access, not shown masked rows.
-        bool isReportBuilder = appPerms.Contains(Domain.Constants.PermissionCodes.ReportsCreate) ||
-                               appPerms.Contains(Domain.Constants.PermissionCodes.ReportsUpdate);
+        // Data Permissions alone decide what a report returns: with View records = None on the table the user gets nothing —
+        // no rows, no counts, no totals — whatever builder permissions (Create / Update Reports) they hold. The former
+        // "masked builder preview" exception (aggregates of records the user may not see) was removed on purpose.
+        const bool isMaskedPreview = false;
 
-        bool isMaskedPreview = !access.CanView && isReportBuilder;
-
-        if (!access.CanView && !isReportBuilder)
+        if (!access.CanView)
             return new PagedReportRunResult { Page = page, PageSize = pageSize };
-
-        if (isMaskedPreview)
-        {
-            // Report Builder Masked Mode: allow analyzing structure & aggregates without exposing raw records
-            access = new TableAccessContext
-            {
-                Unrestricted = false,
-                CanAdd = false,
-                CanDelete = false,
-                ViewScope = Domain.Constants.RecordScopes.AllRecords,
-                ModifyScope = Domain.Constants.RecordScopes.None,
-                VisibleFields = allFields,
-                EditableFieldIds = new HashSet<long>()
-            };
-        }
 
         var definition = JsonSerializer.Deserialize<ReportDefinition>(report.Definition) ?? new ReportDefinition();
         // Totals/grouping that no longer fit a field whose type was changed are skipped (Change Type).
@@ -329,6 +326,12 @@ public class RunReportQueryHandler
                     : (definition.SortFieldId.HasValue
                         ? [new SortSpec { FieldId = definition.SortFieldId.Value, Desc = definition.SortDesc }]
                         : [])));
+
+        // A runtime field (never stored) cannot be sorted on (runtime field cache plan, D2 / D6): its sort is dropped silently — a saved
+        // one and a header click alike. Grouping on it is still allowed (added below).
+        if (report.ReportType == "Table" && _materialized is not null && sortFields.Count > 0)
+            sortFields = RuntimeCache.RuntimeSortRule.Without(sortFields,
+                RuntimeCache.RuntimeSortRule.Keys(allFields, await _materialized.RuntimeFieldIdsAsync(ct)));
 
         // Runtime grouping (ad-hoc, not persisted — the per-column kebab menu) overrides both the
         // TableSortGroup-derived group level and the legacy saved GroupByFieldId; ClearGrouping
@@ -528,6 +531,10 @@ public class RunReportQueryHandler
             }
         }
 
+        // A condition on a formula whose value depends on the viewer only (UserToEmail(User())…) is answered once here and becomes
+        // plain SQL (runtime field cache plan, P4): no in-memory read of every record for it. Role filters keep today's path.
+        userFilterTree = FoldUserConstants(userFilterTree, allFields, table);
+
         var columns = selectedFields.Select(f => new ReportColumnInfo
         {
             FieldId = f.Fid.HasValue ? (long)f.Fid.Value : f.Id,
@@ -567,6 +574,12 @@ public class RunReportQueryHandler
         _readyFieldIds = _materialized is null ? new HashSet<long>() : await Timed("stored", _materialized.ReadyFieldIdsAsync(ct));
         var storedFids = MaterializedReadFields.ReadyFids(allFields, _readyFieldIds);
         formulaFids.ExceptWith(storedFids);
+
+        // A runtime field (never stored) whose background cache is Ready for this viewer is filtered and counted in SQL through
+        // rt.RuntimeFieldValue (runtime field cache plan, P5) instead of being worked out in memory for every record. Off unless
+        // RuntimeCache:Enabled. The value shown is still worked out by the projectors.
+        _runtimeReady = _runtimeCache is null ? new Dictionary<int, long>() : await Timed("runtimecache", _runtimeCache.ReadyFieldsAsync(table.Id, _queryContext.UserId, ct));
+        formulaFids.ExceptWith(_runtimeReady.Keys.Select(fid => (long)fid));
 
         // A Number formula SQL computes exactly ([Amount] * 1.18, [Qty] * [Price] - [Discount], …) is filtered, sorted, counted and
         // totalled in SQL through its expression — every record, in the database — instead of being worked out in memory for every row.
@@ -788,7 +801,7 @@ public class RunReportQueryHandler
                 var fieldsToProject = FieldsToProject(allFields, fastUsed);
                 var fieldsForFormulas = FieldsForFormulas(allFields, fastUsed);
                 var allFastTotalsInSql = totalCols.Count > 0 && !_skipTotals
-                    && SqlFields(totalCols).All(c => c.Fid.HasValue && !PhysicalNaming.IsComputedTypeCode(c.TypeCode) && !c.IsEncrypted);
+                    && SqlFields(totalCols).All(c => c.Fid.HasValue && !PhysicalNaming.IsComputedTypeCode(c.TypeCode) && !c.IsEncrypted && !RuntimeCache.RuntimeCacheValues.IsStandIn(c));
                 Task<(Dictionary<string, ColumnTotal> Totals, bool Incomplete)>? StartParallelTotals(long matches) =>
                     allFastTotalsInSql
                         ? Timed("totals", TotalsOverAllMatchesAsync(table, allFields, selectedFields, totalCols, effectiveFilterTree, null,
@@ -1262,7 +1275,7 @@ public class RunReportQueryHandler
                     // What the page shows was not narrowed: work its References / Lookups / Summaries out for its rows alone.
                     var pageRows = streamPage.Select(p => p.Row).ToList();
                     var pageRelational = await _relationalProjector.ProjectAsync(table, streamProjectFields, pageRows, ct);
-                    streamPage = await ProjectPageOnlyFieldsAsync(table, allFields, projectedFields, streamProjectFields, pageRows, pageRelational, streamPage, ct);
+                    streamPage = await ProjectPageOnlyFieldsAsync(table, allFields, projectedFields, streamProjectFields, pageRows, pageRelational, streamPage, usedFields, ct);
                 }
                 var streamUserNames = await ResolveUserNamesAsync(streamPage.Select(p => p.Row), allFields, _userRepo, ct, streamPage.Select(p => p.Computed));
                 items = streamPage.Select(p => RecordResult.FromRow(p.Row, selectedFields, streamUserNames, p.Computed)).ToList();
@@ -1320,7 +1333,7 @@ public class RunReportQueryHandler
                 var pagePairs = pairs.Skip((page - 1) * pageSize).Take(pageSize).ToList();
                 pagePairs = narrowEveryRow
                     ? await WidenPageAsync(table, allFields, readFields, projectedFields, usedFields, pagePairs, ct)
-                    : await ProjectPageOnlyFieldsAsync(table, allFields, projectedFields, everyRowFields, allRows, allRelationalRaw, pagePairs, ct);
+                    : await ProjectPageOnlyFieldsAsync(table, allFields, projectedFields, everyRowFields, allRows, allRelationalRaw, pagePairs, usedFields, ct);
                 var userNames = await ResolveUserNamesAsync(pagePairs.Select(p => p.Row), allFields, _userRepo, ct, pagePairs.Select(p => p.Computed));
                 items = pagePairs.Select(p => RecordResult.FromRow(p.Row, selectedFields, userNames, p.Computed)).ToList();
                 Step("page", pagePairs.Count);
@@ -1334,7 +1347,7 @@ public class RunReportQueryHandler
 
             var skipTotalsHere = _skipTotals && totalCols.Count > 0;
             var allTotalsInSql = totalCols.Count > 0 && !skipTotalsHere
-                && SqlFields(totalCols).All(c => c.Fid.HasValue && !PhysicalNaming.IsComputedTypeCode(c.TypeCode) && !c.IsEncrypted);
+                && SqlFields(totalCols).All(c => c.Fid.HasValue && !PhysicalNaming.IsComputedTypeCode(c.TypeCode) && !c.IsEncrypted && !RuntimeCache.RuntimeCacheValues.IsStandIn(c));
 
             IReadOnlyList<IReadOnlyDictionary<string, object?>> rows;
             IReadOnlyList<IReadOnlyDictionary<long, object?>> computed;
@@ -1444,7 +1457,7 @@ public class RunReportQueryHandler
         var totals = new Dictionary<string, ColumnTotal>();
         // A Ready stored Lookup / Summary is totalled in SQL from its c_ column, over every match, like a stored field.
         var physicalCols = SqlFields(totalCols)
-            .Where(c => !PhysicalNaming.IsComputedTypeCode(c.TypeCode) && !c.IsEncrypted).ToList();
+            .Where(c => !PhysicalNaming.IsComputedTypeCode(c.TypeCode) && !c.IsEncrypted && !RuntimeCache.RuntimeCacheValues.IsStandIn(c)).ToList();
         if (physicalCols.Count > 0)
         {
             // Report totals: a heavy read over every match that may come from the read replica (when it is on).
@@ -1459,12 +1472,13 @@ public class RunReportQueryHandler
         if (memoryCols.Count == 0) return (totals, false);
         if (!fitsInMemory) return (totals, true);
 
-        // Only the columns the totals and the filter use, and only the Lookups / Summaries among them.
-        var used = FieldsUsed(allFields, selectedFields, [], filterTree);
+        // Only the columns the in-memory totals and the filter use (and what those read), and only the Lookups / Summaries and formulas
+        // among them: a column the report only shows is worked out for the page's rows, never for every match (runtime field cache, P2).
+        var used = FieldsUsed(allFields, memoryCols, [], filterTree);
         var everyRow = await _recordRepo.ListAllMatchingAsync(table, SqlFields(FieldsToRead(allFields, used)), filterTree, [], restrictToCreatedBy: restrictToCreatedBy, ct: ct,
             sqlLookupFids: sqlLookupFids);
         var everyRelational = await _relationalProjector.ProjectAsync(table, FieldsToProject(allFields, used), everyRow, ct);
-        var everyComputed = _formulaProjector.Project(allFields, everyRow, everyRelational, table);
+        var everyComputed = _formulaProjector.Project(FieldsForFormulas(allFields, used), everyRow, everyRelational, table);
         var everyResult = everyRow.Select((r, i) => RecordResult.FromRow(r, selectedFields, null, everyComputed[i])).ToList();
         foreach (var kv in AggregateInMemory(everyResult, memoryCols))
             totals[kv.Key] = kv.Value;
@@ -1699,6 +1713,26 @@ public class RunReportQueryHandler
     private static IReadOnlyList<AppField> FieldsToRead(IReadOnlyList<AppField> allFields, IReadOnlySet<long>? used) =>
         ReportFieldPruning.FieldsToRead(allFields, used);
 
+    /// <summary>The tree with its conditions on viewer-only formulas answered for this viewer (<see cref="RuntimeCache.UserConstantFolder"/>).
+    /// The formulas are worked out once, on an empty row (they read no record field). Any failure keeps the tree as it is: the
+    /// dynamic path is always correct.</summary>
+    private FilterGroup? FoldUserConstants(FilterGroup? tree, IReadOnlyList<AppField> allFields, AppTable table)
+    {
+        try
+        {
+            var targets = RuntimeCache.UserConstantFolder.Targets(tree, allFields, table.Id, table.AppId);
+            if (targets.Count == 0) return tree;
+            var needed = FieldsForFormulas(allFields, _formulaProjector.GetFormulaDependencies(allFields, targets));
+            var values = _formulaProjector.Project(needed, [new Dictionary<string, object?> { ["Id"] = 0L }], null, table);
+            return values.Count == 1 ? RuntimeCache.UserConstantFolder.Fold(tree, targets, values[0], allFields) : tree;
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger.LogWarning(ex, "Viewer-only formula filter could not be answered up front for table {TableId}; it stays on the dynamic path.", table.Id);
+            return tree;
+        }
+    }
+
     /// <summary>Columns the page shows beyond what the filter, sort and totals use, above which the in-memory report path reads the
     /// page's rows apart from the rest (<see cref="WidenPageAsync"/>).</summary>
     private const int WideReportFieldCount = 20;
@@ -1724,11 +1758,13 @@ public class RunReportQueryHandler
     /// <summary>The page of a report filtered or sorted in memory, with the References / Lookups / Summaries it shows but
     /// its filter, sort and totals don't use (<paramref name="everyRowFields"/> were worked out for every record read) worked
     /// out for the page's rows only — a Combined Text it shows reads the children of 20 parents, not of every record. The
-    /// formulas are then worked out again over all of the row's values.</summary>
+    /// formulas the report uses (<paramref name="used"/>) are then worked out again over all of the row's values — never every formula
+    /// of the table (runtime field cache plan, P2: a field only shown is worked out for the page's rows, and only when shown).</summary>
     private async Task<List<(IReadOnlyDictionary<string, object?> Row, IReadOnlyDictionary<long, object?> Computed)>> ProjectPageOnlyFieldsAsync(
         AppTable table, IReadOnlyList<AppField> allFields, IReadOnlyList<AppField> projectedFields, IReadOnlyList<AppField> everyRowFields,
         IReadOnlyList<IReadOnlyDictionary<string, object?>> allRows, IReadOnlyList<IReadOnlyDictionary<long, object?>> allRelational,
-        List<(IReadOnlyDictionary<string, object?> Row, IReadOnlyDictionary<long, object?> Computed)> pagePairs, CancellationToken ct)
+        List<(IReadOnlyDictionary<string, object?> Row, IReadOnlyDictionary<long, object?> Computed)> pagePairs, IReadOnlySet<long>? used,
+        CancellationToken ct)
     {
         var projectedForEveryRow = everyRowFields.Where(f => f.Fid.HasValue).Select(f => f.Fid!.Value).ToHashSet();
         var pageOnly = projectedFields
@@ -1747,7 +1783,8 @@ public class RunReportQueryHandler
             foreach (var (fid, value) in pageRelational[i]) values[fid] = value;
             return (IReadOnlyDictionary<long, object?>)values;
         }).ToList();
-        var computed = _formulaProjector.Project(allFields, pageRows, Relationships.ReferenceOriginalFallback.Apply(allFields, pageRows, merged), table);
+        var computed = _formulaProjector.Project(FieldsForFormulas(allFields, used), pageRows,
+            Relationships.ReferenceOriginalFallback.Apply(allFields, pageRows, merged), table);
         return pageRows.Select((row, i) => (row, computed[i])).ToList();
     }
 
@@ -2409,6 +2446,9 @@ public class RunReportQueryHandler
         // record — handed to SQL as a stand-in of its value type. Not Ready (or compute off for the tenant): today's in-memory path.
         var ready = _materialized is null ? new HashSet<long>() : await _materialized.ReadyFieldIdsAsync(ct);
         var sql = SummarySqlFields.For(ready, allFields, rowGroupSpecs, seriesField);
+        // Runtime field cache (P5b): a runtime field whose cache is Ready for this viewer is grouped, filtered and aggregated in SQL too.
+        if (_runtimeCache is not null && await _runtimeCache.ReadyFieldsAsync(table.Id, _queryContext.UserId, ct) is { Count: > 0 } runtimeReady)
+            sql = RuntimeCache.RuntimeCacheValues.ForSummary(sql, runtimeReady);
         var rows = InMemorySummarizer.IsRequired(sql.RowGroups, queryAggregations, sql.Series, sql.Fields, summaryFilterTree)
             ? await InMemorySummarizer.SummarizeAsync(
                 _recordRepo, _relationalProjector, _formulaProjector,

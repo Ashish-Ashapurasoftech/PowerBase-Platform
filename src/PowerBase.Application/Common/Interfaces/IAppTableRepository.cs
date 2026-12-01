@@ -6,6 +6,12 @@ namespace PowerBase.Application.Common.Interfaces;
 public interface IAppTableRepository
 {
     Task<AppTable> GetByIdAsync(long id, CancellationToken ct = default);
+    /// <summary>PublicId of the (not deleted, in a not deleted app) table whose meta.AppTable.QBTableID equals the given Quickbase table id; newest wins. Null when none.</summary>
+    Task<Guid?> FindPublicIdByQbTableIdAsync(string qbTableId, CancellationToken ct = default);
+    /// <summary>The stored Quickbase ids of the given apps and their (not deleted) tables: one row per table (TableId null for an app
+    /// with no table). Used by the pipeline-only import to find the app / table a Quickbase id of the file was imported as.</summary>
+    Task<IReadOnlyList<(long AppId, string? QbAppId, long? TableId, string? QbTableId)>> ListQuickbaseIdsAsync(IReadOnlyCollection<long> appIds, CancellationToken ct = default)
+        => Task.FromResult<IReadOnlyList<(long, string?, long?, string?)>>([]);
     /// <summary>From the metadata cache (like <see cref="GetByIdAsync"/>): RecordCount may lag behind; use
     /// <see cref="GetRecordCountAsync"/> where the count is shown.</summary>
     Task<AppTable> GetByPublicIdAsync(Guid publicId, CancellationToken ct = default);
@@ -61,4 +67,10 @@ public interface IAppTableRepository
     Task IncrementRecordCountByAsync(long id, int count, System.Data.IDbTransaction? transaction = null, CancellationToken ct = default);
     Task DecrementRecordCountAsync(long id, CancellationToken ct = default);
     Task DecrementRecordCountByAsync(long id, int count, CancellationToken ct = default);
+    /// <summary>Every live table (in a live app) whose stored Quickbase table id is <paramref name="qbTableId"/> — usually one,
+    /// more when the same Quickbase app was imported more than once.</summary>
+    Task<IReadOnlyList<QbSourceTableMatch>> ListByQbTableIdAsync(string qbTableId, CancellationToken ct = default);
 }
+
+/// <summary>A PowerBase table found by its Quickbase table id, with the app it belongs to.</summary>
+public sealed record QbSourceTableMatch(long TableId, Guid TablePublicId, string TableName, long AppId, Guid AppPublicId, string AppName);

@@ -21,6 +21,10 @@ public interface IMaterializedFieldState
     /// switch and the tenant's flag). Empty when any of that is off, so turning a flag off restores today's reads at once. Cached a few seconds.</summary>
     Task<IReadOnlySet<long>> ReadyFieldIdsAsync(CancellationToken ct = default);
 
+    /// <summary>AppField.Id of every runtime field: a calculated field that can never be stored (MaterializeMode = Not allowed), worked out
+    /// on every read. Not sortable (runtime field cache plan, D2). Cached a few seconds; empty when unknown.</summary>
+    Task<IReadOnlySet<long>> RuntimeFieldIdsAsync(CancellationToken ct = default) => Task.FromResult<IReadOnlySet<long>>(new HashSet<long>());
+
     /// <summary>
     /// The stored fields whose values are fully in the search index right now ("in AI", plan D1): Ready, and the index holds this very
     /// version (<see cref="AppField.IsInSearchIndex"/>). AppField.Id → SearchExact (false: some value has more than ~15 significant digits,

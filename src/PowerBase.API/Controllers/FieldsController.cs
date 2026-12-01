@@ -111,11 +111,13 @@ public class FieldsController : ControllerBase
         [FromQuery] string sortBy = "label",
         [FromQuery] string sortDirection = "asc",
         [FromQuery] string? filter = null,
+        [FromServices] PowerBase.Application.Compute.IMaterializedFieldState materialized = null!,
         CancellationToken ct = default)
     {
         var sortDesc = string.Equals(sortDirection, "desc", StringComparison.OrdinalIgnoreCase);
         var result = await _listHandler.HandleAsync(new ListFieldsQuery(tableId, pageNumber, pageSize, search, sortBy, sortDesc, filter), ct);
-        var items = result.Items.Select(MapToListItemResponse).ToList();
+        var runtimeFieldIds = await materialized.RuntimeFieldIdsAsync(ct);   // never-stored fields are not sortable (D2)
+        var items = result.Items.Select(f => MapToListItemResponse(f, runtimeFieldIds)).ToList();
         return Ok(new ApiListResponse<FieldListItemResponse>(items, result.Total, result.Page, result.PageSize));
     }
 
@@ -133,11 +135,13 @@ public class FieldsController : ControllerBase
         [FromQuery] string sortBy = "label",
         [FromQuery] string sortDirection = "asc",
         [FromQuery] string? filter = null,
+        [FromServices] PowerBase.Application.Compute.IMaterializedFieldState materialized = null!,
         CancellationToken ct = default)
     {
         var sortDesc = string.Equals(sortDirection, "desc", StringComparison.OrdinalIgnoreCase);
         var result = await _listAllHandler.HandleAsync(new ListAllFieldsQuery(tableId, search, sortBy, sortDesc, filter), ct);
-        var items = result.Items.Select(MapToListItemResponse).ToList();
+        var runtimeFieldIds = await materialized.RuntimeFieldIdsAsync(ct);   // never-stored fields are not sortable (D2)
+        var items = result.Items.Select(f => MapToListItemResponse(f, runtimeFieldIds)).ToList();
         return Ok(new ApiListResponse<FieldListItemResponse>(items, items.Count, 1, items.Count));
     }
 
@@ -185,7 +189,8 @@ public class FieldsController : ControllerBase
             request.IsUnique, request.IsEncrypted, request.IsAutoFill, request.Settings, request.CommitMessage,
             request.SnapshotSourceFid, request.SnapshotEditable, IsSharedValues: request.IsSharedValues,
             InitializeSnapshotForExisting: request.InitializeSnapshotForExisting,
-            CheckExistingForDuplicates: request.CheckExistingForDuplicates), ct);
+            CheckExistingForDuplicates: request.CheckExistingForDuplicates,
+            HelpText: request.HelpText), ct);
         return NoContent();
     }
 
@@ -301,7 +306,7 @@ public class FieldsController : ControllerBase
 
     /// <summary>Soft-delete a field (does not run DROP COLUMN).</summary>
     [HttpDelete("tables/{tableId:guid}/fields/{publicId:guid}")]
-    [RequireAppPermission(PermissionCodes.FieldsUpdate, AppAccessResolver.ByTableId)]
+    [RequireAppPermission(PermissionCodes.FieldsDelete, AppAccessResolver.ByTableId)]
     [ProducesResponseType(StatusCodes.Status204NoContent)]
     [ProducesResponseType(StatusCodes.Status401Unauthorized)]
     [ProducesResponseType(StatusCodes.Status404NotFound)]
@@ -313,7 +318,7 @@ public class FieldsController : ControllerBase
 
     /// <summary>Soft-delete multiple fields.</summary>
     [HttpDelete("tables/{tableId:guid}/fields")]
-    [RequireAppPermission(PermissionCodes.FieldsUpdate, AppAccessResolver.ByTableId)]
+    [RequireAppPermission(PermissionCodes.FieldsDelete, AppAccessResolver.ByTableId)]
     [ProducesResponseType(StatusCodes.Status204NoContent)]
     [ProducesResponseType(StatusCodes.Status401Unauthorized)]
     public async Task<IActionResult> BulkDelete(
@@ -472,7 +477,7 @@ public class FieldsController : ControllerBase
         IsAutoFill = r.IsAutoFill,
     };
 
-    private static FieldListItemResponse MapToListItemResponse(AppFieldListItemDto f) => new()
+    private static FieldListItemResponse MapToListItemResponse(AppFieldListItemDto f, IReadOnlySet<long> runtimeFieldIds) => new()
     {
         Id = f.Id,
         PublicId = f.PublicId,
@@ -483,7 +488,7 @@ public class FieldsController : ControllerBase
         ResultTypeCode = f.ResultTypeCode,
         IsRequired = f.IsRequired,
         IsSearchable = f.IsSearchable,
-        IsSortable = f.IsSortable,
+        IsSortable = f.IsSortable && !runtimeFieldIds.Contains(f.Id),
         IsFilterable = f.IsFilterable,
         IsReportable = f.IsReportable,
         IsAuditable = f.IsAuditable,

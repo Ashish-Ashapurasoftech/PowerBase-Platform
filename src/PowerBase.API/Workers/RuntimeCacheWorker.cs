@@ -1,0 +1,168 @@
+using System.Collections.Concurrent;
+using System.Threading.Channels;
+using Microsoft.Extensions.Options;
+using PowerBase.Application.Common.Interfaces;
+using PowerBase.Application.RuntimeCache;
+using PowerBase.Domain.Constants;
+using PowerBase.Domain.Exceptions;
+using PowerBase.Infrastructure.Services;
+
+namespace PowerBase.API.Workers;
+
+/// <summary>In-process queue of runtime-cache work (PLAN_Runtime_Field_Cache.md, P5 / P6): warm jobs, and the tenants with new record
+/// changes. Several API instances may each run one: a build is claimed in the database (rt.RuntimeFieldCacheState), so one field is never
+/// built twice at once, and the outbox rows stay until handled.</summary>
+public sealed class RuntimeCacheQueue : IRuntimeCacheQueue
+{
+    private readonly Channel<RuntimeCacheJob> _channel = Channel.CreateBounded<RuntimeCacheJob>(
+        new BoundedChannelOptions(1000) { FullMode = BoundedChannelFullMode.DropWrite });
+    private readonly ConcurrentDictionary<RuntimeCacheJob, byte> _waiting = new();
+    private readonly ConcurrentDictionary<long, byte> _changed = new();
+    private readonly ConcurrentDictionary<long, byte> _known = new();
+
+    private readonly ConcurrentDictionary<RuntimeCacheJob, DateTime> _lastQueued = new();
+
+    public bool Enqueue(RuntimeCacheJob job)
+    {
+        _known.TryAdd(job.TenantId, 0);
+        _lastQueued[job] = DateTime.UtcNow;
+        return _waiting.TryAdd(job, 0) && (_channel.Writer.TryWrite(job) || !_waiting.TryRemove(job, out _));
+    }
+
+    public DateTime? LastQueuedUtc(RuntimeCacheJob job) => _lastQueued.TryGetValue(job, out var at) ? at : null;
+
+    private readonly ConcurrentDictionary<(long TenantId, long UserId), byte> _loggedOut = new();
+
+    public void UserLoggedOut(long tenantId, long userId)
+    {
+        if (tenantId <= 0 || userId <= 0) return;
+        _known.TryAdd(tenantId, 0);
+        _loggedOut.TryAdd((tenantId, userId), 0);
+    }
+
+    /// <summary>The logouts since the last call, by tenant.</summary>
+    internal IReadOnlyList<long> KnownTenants() => _known.Keys.ToList();
+
+    internal IReadOnlyDictionary<long, List<long>> TakeLogouts()
+    {
+        var taken = _loggedOut.Keys.ToList();
+        foreach (var k in taken) _loggedOut.TryRemove(k, out _);
+        return taken.GroupBy(k => k.TenantId).ToDictionary(g => g.Key, g => g.Select(k => k.UserId).ToList());
+    }
+
+    public void NotifyChanged(long tenantId)
+    {
+        if (tenantId <= 0) return;
+        _known.TryAdd(tenantId, 0);
+        _changed.TryAdd(tenantId, 0);
+    }
+
+    /// <summary>Tenants with new changes since the last call; with <paramref name="all"/>, every tenant this instance has seen (the sweep
+    /// that picks up changes another instance or an earlier run left behind).</summary>
+    internal IReadOnlyList<long> TakeTenantsToRefresh(bool all)
+    {
+        var tenants = (all ? _known.Keys : _changed.Keys).ToList();
+        foreach (var t in tenants) _changed.TryRemove(t, out _);
+        return tenants;
+    }
+
+    internal async IAsyncEnumerable<RuntimeCacheJob> ReadAllAsync([System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken ct)
+    {
+        await foreach (var job in _channel.Reader.ReadAllAsync(ct))
+        {
+            _waiting.TryRemove(job, out _);
+            yield return job;
+        }
+    }
+}
+
+/// <summary>Builds the queued runtime caches one job at a time, as the tenant and the user who opened the app (User() and friends are
+/// worked out for that user), and keeps them in step with record changes (P6: every second for tenants with new changes, every 30
+/// seconds for every tenant seen). Does nothing while RuntimeCache:Enabled is off.</summary>
+public sealed class RuntimeCacheWorker(RuntimeCacheQueue queue, IServiceProvider services, IOptions<RuntimeCacheOptions> options,
+    ILogger<RuntimeCacheWorker> logger) : BackgroundService
+{
+    private static readonly TimeSpan RefreshTick = TimeSpan.FromSeconds(1);
+    private const int SweepEveryTicks = 30;
+    private const int CleanupEveryTicks = 600;   // 10 minutes
+
+    protected override Task ExecuteAsync(CancellationToken stoppingToken) =>
+        Task.WhenAll(WarmLoopAsync(stoppingToken), RefreshLoopAsync(stoppingToken));
+
+    private async Task WarmLoopAsync(CancellationToken stoppingToken)
+    {
+        await foreach (var job in queue.ReadAllAsync(stoppingToken))
+        {
+            if (!options.Value.Enabled) continue;
+            try
+            {
+                using var scope = services.CreateScope();
+                var sp = scope.ServiceProvider;
+                var context = (QueryContext)sp.GetRequiredService<IQueryContext>();
+                context.SetTenantId(job.TenantId);
+                Domain.Entities.User? user = null;
+                try { user = await sp.GetRequiredService<IUserRepository>().GetByIdAsync(job.UserId, stoppingToken); }
+                catch (NotFoundException) { }
+                if (user is null) continue;
+                context.SetUserIdentity(user.Id, user.SystemRoleCode == SystemRoleCodes.SuperAdmin, user.Name, user.Email, new HashSet<string>(), string.Empty);
+                await sp.GetRequiredService<RuntimeCacheBuilder>().WarmAppAsync(job.AppId, user.Id, stoppingToken);
+            }
+            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { break; }
+            catch (Exception ex)
+            {
+                logger.LogWarning(ex, "Runtime cache: warm job failed (tenant {TenantId}, user {UserId}, app {AppId}).", job.TenantId, job.UserId, job.AppId);
+            }
+        }
+    }
+
+    private async Task RefreshLoopAsync(CancellationToken stoppingToken)
+    {
+        var tick = 0;
+        while (!stoppingToken.IsCancellationRequested)
+        {
+            try { await Task.Delay(RefreshTick, stoppingToken); }
+            catch (OperationCanceledException) { break; }
+            if (!options.Value.Enabled) continue;
+            tick++;
+
+            // P8: logouts at once; every 10 minutes, every user with a cache whose sessions all ended (expired without a logout).
+            var logouts = queue.TakeLogouts();
+            var sweepUsers = tick % CleanupEveryTicks == 0;
+            foreach (var tenantId in sweepUsers ? queue.KnownTenants().Union(logouts.Keys).Distinct().ToList() : logouts.Keys.ToList())
+            {
+                try
+                {
+                    using var scope = services.CreateScope();
+                    var sp = scope.ServiceProvider;
+                    ((QueryContext)sp.GetRequiredService<IQueryContext>()).SetTenantId(tenantId);
+                    var store = sp.GetRequiredService<IRuntimeFieldCacheStore>();
+                    var candidates = sweepUsers ? await store.UserKeysAsync(stoppingToken) : logouts.GetValueOrDefault(tenantId) ?? [];
+                    await RuntimeCacheCleanup.RemoveUsersWithoutSessionsAsync(tenantId, candidates, sp.GetRequiredService<IAuditRepository>(), store, stoppingToken);
+                }
+                catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { return; }
+                catch (Exception ex)
+                {
+                    logger.LogWarning(ex, "Runtime cache: user cleanup failed for tenant {TenantId}.", tenantId);
+                }
+            }
+
+            foreach (var tenantId in queue.TakeTenantsToRefresh(all: tick % SweepEveryTicks == 0))
+            {
+                try
+                {
+                    using var scope = services.CreateScope();
+                    var sp = scope.ServiceProvider;
+                    ((QueryContext)sp.GetRequiredService<IQueryContext>()).SetTenantId(tenantId);
+                    var builder = sp.GetRequiredService<RuntimeCacheBuilder>();
+                    // Drain: one round takes up to RefreshBatch changes.
+                    while (await builder.RefreshAsync(stoppingToken) >= RuntimeCacheBuilder.RefreshBatch) { }
+                }
+                catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { return; }
+                catch (Exception ex)
+                {
+                    logger.LogWarning(ex, "Runtime cache: refresh failed for tenant {TenantId}; reports keep the dynamic path for affected fields.", tenantId);
+                }
+            }
+        }
+    }
+}

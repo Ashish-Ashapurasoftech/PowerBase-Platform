@@ -28,4 +28,6 @@ public record UpdateFieldRequest(
     bool? IsSharedValues = null,
     /// <summary>"Check existing entries for duplicate values" (with IsUnique). True: existing repeats refuse Unique. False: only new
     /// entries must be unique. Null: strict when Unique is being turned on, otherwise no check.</summary>
-    bool? CheckExistingForDuplicates = null);
+    bool? CheckExistingForDuplicates = null,
+    /// <summary>Help text shown with the field (Quickbase "fieldHelp"). Null = leave unchanged; "" clears it.</summary>
+    string? HelpText = null);

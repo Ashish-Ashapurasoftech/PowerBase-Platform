@@ -80,8 +80,16 @@ public sealed class PblConnectedTable
     public string SourceAppName { get; set; } = string.Empty;
     public string SourceTableName { get; set; } = string.Empty;
 
+    /// <summary>The source table's Quickbase table id (the record set's <c>ExternalSetId</c>, e.g. <c>bteqnet5d</c>). Matched against
+    /// <c>AppTable.QBTableID</c> before any name, because the data source's name often differs from the source app's name.</summary>
+    public string? SourceQbTableId { get; set; }
+
     /// <summary>"Destructive" (match the source exactly) or anything else (keep everything and add new).</summary>
     public string UpdateMode { get; set; } = "Destructive";
+
+    /// <summary>The source field (FID) the record set names as its <c>PrimaryKey</c> — Quickbase's refresh key (e.g. Client ID).
+    /// Null when the file names none or more than one; the connector then falls back to the source table's key field.</summary>
+    public int? RefreshKeySourceFid { get; set; }
 
     /// <summary>Quickbase cron: minute hour day-of-month month day-of-week. Null = refreshed by hand.</summary>
     public string? CronTab { get; set; }

@@ -2,6 +2,7 @@ using System.Data;
 using System.Text;
 using Dapper;
 using Microsoft.Extensions.Caching.Memory;
+using PowerBase.Application.AppLogs;
 using PowerBase.Application.Auth;
 using PowerBase.Application.AuditLogs;
 using PowerBase.Application.Common.Interfaces;
@@ -74,16 +75,21 @@ public class AuditRepository : IAuditRepository
         ITenantConnectionFactory tenantFactory,
         IQueryContext queryContext,
         IMemoryCache cache,
-        IMetadataCache? metadataCache = null)
+        IMetadataCache? metadataCache = null,
+        IAppLogCollector? appLog = null)
     {
         _controlFactory = controlFactory;
         _tenantFactory = tenantFactory;
         _queryContext = queryContext;
         _cache = cache;
         _metadataCache = metadataCache;
+        _appLog = appLog;
     }
 
     private readonly IMetadataCache? _metadataCache;
+
+    /// <summary>Every activity written here is also handed to the application log (logs database, Application Audit page).</summary>
+    private readonly IAppLogCollector? _appLog;
 
     public async Task RevokeSessionAsync(Guid jwtId, long userId, long? tenantId, string reason, CancellationToken ct = default)
     {
@@ -94,6 +100,21 @@ public class AuditRepository : IAuditRepository
         await connection.ExecuteAsync(
             new CommandDefinition(RevokeSessionSql, new { jwtId, userId, tenantId, reason }, cancellationToken: ct));
         _cache.Set(RevokedKey(jwtId), true, RevokedCacheTtl);
+    }
+
+    private const string LiveSessionUsersSql = """
+        SELECT DISTINCT UserId FROM audit.UserSession
+        WHERE TenantId = @tenantId AND UserId IN @userIds AND RevokedOn IS NULL AND ExpiresOn > SYSUTCDATETIME()
+        """;
+
+    public async Task<IReadOnlySet<long>> UsersWithLiveSessionsAsync(long tenantId, IReadOnlyCollection<long> userIds, CancellationToken ct = default)
+    {
+        if (userIds.Count == 0) return new HashSet<long>();
+        await using var connection = _controlFactory.Create();
+        var live = new HashSet<long>();
+        foreach (var chunk in userIds.Chunk(2000))
+            live.UnionWith(await connection.QueryAsync<long>(new CommandDefinition(LiveSessionUsersSql, new { tenantId, userIds = chunk }, cancellationToken: ct)));
+        return live;
     }
 
     public async Task<bool> IsSessionRevokedAsync(Guid jwtId, CancellationToken ct = default)
@@ -183,6 +204,7 @@ public class AuditRepository : IAuditRepository
         long? recordNumber = null)
     {
         entityTitle = WithRecordNumber(entityTitle, recordNumber);
+        _appLog?.AddEvent(new AppLogEvent(action, entityType, entityId, entityTitle, appId, tableId, recordNumber, oldValues, newValues));
         await using var connection = await _tenantFactory.CreateAsync(ct);
         await connection.ExecuteAsync(new CommandDefinition(InsertActivityLogSql, new
         {
@@ -216,6 +238,12 @@ public class AuditRepository : IAuditRepository
         if (recordNumbers is not null && recordNumbers.Count != entityIds.Count)
             throw new ArgumentException("One Record ID# is needed per entity id.", nameof(recordNumbers));
         var ids = entityIds as IReadOnlyList<string> ?? entityIds.ToList();
+        if (_appLog is not null)
+            for (var i = 0; i < ids.Count; i++)
+            {
+                var number = recordNumbers?[i];
+                _appLog.AddEvent(new AppLogEvent(action, entityType, ids[i], WithRecordNumber(entityTitle, number), appId, tableId, number, null, null));
+            }
         var connection = transaction?.Connection ?? await _tenantFactory.CreateAsync(ct);
         var ownConnection = transaction is null;
         try

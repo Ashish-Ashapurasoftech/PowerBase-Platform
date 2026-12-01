@@ -163,6 +163,25 @@ public class StoredFormulaAndChainTests : IClassFixture<ComputeSqlFixture>, IAsy
     }
 
     [Fact]
+    public async Task A_failed_field_is_built_again_when_its_definition_changes()
+    {
+        // A unique formula a worker before "keep older repeats" marked Failed: re-saving the field (Unique off/on) must rebuild it,
+        // instead of leaving it Failed for good.
+        await Worker().Builder.BuildPendingAsync(_options, CancellationToken.None);
+        await using var conn = await OpenAsync();
+        await conn.ExecuteAsync("UPDATE meta.AppField SET MaterializeState = 3 WHERE Id = @id", new { id = _fullName });
+        var before = await conn.ExecuteScalarAsync<int>("SELECT MaterializeVersion FROM meta.AppField WHERE Id = @id", new { id = _fullName });
+
+        await FieldState().InvalidateAsync([_fullName], transaction: null);
+
+        (await StateOf(_fullName)).Should().Be(MaterializeStates.None, "a changed Failed field goes back to be built");
+        (await conn.ExecuteScalarAsync<int>("SELECT MaterializeVersion FROM meta.AppField WHERE Id = @id", new { id = _fullName }))
+            .Should().Be(before + 1);
+        await Worker().Builder.BuildPendingAsync(_options, CancellationToken.None);
+        (await StateOf(_fullName)).Should().Be(MaterializeStates.Ready);
+    }
+
+    [Fact]
     public async Task A_summary_of_a_summary_and_formulas_build_in_one_round_and_are_exact()
     {
         var outcomes = await Worker().Builder.BuildPendingAsync(_options, CancellationToken.None);

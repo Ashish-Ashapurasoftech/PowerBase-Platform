@@ -248,6 +248,23 @@ public class AppsController : ControllerBase
         return Ok(new ApiResponse<AppStorageUsageResult>(result));
     }
 
+    /// <summary>The app was opened: build, in the background, the runtime field cache its reports filter / group on (runtime field cache
+    /// plan, P7). Returns at once; does nothing while RuntimeCache:Enabled is off.</summary>
+    [HttpPost("{publicId:guid}/runtime-cache/warm")]
+    [RequirePermission(PermissionCodes.AppsRead)]
+    [ProducesResponseType(StatusCodes.Status202Accepted)]
+    [ProducesResponseType(StatusCodes.Status401Unauthorized)]
+    public async Task<IActionResult> WarmRuntimeCache(Guid publicId,
+        [FromServices] PowerBase.Application.RuntimeCache.IRuntimeFieldCacheStore cache,
+        [FromServices] PowerBase.Application.RuntimeCache.IRuntimeCacheQueue queue,
+        [FromServices] IAppRepository apps, [FromServices] IQueryContext queryContext, CancellationToken ct)
+    {
+        if (!cache.IsEnabled) return Accepted();
+        var app = await apps.GetByPublicIdAsync(publicId, ct);
+        queue.Enqueue(new PowerBase.Application.RuntimeCache.RuntimeCacheJob(queryContext.TenantId, queryContext.UserId, app.Id));
+        return Accepted();
+    }
+
     /// <summary>Get current user's active permissions for this app.</summary>
     [HttpGet("{publicId:guid}/permissions")]
     [RequirePermission(PermissionCodes.AppsRead)]

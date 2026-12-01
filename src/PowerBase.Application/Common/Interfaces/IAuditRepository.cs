@@ -14,6 +14,11 @@ public interface IAuditRepository
     Task RevokeSessionAsync(Guid jwtId, long userId, long? tenantId, string reason, CancellationToken ct = default);
     Task<bool> IsSessionRevokedAsync(Guid jwtId, CancellationToken ct = default);
 
+    /// <summary>Which of these users still hold a live (not revoked, not expired) session in the tenant. Runtime field cache P8: a user's
+    /// own cached values are removed only when no session of theirs is left. The default keeps everyone (removes nothing).</summary>
+    Task<IReadOnlySet<long>> UsersWithLiveSessionsAsync(long tenantId, IReadOnlyCollection<long> userIds, CancellationToken ct = default) =>
+        Task.FromResult<IReadOnlySet<long>>(new HashSet<long>(userIds));
+
     Task CreateInviteTokenAsync(long userId, long? tenantId, long? tenantRoleId, string tokenHash, DateTime expiresOn, long invitedBy, long? appId = null, long? appRoleId = null, CancellationToken ct = default);
     Task<InviteTokenRecord?> GetInviteTokenByHashAsync(string tokenHash, CancellationToken ct = default);
     Task ConsumeInviteTokenAsync(long tokenId, CancellationToken ct = default);

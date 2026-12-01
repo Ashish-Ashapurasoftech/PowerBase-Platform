@@ -334,15 +334,15 @@ public class ReportsController : ControllerBase
         return Ok(new ApiResponse<List<GridEditRuntimeRuleResponse>>(response));
     }
 
-    /// <summary>List all reports for an app.</summary>
+    /// <summary>List all reports for an app. <c>includeHidden=true</c> also lists Hidden reports (the dashboard designer's report picker).</summary>
     [HttpGet("apps/{appId:guid}/reports")]
     [RequireAppPermission(PermissionCodes.ReportsRead, AppAccessResolver.ByAppId)]
     [ProducesResponseType(typeof(ApiResponse<IReadOnlyList<ReportResponse>>), StatusCodes.Status200OK)]
     [ProducesResponseType(StatusCodes.Status401Unauthorized)]
     [ProducesResponseType(StatusCodes.Status404NotFound)]
-    public async Task<IActionResult> List(Guid appId, CancellationToken ct)
+    public async Task<IActionResult> List(Guid appId, [FromQuery] bool includeHidden = false, CancellationToken ct = default)
     {
-        var results = await _listHandler.HandleAsync(new ListReportsQuery(appId), ct);
+        var results = await _listHandler.HandleAsync(new ListReportsQuery(appId, includeHidden), ct);
         var items = results.Select(MapToResponse).ToList();
         return Ok(new ApiResponse<IReadOnlyList<ReportResponse>>(items));
     }
@@ -531,6 +531,9 @@ public class ReportsController : ControllerBase
         if (lookup.Body is not null) return new FileContentResult(lookup.Body, "application/json; charset=utf-8");
 
         var result = await _runHandler.HandleAsync(query, ct);
+        // Runtime field cache (P7): the report's cached fields are still being built — "please wait", ask again (never cached).
+        if (result.PreparingPercent is int preparing)
+            return StatusCode(StatusCodes.Status202Accepted, new ApiResponse<object>(new { status = "preparing", progressPercent = preparing }));
         var response = new ApiResponse<ReportRunResponse>(ToRunResponse(result));
         if (cache is not null && lookup.Key is not null)
         {
@@ -833,6 +836,7 @@ public class ReportsController : ControllerBase
                 DisableBulkUpdate = r.Definition.Options.DisableBulkUpdate,
                 DisableGridEdit = r.Definition.Options.DisableGridEdit,
                 ShowDescriptionOnReportPage = r.Definition.Options.ShowDescriptionOnReportPage,
+                RowColorJson = r.Definition.Options.RowColorJson,
             },
         },
         IsDefault = r.IsDefault,
@@ -913,7 +917,7 @@ public class ReportsController : ControllerBase
     private static ReportOptionsCommand? MapOptions(ReportOptionsRequest? req) =>
         req is null ? null : new ReportOptionsCommand(
             req.ColumnHeaderText, req.ShowEditIcon, req.ShowViewIcon, req.ShowQuickPeekIcon, req.DisableBulkDelete,
-            req.DisableBulkUpdate, req.DisableGridEdit, req.ShowDescriptionOnReportPage, req.QuickPeekFormId);
+            req.DisableBulkUpdate, req.DisableGridEdit, req.ShowDescriptionOnReportPage, req.QuickPeekFormId, req.RowColorJson);
 
     // ── Chart config mapping helpers ──────────────────────────────────────────
 

@@ -21,6 +21,7 @@ public class UpdateReportCommandHandler
     private readonly ReportConfigValidatorRegistry _configValidatorRegistry;
     private readonly IFieldReferenceIndexer _refIndexer;
     private readonly PowerBase.Application.Formulas.IFormulaExpressionValidator? _exprValidator;
+    private readonly PowerBase.Application.Compute.IMaterializedFieldState? _materialized;
 
     private static readonly HashSet<string> AllowedVisibilities = ["Personal", "Shared", "MyRole", "SpecificRoles", "RoleScoped", Domain.Enums.ReportVisibility.Hidden];
 
@@ -34,9 +35,11 @@ public class UpdateReportCommandHandler
         IAuditRepository auditRepo,
         ReportConfigValidatorRegistry configValidatorRegistry,
         IFieldReferenceIndexer? refIndexer = null,
-        PowerBase.Application.Formulas.IFormulaExpressionValidator? exprValidator = null)
+        PowerBase.Application.Formulas.IFormulaExpressionValidator? exprValidator = null,
+        PowerBase.Application.Compute.IMaterializedFieldState? materialized = null)
     {
         _exprValidator = exprValidator;
+        _materialized = materialized;
         _refIndexer = refIndexer ?? NullFieldReferenceIndexer.Instance;
         _reportRepo = reportRepo;
         _fieldRepo = fieldRepo;
@@ -65,6 +68,11 @@ public class UpdateReportCommandHandler
         // against the table the way Create did.
         var existingReport = await _reportRepo.GetByPublicIdAsync(command.ReportPublicId, ct);
         var tableFields = await _fieldRepo.ListByTableAsync(existingReport.AppTableId, ct);
+
+        // A sort on a runtime field (never stored) is dropped silently (runtime field cache plan, D2 / D6): an old report keeps saving.
+        if (_materialized is not null)
+            PowerBase.Application.RuntimeCache.RuntimeSortRule.StripFromSave(command.SortFields, command.TableSortGroup,
+                PowerBase.Application.RuntimeCache.RuntimeSortRule.Keys(tableFields, await _materialized.RuntimeFieldIdsAsync(ct)));
 
         var reportFormulas = (command.ReportFormulas ?? []).Select(f => new ReportFormula
         {
@@ -134,6 +142,7 @@ public class UpdateReportCommandHandler
                 DisableBulkUpdate = command.Options.DisableBulkUpdate,
                 DisableGridEdit = command.Options.DisableGridEdit,
                 ShowDescriptionOnReportPage = command.Options.ShowDescriptionOnReportPage,
+                RowColorJson = ReportRowColors.Normalize(command.Options.RowColorJson),
             },
             Aggregations = command.Aggregations.Select(a => new SummaryAggregation
             {
