@@ -60,6 +60,9 @@ public sealed class QbmChunkProcessor(
             if (pb.MissingUsers.TakeRenamed() is { Count: > 0 } renamed)
                 logger.LogInformation("{Table}: {Count} migrated user name(s) set as in QuickBase: user ids {Ids}", ctx.PbTable.Name, renamed.Count,
                     string.Join(", ", renamed));
+            if (pb.MissingUsers.TakeStatusSynced() is { Count: > 0 } synced)
+                logger.LogInformation("{Table}: {Count} migrated account status(es) set as in QuickBase (Registered): user ids {Ids}",
+                    ctx.PbTable.Name, synced.Count, string.Join(", ", synced));
             var transformer = new QbValueTransformer(ctx.Mappings, lookups, ctx.Options, ctx.ReferencesByKey.Keys.ToList());
             var issues = new List<QbIssue>();
             var transformed = rows.Select(r => transformer.Transform(r, issues)).ToList();

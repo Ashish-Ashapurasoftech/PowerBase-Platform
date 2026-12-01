@@ -25,6 +25,7 @@ public sealed class QbmMissingUsers(Func<SqlConnection> control, ITenantConnecti
 {
     private readonly ConcurrentDictionary<long, byte> _named = new();
     private readonly ConcurrentQueue<string> _renamed = new();
+    private readonly ConcurrentQueue<string> _statusSynced = new();
     private readonly ConcurrentDictionary<string, long> _known = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<long, long> _userRoleByTenant = new();
     private readonly ConcurrentQueue<string> _created = new();
@@ -87,8 +88,10 @@ public sealed class QbmMissingUsers(Func<SqlConnection> control, ITenantConnecti
     /// (unique in the app). "No password, never signed in" also fits someone invited who hasn't accepted yet, so an account is
     /// only renamed when it is a member of this tenant and of no other (deleted memberships count) and has no unused invitation.
     /// A renamed person who is a user of another app keeps that app's stored name in step, so its user cards still find them.
-    /// A name another member of the tenant already has gets " (domain)"; names are cut to the column sizes. Each account is
-    /// looked at once per process.</summary>
+    /// A name another member of the tenant already has gets " (domain)"; names are cut to the column sizes. The same accounts
+    /// also take QuickBase's "Registered" as their status (Registered → active and email verified, otherwise inactive), like
+    /// newly created ones; when QuickBase can't be asked, the status is left alone. Tenant memberships are never touched (they
+    /// stay inactive). Each account is looked at once per process.</summary>
     public async Task SyncNamesAsync(long tenantId, long appId, IReadOnlyDictionary<string, string?> qbNames, IReadOnlyDictionary<string, long> ids,
         CancellationToken ct = default)
     {
@@ -107,14 +110,15 @@ public sealed class QbmMissingUsers(Func<SqlConnection> control, ITenantConnecti
                 new { appId, ids = wanted.Keys.ToList() }, cancellationToken: ct)));
         }
         await using var conn = control();
-        var accounts = (await conn.QueryAsync<(long Id, string? Name)>(new CommandDefinition($"""
-            SELECT u.Id, u.Name FROM core.[User] u
+        var accounts = (await conn.QueryAsync<(long Id, string? Name, bool Active)>(new CommandDefinition($"""
+            SELECT u.Id, u.Name, u.IsActive FROM core.[User] u
             WHERE u.Id IN @ids AND {RenameableSql}
             """, new { ids = wanted.Keys.ToList(), tenantId }, cancellationToken: ct))).ToList();
-        foreach (var (id, current) in accounts)
+        foreach (var (id, current, active) in accounts)
         {
             if (appUsers.Contains(id)) continue;
             var (email, qbName) = wanted[id];
+            await SyncStatusAsync(conn, tenantId, id, email, active, ct);
             if (string.Equals(current, qbName, StringComparison.Ordinal)) continue;
             var taken = await conn.ExecuteScalarAsync<int>(new CommandDefinition("""
                 SELECT COUNT(*) FROM core.[User] u JOIN meta.TenantUser tu ON tu.UserId = u.Id AND tu.TenantId = @tenantId
@@ -139,6 +143,25 @@ public sealed class QbmMissingUsers(Func<SqlConnection> control, ITenantConnecti
             }
             _renamed.Enqueue(id.ToString(System.Globalization.CultureInfo.InvariantCulture)); // ids only: no names in the log
         }
+    }
+
+    /// <summary>An account the migration owns takes QuickBase's "Registered" (see <see cref="SyncNamesAsync"/>).</summary>
+    private async Task SyncStatusAsync(SqlConnection conn, long tenantId, long id, string email, bool active, CancellationToken ct)
+    {
+        if (IsRegistered is null || await IsRegistered(email, ct) is not { } registered || registered == active) return;
+        if (await conn.ExecuteAsync(new CommandDefinition($"""
+            UPDATE u SET IsActive = @registered, IsEmailVerified = @registered, ModifiedOn = SYSUTCDATETIME()
+            FROM core.[User] u WHERE u.Id = @id AND {RenameableSql}
+            """, new { id, registered, tenantId }, cancellationToken: ct)) > 0)
+            _statusSynced.Enqueue($"{id} ({(registered ? "active" : "inactive")})");
+    }
+
+    /// <summary>User ids whose account status was set as in QuickBase since the last call (for the operator's log; no names).</summary>
+    public IReadOnlyList<string> TakeStatusSynced()
+    {
+        var list = new List<string>();
+        while (_statusSynced.TryDequeue(out var e)) list.Add(e);
+        return list;
     }
 
     /// <summary>Accounts renamed by the migration: created by it (no password, never signed in), a member of this tenant only
