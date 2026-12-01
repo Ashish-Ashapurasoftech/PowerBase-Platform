@@ -233,14 +233,86 @@ public class RuntimeFieldCacheTests
         return (relational, formulas);
     }
 
-    private RuntimeCacheBuilder BuilderWithWorkers(IRecordRepository mainRepo, IReportWorkerFactory? factory, ReportSummaryOptions summary, ISummaryResourceMonitor? monitor = null)
+    private RuntimeCacheBuilder BuilderWithWorkers(IRecordRepository mainRepo, IReportWorkerFactory? factory, ReportSummaryOptions summary, ISummaryResourceMonitor? monitor = null,
+        RuntimeCacheOptions? cacheOptions = null, RuntimeBuildLimiter? limiter = null)
     {
         var (relational, formulas) = Projectors();
         return new RuntimeCacheBuilder(
             Substitute.For<IAppTableRepository>(), Substitute.For<IAppFieldRepository>(), Substitute.For<IReportRepository>(), mainRepo,
             relational, formulas, Substitute.For<IMaterializedFieldState>(), _store,
-            Options.Create(new RuntimeCacheOptions { Enabled = true, BatchSize = 100 }), NullLogger<RuntimeCacheBuilder>.Instance,
-            factory, monitor, Options.Create(summary));
+            Options.Create(cacheOptions ?? new RuntimeCacheOptions { Enabled = true, BatchSize = 100 }), NullLogger<RuntimeCacheBuilder>.Instance,
+            factory, monitor, Options.Create(summary), null, limiter);
+    }
+
+    /// <summary>A range repository that also notes how many reads run at once and the largest batch asked for.</summary>
+    private static IRecordRepository WatchedRepo(int count, int delayMs, Action<int> reading, Action<int> batchAsked)
+    {
+        var repo = Substitute.For<IRecordRepository>();
+        repo.ListBatchAfterIdAsync(default!, default!, default, default, default, default, default, default, default).ReturnsForAnyArgs(async ci =>
+        {
+            var (after, size, upTo) = (ci.ArgAt<long>(2), ci.ArgAt<int>(3), ci.ArgAt<long?>(8));
+            batchAsked(size);
+            reading(+1);
+            await Task.Delay(delayMs);
+            reading(-1);
+            return (IReadOnlyList<IReadOnlyDictionary<string, object?>>)
+                Enumerable.Range(1, count).Select(i => (long)i).Where(i => i > after && (upTo is null || i <= upTo)).Take(size).Select(NumberRow).ToList();
+        });
+        repo.GetIdBoundsAsync(default!, default).ReturnsForAnyArgs(Task.FromResult<(long Min, long Max)?>((1, count)));
+        return repo;
+    }
+
+    [Fact]
+    public async Task BuildFieldAsync_TwoBuildsAtOnce_NeverWorkMoreRangesThanTheProcessLimit()
+    {
+        const int count = 900;   // ranges of 100 ids: 9 ranges for each build
+        var table = new AppTable { Id = 80, AppId = 1 };
+        var field = Formula(14, "Formula_Number", "[F1] * 2");
+        var fields = new List<AppField> { new() { Id = 1, AppTableId = 80, Fid = 1, TypeCode = "Number", Name = "F1" }, field };
+        _store.TryStartAsync(Arg.Any<long>(), Arg.Any<long>(), Arg.Any<int>(), Arg.Any<long>(), Arg.Any<CancellationToken>()).Returns(true);
+        var running = 0;
+        var peak = 0;
+        void Reading(int delta)
+        {
+            var now = Interlocked.Add(ref running, delta);
+            int seen;
+            while (now > (seen = Volatile.Read(ref peak)) && Interlocked.CompareExchange(ref peak, now, seen) != seen) { }
+        }
+        var factory = Substitute.For<IReportWorkerFactory>();
+        factory.Create().Returns(_ => { var (r, f) = Projectors(); return new SummaryWorker(WatchedRepo(count, 30, Reading, _ => { }), r, f); });
+        var cache = new RuntimeCacheOptions { Enabled = true, BatchSize = 100, ParallelBatchSize = 100, MaxWorkers = 2 };
+        var limiter = new RuntimeBuildLimiter(() => 10, TimeSpan.FromMilliseconds(10));
+        var summary = new ReportSummaryOptions { ParallelWorkers = 8, RangeIds = 100 };   // asks for 8 workers: capped to 2 per build
+
+        // The report's own job and the app-wide job, side by side, with one limiter between them.
+        var results = await Task.WhenAll(
+            BuilderWithWorkers(RangeRepo(count), factory, summary, null, cache, limiter).BuildFieldAsync(table, fields, field, cacheKey: 0),
+            BuilderWithWorkers(RangeRepo(count), factory, summary, null, cache, limiter).BuildFieldAsync(table, fields, field, cacheKey: 1));
+
+        results.Should().OnlyContain(r => r);
+        peak.Should().BeInRange(1, 2, "two builds of two workers each still work at most 2 ranges at a time");
+        limiter.Active.Should().Be(0);
+    }
+
+    [Fact]
+    public async Task BuildFieldAsync_WhileSeveralWorkersRun_ReadsSmallerBatchesThanOneWorkerDoes()
+    {
+        const int count = 450;
+        var table = new AppTable { Id = 80, AppId = 1 };
+        var field = Formula(14, "Formula_Number", "[F1] * 2");
+        var fields = new List<AppField> { new() { Id = 1, AppTableId = 80, Fid = 1, TypeCode = "Number", Name = "F1" }, field };
+        _store.TryStartAsync(Arg.Any<long>(), Arg.Any<long>(), Arg.Any<int>(), Arg.Any<long>(), Arg.Any<CancellationToken>()).Returns(true);
+        var parallelSizes = new System.Collections.Concurrent.ConcurrentBag<int>();
+        var sequentialSizes = new System.Collections.Concurrent.ConcurrentBag<int>();
+        var factory = Substitute.For<IReportWorkerFactory>();
+        factory.Create().Returns(_ => { var (r, f) = Projectors(); return new SummaryWorker(WatchedRepo(count, 0, _ => { }, parallelSizes.Add), r, f); });
+        var cache = new RuntimeCacheOptions { Enabled = true, BatchSize = 5000, ParallelBatchSize = 100 };
+
+        await BuilderWithWorkers(RangeRepo(count), factory, new ReportSummaryOptions { ParallelWorkers = 3, RangeIds = 100 }, null, cache).BuildFieldAsync(table, fields, field, 0);
+        await BuilderWithWorkers(WatchedRepo(count, 0, _ => { }, sequentialSizes.Add), factory, new ReportSummaryOptions { ParallelWorkers = 1 }, null, cache).BuildFieldAsync(table, fields, field, 0);
+
+        parallelSizes.Should().NotBeEmpty().And.OnlyContain(s => s <= 100, "several workers share the memory: a batch is ParallelBatchSize at most");
+        sequentialSizes.Should().Contain(5000, "a single worker keeps the full batch size");
     }
 
     [Fact]

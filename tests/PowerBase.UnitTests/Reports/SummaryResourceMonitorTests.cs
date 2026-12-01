@@ -11,12 +11,13 @@ public class SummaryResourceMonitorTests
     {
         public double? DatabaseLoad;
         public double Cpu;
+        public double Memory;
         public DateTime Now = new(2026, 12, 1, 8, 0, 0, DateTimeKind.Utc);
         public int CpuReads;
     }
 
     private static SummaryResourceMonitor Monitor(Sources s, ReportSummaryOptions? options = null) =>
-        new(options ?? new ReportSummaryOptions(), _ => s.DatabaseLoad, () => { s.CpuReads++; return s.Cpu; }, () => s.Now);
+        new(options ?? new ReportSummaryOptions(), _ => s.DatabaseLoad, () => { s.CpuReads++; return s.Cpu; }, () => s.Now, () => s.Memory);
 
     private static int Ask(SummaryResourceMonitor monitor, Sources s, int max = 8, long tenant = 1, int afterSeconds = 2)
     {
@@ -140,5 +141,54 @@ public class SummaryResourceMonitorTests
 
         Ask(monitor, s, afterSeconds: 0).Should().Be(2);
         Ask(monitor, s, afterSeconds: 1).Should().Be(3);
+    }
+
+    // ── Memory: a container out of memory is killed, so workers give way to it ───────────
+
+    [Fact]
+    public void WhenMemoryIsAtTheLimit_AWorkerIsTakenAwayAtEveryStep_AndNeverBelowOne()
+    {
+        var s = new Sources { DatabaseLoad = 10, Cpu = 10, Memory = 72 };   // the default limit is 70
+        var monitor = Monitor(s);
+
+        monitor.AllowedWorkers(1, 8).Should().Be(2);
+
+        Ask(monitor, s).Should().Be(1);
+        Ask(monitor, s).Should().Be(1);
+    }
+
+    [Fact]
+    public void WithMemoryWithin10PointsOfTheLimit_NoWorkerIsAdded_EvenThoughTheLimitIsNotReached()
+    {
+        var s = new Sources { DatabaseLoad = 10, Cpu = 10, Memory = 65 };
+        var monitor = Monitor(s);
+        monitor.AllowedWorkers(1, 8);
+
+        Ask(monitor, s).Should().Be(2);
+        Ask(monitor, s).Should().Be(2);
+    }
+
+    [Fact]
+    public void WithMemoryToSpare_WorkersAreAddedAsBefore()
+    {
+        var s = new Sources { DatabaseLoad = 10, Cpu = 10, Memory = 40 };
+        var monitor = Monitor(s);
+        monitor.AllowedWorkers(1, 8);
+
+        Ask(monitor, s).Should().Be(3);
+        Ask(monitor, s).Should().Be(4);
+    }
+
+    [Fact]
+    public void NearlyOutOfMemory_ItFallsBackToOneWorkerAtOnce_NotOneStepAtATime()
+    {
+        var s = new Sources { DatabaseLoad = 10, Cpu = 10, Memory = 20 };
+        var monitor = Monitor(s);
+        monitor.AllowedWorkers(1, 8);
+        Enumerable.Range(0, 4).Select(_ => Ask(monitor, s)).ToList().Last().Should().BeGreaterThan(3);
+
+        s.Memory = 90;
+
+        Ask(monitor, s).Should().Be(1);
     }
 }

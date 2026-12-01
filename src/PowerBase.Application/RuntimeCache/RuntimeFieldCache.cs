@@ -23,6 +23,18 @@ public sealed class RuntimeCacheOptions
 
     /// <summary>A Building row with no progress for this long belongs to a stopped builder and may be taken over.</summary>
     public int StaleBuildMinutes { get; set; } = 10;
+
+    /// <summary>The most id ranges the builder works out at the same time in this whole process, whichever job asks: the report's own job
+    /// and the app-wide job share it. Every range holds a batch of records with their lookups in memory, so this bounds the builder's memory.</summary>
+    public int MaxWorkers { get; set; } = 3;
+
+    /// <summary>Records per batch when several workers run (<see cref="BatchSize"/> is for a single worker): smaller batches keep the
+    /// memory of many workers small.</summary>
+    public int ParallelBatchSize { get; set; } = 1000;
+
+    /// <summary>A further range waits while the memory of this API's container is at or above this percent and another range is working.
+    /// The first range never waits, so a build is slowed, never stopped.</summary>
+    public int HighMemoryPercent { get; set; } = 80;
 }
 
 public enum RuntimeCacheStatus : byte { Queued = 0, Building = 1, Ready = 2, Failed = 3 }

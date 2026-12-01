@@ -33,6 +33,20 @@ public sealed class ReportSummaryOptions
     /// within 15 points below it (every request of the instance shares those cores).</summary>
     public int AutoMaxCpuPercent { get; set; } = 75;
 
+    /// <summary>Automatic mode takes a worker away while the memory of this API's container is at or above this percent, adds none within
+    /// 10 points below it, and falls back to one worker 15 points above it. Every worker holds a batch of records with their lookups in memory.</summary>
+    public int AutoMaxMemoryPercent { get; set; } = 70;
+
+    /// <summary>A copy that uses at most <paramref name="maxWorkers"/> workers, in automatic and in fixed mode alike (sequential stays sequential).</summary>
+    public ReportSummaryOptions WithWorkerCap(int maxWorkers)
+    {
+        var cap = Math.Clamp(maxWorkers, 1, 8);
+        var copy = (ReportSummaryOptions)MemberwiseClone();
+        copy.MaxAutoWorkers = Math.Min(MaxAutoWorkers, cap);
+        if (ParallelWorkers > cap) copy.ParallelWorkers = cap;
+        return copy;
+    }
+
     /// <summary>Seconds between two changes of the number of workers in automatic mode: the load needs time to show a change.</summary>
     public int AutoStepSeconds { get; set; } = 2;
 

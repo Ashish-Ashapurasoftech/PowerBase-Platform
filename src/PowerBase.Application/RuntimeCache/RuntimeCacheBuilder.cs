@@ -28,7 +28,7 @@ public sealed class RuntimeCacheBuilder(
     IRelationalProjector relationalProjector, IFormulaProjector formulaProjector, IMaterializedFieldState materialized,
     IRuntimeFieldCacheStore store, IOptions<RuntimeCacheOptions> options, ILogger<RuntimeCacheBuilder> logger,
     IReportWorkerFactory? workers = null, ISummaryResourceMonitor? monitor = null, IOptions<ReportSummaryOptions>? summaryOptions = null,
-    IQueryContext? queryContext = null)
+    IQueryContext? queryContext = null, RuntimeBuildLimiter? limiter = null)
 {
     /// <summary>Changes taken from the outbox per refresh round.</summary>
     public const int RefreshBatch = 5000;
@@ -86,7 +86,18 @@ public sealed class RuntimeCacheBuilder(
             var readFields = ReportFieldPruning.FieldsToRead(allFields, used);
             var projectFields = ReportFieldPruning.FieldsToProject(allFields, used);
             var formulaFields = ReportFieldPruning.FieldsForFormulas(allFields, used);
-            var batchSize = Math.Max(100, options.Value.BatchSize);
+            // The builder's memory is bounded: at most RuntimeCache:MaxWorkers ranges at a time in the whole process (the limiter), and smaller
+            // batches while several workers run. A build that outgrows the API's memory gets the whole container killed.
+            var cacheOptions = options.Value;
+            var summary = (summaryOptions?.Value ?? new ReportSummaryOptions()).WithWorkerCap(cacheOptions.MaxWorkers);
+            var parallel = workers is not null && summary.ParallelWorkers != 1;
+            var batchSize = Math.Max(100, parallel ? Math.Min(cacheOptions.BatchSize, cacheOptions.ParallelBatchSize) : cacheOptions.BatchSize);
+
+            async Task GuardedAsync(Func<Task> work, CancellationToken token)
+            {
+                IDisposable? lease = limiter is null ? null : await limiter.AcquireAsync(cacheOptions.MaxWorkers, cacheOptions.HighMemoryPercent, token);
+                using (lease) await work();
+            }
 
             // Works out and writes the records of one id range (the whole table when upToId is null) with the given repository and projectors.
             async Task StreamAsync(IRecordRepository records, IRelationalProjector relational, IFormulaProjector formulas, long afterId, long? upToId, CancellationToken token)
@@ -102,11 +113,11 @@ public sealed class RuntimeCacheBuilder(
 
             // Several workers over id ranges, as many as the load allows (Reports:Summary:ParallelWorkers; 0 = automatic): the same code and
             // limits as a summary run. One worker, no worker factory or a small table: the sequential read, as before.
-            var parts = await RangeWorkers.RunAsync<object?>(recordRepo, table, workers, summaryOptions?.Value ?? new ReportSummaryOptions(), monitor,
+            var parts = await RangeWorkers.RunAsync<object?>(recordRepo, table, workers, summary, monitor,
                 queryContext?.TenantId ?? 0, batchSize, () => null,
-                (worker, _, afterId, upToId, token) => StreamAsync(worker.Records, worker.Relational, worker.Formulas, afterId, upToId, token),
+                (worker, _, afterId, upToId, token) => GuardedAsync(() => StreamAsync(worker.Records, worker.Relational, worker.Formulas, afterId, upToId, token), token),
                 null, ct);
-            if (parts is null) await StreamAsync(recordRepo, relationalProjector, formulaProjector, 0, null, ct);
+            if (parts is null) await GuardedAsync(() => StreamAsync(recordRepo, relationalProjector, formulaProjector, 0, null, ct), ct);
             await store.FinishAsync(cacheKey, table.Id, fid, true, null, ct);
             logger.LogInformation("Runtime cache: built table {TableId} field {Fid} (key {CacheKey}), {Count} records.", table.Id, fid, cacheKey, done);
             return true;

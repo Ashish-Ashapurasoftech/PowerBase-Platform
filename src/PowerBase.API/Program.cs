@@ -495,6 +495,7 @@ builder.Services.AddScoped<PowerBase.Application.Compute.IMaterializedFieldState
 // Runtime field cache (PLAN_Runtime_Field_Cache.md, P5): off unless RuntimeCache:Enabled.
 builder.Services.Configure<PowerBase.Application.RuntimeCache.RuntimeCacheOptions>(builder.Configuration.GetSection(PowerBase.Application.RuntimeCache.RuntimeCacheOptions.SectionName));
 builder.Services.AddScoped<PowerBase.Application.RuntimeCache.IRuntimeFieldCacheStore, PowerBase.Infrastructure.RuntimeCache.RuntimeFieldCacheStore>();
+builder.Services.AddSingleton<PowerBase.Application.RuntimeCache.RuntimeBuildLimiter>();   // one per process: bounds the builder's memory across jobs
 builder.Services.AddScoped<PowerBase.Application.RuntimeCache.RuntimeCacheBuilder>();
 builder.Services.AddSingleton<PowerBase.API.Workers.RuntimeCacheQueue>();
 builder.Services.AddSingleton<PowerBase.Application.RuntimeCache.IRuntimeCacheQueue>(sp => sp.GetRequiredService<PowerBase.API.Workers.RuntimeCacheQueue>());
