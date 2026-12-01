@@ -38,6 +38,7 @@ public class RuntimeFieldCacheTests
     [InlineData("DateTime", "ValueDate")]
     [InlineData("Text", "ValueText")]
     [InlineData("MultiSelect", "ValueText")]
+    [InlineData("Reference", "ValueNum")]
     [InlineData("Address", null)]
     [InlineData(null, null)]
     public void Column_ByValueType(string? valueType, string? column) => RuntimeCacheValues.Column(valueType).Should().Be(column);
@@ -67,6 +68,33 @@ public class RuntimeFieldCacheTests
         s.PhysicalColumnName.Should().Be(
             "(SELECT rfv.ValueNum FROM rt.RuntimeFieldValue rfv WHERE rfv.CacheKey = 42 AND rfv.TableId = 80 AND rfv.Fid = 14 AND rfv.RecordId = Id)");
         RuntimeCacheValues.IsStandIn(s).Should().BeTrue();
+    }
+
+    [Fact]
+    public void StandIn_ALookupOfAReference_IsReadAsANumberFromTheCache()
+    {
+        // The saved filter of the Activity By Rep report: a lookup of a lookup whose result is a Reference (the parent's Record ID#).
+        var lookup = new AppField
+        {
+            Id = 1020, AppTableId = 80, Fid = 20, TypeCode = "Lookup", Name = "Related group",
+            Settings = JsonSerializer.Serialize(new { SourceTableId = 99, ReferenceFid = 6, SourceFid = 13, SourceTypeCode = "Lookup", ResultTypeCode = "Reference" })
+        };
+
+        RuntimeCacheValues.Column(RuntimeCacheValues.ValueType(lookup)).Should().Be("ValueNum");
+        var s = RuntimeCacheValues.StandIn(lookup, cacheKey: 0)!;
+        s.TypeCode.Should().Be("Reference");
+        s.PhysicalColumnName.Should().Be(
+            "(SELECT rfv.ValueNum FROM rt.RuntimeFieldValue rfv WHERE rfv.CacheKey = 0 AND rfv.TableId = 80 AND rfv.Fid = 20 AND rfv.RecordId = Id)");
+        RuntimeCacheValues.IsStandIn(s).Should().BeTrue();
+    }
+
+    [Fact]
+    public void ToValue_AReferenceValue_IsKeptAsAWholeNumber()
+    {
+        RuntimeCacheValues.ToValue(1, 1L, "ValueNum").Num.Should().Be(1m);
+        RuntimeCacheValues.ToValue(1, 4_000_000_123L, "ValueNum").Num.Should().Be(4_000_000_123m);
+        RuntimeCacheValues.ToValue(1, "27", "ValueNum").Num.Should().Be(27m);
+        RuntimeCacheValues.ToValue(1, null, "ValueNum").Num.Should().BeNull();
     }
 
     [Fact]

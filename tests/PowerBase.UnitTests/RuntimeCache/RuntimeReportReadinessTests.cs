@@ -65,6 +65,26 @@ public class RuntimeReportReadinessTests
     }
 
     [Fact]
+    public async Task AFilterOnALookupOfAReference_IsPreparedLikeAnyOtherCachedField()
+    {
+        // The Activity By Rep report's saved filter: a lookup whose result is a Reference. It used to be left out (no cacheable value type),
+        // so the report never waited for it and read every record through the in-memory path.
+        var related = new AppField
+        {
+            Id = 1020, AppTableId = Table, Fid = 20, TypeCode = "Lookup", Name = "Related group",
+            Settings = JsonSerializer.Serialize(new { SourceTableId = 99, ReferenceFid = 6, SourceFid = 13, SourceTypeCode = "Lookup", ResultTypeCode = "Reference" })
+        };
+        _materialized.RuntimeFieldIdsAsync(Arg.Any<CancellationToken>()).Returns(new HashSet<long> { related.Id });
+        _store.StatesAsync(Table, Arg.Any<IReadOnlyCollection<long>>(), Arg.Any<CancellationToken>()).Returns(new Dictionary<(long, int), RuntimeCacheStatus>());
+
+        var percent = await RuntimeReportReadiness.PreparingPercentAsync(ReportFilteringOn(20), new AppTable { Id = Table, AppId = App }, [related],
+            Tenant, User, _materialized, _store, _queue, default, Now);
+
+        percent.Should().Be(0);
+        _queue.Received(1).Enqueue(new RuntimeCacheJob(Tenant, User, App, ReportId: 5));
+    }
+
+    [Fact]
     public async Task Building_Waits()
     {
         States((0, RuntimeCacheStatus.Building));

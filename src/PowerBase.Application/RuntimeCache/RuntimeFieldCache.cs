@@ -111,7 +111,8 @@ public static class RuntimeCacheValues
     public static string? Column(string? valueType) => valueType switch
     {
         null => null,
-        "Number" or "Currency" or "Percent" or "Rating" or "Duration" or "Boolean" => NumColumn,
+        // "Reference": a Lookup of a Reference (or of a Lookup of one) shows the parent's Record ID#, a whole number — kept in ValueNum.
+        "Number" or "Currency" or "Percent" or "Rating" or "Duration" or "Boolean" or "Reference" => NumColumn,
         "Date" or "DateTime" => DateColumn,
         "Text" or "TextMultiLine" or "Email" or "Phone" or "Url" or "SingleSelect" or "MultiSelect" or "Time" => TextColumn,
         _ => null
