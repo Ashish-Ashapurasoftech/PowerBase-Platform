@@ -62,7 +62,10 @@ public sealed class RuntimeCacheBuilder(
             if (cacheKey < 0) continue;
             var table = tables.First(t => t.Id == use.Field.Key.TableId);
             var states = await store.StatesAsync(table.Id, [cacheKey], ct);
-            if (states.TryGetValue((cacheKey, use.Field.Key.Fid), out var status) && status is RuntimeCacheStatus.Ready or RuntimeCacheStatus.Building) continue;
+            // Only a Ready field is left alone. A Building row may belong to a build that died (its instance was killed or scaled in): it
+            // stays Building for ever and every report waits for it. TryStartAsync decides: it refuses while a live builder has the field and
+            // takes it over once the row has had no progress for StaleBuildMinutes.
+            if (states.TryGetValue((cacheKey, use.Field.Key.Fid), out var status) && status is RuntimeCacheStatus.Ready) continue;
             var field = fieldsByTable[table.Id].First(f => f.Fid == use.Field.Key.Fid);
             if (await BuildFieldAsync(table, fieldsByTable[table.Id], field, cacheKey, use.Field, ct)) built++;
         }

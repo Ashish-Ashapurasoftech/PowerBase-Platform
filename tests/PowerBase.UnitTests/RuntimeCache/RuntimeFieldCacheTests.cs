@@ -453,6 +453,54 @@ public class RuntimeFieldCacheTests
         await _store.Received().TryStartAsync(0, 80, 31, 1031, Arg.Any<CancellationToken>());
     }
 
+    [Fact]
+    public async Task WarmAppAsync_AFieldLeftBuilding_IsOfferedAgain_SoABuildThatDiedCanBeTakenOver()
+    {
+        var table = new AppTable { Id = 80, AppId = 1 };
+        AppField Lookup(int fid) => new()
+        {
+            Id = 1000 + fid, AppTableId = 80, Fid = fid, TypeCode = "Lookup", Name = $"L{fid}",
+            Settings = JsonSerializer.Serialize(new { SourceTableId = 99, ReferenceFid = 6, SourceFid = 7, SourceTypeCode = "Text", ResultTypeCode = "Text" })
+        };
+        var report = new Report
+        {
+            Id = 5, AppTableId = 80,
+            Definition = JsonSerializer.Serialize(new ReportDefinition
+            {
+                FilterTree = new FilterGroup
+                {
+                    Nodes =
+                    [
+                        new FilterNode { Condition = new FilterCondition { FieldId = 30, Operator = "eq", Value = "x" } },
+                        new FilterNode { Condition = new FilterCondition { FieldId = 31, Operator = "eq", Value = "x" } }
+                    ]
+                }
+            })
+        };
+        var tables = Substitute.For<IAppTableRepository>();
+        tables.ListByAppAsync(1, Arg.Any<CancellationToken>()).Returns(new List<AppTable> { table });
+        var fieldRepo = Substitute.For<IAppFieldRepository>();
+        fieldRepo.ListByTableAsync(80, Arg.Any<CancellationToken>()).Returns(new List<AppField> { Lookup(30), Lookup(31) });
+        var reports = Substitute.For<IReportRepository>();
+        reports.ListAllByAppAsync(1, Arg.Any<CancellationToken>()).Returns(new List<Report> { report });
+        var materialized = Substitute.For<IMaterializedFieldState>();
+        materialized.RuntimeFieldIdsAsync(Arg.Any<CancellationToken>()).Returns(new HashSet<long> { 1030, 1031 });
+        // Field 30 was left Building by a build whose instance was killed; field 31 is Ready.
+        _store.StatesAsync(80, Arg.Any<IReadOnlyCollection<long>>(), Arg.Any<CancellationToken>()).Returns(new Dictionary<(long, int), RuntimeCacheStatus>
+        {
+            [(0, 30)] = RuntimeCacheStatus.Building, [(0, 31)] = RuntimeCacheStatus.Ready
+        });
+        _store.TryStartAsync(Arg.Any<long>(), Arg.Any<long>(), Arg.Any<int>(), Arg.Any<long>(), Arg.Any<CancellationToken>()).Returns(false);
+        var (relational, formulas) = Projectors();
+        var builder = new RuntimeCacheBuilder(tables, fieldRepo, reports, _records, relational, formulas, materialized, _store,
+            Options.Create(new RuntimeCacheOptions { Enabled = true }), NullLogger<RuntimeCacheBuilder>.Instance);
+
+        await builder.WarmAppAsync(1, 9, reportId: 5);
+
+        await _store.Received().TryStartAsync(0, 80, 30, 1030, Arg.Any<CancellationToken>());   // the store decides: stale = taken over, live = refused
+        await _store.DidNotReceive().TryStartAsync(Arg.Any<long>(), Arg.Any<long>(), 31, Arg.Any<long>(), Arg.Any<CancellationToken>());
+    }
+
     // ── P6: data update → cache update ─────────────────────────────────────────────────────────────────
 
     private const long Child = 81, Parent = 80;
