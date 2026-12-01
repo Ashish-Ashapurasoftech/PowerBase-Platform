@@ -69,30 +69,55 @@ public sealed class RuntimeCacheBuilder(
         return built;
     }
 
+    /// <summary>Names this API process in the ranges it claims (the ledger says who is working on which).</summary>
+    public static readonly string Owner = $"{Environment.MachineName}/{Environment.ProcessId}";
+
+    private ReportSummaryOptions SummarySettings => (summaryOptions?.Value ?? new ReportSummaryOptions()).WithWorkerCap(options.Value.MaxWorkers);
+
+    /// <summary>What a worker needs to work out one field for a range of records.</summary>
+    private sealed record FieldRun(AppTable Table, IReadOnlyList<AppField> AllFields, AppField Field, int Fid, string Column, long CacheKey,
+        IReadOnlyList<AppField> ReadFields, IReadOnlyList<AppField> ProjectFields, IReadOnlyList<AppField> FormulaFields, int BatchSize);
+
+    /// <summary>A range this instance has taken, with the slot of the process-wide limiter it holds while the range is worked out.</summary>
+    private sealed record ClaimedRange(RuntimeBuildRange Range, IDisposable? Slot);
+
+    private FieldRun? Prepare(AppTable table, IReadOnlyList<AppField> allFields, AppField field, long cacheKey)
+    {
+        if (field.Fid is not int fid || RuntimeCacheValues.Column(RuntimeCacheValues.ValueType(field)) is not { } column) return null;
+        var used = Used(allFields, field, fid);
+        // The builder's memory is watched: at most RuntimeCache:MaxWorkers ranges at a time in the whole process (the limiter, which also
+        // holds a further range back while the container's memory is high), and automatic mode adds or takes away workers with the load.
+        // A build that outgrows the API's memory gets the whole container killed.
+        var cacheOptions = options.Value;
+        var parallel = workers is not null && SummarySettings.ParallelWorkers != 1;
+        var batchSize = Math.Max(100, parallel && cacheOptions.ParallelBatchSize > 0 ? Math.Min(cacheOptions.BatchSize, cacheOptions.ParallelBatchSize) : cacheOptions.BatchSize);
+        return new FieldRun(table, allFields, field, fid, column, cacheKey,
+            ReportFieldPruning.FieldsToRead(allFields, used), ReportFieldPruning.FieldsToProject(allFields, used), ReportFieldPruning.FieldsForFormulas(allFields, used), batchSize);
+    }
+
     /// <summary>Works one field out for every record of its table and caches it. False when another builder has it or it failed.</summary>
     /// <param name="info">Its kind and read tables (recorded so a waiting change on one keeps reports off the cache); null keeps the
     /// read tables recorded by an earlier build.</param>
     public async Task<bool> BuildFieldAsync(AppTable table, IReadOnlyList<AppField> allFields, AppField field, long cacheKey,
         RuntimeFieldInfo? info = null, CancellationToken ct = default)
     {
-        if (field.Fid is not int fid || RuntimeCacheValues.Column(RuntimeCacheValues.ValueType(field)) is not { } column) return false;
+        if (field.Fid is not int fid || RuntimeCacheValues.Column(RuntimeCacheValues.ValueType(field)) is null) return false;
         if (!await store.TryStartAsync(cacheKey, table.Id, fid, field.Id, ct)) return false;
         var done = 0;
         try
         {
             if (info is not null)
                 await store.SetReadsAsync(cacheKey, table.Id, fid, info.ReadsUnlistedTables ? [0L] : info.ReadsTables.ToList(), ct);
-            var used = Used(allFields, field, fid);
-            var readFields = ReportFieldPruning.FieldsToRead(allFields, used);
-            var projectFields = ReportFieldPruning.FieldsToProject(allFields, used);
-            var formulaFields = ReportFieldPruning.FieldsForFormulas(allFields, used);
-            // The builder's memory is watched: at most RuntimeCache:MaxWorkers ranges at a time in the whole process (the limiter, which also
-            // holds a further range back while the container's memory is high), and automatic mode adds or takes away workers with the load.
-            // A build that outgrows the API's memory gets the whole container killed.
+            var run = Prepare(table, allFields, field, cacheKey)!;
+
+            // Shared build: the id ranges go into the database and every API instance takes ranges from there, this one included. More
+            // instances (autoscale) therefore finish the field sooner, and one that is killed or scaled in only loses the ranges it holds.
+            if (store.SharesRanges && await PlanSharedAsync(run, ct))
+                return await WorkRangesAsync(run, first: null, waitForOthers: true, ct);
+
+            // One process: several workers over id ranges, as many as the load allows (Reports:Summary:ParallelWorkers; 0 = automatic).
             var cacheOptions = options.Value;
-            var summary = (summaryOptions?.Value ?? new ReportSummaryOptions()).WithWorkerCap(cacheOptions.MaxWorkers);
-            var parallel = workers is not null && summary.ParallelWorkers != 1;
-            var batchSize = Math.Max(100, parallel && cacheOptions.ParallelBatchSize > 0 ? Math.Min(cacheOptions.BatchSize, cacheOptions.ParallelBatchSize) : cacheOptions.BatchSize);
+            var summary = SummarySettings;
 
             async Task GuardedAsync(Func<Task> work, CancellationToken token)
             {
@@ -103,19 +128,18 @@ public sealed class RuntimeCacheBuilder(
             // Works out and writes the records of one id range (the whole table when upToId is null) with the given repository and projectors.
             async Task StreamAsync(IRecordRepository records, IRelationalProjector relational, IFormulaProjector formulas, long afterId, long? upToId, CancellationToken token)
             {
-                await foreach (var batch in MatchStream.MatchesAsync(records, relational, formulas, table, allFields, readFields, projectFields, formulaFields,
-                                   null, null, null, token, batchSize: batchSize, startAfterId: afterId, upToId: upToId))
+                await foreach (var batch in MatchStream.MatchesAsync(records, relational, formulas, run.Table, run.AllFields, run.ReadFields, run.ProjectFields, run.FormulaFields,
+                                   null, null, null, token, batchSize: run.BatchSize, startAfterId: afterId, upToId: upToId))
                 {
-                    var values = batch.Select(p => RuntimeCacheValues.ToValue(Convert.ToInt64(p.Row["Id"]), p.Computed.GetValueOrDefault(fid), column)).ToList();
+                    var values = batch.Select(p => RuntimeCacheValues.ToValue(Convert.ToInt64(p.Row["Id"]), p.Computed.GetValueOrDefault(run.Fid), run.Column)).ToList();
                     var total = Interlocked.Add(ref done, values.Count);
                     await store.WriteAsync(cacheKey, table.Id, fid, values, total, token);
                 }
             }
 
-            // Several workers over id ranges, as many as the load allows (Reports:Summary:ParallelWorkers; 0 = automatic): the same code and
-            // limits as a summary run. One worker, no worker factory or a small table: the sequential read, as before.
+            // The same code and limits as a summary run. One worker, no worker factory or a small table: the sequential read, as before.
             var parts = await RangeWorkers.RunAsync<object?>(recordRepo, table, workers, summary, monitor,
-                queryContext?.TenantId ?? 0, batchSize, () => null,
+                queryContext?.TenantId ?? 0, run.BatchSize, () => null,
                 (worker, _, afterId, upToId, token) => GuardedAsync(() => StreamAsync(worker.Records, worker.Relational, worker.Formulas, afterId, upToId, token), token),
                 null, ct);
             if (parts is null) await GuardedAsync(() => StreamAsync(recordRepo, relationalProjector, formulaProjector, 0, null, ct), ct);
@@ -129,6 +153,154 @@ public sealed class RuntimeCacheBuilder(
             await store.FinishAsync(cacheKey, table.Id, fid, false, ex.Message.Length > 400 ? ex.Message[..400] : ex.Message, CancellationToken.None);
             return false;
         }
+    }
+
+    // ── Shared build ──────────────────────────────────────────────────────────────────────────────
+
+    /// <summary>Splits the table's ids into ranges and puts them in the database. False (nothing planned) when the table has no known id
+    /// bounds or the ledger table does not exist yet: the caller builds in one process then.</summary>
+    private async Task<bool> PlanSharedAsync(FieldRun run, CancellationToken ct)
+    {
+        if (await recordRepo.GetIdBoundsAsync(run.Table, ct) is not { } bounds) return false;
+        var rangeIds = Math.Max(run.BatchSize, SummarySettings.RangeIds);
+        var ranges = new List<(long After, long UpTo)>();
+        for (var lo = bounds.Min; lo <= bounds.Max; lo += rangeIds)
+            ranges.Add((lo - 1, lo + rangeIds > bounds.Max ? long.MaxValue : lo + rangeIds - 1));   // the last range also takes records added since
+        return ranges.Count > 0 && await store.PlanRangesAsync(run.CacheKey, run.Table.Id, run.Fid, queryContext?.UserId ?? 0, ranges, ct);
+    }
+
+    /// <summary>
+    /// Works through the ranges of one field's build, in as many workers as the load allows, taking ranges from the database until none is
+    /// left to take. Whoever completes the last range marks the field Ready (or Failed). With <paramref name="waitForOthers"/> (the instance
+    /// that started the build) it then waits for ranges other instances still hold, and takes over any whose lease runs out. True when the
+    /// field ended up Ready.
+    /// </summary>
+    private async Task<bool> WorkRangesAsync(FieldRun run, RuntimeBuildRange? first, bool waitForOthers, CancellationToken ct)
+    {
+        var cacheOptions = options.Value;
+        var lease = TimeSpan.FromMinutes(Math.Max(1, cacheOptions.RangeLeaseMinutes));
+        var attempts = Math.Max(1, cacheOptions.MaxRangeAttempts);
+        var only = (run.CacheKey, run.Table.Id, run.Fid);
+        var (workerCount, auto) = RangeWorkers.Plan(SummarySettings, workers);
+        var pending = first;
+
+        // A slot of the process-wide limiter is taken before a range, so a range never waits for memory while it holds a lease.
+        async Task<ClaimedRange?> ClaimAsync(CancellationToken token)
+        {
+            IDisposable? slot = limiter is null ? null : await limiter.AcquireAsync(cacheOptions.MaxWorkers, cacheOptions.HighMemoryPercent, token);
+            var range = Interlocked.Exchange(ref pending, null) ?? await store.ClaimRangeAsync(Owner, lease, attempts, only, token);
+            if (range is null)
+            {
+                slot?.Dispose();
+                return null;
+            }
+            return new ClaimedRange(range, slot);
+        }
+
+        async Task ProcessAsync(SummaryWorker worker, ClaimedRange claimed, CancellationToken token)
+        {
+            var range = claimed.Range;
+            using (claimed.Slot)
+            {
+                try
+                {
+                    await store.ClearRangeAsync(range, token);
+                    var records = 0;
+                    await foreach (var batch in MatchStream.MatchesAsync(worker.Records, worker.Relational, worker.Formulas, run.Table, run.AllFields, run.ReadFields,
+                                       run.ProjectFields, run.FormulaFields, null, null, null, token, batchSize: run.BatchSize, startAfterId: range.After, upToId: range.UpTo))
+                    {
+                        var values = batch.Select(p => RuntimeCacheValues.ToValue(Convert.ToInt64(p.Row["Id"]), p.Computed.GetValueOrDefault(run.Fid), run.Column)).ToList();
+                        records += values.Count;
+                        await store.WriteAsync(run.CacheKey, run.Table.Id, run.Fid, values, 0, token);   // 0: the running total is the ledger's
+                    }
+                    await FinishIfDoneAsync(run, await store.CompleteRangeAsync(range, Owner, records, attempts, token), token);
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    logger.LogWarning(ex, "Runtime cache: range {After}-{UpTo} of table {TableId} field {Fid} failed (try {Attempt}).", range.After, range.UpTo, range.TableId, range.Fid, range.Attempts);
+                    var message = ex.Message.Length > 400 ? ex.Message[..400] : ex.Message;
+                    await FinishIfDoneAsync(run, await store.FailRangeAsync(range, Owner, message, attempts, CancellationToken.None), CancellationToken.None);
+                }
+            }
+        }
+
+        async Task WorkAsync()
+        {
+            if (workerCount <= 1 || workers is null)
+            {
+                using var single = new SummaryWorker(recordRepo, relationalProjector, formulaProjector);
+                while (await ClaimAsync(ct) is { } claimed) await ProcessAsync(single, claimed, ct);
+            }
+            else
+                await RangeWorkers.RunClaimedAsync(workers, workerCount, auto, monitor, queryContext?.TenantId ?? 0, ClaimAsync, ProcessAsync, null, ct);
+        }
+
+        await WorkAsync();
+        if (!waitForOthers) return true;
+
+        // Ranges that other instances hold: wait for them, and take over any whose lease runs out (the instance was killed or scaled in).
+        while (true)
+        {
+            ct.ThrowIfCancellationRequested();
+            var progress = await store.RangeProgressAsync(run.CacheKey, run.Table.Id, run.Fid, attempts, ct);
+            if (progress.Status != RuntimeCacheStatus.Building) return progress.Status == RuntimeCacheStatus.Ready;   // finished, failed or reset by someone
+            if (await FinishIfDoneAsync(run, progress, ct)) return progress.AllDone;
+            if (progress.Pending + progress.Claimed + progress.Done + progress.Failed == 0)
+            {
+                // The ledger of this build is gone (re-planned or removed by someone else): nothing is left to wait for.
+                await store.FinishAsync(run.CacheKey, run.Table.Id, run.Fid, false, "The ranges of the build disappeared.", ct);
+                return false;
+            }
+            if (progress.Pending > 0 || progress.Claimed > 0)
+                await WorkAsync();   // takes whatever can be taken now (a pending range, an expired lease); returns at once when nothing can
+            await Task.Delay(TimeSpan.FromSeconds(2), ct);
+        }
+    }
+
+    /// <summary>When every range is done the field is Ready; when one is out of attempts it is Failed. True when it did either.</summary>
+    private async Task<bool> FinishIfDoneAsync(FieldRun run, RuntimeBuildProgress progress, CancellationToken ct)
+    {
+        if (progress.Failed > 0)
+        {
+            var error = string.IsNullOrWhiteSpace(progress.Error) ? "A range of the build failed after several tries." : progress.Error!;
+            await store.FinishAsync(run.CacheKey, run.Table.Id, run.Fid, false, error, ct);
+            logger.LogWarning("Runtime cache: build of table {TableId} field {Fid} (key {CacheKey}) failed: {Error}", run.Table.Id, run.Fid, run.CacheKey, error);
+            return true;
+        }
+        if (!progress.AllDone) return false;
+        await store.FinishAsync(run.CacheKey, run.Table.Id, run.Fid, true, null, ct);
+        logger.LogInformation("Runtime cache: built table {TableId} field {Fid} (key {CacheKey}), {Count} records.", run.Table.Id, run.Fid, run.CacheKey, progress.Records);
+        return true;
+    }
+
+    /// <summary>
+    /// Takes part in a build another instance started: works out <paramref name="first"/> (already claimed by the caller, who runs as the
+    /// user the build runs as) and then every other range of that field that can be taken. The field is marked Ready by whoever completes
+    /// the last range, so a build does not depend on the instance that started it staying alive.
+    /// </summary>
+    public async Task HelpAsync(RuntimeBuildRange first, CancellationToken ct = default)
+    {
+        FieldRun? run = null;
+        try
+        {
+            var table = await tableRepo.GetByIdAsync(first.TableId, ct);
+            var runtimeIds = await materialized.RuntimeFieldIdsAsync(ct);
+            var all = (await fieldRepo.ListByTableAsync(first.TableId, ct))
+                .Select(f => runtimeIds.Contains(f.Id) ? WithMode(f, MaterializeModes.NotAllowed) : f).ToList();
+            var field = all.FirstOrDefault(f => f.Fid == first.Fid);
+            run = field is null ? null : Prepare(table, all, field, first.CacheKey);
+            if (run is null) throw new InvalidOperationException("The field is gone or cannot be cached.");
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            logger.LogWarning(ex, "Runtime cache: could not help with table {TableId} field {Fid}.", first.TableId, first.Fid);
+            var attempts = Math.Max(1, options.Value.MaxRangeAttempts);
+            var progress = await store.FailRangeAsync(first, Owner, ex.Message.Length > 400 ? ex.Message[..400] : ex.Message, attempts, CancellationToken.None);
+            if (progress.Failed > 0)
+                await store.FinishAsync(first.CacheKey, first.TableId, first.Fid, false, progress.Error ?? ex.Message, CancellationToken.None);
+            return;
+        }
+        await WorkRangesAsync(run, first, waitForOthers: false, ct);
     }
 
     // ── P6: data update → cache update ──────────────────────────────────────────────────────────────────

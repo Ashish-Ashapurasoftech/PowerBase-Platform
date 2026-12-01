@@ -318,6 +318,7 @@ public sealed class RuntimeFieldCacheStore : TenantRepositoryBase, IRuntimeField
             DELETE TOP (50000) FROM rt.RuntimeFieldValue WHERE CacheKey = @userId;
             IF @@ROWCOUNT = 0 BREAK;
         END
+        DELETE rt.RuntimeFieldBuildRange WHERE CacheKey = @userId;
         """;
 
     public async Task DeleteUserAsync(long userId, CancellationToken ct = default)
@@ -329,5 +330,178 @@ public sealed class RuntimeFieldCacheStore : TenantRepositoryBase, IRuntimeField
             await connection.ExecuteAsync(new CommandDefinition(DeleteUserSql, new { userId }, commandTimeout: CommandTimeoutSeconds, cancellationToken: ct));
         }
         catch (SqlException ex) when (ex.Number == InvalidObjectName) { }
+    }
+
+    // ── Shared build: the id ranges of a build live in the database (tenant migration 107) ─────────────────────────────────
+
+    private const string PlanDeleteSql =
+        "DELETE rt.RuntimeFieldBuildRange WHERE CacheKey = @cacheKey AND TableId = @tableId AND Fid = @fid";
+
+    private const string PlanInsertSql = """
+        INSERT rt.RuntimeFieldBuildRange (CacheKey, TableId, Fid, RangeStart, RangeEnd, UserId, Status)
+        VALUES (@cacheKey, @tableId, @fid, @after, @upTo, @userId, 0)
+        """;
+
+    // The next range that is pending or whose lease ran out, of a field that is still Building. READPAST: instances claiming at the same
+    // moment each get a different row instead of waiting for each other.
+    private const string ClaimSql = """
+        ;WITH next AS (
+            SELECT TOP (1) r.*
+            FROM rt.RuntimeFieldBuildRange r WITH (UPDLOCK, READPAST, ROWLOCK)
+            WHERE (r.Status = 0 OR (r.Status = 1 AND r.LeaseUntil < SYSUTCDATETIME() AND r.Attempts < @maxAttempts))
+              AND (@filtered = 0 OR (r.CacheKey = @cacheKey AND r.TableId = @tableId AND r.Fid = @fid))
+              AND EXISTS (SELECT 1 FROM rt.RuntimeFieldCacheState s
+                          WHERE s.CacheKey = r.CacheKey AND s.TableId = r.TableId AND s.Fid = r.Fid AND s.Status = @building)
+            ORDER BY r.CacheKey, r.TableId, r.Fid, r.RangeStart)
+        UPDATE next
+        SET Status = 1, ClaimedBy = @owner, LeaseUntil = DATEADD(SECOND, @leaseSeconds, SYSUTCDATETIME()), Attempts = Attempts + 1,
+            ModifiedOn = SYSUTCDATETIME()
+        OUTPUT inserted.CacheKey, inserted.TableId, inserted.Fid, inserted.UserId, inserted.RangeStart, inserted.RangeEnd, inserted.Attempts;
+        """;
+
+    private const string ClearRangeSql = """
+        DELETE rt.RuntimeFieldValue
+        WHERE CacheKey = @cacheKey AND TableId = @tableId AND Fid = @fid AND RecordId > @after AND RecordId <= @upTo
+        """;
+
+    // Where the build stands: a range claimed with its lease run out and no attempts left counts as failed.
+    private const string ProgressSelectSql = """
+        SELECT
+            ISNULL(SUM(CASE WHEN r.Status = 0 THEN 1 ELSE 0 END), 0) AS Pending,
+            ISNULL(SUM(CASE WHEN r.Status = 1 AND NOT (r.LeaseUntil < SYSUTCDATETIME() AND r.Attempts >= @maxAttempts) THEN 1 ELSE 0 END), 0) AS Claimed,
+            ISNULL(SUM(CASE WHEN r.Status = 2 THEN 1 ELSE 0 END), 0) AS Done,
+            ISNULL(SUM(CASE WHEN r.Status = 3 OR (r.Status = 1 AND r.LeaseUntil < SYSUTCDATETIME() AND r.Attempts >= @maxAttempts) THEN 1 ELSE 0 END), 0) AS Failed,
+            ISNULL(SUM(CASE WHEN r.Status = 2 THEN CAST(r.Records AS BIGINT) ELSE CAST(0 AS BIGINT) END), 0) AS Records,
+            MAX(r.Error) AS Error,
+            (SELECT TOP (1) s.Status FROM rt.RuntimeFieldCacheState s WHERE s.CacheKey = @cacheKey AND s.TableId = @tableId AND s.Fid = @fid) AS StateStatus
+        FROM rt.RuntimeFieldBuildRange r
+        WHERE r.CacheKey = @cacheKey AND r.TableId = @tableId AND r.Fid = @fid
+        """;
+
+    // The field's Done is the number of records of the ranges that are done (it only grows), and the row stays fresh: a Building row with no
+    // progress for StaleBuildMinutes is taken over by the next builder.
+    private const string CompleteSql = """
+        UPDATE rt.RuntimeFieldBuildRange
+        SET Status = 2, Records = @records, LeaseUntil = NULL, Error = NULL, ModifiedOn = SYSUTCDATETIME()
+        WHERE CacheKey = @cacheKey AND TableId = @tableId AND Fid = @fid AND RangeStart = @after AND ClaimedBy = @owner AND Status = 1;
+        UPDATE s
+        SET Done = CASE WHEN d.Records > s.Done THEN d.Records ELSE s.Done END, ModifiedOn = SYSUTCDATETIME()
+        FROM rt.RuntimeFieldCacheState s
+        CROSS APPLY (SELECT CAST(ISNULL(SUM(CAST(r.Records AS BIGINT)), 0) AS INT) AS Records
+                     FROM rt.RuntimeFieldBuildRange r
+                     WHERE r.CacheKey = s.CacheKey AND r.TableId = s.TableId AND r.Fid = s.Fid AND r.Status = 2) d
+        WHERE s.CacheKey = @cacheKey AND s.TableId = @tableId AND s.Fid = @fid;
+        """;
+
+    private const string FailRangeSql = """
+        UPDATE rt.RuntimeFieldBuildRange
+        SET Status = CASE WHEN Attempts >= @maxAttempts THEN 3 ELSE 0 END, ClaimedBy = NULL, LeaseUntil = NULL, Error = @error, ModifiedOn = SYSUTCDATETIME()
+        WHERE CacheKey = @cacheKey AND TableId = @tableId AND Fid = @fid AND RangeStart = @after AND ClaimedBy = @owner AND Status = 1;
+        """;
+
+    internal sealed class ClaimRow
+    {
+        public long CacheKey { get; set; }
+        public long TableId { get; set; }
+        public int Fid { get; set; }
+        public long UserId { get; set; }
+        public long RangeStart { get; set; }
+        public long RangeEnd { get; set; }
+        public int Attempts { get; set; }
+    }
+
+    internal sealed class ProgressRow
+    {
+        public int Pending { get; set; }
+        public int Claimed { get; set; }
+        public int Done { get; set; }
+        public int Failed { get; set; }
+        public long Records { get; set; }
+        public string? Error { get; set; }
+        public byte? StateStatus { get; set; }
+    }
+
+    private static RuntimeBuildProgress ToProgress(ProgressRow r) =>
+        new(r.Pending, r.Claimed, r.Done, r.Failed, r.Records, r.Error, r.StateStatus is { } status ? (RuntimeCacheStatus)status : null);
+
+    public bool SharesRanges => _options.Value.Enabled && _options.Value.ShareRanges;
+
+    public async Task<bool> PlanRangesAsync(long cacheKey, long tableId, int fid, long userId, IReadOnlyList<(long After, long UpTo)> ranges, CancellationToken ct = default)
+    {
+        try
+        {
+            await using var connection = await OpenConnectionAsync(ct);
+            await using var tx = (SqlTransaction)await connection.BeginTransactionAsync(ct);
+            await connection.ExecuteAsync(new CommandDefinition(PlanDeleteSql, new { cacheKey, tableId, fid }, tx, cancellationToken: ct));
+            foreach (var chunk in ranges.Chunk(500))
+                await connection.ExecuteAsync(new CommandDefinition(PlanInsertSql,
+                    chunk.Select(r => new { cacheKey, tableId, fid, after = r.After, upTo = r.UpTo, userId }).ToList(), tx, cancellationToken: ct));
+            await tx.CommitAsync(ct);
+            return true;
+        }
+        catch (SqlException ex) when (ex.Number == InvalidObjectName)
+        {
+            return false;   // migration 107 not applied: the build is worked out by one process
+        }
+    }
+
+    public async Task<RuntimeBuildRange?> ClaimRangeAsync(string owner, TimeSpan lease, int maxAttempts, (long CacheKey, long TableId, int Fid)? only, CancellationToken ct = default)
+    {
+        try
+        {
+            await using var connection = await OpenConnectionAsync(ct);
+            var rows = await connection.QueryAsync<ClaimRow>(new CommandDefinition(ClaimSql, new
+            {
+                owner, leaseSeconds = (int)Math.Max(10, lease.TotalSeconds), maxAttempts = Math.Max(1, maxAttempts), building = (byte)RuntimeCacheStatus.Building,
+                filtered = only is null ? 0 : 1, cacheKey = only?.CacheKey ?? 0L, tableId = only?.TableId ?? 0L, fid = only?.Fid ?? 0
+            }, cancellationToken: ct));
+            var row = rows.FirstOrDefault();
+            return row is null ? null : new RuntimeBuildRange(row.CacheKey, row.TableId, row.Fid, row.UserId, row.RangeStart, row.RangeEnd, row.Attempts);
+        }
+        catch (SqlException ex) when (ex.Number == InvalidObjectName)
+        {
+            return null;
+        }
+    }
+
+    public async Task ClearRangeAsync(RuntimeBuildRange range, CancellationToken ct = default)
+    {
+        await using var connection = await OpenConnectionAsync(ct);
+        await connection.ExecuteAsync(new CommandDefinition(ClearRangeSql,
+            new { cacheKey = range.CacheKey, tableId = range.TableId, fid = range.Fid, after = range.After, upTo = range.UpTo },
+            commandTimeout: CommandTimeoutSeconds, cancellationToken: ct));
+    }
+
+    public async Task<RuntimeBuildProgress> CompleteRangeAsync(RuntimeBuildRange range, string owner, int records, int maxAttempts, CancellationToken ct = default)
+    {
+        await using var connection = await OpenConnectionAsync(ct);
+        return ToProgress(await connection.QueryFirstAsync<ProgressRow>(new CommandDefinition(CompleteSql + ProgressSelectSql, new
+        {
+            cacheKey = range.CacheKey, tableId = range.TableId, fid = range.Fid, after = range.After, owner, records, maxAttempts = Math.Max(1, maxAttempts)
+        }, cancellationToken: ct)));
+    }
+
+    public async Task<RuntimeBuildProgress> FailRangeAsync(RuntimeBuildRange range, string owner, string error, int maxAttempts, CancellationToken ct = default)
+    {
+        await using var connection = await OpenConnectionAsync(ct);
+        return ToProgress(await connection.QueryFirstAsync<ProgressRow>(new CommandDefinition(FailRangeSql + ProgressSelectSql, new
+        {
+            cacheKey = range.CacheKey, tableId = range.TableId, fid = range.Fid, after = range.After, owner,
+            error = error.Length > 400 ? error[..400] : error, maxAttempts = Math.Max(1, maxAttempts)
+        }, cancellationToken: ct)));
+    }
+
+    public async Task<RuntimeBuildProgress> RangeProgressAsync(long cacheKey, long tableId, int fid, int maxAttempts, CancellationToken ct = default)
+    {
+        try
+        {
+            await using var connection = await OpenConnectionAsync(ct);
+            return ToProgress(await connection.QueryFirstAsync<ProgressRow>(new CommandDefinition(ProgressSelectSql,
+                new { cacheKey, tableId, fid, maxAttempts = Math.Max(1, maxAttempts) }, cancellationToken: ct)));
+        }
+        catch (SqlException ex) when (ex.Number == InvalidObjectName)
+        {
+            return new RuntimeBuildProgress(0, 0, 0, 0, 0, null, null);
+        }
     }
 }

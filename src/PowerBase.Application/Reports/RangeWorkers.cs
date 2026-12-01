@@ -16,6 +16,67 @@ internal static class RangeWorkers
     /// <summary>How long a worker that automatic mode holds back waits before it asks again.</summary>
     private const int WaitMilliseconds = 500;
 
+    /// <summary>The most workers a run may use and whether automatic mode decides how many work at a moment. (1, false) = sequential.</summary>
+    public static (int Workers, bool Auto) Plan(ReportSummaryOptions options, IReportWorkerFactory? factory)
+    {
+        if (factory is null) return (1, false);
+        var auto = options.ParallelWorkers == 0;
+        return (auto ? Math.Clamp(options.MaxAutoWorkers, 1, 8) : Math.Clamp(options.ParallelWorkers, 1, 8), auto);
+    }
+
+    /// <summary>
+    /// Workers that each take the next piece of work from a shared ledger (<paramref name="claim"/>, which may be answered by another API
+    /// instance's progress) until it has none: more workers when the load allows (automatic mode asks the monitor before each piece), and
+    /// every worker gone once the ledger is drained. A piece that fails is the caller's to record: an exception that gets out stops them all.
+    /// </summary>
+    public static async Task RunClaimedAsync<TItem>(
+        IReportWorkerFactory factory, int workers, bool auto, ISummaryResourceMonitor? monitor, long tenantId,
+        Func<CancellationToken, Task<TItem?>> claim, Func<SummaryWorker, TItem, CancellationToken, Task> process,
+        Action<int>? onActive, CancellationToken ct) where TItem : class
+    {
+        workers = Math.Clamp(workers, 1, 8);
+        var drained = 0;
+        var active = 0;
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        int Allowed() => !auto ? workers : Math.Clamp(monitor?.AllowedWorkers(tenantId, workers) ?? Math.Min(2, workers), 1, workers);
+
+        var tasks = Enumerable.Range(0, workers).Select(index => Task.Run(async () =>
+        {
+            SummaryWorker? worker = null;
+            try
+            {
+                while (true)
+                {
+                    stop.Token.ThrowIfCancellationRequested();
+                    // A worker above the number the load allows waits (worker 0 never does) until the ledger is drained.
+                    if (index > 0 && Volatile.Read(ref drained) == 0 && index >= Allowed())
+                    {
+                        await Task.Delay(WaitMilliseconds, stop.Token);
+                        continue;
+                    }
+                    var item = await claim(stop.Token);
+                    if (item is null)
+                    {
+                        Volatile.Write(ref drained, 1);
+                        return;
+                    }
+                    worker ??= factory.Create();
+                    onActive?.Invoke(Interlocked.Increment(ref active));
+                    try { await process(worker, item, stop.Token); }
+                    finally { Interlocked.Decrement(ref active); }
+                }
+            }
+            catch
+            {
+                stop.Cancel();
+                throw;
+            }
+            finally { worker?.Dispose(); }
+        }, CancellationToken.None)).ToArray();
+
+        await Task.WhenAll(tasks);
+    }
+
     /// <param name="batchSize">The smallest range worth giving a worker: a range is at least this many ids.</param>
     /// <param name="processRange">Reads the ids after <c>afterId</c> up to and including <c>upToId</c> with the worker's own repository and projectors.</param>
     /// <param name="onActive">Called with the number of workers reading at that moment, each time a worker starts a range.</param>

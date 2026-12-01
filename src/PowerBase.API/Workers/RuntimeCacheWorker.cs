@@ -1,10 +1,13 @@
 using System.Collections.Concurrent;
 using System.Threading.Channels;
+using Dapper;
+using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.Options;
 using PowerBase.Application.Common.Interfaces;
 using PowerBase.Application.RuntimeCache;
 using PowerBase.Domain.Constants;
 using PowerBase.Domain.Exceptions;
+using PowerBase.Infrastructure.Persistence;
 using PowerBase.Infrastructure.Services;
 
 namespace PowerBase.API.Workers;
@@ -105,7 +108,92 @@ public sealed class RuntimeCacheWorker(RuntimeCacheQueue queue, IServiceProvider
 
     protected override Task ExecuteAsync(CancellationToken stoppingToken) =>
         Task.WhenAll(WarmLoopAsync(queue.ReadAllAsync(stoppingToken), stoppingToken), WarmLoopAsync(queue.ReadPriorityAsync(stoppingToken), stoppingToken),
-            RefreshLoopAsync(stoppingToken));
+            RefreshLoopAsync(stoppingToken), HelpLoopAsync(stoppingToken));
+
+    /// <summary>
+    /// Lets every API instance share the builds of the others: the ranges of a field's build are kept in the database, so an instance that
+    /// never saw the request (a new one, added by autoscale) finds them here and works through them with its own workers. Tenants where work
+    /// was found are looked at every few seconds, every tenant now and then (a build may have started on another instance).
+    /// </summary>
+    private async Task HelpLoopAsync(CancellationToken stoppingToken)
+    {
+        var hot = new HashSet<long>();
+        var lastSweep = DateTime.MinValue;
+        while (!stoppingToken.IsCancellationRequested)
+        {
+            try { await Task.Delay(TimeSpan.FromSeconds(Math.Max(1, options.Value.HelpPollSeconds)), stoppingToken); }
+            catch (OperationCanceledException) { return; }
+            if (!options.Value.Enabled || !options.Value.ShareRanges) continue;
+
+            var candidates = hot.ToList();
+            if (DateTime.UtcNow - lastSweep >= TimeSpan.FromSeconds(Math.Max(5, options.Value.HelpSweepSeconds)))
+            {
+                lastSweep = DateTime.UtcNow;
+                candidates = candidates.Union(await ListTenantsAsync(stoppingToken)).Distinct().ToList();
+            }
+            foreach (var tenantId in candidates)
+            {
+                try
+                {
+                    if (await HelpTenantAsync(tenantId, stoppingToken)) hot.Add(tenantId);
+                    else hot.Remove(tenantId);
+                }
+                catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { return; }
+                catch (Exception ex)
+                {
+                    hot.Remove(tenantId);
+                    logger.LogWarning(ex, "Runtime cache: helping with the builds of tenant {TenantId} failed.", tenantId);
+                }
+            }
+        }
+    }
+
+    private async Task<IReadOnlyList<long>> ListTenantsAsync(CancellationToken ct)
+    {
+        try
+        {
+            using var scope = services.CreateScope();
+            await using var connection = scope.ServiceProvider.GetRequiredService<IControlConnectionFactory>().Create();
+            await connection.OpenAsync(ct);
+            return (await connection.QueryAsync<long>(new CommandDefinition(
+                "SELECT Id FROM meta.Tenant WHERE IsDeleted = 0 AND ProvisioningState = 'Ready'", cancellationToken: ct))).AsList();
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            logger.LogWarning(ex, "Runtime cache: could not list the tenants to help.");
+            return [];
+        }
+    }
+
+    /// <summary>Takes a range of any build of the tenant that is waiting for hands and works through that field's ranges. False when there was none.</summary>
+    private async Task<bool> HelpTenantAsync(long tenantId, CancellationToken ct)
+    {
+        using var scope = services.CreateScope();
+        var sp = scope.ServiceProvider;
+        var context = (QueryContext)sp.GetRequiredService<IQueryContext>();
+        context.SetTenantId(tenantId);
+        var store = sp.GetRequiredService<IRuntimeFieldCacheStore>();
+        if (!store.SharesRanges) return false;
+        var o = options.Value;
+        var attempts = Math.Max(1, o.MaxRangeAttempts);
+        var range = await store.ClaimRangeAsync(RuntimeCacheBuilder.Owner, TimeSpan.FromMinutes(Math.Max(1, o.RangeLeaseMinutes)), attempts, null, ct);
+        if (range is null) return false;
+
+        // As the user whose job started the build (User() and friends are worked out for that user).
+        Domain.Entities.User? user = null;
+        try { user = await sp.GetRequiredService<IUserRepository>().GetByIdAsync(range.UserId, ct); }
+        catch (NotFoundException) { }
+        if (user is null)
+        {
+            var progress = await store.FailRangeAsync(range, RuntimeCacheBuilder.Owner, "The user the build runs as no longer exists.", attempts, CancellationToken.None);
+            if (progress.Failed > 0)
+                await store.FinishAsync(range.CacheKey, range.TableId, range.Fid, false, progress.Error, CancellationToken.None);
+            return false;
+        }
+        context.SetUserIdentity(user.Id, user.SystemRoleCode == SystemRoleCodes.SuperAdmin, user.Name, user.Email, new HashSet<string>(), string.Empty);
+        await sp.GetRequiredService<RuntimeCacheBuilder>().HelpAsync(range, ct);
+        return true;
+    }
 
     /// <summary>Works through one channel of jobs, one at a time. There are two of these loops: app-wide jobs, and priority jobs (a report's
     /// own fields), so a report waits for its fields only, never behind the whole app. A field is claimed in the database before it is built

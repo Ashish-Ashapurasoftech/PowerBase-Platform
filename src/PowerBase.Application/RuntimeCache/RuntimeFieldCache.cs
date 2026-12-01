@@ -36,6 +36,23 @@ public sealed class RuntimeCacheOptions
     /// <summary>A further range waits while the memory of this API's container is at or above this percent and another range is working.
     /// The first range never waits, so a build is slowed, never stopped.</summary>
     public int HighMemoryPercent { get; set; } = 80;
+
+    /// <summary>Keep a field's id ranges in the database (rt.RuntimeFieldBuildRange, tenant migration 107) so every API instance can work on
+    /// the same build: more instances, a sooner Ready. Off, or without the table: the build is worked out by one process, as before.</summary>
+    public bool ShareRanges { get; set; } = true;
+
+    /// <summary>How long a claimed range belongs to the instance that took it. After this a range that is not done is taken over by another
+    /// instance (the first one was killed or scaled in). Must be longer than the slowest range.</summary>
+    public int RangeLeaseMinutes { get; set; } = 3;
+
+    /// <summary>A range that fails or expires this many times fails the whole build.</summary>
+    public int MaxRangeAttempts { get; set; } = 3;
+
+    /// <summary>Seconds between two looks of an instance for ranges planned by another one (only tenants that had work are looked at this often).</summary>
+    public int HelpPollSeconds { get; set; } = 5;
+
+    /// <summary>Seconds between two sweeps of every tenant for a build that started somewhere else.</summary>
+    public int HelpSweepSeconds { get; set; } = 30;
 }
 
 public enum RuntimeCacheStatus : byte { Queued = 0, Building = 1, Ready = 2, Failed = 3 }
@@ -65,6 +82,31 @@ public interface IRuntimeFieldCacheStore
 
     /// <summary>Marks the build Ready, or Failed with <paramref name="error"/>.</summary>
     Task FinishAsync(long cacheKey, long tableId, int fid, bool ok, string? error, CancellationToken ct = default);
+
+    // ── Shared build: the id ranges of a build live in the database, so every API instance can take part (tenant migration 107) ──────────
+
+    /// <summary>True when ranges are kept in the database (RuntimeCache:ShareRanges). False: the build is worked out by one process.</summary>
+    bool SharesRanges { get; }
+
+    /// <summary>Replaces the ranges of a field's build with these (records with Id &gt; After and Id &lt;= UpTo), all pending, to be worked out as
+    /// <paramref name="userId"/>. False when the table of ranges does not exist yet (migration 107 not applied).</summary>
+    Task<bool> PlanRangesAsync(long cacheKey, long tableId, int fid, long userId, IReadOnlyList<(long After, long UpTo)> ranges, CancellationToken ct = default);
+
+    /// <summary>Takes the next range that is pending, or whose lease ran out (fewer than <paramref name="maxAttempts"/> tries so far), of a field
+    /// that is Building: of the field in <paramref name="only"/>, or of any when it is null. Null when there is none.</summary>
+    Task<RuntimeBuildRange?> ClaimRangeAsync(string owner, TimeSpan lease, int maxAttempts, (long CacheKey, long TableId, int Fid)? only, CancellationToken ct = default);
+
+    /// <summary>Removes the cached values of a range before it is worked out (an earlier try may have written some of them).</summary>
+    Task ClearRangeAsync(RuntimeBuildRange range, CancellationToken ct = default);
+
+    /// <summary>The range is done with <paramref name="records"/> values. Returns where the whole build stands.</summary>
+    Task<RuntimeBuildProgress> CompleteRangeAsync(RuntimeBuildRange range, string owner, int records, int maxAttempts, CancellationToken ct = default);
+
+    /// <summary>The range failed: back to pending for another try, or Failed once it is out of attempts. Returns where the build stands.</summary>
+    Task<RuntimeBuildProgress> FailRangeAsync(RuntimeBuildRange range, string owner, string error, int maxAttempts, CancellationToken ct = default);
+
+    /// <summary>Where the build of one field stands.</summary>
+    Task<RuntimeBuildProgress> RangeProgressAsync(long cacheKey, long tableId, int fid, int maxAttempts, CancellationToken ct = default);
 
     // ── P6: keeping the cache in step with data changes (decision D1) ─────────────────────────────────────────
 
@@ -111,6 +153,18 @@ public sealed record RuntimeCacheChange(long Id, long TableId, long? RecordId, I
 
 /// <summary>A cached field the refresher looks after.</summary>
 public sealed record RuntimeCachedField(long CacheKey, long TableId, int Fid, long FieldId, RuntimeCacheStatus Status);
+
+/// <summary>One slice of a field's build that an API instance has claimed: the records with Id &gt; <paramref name="After"/> and Id &lt;=
+/// <paramref name="UpTo"/>, worked out as <paramref name="UserId"/> (the user whose job started the build).</summary>
+public sealed record RuntimeBuildRange(long CacheKey, long TableId, int Fid, long UserId, long After, long UpTo, int Attempts);
+
+/// <summary>How many ranges of one build are pending, being worked on, done and failed, how many records are cached so far, and the state
+/// of the field itself (null = no row).</summary>
+public sealed record RuntimeBuildProgress(int Pending, int Claimed, int Done, int Failed, long Records, string? Error, RuntimeCacheStatus? Status)
+{
+    /// <summary>Every range is done (and there was at least one).</summary>
+    public bool AllDone => Pending == 0 && Claimed == 0 && Failed == 0 && Done > 0;
+}
 
 /// <summary>How a cached value is written and read: the column of its value type, and the SQL stand-in a report filters through.</summary>
 public static class RuntimeCacheValues
