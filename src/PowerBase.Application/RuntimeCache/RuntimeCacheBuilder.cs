@@ -1,0 +1,205 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Threading;
+using System.Threading.Tasks;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
+using PowerBase.Application.Common.Interfaces;
+using PowerBase.Application.Compute;
+using PowerBase.Application.Formulas;
+using PowerBase.Application.Records;
+using PowerBase.Application.Relationships;
+using PowerBase.Application.Reports;
+using PowerBase.Domain.Constants;
+using PowerBase.Domain.Entities;
+
+namespace PowerBase.Application.RuntimeCache;
+
+/// <summary>
+/// PLAN_Runtime_Field_Cache.md, phases P5 + P6: works out the runtime fields an app's reports filter or group on, for every record, with the
+/// API's own read code (the value cached IS the value shown), writes them to rt.RuntimeFieldValue in batches (P5), and keeps them in step
+/// with record changes (P6, decision D1). Kind Shared is built once for everyone (CacheKey 0); kind UserPerRecord for the user the caller
+/// runs as (CacheKey = user id). UserConstant (folded into SQL, P4) and Volatile (never cached, D4) are skipped.
+/// </summary>
+public sealed class RuntimeCacheBuilder(
+    IAppTableRepository tableRepo, IAppFieldRepository fieldRepo, IReportRepository reportRepo, IRecordRepository recordRepo,
+    IRelationalProjector relationalProjector, IFormulaProjector formulaProjector, IMaterializedFieldState materialized,
+    IRuntimeFieldCacheStore store, IOptions<RuntimeCacheOptions> options, ILogger<RuntimeCacheBuilder> logger)
+{
+    /// <summary>Changes taken from the outbox per refresh round.</summary>
+    public const int RefreshBatch = 5000;
+
+    /// <summary>Builds every missing cache of the app for <paramref name="userId"/>. Returns how many fields were built.</summary>
+    public async Task<int> WarmAppAsync(long appId, long userId, CancellationToken ct = default)
+    {
+        if (!options.Value.Enabled) return 0;
+        var tables = await tableRepo.ListByAppAsync(appId, ct);
+        var runtimeIds = await materialized.RuntimeFieldIdsAsync(ct);
+        if (runtimeIds.Count == 0 || tables.Count == 0) return 0;
+
+        var fieldsByTable = new Dictionary<long, IReadOnlyList<AppField>>();
+        foreach (var t in tables)
+            fieldsByTable[t.Id] = (await fieldRepo.ListByTableAsync(t.Id, ct))
+                .Select(f => runtimeIds.Contains(f.Id) ? WithMode(f, MaterializeModes.NotAllowed) : f).ToList();
+        var schema = new ComputeSchema(fieldsByTable.Values.SelectMany(f => f).ToList(), tables.ToDictionary(t => t.Id, t => appId), new HashSet<long>());
+        var scan = RuntimeFieldUsageScanner.Scan(schema, await reportRepo.ListAllByAppAsync(appId, ct));
+
+        var built = 0;
+        foreach (var use in scan.Group1)
+        {
+            var cacheKey = use.Field.Kind switch
+            {
+                RuntimeFieldKind.Shared => 0L,
+                RuntimeFieldKind.UserPerRecord => userId,
+                _ => -1L
+            };
+            if (cacheKey < 0) continue;
+            var table = tables.First(t => t.Id == use.Field.Key.TableId);
+            var states = await store.StatesAsync(table.Id, [cacheKey], ct);
+            if (states.TryGetValue((cacheKey, use.Field.Key.Fid), out var status) && status is RuntimeCacheStatus.Ready or RuntimeCacheStatus.Building) continue;
+            var field = fieldsByTable[table.Id].First(f => f.Fid == use.Field.Key.Fid);
+            if (await BuildFieldAsync(table, fieldsByTable[table.Id], field, cacheKey, use.Field, ct)) built++;
+        }
+        return built;
+    }
+
+    /// <summary>Works one field out for every record of its table and caches it. False when another builder has it or it failed.</summary>
+    /// <param name="info">Its kind and read tables (recorded so a waiting change on one keeps reports off the cache); null keeps the
+    /// read tables recorded by an earlier build.</param>
+    public async Task<bool> BuildFieldAsync(AppTable table, IReadOnlyList<AppField> allFields, AppField field, long cacheKey,
+        RuntimeFieldInfo? info = null, CancellationToken ct = default)
+    {
+        if (field.Fid is not int fid || RuntimeCacheValues.Column(RuntimeCacheValues.ValueType(field)) is not { } column) return false;
+        if (!await store.TryStartAsync(cacheKey, table.Id, fid, field.Id, ct)) return false;
+        var done = 0;
+        try
+        {
+            if (info is not null)
+                await store.SetReadsAsync(cacheKey, table.Id, fid, info.ReadsUnlistedTables ? [0L] : info.ReadsTables.ToList(), ct);
+            var used = Used(allFields, field, fid);
+            await foreach (var batch in MatchStream.MatchesAsync(recordRepo, relationalProjector, formulaProjector, table, allFields,
+                               ReportFieldPruning.FieldsToRead(allFields, used), ReportFieldPruning.FieldsToProject(allFields, used),
+                               ReportFieldPruning.FieldsForFormulas(allFields, used), null, null, null, ct,
+                               batchSize: Math.Max(100, options.Value.BatchSize)))
+            {
+                var values = batch.Select(p => RuntimeCacheValues.ToValue(Convert.ToInt64(p.Row["Id"]), p.Computed.GetValueOrDefault(fid), column)).ToList();
+                done += values.Count;
+                await store.WriteAsync(cacheKey, table.Id, fid, values, done, ct);
+            }
+            await store.FinishAsync(cacheKey, table.Id, fid, true, null, ct);
+            logger.LogInformation("Runtime cache: built table {TableId} field {Fid} (key {CacheKey}), {Count} records.", table.Id, fid, cacheKey, done);
+            return true;
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            logger.LogWarning(ex, "Runtime cache: build of table {TableId} field {Fid} (key {CacheKey}) failed after {Count} records.", table.Id, fid, cacheKey, done);
+            await store.FinishAsync(cacheKey, table.Id, fid, false, ex.Message.Length > 400 ? ex.Message[..400] : ex.Message, CancellationToken.None);
+            return false;
+        }
+    }
+
+    // ── P6: data update → cache update ──────────────────────────────────────────────────────────────────
+
+    /// <summary>
+    /// One refresh round: takes waiting record changes, recomputes the cached values they affect — the changed records themselves, the
+    /// children of a changed parent for a direct Lookup, the old and new parents of a changed child for a direct Summary — and removes the
+    /// changes. Anything else (a whole-table change, a deeper chain, a per-user value, a field being built) marks the field for a full
+    /// rebuild; shared ones are rebuilt here. Until then reports simply do not read it. Returns how many changes were handled.
+    /// </summary>
+    public async Task<int> RefreshAsync(CancellationToken ct = default)
+    {
+        if (!options.Value.Enabled) return 0;
+        var changes = await store.PendingChangesAsync(RefreshBatch, ct);
+        if (changes.Count == 0) return 0;
+
+        var rebuild = new List<(AppTable Table, IReadOnlyList<AppField> Fields, AppField Field)>();
+        foreach (var group in (await store.FieldsReadingAsync(changes.Select(c => c.TableId).Distinct().ToList(), ct)).GroupBy(f => f.TableId))
+        {
+            var table = await tableRepo.GetByIdAsync(group.Key, ct);
+            var allFields = await fieldRepo.ListByTableAsync(group.Key, ct);
+            foreach (var cached in group)
+            {
+                var field = allFields.FirstOrDefault(f => f.Fid == cached.Fid && f.Id == cached.FieldId);
+                var ids = field is not null && cached.CacheKey == 0 && cached.Status == RuntimeCacheStatus.Ready
+                    ? await AffectedIdsAsync(table, field, changes, ct)
+                    : null;
+                if (ids is null)
+                {
+                    await store.MarkStaleAsync(cached.CacheKey, cached.TableId, cached.Fid, ct);
+                    if (field is not null && cached.CacheKey == 0 && cached.Status == RuntimeCacheStatus.Ready) rebuild.Add((table, allFields, field));
+                    continue;
+                }
+                await RecomputeAsync(table, allFields, field!, cached.CacheKey, ids, ct);
+            }
+        }
+        await store.DeleteChangesAsync(changes.Select(c => c.Id).ToList(), ct);
+        foreach (var (table, fields, field) in rebuild)
+            await BuildFieldAsync(table, fields, field, 0, null, ct);
+        return changes.Count;
+    }
+
+    /// <summary>The records of <paramref name="table"/> whose cached <paramref name="field"/> the changes affect; null = cannot tell
+    /// (rebuild the whole field).</summary>
+    internal async Task<HashSet<long>?> AffectedIdsAsync(AppTable table, AppField field, IReadOnlyList<RuntimeCacheChange> changes, CancellationToken ct)
+    {
+        var ids = new HashSet<long>();
+        foreach (var group in changes.GroupBy(c => c.TableId))
+        {
+            if (group.Any(c => c.RecordId is null)) return null;   // a whole-table change, or a record that no longer resolves
+            var changed = group.Select(c => c.RecordId!.Value).ToHashSet();
+            if (group.Key == table.Id) { ids.UnionWith(changed); continue; }
+
+            if (field.TypeCode == "Lookup"
+                && FormulaTypeMap.ParseLookupSettings(field.Settings) is { SourceTableId: long parent, ReferenceFid: int lookupRef } && parent == group.Key)
+            {
+                ids.UnionWith(await store.IdsWhereAsync(table.Id, lookupRef, changed, ct));   // the children of the changed parents
+                continue;
+            }
+            if (field.TypeCode == "Summary"
+                && FormulaTypeMap.ParseSummarySettings(field.Settings) is { ChildTableId: long child, ReferenceFid: int summaryRef } && child == group.Key)
+            {
+                ids.UnionWith(await store.ColumnValuesAsync(child, summaryRef, changed, ct));   // their parents now
+                foreach (var c in group)                                                       // and before a move
+                    if (c.OldRefs?.GetValueOrDefault(summaryRef) is long oldParent) ids.Add(oldParent);
+                continue;
+            }
+            return null;   // a deeper chain: rebuild
+        }
+        return ids;
+    }
+
+    private async Task RecomputeAsync(AppTable table, IReadOnlyList<AppField> allFields, AppField field, long cacheKey, HashSet<long> ids, CancellationToken ct)
+    {
+        if (ids.Count == 0 || field.Fid is not int fid || RuntimeCacheValues.Column(RuntimeCacheValues.ValueType(field)) is not { } column) return;
+        var used = Used(allFields, field, fid);
+        var read = ReportFieldPruning.FieldsToRead(allFields, used);
+        foreach (var chunk in ids.Chunk(Math.Max(100, options.Value.BatchSize)))
+        {
+            var rows = (await recordRepo.GetRowsByIdsAsync(table, read, chunk, ct)).Values.ToList();   // a deleted record is not returned
+            var relational = ReferenceOriginalFallback.Apply(allFields, rows,
+                await relationalProjector.ProjectAsync(table, ReportFieldPruning.FieldsToProject(allFields, used), rows, ct));
+            var computed = formulaProjector.Project(ReportFieldPruning.FieldsForFormulas(allFields, used), rows, relational, table);
+            var values = rows.Select((r, i) => RuntimeCacheValues.ToValue(Convert.ToInt64(r["Id"]), computed[i].GetValueOrDefault(fid), column)).ToList();
+            await store.ReplaceAsync(cacheKey, table.Id, fid, chunk, values, ct);
+        }
+    }
+
+    /// <summary>The field and what it reads; null when its reads cannot be listed (then everything, as the read path does).</summary>
+    private HashSet<long>? Used(IReadOnlyList<AppField> allFields, AppField field, int fid)
+    {
+        HashSet<long> used = [fid];
+        if (!FormulaTypeMap.IsFormulaComputed(field.TypeCode, field.Settings)) return used;
+        var deps = formulaProjector.GetFormulaDependencies(allFields, [fid]);
+        if (deps is null) return null;
+        used.UnionWith(deps);
+        return used;
+    }
+
+    private static AppField WithMode(AppField f, byte mode)
+    {
+        var copy = f.Clone();
+        copy.MaterializeMode = mode;
+        return copy;
+    }
+}

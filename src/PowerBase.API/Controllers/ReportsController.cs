@@ -531,6 +531,9 @@ public class ReportsController : ControllerBase
         if (lookup.Body is not null) return new FileContentResult(lookup.Body, "application/json; charset=utf-8");
 
         var result = await _runHandler.HandleAsync(query, ct);
+        // Runtime field cache (P7): the report's cached fields are still being built — "please wait", ask again (never cached).
+        if (result.PreparingPercent is int preparing)
+            return StatusCode(StatusCodes.Status202Accepted, new ApiResponse<object>(new { status = "preparing", progressPercent = preparing }));
         var response = new ApiResponse<ReportRunResponse>(ToRunResponse(result));
         if (cache is not null && lookup.Key is not null)
         {

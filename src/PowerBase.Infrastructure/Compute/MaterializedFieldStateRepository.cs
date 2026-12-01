@@ -34,6 +34,33 @@ public sealed class MaterializedFieldStateRepository : TenantRepositoryBase, IMa
 
     private string ReadyKey => $"materialized_ready_{QueryContext.TenantId}";
 
+    private string RuntimeKey => $"materialized_runtime_{QueryContext.TenantId}";
+
+    public async Task<IReadOnlySet<long>> RuntimeFieldIdsAsync(CancellationToken ct = default)
+    {
+        if (_cache.TryGetValue(RuntimeKey, out IReadOnlySet<long>? cached)) return cached!;
+        IReadOnlySet<long> runtime;
+        try
+        {
+            await using var connection = await OpenConnectionAsync(ct);
+            runtime = (await connection.QueryAsync<long>(new CommandDefinition(
+                "SELECT Id FROM meta.AppField WHERE MaterializeMode = @notAllowed AND IsDeleted = 0",
+                new { notAllowed = MaterializeModes.NotAllowed }, cancellationToken: ct))).ToHashSet();
+        }
+        catch (SqlException ex) when (ex.Number == InvalidColumnName)
+        {
+            runtime = new HashSet<long>();   // migration 097 not applied yet: no field has been decided
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            // Cannot tell: every field stays sortable. Not cached, so the next read asks again.
+            _logger?.LogWarning(ex, "Runtime fields: could not read which fields are never stored; every field stays sortable.");
+            return new HashSet<long>();
+        }
+        _cache.Set(RuntimeKey, runtime, ReadyCacheTtl);
+        return runtime;
+    }
+
     public async Task<IReadOnlySet<long>> ReadyFieldIdsAsync(CancellationToken ct = default)
     {
         if (!await _settings.IsComputeEnabledAsync(QueryContext.TenantId, ct)) return new HashSet<long>();

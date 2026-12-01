@@ -96,6 +96,21 @@ public class AuditRepository : IAuditRepository
         _cache.Set(RevokedKey(jwtId), true, RevokedCacheTtl);
     }
 
+    private const string LiveSessionUsersSql = """
+        SELECT DISTINCT UserId FROM audit.UserSession
+        WHERE TenantId = @tenantId AND UserId IN @userIds AND RevokedOn IS NULL AND ExpiresOn > SYSUTCDATETIME()
+        """;
+
+    public async Task<IReadOnlySet<long>> UsersWithLiveSessionsAsync(long tenantId, IReadOnlyCollection<long> userIds, CancellationToken ct = default)
+    {
+        if (userIds.Count == 0) return new HashSet<long>();
+        await using var connection = _controlFactory.Create();
+        var live = new HashSet<long>();
+        foreach (var chunk in userIds.Chunk(2000))
+            live.UnionWith(await connection.QueryAsync<long>(new CommandDefinition(LiveSessionUsersSql, new { tenantId, userIds = chunk }, cancellationToken: ct)));
+        return live;
+    }
+
     public async Task<bool> IsSessionRevokedAsync(Guid jwtId, CancellationToken ct = default)
     {
         // Revoked is final: cached long, locally.

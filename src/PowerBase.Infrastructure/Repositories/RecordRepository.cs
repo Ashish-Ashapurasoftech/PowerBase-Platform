@@ -2837,6 +2837,25 @@ public class RecordRepository : TenantRepositoryBase, IRecordRepository
     {
         if (groupByFields.Count == 0) return [];
 
+        // Runtime field cache (P5b): a cached runtime field reaches SQL as a scalar subquery, which SQL Server cannot GROUP BY or SUM. The
+        // table is then read through a derived table that carries each one as a plain column (rc_{fid}), and every use points at that.
+        var cachedColumns = new Dictionary<int, string>();
+        AppField AsCachedColumn(AppField f)
+        {
+            if (!PowerBase.Application.RuntimeCache.RuntimeCacheValues.IsStandIn(f) || f.Fid is not int fid) return f;
+            cachedColumns.TryAdd(fid, f.PhysicalColumnName!);
+            var column = f.Clone();
+            column.PhysicalColumnName = $"rc_{fid}";
+            return column;
+        }
+        if (allFields.Any(PowerBase.Application.RuntimeCache.RuntimeCacheValues.IsStandIn) || groupByFields.Any(g => PowerBase.Application.RuntimeCache.RuntimeCacheValues.IsStandIn(g.Field))
+            || (seriesField is not null && PowerBase.Application.RuntimeCache.RuntimeCacheValues.IsStandIn(seriesField)))
+        {
+            allFields = allFields.Select(AsCachedColumn).ToList();
+            groupByFields = groupByFields.Select(g => (AsCachedColumn(g.Field), g.Mode)).ToList();
+            if (seriesField is not null) seriesField = AsCachedColumn(seriesField);
+        }
+
         static string ColumnOf(AppField f) => f.IsSystem && !string.IsNullOrEmpty(f.PhysicalColumnName)
             ? f.PhysicalColumnName!
             : PhysicalNaming.ColumnName(f.Fid!.Value);
@@ -2869,7 +2888,9 @@ public class RecordRepository : TenantRepositoryBase, IRecordRepository
         // Only reached (aliased) when at least one aggregation actually uses Median.
         const string outerAlias = "rpt_o";
         const string medianAlias = "rpt_m";
-        var tableName = PhysicalNaming.FullTableName(table.Id);
+        var tableName = cachedColumns.Count == 0
+            ? PhysicalNaming.FullTableName(table.Id)
+            : $"(SELECT rc_base.*, {string.Join(", ", cachedColumns.Select(c => $"{c.Value} AS rc_{c.Key}"))} FROM {PhysicalNaming.FullTableName(table.Id)} rc_base)";
 
         var aggClauses = new List<string> { "COUNT(*) AS [Count]" };
         // Parallel to `aggregations`, not `aggClauses` (which is one longer, for the locked Count

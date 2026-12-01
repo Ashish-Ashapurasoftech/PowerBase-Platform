@@ -477,10 +477,18 @@ builder.Services.AddScoped<ISearchOutbox, SearchOutboxRepository>();
 // Stored columns (c_{fid}) for Lookup/Summary/Formula: change capture only. Writes nothing until Compute:Enabled AND the tenant's
 // ComputeEnabled flag are both on; the work itself runs in PowerBase.ComputeWorker, never in the API.
 builder.Services.AddSingleton<PowerBase.Application.Common.Interfaces.IComputeSettings, PowerBase.Infrastructure.Compute.ComputeSettings>();
-builder.Services.AddScoped<PowerBase.Application.Common.Interfaces.IComputeOutbox, PowerBase.Infrastructure.Compute.ComputeOutboxRepository>();
+builder.Services.AddScoped<PowerBase.Infrastructure.Compute.ComputeOutboxRepository>();
+// Runtime field cache P6: every recorded change also feeds the runtime cache (same transaction); stored columns behave as before.
+builder.Services.AddScoped<PowerBase.Application.Common.Interfaces.IComputeOutbox, PowerBase.Infrastructure.RuntimeCache.RuntimeCaptureComputeOutbox>();
 builder.Services.AddSingleton<PowerBase.Application.Common.Interfaces.IComputeQueuePublisher, PowerBase.Infrastructure.Compute.ServiceBusComputePublisher>();
 // Read side: which stored columns are Ready (a few seconds' cache, independent of the field metadata cache) and the 12B invalidation.
 builder.Services.AddScoped<PowerBase.Application.Compute.IMaterializedFieldState, PowerBase.Infrastructure.Compute.MaterializedFieldStateRepository>();
+// Runtime field cache (PLAN_Runtime_Field_Cache.md, P5): off unless RuntimeCache:Enabled.
+builder.Services.Configure<PowerBase.Application.RuntimeCache.RuntimeCacheOptions>(builder.Configuration.GetSection(PowerBase.Application.RuntimeCache.RuntimeCacheOptions.SectionName));
+builder.Services.AddScoped<PowerBase.Application.RuntimeCache.IRuntimeFieldCacheStore, PowerBase.Infrastructure.RuntimeCache.RuntimeFieldCacheStore>();
+builder.Services.AddScoped<PowerBase.Application.RuntimeCache.RuntimeCacheBuilder>();
+builder.Services.AddSingleton<PowerBase.API.Workers.RuntimeCacheQueue>();
+builder.Services.AddSingleton<PowerBase.Application.RuntimeCache.IRuntimeCacheQueue>(sp => sp.GetRequiredService<PowerBase.API.Workers.RuntimeCacheQueue>());
 builder.Services.AddScoped<ISearchFieldJobs, SearchFieldJobRepository>();
 // Stored Lookup / Summary / Formula fields: Indexing -> Indexed once their field job is done (migrations 101 / 103).
 builder.Services.AddScoped<ISearchIndexStates, PowerBase.Infrastructure.Repositories.SearchIndexStateRepository>();
@@ -738,6 +746,7 @@ builder.Services.AddScoped<PowerBase.Application.Relationships.RelationshipKeyCa
 builder.Services.AddScoped<PowerBase.Application.Relationships.IReferenceRelinkService, PowerBase.Application.Relationships.ReferenceRelinkService>();
 builder.Services.AddScoped<PowerBase.Application.Relationships.IReferenceRelinkQueue, PowerBase.Infrastructure.Repositories.ReferenceRelinkQueue>();
 builder.Services.AddHostedService<PowerBase.API.Workers.ReferenceRelinkWorker>();
+builder.Services.AddHostedService<PowerBase.API.Workers.RuntimeCacheWorker>();
 builder.Services.AddScoped<PowerBase.Application.Relationships.Queries.RelationshipQueriesHandler>();
 builder.Services.AddScoped<PowerBase.Application.Relationships.Queries.GetParentOptionsQueryHandler>();
 builder.Services.AddScoped<PowerBase.Application.Relationships.Queries.IsParentAllowedQueryHandler>();

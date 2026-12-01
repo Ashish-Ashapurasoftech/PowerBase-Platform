@@ -111,11 +111,13 @@ public class FieldsController : ControllerBase
         [FromQuery] string sortBy = "label",
         [FromQuery] string sortDirection = "asc",
         [FromQuery] string? filter = null,
+        [FromServices] PowerBase.Application.Compute.IMaterializedFieldState materialized = null!,
         CancellationToken ct = default)
     {
         var sortDesc = string.Equals(sortDirection, "desc", StringComparison.OrdinalIgnoreCase);
         var result = await _listHandler.HandleAsync(new ListFieldsQuery(tableId, pageNumber, pageSize, search, sortBy, sortDesc, filter), ct);
-        var items = result.Items.Select(MapToListItemResponse).ToList();
+        var runtimeFieldIds = await materialized.RuntimeFieldIdsAsync(ct);   // never-stored fields are not sortable (D2)
+        var items = result.Items.Select(f => MapToListItemResponse(f, runtimeFieldIds)).ToList();
         return Ok(new ApiListResponse<FieldListItemResponse>(items, result.Total, result.Page, result.PageSize));
     }
 
@@ -133,11 +135,13 @@ public class FieldsController : ControllerBase
         [FromQuery] string sortBy = "label",
         [FromQuery] string sortDirection = "asc",
         [FromQuery] string? filter = null,
+        [FromServices] PowerBase.Application.Compute.IMaterializedFieldState materialized = null!,
         CancellationToken ct = default)
     {
         var sortDesc = string.Equals(sortDirection, "desc", StringComparison.OrdinalIgnoreCase);
         var result = await _listAllHandler.HandleAsync(new ListAllFieldsQuery(tableId, search, sortBy, sortDesc, filter), ct);
-        var items = result.Items.Select(MapToListItemResponse).ToList();
+        var runtimeFieldIds = await materialized.RuntimeFieldIdsAsync(ct);   // never-stored fields are not sortable (D2)
+        var items = result.Items.Select(f => MapToListItemResponse(f, runtimeFieldIds)).ToList();
         return Ok(new ApiListResponse<FieldListItemResponse>(items, items.Count, 1, items.Count));
     }
 
@@ -472,7 +476,7 @@ public class FieldsController : ControllerBase
         IsAutoFill = r.IsAutoFill,
     };
 
-    private static FieldListItemResponse MapToListItemResponse(AppFieldListItemDto f) => new()
+    private static FieldListItemResponse MapToListItemResponse(AppFieldListItemDto f, IReadOnlySet<long> runtimeFieldIds) => new()
     {
         Id = f.Id,
         PublicId = f.PublicId,
@@ -483,7 +487,7 @@ public class FieldsController : ControllerBase
         ResultTypeCode = f.ResultTypeCode,
         IsRequired = f.IsRequired,
         IsSearchable = f.IsSearchable,
-        IsSortable = f.IsSortable,
+        IsSortable = f.IsSortable && !runtimeFieldIds.Contains(f.Id),
         IsFilterable = f.IsFilterable,
         IsReportable = f.IsReportable,
         IsAuditable = f.IsAuditable,
