@@ -33,3 +33,14 @@ public interface IReportWorkerFactory
 {
     SummaryWorker Create();
 }
+
+/// <summary>
+/// Says how many workers of an automatic summary run (<c>Reports:Summary:ParallelWorkers</c> = 0) may work right now, from the live load
+/// of the tenant's database and of this API process. Asked again before every id range, so a run grows when there is room and backs
+/// off when something else needs it. Implemented next to the database governor; without one a run in automatic mode uses two workers.
+/// </summary>
+public interface ISummaryResourceMonitor
+{
+    /// <returns>A number from 1 to <paramref name="max"/>.</returns>
+    int AllowedWorkers(long tenantId, int max);
+}

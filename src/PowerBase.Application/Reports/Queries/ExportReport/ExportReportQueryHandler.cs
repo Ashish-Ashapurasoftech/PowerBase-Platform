@@ -24,6 +24,7 @@ public class ExportReportQueryHandler
     private readonly IQueryContext _queryContext;
     private readonly Compute.IMaterializedFieldState? _materialized;
     private readonly IReportWorkerFactory? _summaryWorkers;
+    private readonly ISummaryResourceMonitor? _summaryMonitor;
     private readonly Common.Configurations.ReportSummaryOptions? _summaryOptions;
     private readonly Microsoft.Extensions.Logging.ILogger<ExportReportQueryHandler>? _logger;
 
@@ -44,10 +45,12 @@ public class ExportReportQueryHandler
         Compute.IMaterializedFieldState? materialized = null,
         IReportWorkerFactory? summaryWorkers = null,
         Microsoft.Extensions.Options.IOptions<Common.Configurations.ReportSummaryOptions>? summaryOptions = null,
+        ISummaryResourceMonitor? summaryMonitor = null,
         Microsoft.Extensions.Logging.ILogger<ExportReportQueryHandler>? logger = null)
     {
         _summaryWorkers = summaryWorkers;
         _summaryOptions = summaryOptions?.Value;
+        _summaryMonitor = summaryMonitor;
         _logger = logger;
         _materialized = materialized;
         _reportRepo = reportRepo;
@@ -310,7 +313,7 @@ public class ExportReportQueryHandler
                 _recordRepo, _relationalProjector, _formulaProjector,
                 table, rowGroupSpecs, queryAggregations, allFields,
                 summaryFilterTree, access.RestrictToCreatedBy, seriesField, seriesMode, summarySort, ct,
-                new InMemorySummarizer.SummaryRunSettings(_logger, _summaryWorkers, _summaryOptions, Kind: "export"))
+                new InMemorySummarizer.SummaryRunSettings(_logger, _summaryWorkers, _summaryOptions, Kind: "export", Monitor: _summaryMonitor, TenantId: _queryContext.TenantId))
             : await _recordRepo.SummarizeAsync(
                 table, sql.RowGroups, queryAggregations, sql.Fields,
                 filterTree: summaryFilterTree, restrictToCreatedBy: access.RestrictToCreatedBy,

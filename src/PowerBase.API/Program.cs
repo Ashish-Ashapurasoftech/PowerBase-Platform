@@ -223,6 +223,8 @@ builder.Services.AddSingleton<PowerBase.Infrastructure.Services.HeavyReadGoverno
 // In-memory summary runs: slow-run log threshold and the (off by default) parallel id-range workers. See ReportSummaryOptions.
 builder.Services.Configure<PowerBase.Application.Common.Configurations.ReportSummaryOptions>(builder.Configuration.GetSection(PowerBase.Application.Common.Configurations.ReportSummaryOptions.SectionName));
 builder.Services.AddScoped<PowerBase.Application.Reports.IReportWorkerFactory, PowerBase.Infrastructure.Services.ReportWorkerFactory>();
+// Automatic mode (Reports:Summary:ParallelWorkers = 0): how many workers may work now, from the database load and this process's CPU.
+builder.Services.AddSingleton<PowerBase.Application.Reports.ISummaryResourceMonitor, PowerBase.Infrastructure.Services.SummaryResourceMonitor>();
 // Optional L2 for the metadata cache (Azure Managed Redis, docs 23/34): MetadataCache:Redis:Host (Entra ID) or :ConnectionString. Off
 // when neither is set. SQL versions stay the authority; the environment name is in every key, so environments never share entries.
 PowerBase.Infrastructure.Services.MetadataRedisSetup.AddMetadataRedis(builder.Services, builder.Configuration, builder.Environment.EnvironmentName);

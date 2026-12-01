@@ -33,8 +33,9 @@ namespace PowerBase.Application.Reports;
 internal static class InMemorySummarizer
 {
     /// <summary>What a caller hands the run besides the report: where to log slow runs, how to start parallel workers and with which
-    /// limits, and the label the metrics carry (<c>summary</c> for a run, <c>export</c> for an export). All optional.</summary>
-    internal sealed record SummaryRunSettings(ILogger? Logger = null, IReportWorkerFactory? Workers = null, ReportSummaryOptions? Options = null, string Kind = "summary");
+    /// limits (and, in automatic mode, the monitor that says how many may work now), and the label the metrics carry (<c>summary</c> for a run, <c>export</c> for an export). All optional.</summary>
+    internal sealed record SummaryRunSettings(ILogger? Logger = null, IReportWorkerFactory? Workers = null, ReportSummaryOptions? Options = null, string Kind = "summary",
+        ISummaryResourceMonitor? Monitor = null, long TenantId = 0);
 
     /// <summary>Rows read per round trip — a batch size, NOT a limit on the report: every matching record is
     /// still read. Kept well under SQL Server's 2,100-parameter cap (the relationship projector looks a batch's
@@ -192,9 +193,14 @@ internal static class InMemorySummarizer
     private sealed class RunStats
     {
         public long Batches, Rows, ReadWaitTicks, RelationalTicks, FormulaTicks, AccumulateTicks;
-        public int Workers = 1;
+        /// <summary>Most workers that were reading a range at the same moment.</summary>
+        public int PeakWorkers = 1;
+        public int ActiveWorkers;
         public static double Ms(long ticks) => ticks * 1000.0 / Stopwatch.Frequency;
     }
+
+    /// <summary>How long a worker that automatic mode holds back waits before it asks again.</summary>
+    private const int AutoWaitMilliseconds = 500;
 
     private static long Since(long start) => Stopwatch.GetTimestamp() - start;
 
@@ -204,7 +210,9 @@ internal static class InMemorySummarizer
         Plan plan, SummaryRunSettings? settings, string kind, RunStats stats, CancellationToken ct)
     {
         var options = settings?.Options ?? new ReportSummaryOptions();
-        var workers = Math.Clamp(options.ParallelWorkers, 1, 8);
+        // 0 = automatic (as many workers as the live load allows, up to MaxAutoWorkers), 1 = sequential, 2–8 = that many, always.
+        var auto = options.ParallelWorkers == 0 && settings?.Workers is not null;
+        var workers = auto ? Math.Clamp(options.MaxAutoWorkers, 1, 8) : Math.Clamp(options.ParallelWorkers, 1, 8);
         (long Min, long Max)? bounds = null;
         var rangeIds = Math.Max(BatchSize, options.RangeIds);
         if (workers > 1 && settings?.Workers is not null)
@@ -220,24 +228,41 @@ internal static class InMemorySummarizer
 
         var rangeCount = (b.Max - b.Min) / rangeIds + 1;
         workers = (int)Math.Min(workers, rangeCount);
-        stats.Workers = workers;
         long nextRange = -1;
         using var stop = CancellationTokenSource.CreateLinkedTokenSource(ct);
 
-        var tasks = Enumerable.Range(0, workers).Select(_ => Task.Run(async () =>
+        // How many workers may work now. Fixed modes: all of them. Automatic: what the monitor says (two without one).
+        int Allowed() => !auto ? workers : Math.Clamp(settings!.Monitor?.AllowedWorkers(settings.TenantId, workers) ?? Math.Min(2, workers), 1, workers);
+
+        var tasks = Enumerable.Range(0, workers).Select(index => Task.Run(async () =>
         {
+            SummaryWorker? worker = null;
             try
             {
-                using var worker = settings!.Workers!.Create();
                 var local = new Dictionary<GroupKey, GroupState>(GroupKeyComparer.Instance);
                 while (true)
                 {
                     stop.Token.ThrowIfCancellationRequested();
+                    // A worker above the number the live load allows waits and asks again (worker 0 never waits); the ranges it leaves
+                    // are taken by the others. Once no range is left it falls through and ends.
+                    if (index > 0 && Volatile.Read(ref nextRange) + 1 < rangeCount && index >= Allowed())
+                    {
+                        await Task.Delay(AutoWaitMilliseconds, stop.Token);
+                        continue;
+                    }
                     var range = Interlocked.Increment(ref nextRange);
                     if (range >= rangeCount) return local;
+                    worker ??= settings!.Workers!.Create();
                     // Ids [lo, hi]: the batch query takes Id > afterId, so afterId is one below the range.
                     var lo = b.Min + range * rangeIds;
-                    await ProcessRangeAsync(worker.Records, worker.Relational, worker.Formulas, plan, local, afterId: lo - 1, upToId: lo + rangeIds - 1, kind, stats, stop.Token);
+                    var active = Interlocked.Increment(ref stats.ActiveWorkers);
+                    int seen;
+                    while (active > (seen = Volatile.Read(ref stats.PeakWorkers)) && Interlocked.CompareExchange(ref stats.PeakWorkers, active, seen) != seen) { }
+                    try
+                    {
+                        await ProcessRangeAsync(worker.Records, worker.Relational, worker.Formulas, plan, local, afterId: lo - 1, upToId: lo + rangeIds - 1, kind, stats, stop.Token);
+                    }
+                    finally { Interlocked.Decrement(ref stats.ActiveWorkers); }
                 }
             }
             catch
@@ -245,6 +270,7 @@ internal static class InMemorySummarizer
                 stop.Cancel();   // one worker failed: the others stop reading instead of finishing a result nobody will use
                 throw;
             }
+            finally { worker?.Dispose(); }
         }, CancellationToken.None)).ToArray();
 
         var parts = await Task.WhenAll(tasks);
@@ -358,12 +384,12 @@ internal static class InMemorySummarizer
         var elapsed = Stopwatch.GetElapsedTime(started);
         var slowAfter = settings?.Options?.SlowRunSeconds ?? new ReportSummaryOptions().SlowRunSeconds;
         var slow = slowAfter > 0 && elapsed >= TimeSpan.FromSeconds(slowAfter);
-        ReportMetrics.RecordRun(kind, outcome, elapsed, Interlocked.Read(ref stats.Rows), Interlocked.Read(ref stats.Batches), stats.Workers, slow);
+        ReportMetrics.RecordRun(kind, outcome, elapsed, Interlocked.Read(ref stats.Rows), Interlocked.Read(ref stats.Batches), stats.PeakWorkers, slow);
         if (!slow || settings?.Logger is not { } log) return;
         log.LogWarning(
-            "Slow {Kind} run ({Outcome}) {Seconds:F1}s: {Rows} rows in {Batches} batches, {Workers} worker(s). Time summed over workers: " +
+            "Slow {Kind} run ({Outcome}) {Seconds:F1}s: {Rows} rows in {Batches} batches, {Workers} worker(s) at most at once. Time summed over workers: " +
             "waiting for SQL {ReadWaitSeconds:F1}s, lookups {RelationalSeconds:F1}s, formulas {FormulaSeconds:F1}s, grouping {AccumulateSeconds:F1}s",
-            kind, outcome, elapsed.TotalSeconds, Interlocked.Read(ref stats.Rows), Interlocked.Read(ref stats.Batches), stats.Workers,
+            kind, outcome, elapsed.TotalSeconds, Interlocked.Read(ref stats.Rows), Interlocked.Read(ref stats.Batches), stats.PeakWorkers,
             RunStats.Ms(Interlocked.Read(ref stats.ReadWaitTicks)) / 1000, RunStats.Ms(Interlocked.Read(ref stats.RelationalTicks)) / 1000,
             RunStats.Ms(Interlocked.Read(ref stats.FormulaTicks)) / 1000, RunStats.Ms(Interlocked.Read(ref stats.AccumulateTicks)) / 1000);
     }

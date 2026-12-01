@@ -159,7 +159,8 @@ public class InMemorySummarizerRunTests
         var parallel = await RunAsync(repo, relational, formulas,
             new InMemorySummarizer.SummaryRunSettings(null, factory, new ReportSummaryOptions { ParallelWorkers = 3, RangeIds = BatchSize }));
 
-        factory.Received(3).Create();   // 4 ranges of 500 ids, 3 workers
+        // 4 ranges of 500 ids, 3 workers: a worker starts its scope only when it takes a range, so a fast one may leave another idle.
+        factory.ReceivedCalls().Count(c => c.GetMethodInfo().Name == nameof(IReportWorkerFactory.Create)).Should().BeInRange(1, 3);
         parallel.Should().HaveCount(sequential.Count);
         for (var i = 0; i < sequential.Count; i++)
         {
@@ -231,6 +232,129 @@ public class InMemorySummarizerRunTests
 
         factory.DidNotReceiveWithAnyArgs().Create();
         result.Sum(r => (long)r["Count"]!).Should().Be(300);
+    }
+
+    // ── Automatic number of workers ─────────────────────────────────────────────
+
+    /// <summary>Counts how many projections run at the same moment; each takes a little while so that workers really overlap.</summary>
+    private sealed class Overlap
+    {
+        private int _now;
+        public int Peak;
+        public async Task Hold(IReadOnlyList<Row> _)
+        {
+            var n = Interlocked.Increment(ref _now);
+            int seen;
+            while (n > (seen = Volatile.Read(ref Peak)) && Interlocked.CompareExchange(ref Peak, n, seen) != seen) { }
+            await Task.Delay(100);
+            Interlocked.Decrement(ref _now);
+        }
+    }
+
+    private static ISummaryResourceMonitor Allows(int workers)
+    {
+        var monitor = Substitute.For<ISummaryResourceMonitor>();
+        monitor.AllowedWorkers(default, default).ReturnsForAnyArgs(workers);
+        return monitor;
+    }
+
+    private static (IReportWorkerFactory Factory, Overlap Overlap) AutoFactory(List<Dictionary<string, object?>> data)
+    {
+        var overlap = new Overlap();
+        var factory = Substitute.For<IReportWorkerFactory>();
+        factory.Create().Returns(_ => new SummaryWorker(Repo(data), Relational(overlap.Hold), Formulas()));
+        return (factory, overlap);
+    }
+
+    private static InMemorySummarizer.SummaryRunSettings Auto(IReportWorkerFactory factory, ISummaryResourceMonitor? monitor, int max = 8) =>
+        new(null, factory, new ReportSummaryOptions { ParallelWorkers = 0, MaxAutoWorkers = max, RangeIds = BatchSize }, Monitor: monitor, TenantId: 7);
+
+    [Fact]
+    public async Task Auto_GivesTheSameGroupsAsOneWorker()
+    {
+        var data = Data(3000);
+        var sequential = await RunAsync(Repo(data), Relational(), Formulas());
+        var (factory, _) = AutoFactory(data);
+
+        var auto = await RunAsync(Repo(data), Relational(), Formulas(), Auto(factory, Allows(3))).WaitAsync(Wait);
+
+        auto.Select(r => r["GroupValue0"]).Should().Equal(sequential.Select(r => r["GroupValue0"]));
+        auto.Select(r => r["Count"]).Should().Equal(sequential.Select(r => r["Count"]));
+        auto.Sum(r => (long)r["Count"]!).Should().Be(3000);
+    }
+
+    [Fact]
+    public async Task Auto_NeverRunsMoreWorkersAtOnceThanTheMonitorAllows()
+    {
+        var data = Data(4000);   // 8 ranges of 500 ids
+        var (factory, overlap) = AutoFactory(data);
+
+        await RunAsync(Repo(data), Relational(), Formulas(), Auto(factory, Allows(2))).WaitAsync(Wait);
+
+        overlap.Peak.Should().Be(2);
+        factory.ReceivedWithAnyArgs(2).Create();   // a worker that is held back never starts its scope
+    }
+
+    [Fact]
+    public async Task Auto_UsesAsManyWorkersAsAreAllowed_UpToTheMaximum()
+    {
+        var data = Data(4000);
+        var (factory, overlap) = AutoFactory(data);
+
+        await RunAsync(Repo(data), Relational(), Formulas(), Auto(factory, Allows(8), max: 4)).WaitAsync(Wait);
+
+        overlap.Peak.Should().Be(4, "the monitor allows eight, the setting caps it at four");
+    }
+
+    [Fact]
+    public async Task Auto_WhenTheMonitorSaysOne_TheRunIsSequentialInEffect()
+    {
+        var data = Data(4000);
+        var (factory, overlap) = AutoFactory(data);
+
+        var result = await RunAsync(Repo(data), Relational(), Formulas(), Auto(factory, Allows(1))).WaitAsync(Wait);
+
+        overlap.Peak.Should().Be(1, "worker 0 always works, the others wait");
+        result.Sum(r => (long)r["Count"]!).Should().Be(4000);
+    }
+
+    [Fact]
+    public async Task Auto_WithoutAMonitor_UsesTwoWorkers()
+    {
+        var data = Data(4000);
+        var (factory, overlap) = AutoFactory(data);
+
+        await RunAsync(Repo(data), Relational(), Formulas(), Auto(factory, null)).WaitAsync(Wait);
+
+        overlap.Peak.Should().Be(2);
+    }
+
+    [Fact]
+    public async Task Auto_WithoutAWorkerFactory_OnASmallTable_OrWithANumberAlreadySet_IsLeftAlone()
+    {
+        var data = Data(300);
+        var factory = Substitute.For<IReportWorkerFactory>();
+        var monitor = Substitute.For<ISummaryResourceMonitor>();
+
+        await RunAsync(Repo(data), Relational(), Formulas(), new InMemorySummarizer.SummaryRunSettings(null, null, new ReportSummaryOptions { ParallelWorkers = 0 }, Monitor: monitor));
+        await RunAsync(Repo(data), Relational(), Formulas(), Auto(factory, monitor));   // 300 ids: one range
+
+        factory.DidNotReceiveWithAnyArgs().Create();
+        monitor.DidNotReceiveWithAnyArgs().AllowedWorkers(default, default);
+    }
+
+    [Fact]
+    public async Task AFixedNumber_IgnoresTheMonitor()
+    {
+        var data = Data(4000);
+        var (factory, overlap) = AutoFactory(data);
+        var monitor = Allows(1);
+
+        await RunAsync(Repo(data), Relational(), Formulas(),
+            new InMemorySummarizer.SummaryRunSettings(null, factory, new ReportSummaryOptions { ParallelWorkers = 3, RangeIds = BatchSize }, Monitor: monitor)).WaitAsync(Wait);
+
+        overlap.Peak.Should().Be(3);
+        monitor.DidNotReceiveWithAnyArgs().AllowedWorkers(default, default);
     }
 
     // ── Slow-run log ────────────────────────────────────────────────────────────

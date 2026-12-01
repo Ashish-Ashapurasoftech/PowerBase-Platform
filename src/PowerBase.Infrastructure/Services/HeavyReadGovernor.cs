@@ -49,6 +49,11 @@ public sealed class HeavyReadGovernor(IOptions<SqlWorkloadOptions> options, ILog
         }
     }
 
+    /// <summary>The most recent load reading of the tenant's database (percent), or null when there is none or it is older than half a
+    /// minute — nothing has read the database lately, or the database has no load signal. Read-only: it never asks the database.</summary>
+    public double? LastLoad(long tenantId) =>
+        _loads.TryGetValue(tenantId, out var seen) && DateTime.UtcNow.Ticks - seen.AtTicks < TimeSpan.FromSeconds(30).Ticks ? seen.Load : null;
+
     private async Task<double?> LoadAsync(long tenantId, Func<CancellationToken, Task<double?>> probe, CancellationToken ct)
     {
         if (_noLoadSignal.ContainsKey(tenantId)) return null;
