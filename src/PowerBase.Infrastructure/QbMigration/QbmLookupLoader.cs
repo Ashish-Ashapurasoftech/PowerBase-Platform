@@ -28,6 +28,8 @@ public sealed class QbmLookupLoader(QbmPowerBaseReader pb, QbUserParentIndexes? 
         if (missing.Count > 0)
             foreach (var (email, id) in await pb.MissingUsers.ResolveAsync(ctx.TenantId, missing, ctx.Options.FallbackUserId, createMissingUsers, ct))
                 users[email] = id;
+        // Loading: accounts the migration created show QuickBase's name (validation never changes anything).
+        if (createMissingUsers) await pb.MissingUsers.SyncNamesAsync(ctx.TenantId, ctx.PbTable.AppId, names, users, ct);
 
         var references = new Dictionary<int, IReadOnlyDictionary<string, long>>();
         foreach (var (pbFid, rel) in ctx.ReferencesByKey)

@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Data;
 using Dapper;
 using Microsoft.Data.SqlClient;
+using PowerBase.Infrastructure.Persistence;
 
 namespace PowerBase.Infrastructure.QbMigration;
 
@@ -20,8 +21,10 @@ namespace PowerBase.Infrastructure.QbMigration;
 /// reset until an administrator deliberately gives them access (e.g. adds them to an app).
 /// Safe with several workers: the account is looked up and created under a lock, so one email gets one account.
 /// Results are cached for the process.</summary>
-public sealed class QbmMissingUsers(Func<SqlConnection> control)
+public sealed class QbmMissingUsers(Func<SqlConnection> control, ITenantConnectionFactory? tenant = null)
 {
+    private readonly ConcurrentDictionary<long, byte> _named = new();
+    private readonly ConcurrentQueue<string> _renamed = new();
     private readonly ConcurrentDictionary<string, long> _known = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<long, long> _userRoleByTenant = new();
     private readonly ConcurrentQueue<string> _created = new();
@@ -76,6 +79,70 @@ public sealed class QbmMissingUsers(Func<SqlConnection> control)
         }
         finally { _gate.Release(); }
         return found;
+    }
+
+    /// <summary>Gives the accounts the migration created (no password, never signed in) the name QuickBase shows for them, so
+    /// Record Owner / Last Modified By read as in QuickBase ("Sarah Rieder", not "srieder" from an earlier run). Real PowerBase
+    /// accounts are never renamed, and neither are users of the app being migrated: their names are kept by the users step
+    /// (unique in the app). A renamed person who is a user of another app keeps that app's stored name in step, so its user
+    /// cards still find them. A name another member of the tenant already has gets " (domain)". Each account is looked at once
+    /// per process.</summary>
+    public async Task SyncNamesAsync(long tenantId, long appId, IReadOnlyDictionary<string, string?> qbNames, IReadOnlyDictionary<string, long> ids,
+        CancellationToken ct = default)
+    {
+        var wanted = new Dictionary<long, (string Email, string Name)>();
+        foreach (var (email, qbName) in qbNames)
+            if (!string.IsNullOrWhiteSpace(qbName) && ids.TryGetValue(Normalize(email), out var id) && _named.TryAdd(id, 0))
+                wanted[id] = (email.Trim(), qbName.Trim());
+        if (wanted.Count == 0) return;
+
+        var appUsers = new HashSet<long>();
+        if (tenant is not null)
+        {
+            await using var t = await tenant.CreateAsync(ct);
+            appUsers.UnionWith(await t.QueryAsync<long>(new CommandDefinition(
+                "SELECT DISTINCT UserId FROM meta.AppUser WHERE IsDeleted = 0 AND AppId = @appId AND UserId IN @ids",
+                new { appId, ids = wanted.Keys.ToList() }, cancellationToken: ct)));
+        }
+        await using var conn = control();
+        var accounts = (await conn.QueryAsync<(long Id, string? Name)>(new CommandDefinition("""
+            SELECT Id, Name FROM core.[User]
+            WHERE Id IN @ids AND IsDeleted = 0 AND (HashedPassword IS NULL OR HashedPassword = '') AND LastLoginOn IS NULL
+            """, new { ids = wanted.Keys.ToList() }, cancellationToken: ct))).ToList();
+        foreach (var (id, current) in accounts)
+        {
+            if (appUsers.Contains(id)) continue;
+            var (email, qbName) = wanted[id];
+            if (string.Equals(current, qbName, StringComparison.Ordinal)) continue;
+            var taken = await conn.ExecuteScalarAsync<int>(new CommandDefinition("""
+                SELECT COUNT(*) FROM core.[User] u JOIN meta.TenantUser tu ON tu.UserId = u.Id AND tu.TenantId = @tenantId
+                WHERE u.Id <> @id AND u.IsDeleted = 0 AND u.Name = @qbName
+                """, new { tenantId, id, qbName }, cancellationToken: ct)) > 0;
+            var at = email.IndexOf('@');
+            var name = taken && at > 0 ? $"{qbName} ({email[(at + 1)..]})" : qbName;
+            if (string.Equals(current, name, StringComparison.Ordinal)) continue;
+            var (_, first, last) = SplitName(name, email);
+            await conn.ExecuteAsync(new CommandDefinition("""
+                UPDATE core.[User] SET Name = @name, FirstName = @first, LastName = @last, ModifiedOn = SYSUTCDATETIME()
+                WHERE Id = @id AND (HashedPassword IS NULL OR HashedPassword = '') AND LastLoginOn IS NULL
+                """, new { id, name, first, last }, cancellationToken: ct));
+            if (tenant is not null)
+            {
+                await using var t = await tenant.CreateAsync(ct);
+                await t.ExecuteAsync(new CommandDefinition(
+                    "UPDATE meta.AppUser SET UserName = @name WHERE UserId = @id AND IsDeleted = 0 AND AppId <> @appId",
+                    new { id, name, appId }, cancellationToken: ct));
+            }
+            _renamed.Enqueue($"'{current}' -> '{name}'");
+        }
+    }
+
+    /// <summary>Renames done since the last call (for the operator's log).</summary>
+    public IReadOnlyList<string> TakeRenamed()
+    {
+        var list = new List<string>();
+        while (_renamed.TryDequeue(out var e)) list.Add(e);
+        return list;
     }
 
     /// <summary>Emails of the accounts created since the last call (for the operator's log).</summary>

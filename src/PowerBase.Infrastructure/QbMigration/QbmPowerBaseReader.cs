@@ -13,7 +13,7 @@ namespace PowerBase.Infrastructure.QbMigration;
 public sealed class QbmPowerBaseReader(ITenantConnectionFactory tenant, Func<SqlConnection> control, IEncryptionService? encryption = null)
 {
     /// <summary>Accounts for QuickBase users who aren't tenant members (see <see cref="QbmMissingUsers"/>), cached per reader.</summary>
-    public QbmMissingUsers MissingUsers { get; } = new(control);
+    public QbmMissingUsers MissingUsers { get; } = new(control, tenant);
 
     public sealed record PbTable(long Id, long AppId, string Name, string? Alias, long? KeyFieldId);
 
