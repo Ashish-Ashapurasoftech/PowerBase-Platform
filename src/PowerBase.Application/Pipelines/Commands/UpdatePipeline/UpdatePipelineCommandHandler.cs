@@ -63,6 +63,10 @@ public class UpdatePipelineCommandHandler
         bool isTransitioningToActive = !pipeline.IsActive && command.IsActive;
         bool isTransitioningToInactive = pipeline.IsActive && !command.IsActive;
 
+        // Setting a PowerFlow up is open to whoever may create it, but switching it on starts an automation: that needs "update".
+        if (isTransitioningToActive)
+            await _appAccessService.RequirePermissionByAppIdAsync(pipeline.AppId, PowerBase.Domain.Constants.PermissionCodes.PowerFlowsUpdate, ct);
+
         if (command.IsActive)
         {
             var steps = await _pipelineRepo.GetStepsByPipelineIdAsync(pipeline.Id, ct);

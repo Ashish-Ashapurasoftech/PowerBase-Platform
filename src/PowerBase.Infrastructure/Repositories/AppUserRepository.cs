@@ -113,6 +113,7 @@ public class AppUserRepository : TenantRepositoryBase, IAppUserRepository
         FROM meta.AppUser au
         JOIN meta.AppRole ar ON ar.Id = au.AppRoleId
         WHERE au.AppId = @appId AND au.UserId = @userId AND au.IsDeleted = 0 AND au.Status = 'Active'
+          AND ar.IsDeleted = 0 AND ISNULL(ar.IsDisabled, 0) = 0
         ORDER BY ISNULL(ar.Rank, 999999) ASC, au.CreatedOn ASC
         """;
 
@@ -188,6 +189,7 @@ public class AppUserRepository : TenantRepositoryBase, IAppUserRepository
             FROM meta.AppUser au
             JOIN meta.AppRole ar ON ar.Id = au.AppRoleId
             WHERE au.AppId = @appId AND au.UserId = @userId AND au.IsDeleted = 0
+              AND ar.IsDeleted = 0 AND ISNULL(ar.IsDisabled, 0) = 0
 
             UNION ALL
 
@@ -199,6 +201,7 @@ public class AppUserRepository : TenantRepositoryBase, IAppUserRepository
             WHERE ga.AppId     = @appId
               AND gm.UserId    = @userId
               AND gm.IsDeleted = 0 AND g.IsDeleted = 0 AND ga.IsDeleted = 0
+              AND ar.IsDeleted = 0 AND ISNULL(ar.IsDisabled, 0) = 0
         ) AS AllRoles
         ORDER BY SortRank ASC
         """;
@@ -209,6 +212,7 @@ public class AppUserRepository : TenantRepositoryBase, IAppUserRepository
             FROM meta.AppUser au
             JOIN meta.AppRole ar ON ar.Id = au.AppRoleId
             WHERE au.AppId = @appId AND au.UserId = @userId AND au.IsDeleted = 0
+              AND ar.IsDeleted = 0 AND ISNULL(ar.IsDisabled, 0) = 0
 
             UNION ALL
 
@@ -220,6 +224,7 @@ public class AppUserRepository : TenantRepositoryBase, IAppUserRepository
             WHERE ga.AppId     = @appId
               AND gm.UserId    = @userId
               AND gm.IsDeleted = 0 AND g.IsDeleted = 0 AND ga.IsDeleted = 0
+              AND ar.IsDeleted = 0 AND ISNULL(ar.IsDisabled, 0) = 0
         ) AS AllRoles
         ORDER BY SortRank ASC
         """;
@@ -231,6 +236,7 @@ public class AppUserRepository : TenantRepositoryBase, IAppUserRepository
         JOIN meta.AppRolePermission arp ON arp.AppRoleId = ar.Id
         JOIN meta.Permission p ON p.Id = arp.PermissionId
         WHERE au.AppId = @appId AND au.UserId = @userId AND au.IsDeleted = 0
+          AND ar.IsDeleted = 0 AND ISNULL(ar.IsDisabled, 0) = 0
         """;
 
     private const string GetAppPermissionsSql = """
@@ -240,6 +246,7 @@ public class AppUserRepository : TenantRepositoryBase, IAppUserRepository
         JOIN meta.AppRolePermission arp ON arp.AppRoleId = ar.Id
         JOIN meta.Permission p ON p.Id = arp.PermissionId
         WHERE au.AppId = @appId AND au.UserId = @userId AND au.IsDeleted = 0
+          AND ar.IsDeleted = 0 AND ISNULL(ar.IsDisabled, 0) = 0
         
         UNION
         
@@ -253,12 +260,15 @@ public class AppUserRepository : TenantRepositoryBase, IAppUserRepository
         WHERE ga.AppId = @appId 
           AND gm.UserId = @userId
           AND gm.IsDeleted = 0 AND g.IsDeleted = 0 AND ga.IsDeleted = 0
+          AND ar.IsDeleted = 0 AND ISNULL(ar.IsDisabled, 0) = 0
         """;
 
     private const string GetUserAppRoleIdsSql = """
         SELECT DISTINCT au.AppRoleId
         FROM meta.AppUser au
+        JOIN meta.AppRole ar ON ar.Id = au.AppRoleId
         WHERE au.AppId = @appId AND au.UserId = @userId AND au.IsDeleted = 0
+          AND ar.IsDeleted = 0 AND ISNULL(ar.IsDisabled, 0) = 0
 
         UNION
 
@@ -266,9 +276,11 @@ public class AppUserRepository : TenantRepositoryBase, IAppUserRepository
         FROM meta.GroupMember gm
         JOIN meta.[Group] g ON g.Id = gm.GroupId
         JOIN meta.GroupApp ga ON ga.GroupId = g.Id
+        JOIN meta.AppRole ar ON ar.Id = ga.AppRoleId
         WHERE ga.AppId = @appId 
           AND gm.UserId = @userId
           AND gm.IsDeleted = 0 AND g.IsDeleted = 0 AND ga.IsDeleted = 0
+          AND ar.IsDeleted = 0 AND ISNULL(ar.IsDisabled, 0) = 0
         """;
 
     private const string GetUserAppRoleNamesSql = """
@@ -276,6 +288,7 @@ public class AppUserRepository : TenantRepositoryBase, IAppUserRepository
         FROM meta.AppUser au
         JOIN meta.AppRole ar ON ar.Id = au.AppRoleId
         WHERE au.AppId = @appId AND au.UserId = @userId AND au.IsDeleted = 0
+          AND ar.IsDeleted = 0 AND ISNULL(ar.IsDisabled, 0) = 0
 
         UNION
 
@@ -287,6 +300,7 @@ public class AppUserRepository : TenantRepositoryBase, IAppUserRepository
         WHERE ga.AppId = @appId
           AND gm.UserId = @userId
           AND gm.IsDeleted = 0 AND g.IsDeleted = 0 AND ga.IsDeleted = 0
+          AND ar.IsDeleted = 0 AND ISNULL(ar.IsDisabled, 0) = 0
         """;
 
     private const string RemoveSql = """
@@ -718,6 +732,7 @@ public class AppUserRepository : TenantRepositoryBase, IAppUserRepository
                 JOIN meta.AppRolePermission arp ON arp.AppRoleId = ar.Id
                 JOIN meta.Permission p ON p.Id = arp.PermissionId
                 WHERE au.AppId = @appId AND au.UserPublicId = @userPublicId AND au.IsDeleted = 0
+                  AND ar.IsDeleted = 0 AND ISNULL(ar.IsDisabled, 0) = 0
                 
                 UNION
                 
@@ -737,7 +752,9 @@ public class AppUserRepository : TenantRepositoryBase, IAppUserRepository
                   AND gm.UserId = u.UserId 
                   AND gm.IsDeleted = 0 
                   AND g.IsDeleted = 0 
-                  AND ga.IsDeleted = 0;";
+                  AND ga.IsDeleted = 0
+                  AND ar.IsDeleted = 0
+                  AND ISNULL(ar.IsDisabled, 0) = 0;";
 
             var permissions = (await conn.QueryAsync<string>(GetPermissionsSql, new { appId, userPublicId })).ToList();
 

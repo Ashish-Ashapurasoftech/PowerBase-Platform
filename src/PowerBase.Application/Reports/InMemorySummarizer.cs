@@ -48,6 +48,12 @@ internal static class InMemorySummarizer
         if (groupByFields.Any(g => IsComputed(g.Field)) || (seriesField is not null && IsComputed(seriesField)))
             return true;
 
+        // A condition on an ENCRYPTED field (a report's own filter, or a role's Custom Rules) can't run in SQL — the column holds
+        // ciphertext, so it would match nothing — and is judged in memory over the decrypted rows (see SummarizeAsync). Grouping or
+        // aggregating an encrypted field stays in SQL: the SQL path decrypts those labels itself.
+        var encryptedFids = allFields.Where(f => f.Fid.HasValue && f.IsEncrypted).Select(f => (long)f.Fid!.Value).ToHashSet();
+        if (encryptedFids.Count > 0 && FormulaFilterSorter.TreeContainsFormulaField(filterTree, encryptedFids)) return true;
+
         var computedFids = allFields.Where(IsComputed).Select(f => (long)f.Fid!.Value).ToHashSet();
         if (computedFids.Count == 0) return false;
         return aggregations.Any(a => computedFids.Contains(a.FieldId))

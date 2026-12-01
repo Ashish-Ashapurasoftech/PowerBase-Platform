@@ -20,8 +20,7 @@ public class UpdateAppCommandHandler
 
     public async Task HandleAsync(UpdateAppCommand command, CancellationToken ct = default)
     {
-        // Enforce App Administrator privileges explicitly
-        await _appAccessService.RequireAppRoleAsync(command.AppPublicId, "Administrator", ct);
+        await _appAccessService.RequirePermissionByAppPublicIdAsync(command.AppPublicId, PermissionCodes.AppsUpdate, ct);
 
         var validator = new UpdateAppCommandValidator();
         var validation = await validator.ValidateAsync(command, ct);

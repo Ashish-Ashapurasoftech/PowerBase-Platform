@@ -643,6 +643,17 @@ public class RecordRepository : TenantRepositoryBase, IRecordRepository
         var where = "IsDeleted = 0";
         var parentFieldLookup = BuildFieldLookup(allParentFields ?? labelFields);
 
+        // A role rule on an encrypted field (e.g. Region contains East in an encrypted app) can't be a WHERE clause — the column holds
+        // ciphertext, so it would match nothing and the picker would list no record at all. Judged in memory over the decrypted rows
+        // instead, as a record read does; the matching Ids then narrow the SQL like any other id list.
+        if (roleFilter is not null
+            && await MatchingIdsWhenEncryptedAsync(parentTable, allParentFields ?? labelFields, roleFilter, restrictToCreatedBy, ct) is { } roleIds)
+        {
+            onlyRowIds = onlyRowIds is null ? roleIds : onlyRowIds.Intersect(roleIds).ToList();
+            roleFilter = null;
+            restrictToCreatedBy = null;
+        }
+
         if (roleFilter is not null || extraFilter is not null || restrictToCreatedBy.HasValue)
         {
             // One tree, one builder call: two calls on the same parameter bag would reuse the same parameter names.
@@ -750,6 +761,31 @@ public class RecordRepository : TenantRepositoryBase, IRecordRepository
         return list;
     }
 
+    /// <summary>The Ids of the rows matching <paramref name="filter"/> (and, with <paramref name="restrictToCreatedBy"/>, created by that
+    /// user) when the filter reads an encrypted field — judged in memory over the decrypted rows, since SQL only sees ciphertext. Null
+    /// when the filter reads none: the caller keeps its SQL path. Calculated (Formula / Lookup / Summary) conditions have no column and are left out,
+    /// as in <see cref="ExistsWithViewFilterAsync"/>.</summary>
+    private async Task<IReadOnlyList<long>?> MatchingIdsWhenEncryptedAsync(
+        AppTable table, IReadOnlyList<AppField> fields, FilterGroup? filter, long? restrictToCreatedBy, CancellationToken ct)
+    {
+        if (filter is null) return null;
+        bool appEncrypted;
+        await using (var encConnection = await ConnectionFactory.CreateAsync(ct))
+            appEncrypted = (await GetEncryptionContextAsync(encConnection, table.AppId, null, ct)).IsAppEncrypted;
+        if (!EncryptedRowFilter.TouchesEncrypted(filter, fields, appEncrypted)) return null;
+
+        var rows = await ListAllRowsDecryptedAsync(table, fields, ct);
+        if (restrictToCreatedBy.HasValue)
+            rows = rows.Where(r => r.TryGetValue("CreatedBy", out var cb) && cb is not null
+                && Convert.ToInt64(cb, System.Globalization.CultureInfo.InvariantCulture) == restrictToCreatedBy.Value).ToList();
+
+        var inMemoryFilter = PruneComputedConditions(filter, fields);
+        if (inMemoryFilter is null)
+            return rows.Where(r => r.TryGetValue("Id", out var id) && id is not null)
+                .Select(r => Convert.ToInt64(r["Id"], System.Globalization.CultureInfo.InvariantCulture)).ToList();
+        return EncryptedRowFilter.MatchingIds(rows, fields, inMemoryFilter);
+    }
+
     /// <inheritdoc />
     public async Task<IReadOnlyList<long>> ListMatchingRowIdsAsync(
         AppTable table, IReadOnlyList<AppField> fields,
@@ -759,6 +795,10 @@ public class RecordRepository : TenantRepositoryBase, IRecordRepository
         int timeoutSeconds = 30,
         CancellationToken ct = default)
     {
+        // A filter on an encrypted field can't run in SQL (ciphertext): judged in memory over the decrypted rows.
+        if (await MatchingIdsWhenEncryptedAsync(table, fields, filterTree, restrictToCreatedBy, ct) is { } inMemoryIds)
+            return inMemoryIds.Take(maxRows).ToList();
+
         var parameters = new DynamicParameters();
         var fieldLookup = BuildFieldLookup(fields);
         var filterWhere = BuildFilterTreeWhere(filterTree, parameters, fieldLookup) + BuildOwnerWhere(restrictToCreatedBy, parameters);

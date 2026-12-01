@@ -381,8 +381,16 @@ builder.Services.AddScoped<ReportConfigValidatorRegistry>();
 builder.Services.AddHttpContextAccessor();
 builder.Services.AddSingleton<PowerBase.Formula.FormulaEngine>();
 builder.Services.AddSingleton<PowerBase.Application.Common.Interfaces.IFormulaRuntimeContext, PowerBase.API.Services.FormulaRuntimeContext>();
-builder.Services.AddScoped<PowerBase.Application.Formulas.IFormulaProjector, PowerBase.Application.Formulas.FormulaProjector>();
-builder.Services.AddScoped<PowerBase.Application.Relationships.IRelationalProjector, PowerBase.Application.Relationships.RelationalProjector>();
+builder.Services.AddScoped<PowerBase.Application.Formulas.FormulaProjector>();
+// Formulas built on a field the user may not see are blank for them.
+builder.Services.AddScoped<PowerBase.Application.Formulas.IFormulaProjector>(sp =>
+    Microsoft.Extensions.DependencyInjection.ActivatorUtilities.CreateInstance<PowerBase.Application.Formulas.PermissionAwareFormulaProjector>(
+        sp, sp.GetRequiredService<PowerBase.Application.Formulas.FormulaProjector>()));
+builder.Services.AddScoped<PowerBase.Application.Relationships.RelationalProjector>();
+// Reads go through the user-aware wrapper: lookups / references pull nothing from records or fields the user may not see.
+builder.Services.AddScoped<PowerBase.Application.Relationships.IRelationalProjector>(sp =>
+    Microsoft.Extensions.DependencyInjection.ActivatorUtilities.CreateInstance<PowerBase.Application.Relationships.PermissionAwareRelationalProjector>(
+        sp, sp.GetRequiredService<PowerBase.Application.Relationships.RelationalProjector>()));
 builder.Services.AddScoped<PowerBase.Application.Formulas.Queries.ValidateFormulaQueryHandler>();
 builder.Services.AddScoped<PowerBase.Application.Formulas.Queries.EvaluateFormulaQueryHandler>();
 builder.Services.AddScoped<PowerBase.Application.Formulas.IFormulaExpressionValidator, PowerBase.Application.Formulas.FormulaExpressionValidator>();

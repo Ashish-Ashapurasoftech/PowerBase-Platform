@@ -427,6 +427,11 @@ public class RunReportQueryHandler
         // Intersect report columns with fields the role can see (drop None-access fields)
         var visibleFieldIds = access.VisibleFields.Where(f => f.Fid.HasValue).Select(f => (long)f.Fid!.Value).ToHashSet();
         var selectedFields = await Timed("columns", ReportColumnResolver.ResolveAsync(definition, allFields, visibleFieldIds, _reportRepo, table.PublicId, ct));
+        // A field hidden by Data Permissions (Field access = None) is hidden from the DATA, not removed from the report: its column is
+        // still listed (below), but only selectedFields are ever read, so it has no value in any row.
+        var displayFields = access.Unrestricted ? selectedFields
+            : await ReportColumnResolver.ResolveAsync(definition, allFields,
+                allFields.Where(f => f.Fid.HasValue).Select(f => (long)f.Fid!.Value).ToHashSet(), _reportRepo, table.PublicId, ct);
 
         // Merge role record filter into the report's filter tree.
         // NOTE: ViewFilter is intentionally merged BEFORE runtime filters but we must track it
@@ -452,7 +457,7 @@ public class RunReportQueryHandler
             }
         }
 
-        var columns = selectedFields.Select(f => new ReportColumnInfo
+        var columns = displayFields.Select(f => new ReportColumnInfo
         {
             FieldId = f.Fid.HasValue ? (long)f.Fid.Value : f.Id,
             Key = (f.Fid.HasValue ? (long)f.Fid.Value : f.Id).ToString(),

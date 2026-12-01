@@ -126,6 +126,9 @@ public class UpdateAppRoleCommandHandler
             }
         }
 
+        if (command.IsDisabled == true && role.Name == "Administrator")
+            throw new UnauthorizedActionException("The Administrator role cannot be disabled.");
+
         if (command.Permissions != null)
         {
             if (!isAuthorizedToConfigure)
@@ -145,9 +148,10 @@ public class UpdateAppRoleCommandHandler
                 }
             }
 
-            // "Run report" is no longer offered on the role page: every role always has it — except a role with no
-            // permissions at all, which is how "Disable access to app" is stored.
-            var codes = command.Permissions.Count == 0 || command.Permissions.Contains(PermissionCodes.ReportsRun)
+            // "Run report" is no longer offered on the role page: every active role always has it.
+            // Disabled roles keep their saved permissions intact via Meta.AppRole.IsDisabled.
+            bool effectiveDisabled = command.IsDisabled ?? role.IsDisabled;
+            var codes = (effectiveDisabled && command.Permissions.Count == 0) || command.Permissions.Contains(PermissionCodes.ReportsRun)
                 ? command.Permissions
                 : command.Permissions.Append(PermissionCodes.ReportsRun).ToList();
 
@@ -161,6 +165,11 @@ public class UpdateAppRoleCommandHandler
         {
             var before = await LoadTableGrantsAsync(role.Id, ct);
             await SaveTableExclusionsAsync(role, before?.Codes.ToList() ?? [], command.TableExclusions, before, isAuthorizedToConfigure, app.Id, ct);
+        }
+
+        if (command.IsDisabled.HasValue && command.IsDisabled.Value != role.IsDisabled)
+        {
+            await _appRoleRepo.SetDisabledAsync(role.Id, command.IsDisabled.Value, ct);
         }
 
         string? renamedTo = null;

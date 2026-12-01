@@ -3,6 +3,10 @@ namespace PowerBase.Application.Common.Interfaces;
 public interface IAppAccessService
 {
     Task RequirePermissionByAppPublicIdAsync(Guid appPublicId, string permissionCode, CancellationToken ct = default);
+    /// <summary>App Users endpoints: Super Admin, Tenant Admin and the app owner always pass; anyone else needs ANY of
+    /// <paramref name="anyOfPermissionCodes"/> (none given = just being a member of the app). Which roles a user may add,
+    /// change or remove (rank / "manageable roles") is still decided in the command handlers.</summary>
+    Task RequireAppUsersAccessByAppPublicIdAsync(Guid appPublicId, string[] anyOfPermissionCodes, CancellationToken ct = default);
     Task RequirePermissionByTablePublicIdAsync(Guid tablePublicId, string permissionCode, CancellationToken ct = default);
     Task RequirePermissionByReportPublicIdAsync(Guid reportPublicId, string permissionCode, CancellationToken ct = default);
     Task RequirePermissionByAppIdAsync(long appId, string permissionCode, CancellationToken ct = default);
@@ -11,6 +15,9 @@ public interface IAppAccessService
     Task RequirePermissionByFormRulePublicIdAsync(Guid rulePublicId, string permissionCode, CancellationToken ct = default);
     Task RequirePermissionByPagePublicIdAsync(Guid pagePublicId, string permissionCode, CancellationToken ct = default);
     Task RequirePermissionByPipelinePublicIdAsync(Guid pipelinePublicId, string permissionCode, CancellationToken ct = default);
+    /// <summary>Changing a PowerFlow (name, description, steps): its owner needs PowerFlows "update" — or, for a flow still switched off (a draft
+    /// being set up), just "create". Switching it on, scheduling it and running it are not covered: those need "update".</summary>
+    Task RequirePipelineEditAsync(Guid pipelinePublicId, CancellationToken ct = default);
     Task RequirePermissionByRolePublicIdAsync(Guid rolePublicId, string permissionCode, CancellationToken ct = default);
     /// <summary>Checks permission via the app that owns the specified relationship.</summary>
     Task RequirePermissionByRelationshipPublicIdAsync(Guid relationshipPublicId, string permissionCode, CancellationToken ct = default);
