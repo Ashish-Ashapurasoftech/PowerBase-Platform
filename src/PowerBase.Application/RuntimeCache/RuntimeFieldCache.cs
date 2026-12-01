@@ -25,12 +25,13 @@ public sealed class RuntimeCacheOptions
     public int StaleBuildMinutes { get; set; } = 10;
 
     /// <summary>The most id ranges the builder works out at the same time in this whole process, whichever job asks: the report's own job
-    /// and the app-wide job share it. Every range holds a batch of records with their lookups in memory, so this bounds the builder's memory.</summary>
-    public int MaxWorkers { get; set; } = 3;
+    /// and the app-wide job share it (8 is also the ceiling of automatic mode, <c>Reports:Summary:MaxAutoWorkers</c>). How many of them work
+    /// at a moment is decided by the load (<c>Reports:Summary:ParallelWorkers</c> = 0: database, CPU and memory), not by this number.</summary>
+    public int MaxWorkers { get; set; } = 8;
 
-    /// <summary>Records per batch when several workers run (<see cref="BatchSize"/> is for a single worker): smaller batches keep the
-    /// memory of many workers small.</summary>
-    public int ParallelBatchSize { get; set; } = 1000;
+    /// <summary>Records per batch when several workers run. 0 (the default) = the same <see cref="BatchSize"/> as a single worker; a smaller
+    /// number keeps the memory of many workers lower at the price of more round trips.</summary>
+    public int ParallelBatchSize { get; set; }
 
     /// <summary>A further range waits while the memory of this API's container is at or above this percent and another range is working.
     /// The first range never waits, so a build is slowed, never stopped.</summary>

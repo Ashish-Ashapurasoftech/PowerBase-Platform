@@ -86,12 +86,13 @@ public sealed class RuntimeCacheBuilder(
             var readFields = ReportFieldPruning.FieldsToRead(allFields, used);
             var projectFields = ReportFieldPruning.FieldsToProject(allFields, used);
             var formulaFields = ReportFieldPruning.FieldsForFormulas(allFields, used);
-            // The builder's memory is bounded: at most RuntimeCache:MaxWorkers ranges at a time in the whole process (the limiter), and smaller
-            // batches while several workers run. A build that outgrows the API's memory gets the whole container killed.
+            // The builder's memory is watched: at most RuntimeCache:MaxWorkers ranges at a time in the whole process (the limiter, which also
+            // holds a further range back while the container's memory is high), and automatic mode adds or takes away workers with the load.
+            // A build that outgrows the API's memory gets the whole container killed.
             var cacheOptions = options.Value;
             var summary = (summaryOptions?.Value ?? new ReportSummaryOptions()).WithWorkerCap(cacheOptions.MaxWorkers);
             var parallel = workers is not null && summary.ParallelWorkers != 1;
-            var batchSize = Math.Max(100, parallel ? Math.Min(cacheOptions.BatchSize, cacheOptions.ParallelBatchSize) : cacheOptions.BatchSize);
+            var batchSize = Math.Max(100, parallel && cacheOptions.ParallelBatchSize > 0 ? Math.Min(cacheOptions.BatchSize, cacheOptions.ParallelBatchSize) : cacheOptions.BatchSize);
 
             async Task GuardedAsync(Func<Task> work, CancellationToken token)
             {

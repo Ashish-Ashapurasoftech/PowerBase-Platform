@@ -295,6 +295,34 @@ public class RuntimeFieldCacheTests
     }
 
     [Fact]
+    public void TheBuilderOptions_KeepTheFullBatchAndTheUsualCeiling_ByDefault()
+    {
+        var options = new RuntimeCacheOptions();
+
+        options.BatchSize.Should().Be(5000);
+        options.ParallelBatchSize.Should().Be(0, "0 = the same batch size as one worker: automatic mode is not slowed by smaller batches");
+        options.MaxWorkers.Should().Be(8, "the ceiling of automatic mode, not a lower cap");
+    }
+
+    [Fact]
+    public async Task BuildFieldAsync_ByDefault_SeveralWorkersKeepTheFullBatchSize()
+    {
+        const int count = 12_000;   // ranges are at least one batch (5,000 ids): three ranges for three workers
+        var table = new AppTable { Id = 80, AppId = 1 };
+        var field = Formula(14, "Formula_Number", "[F1] * 2");
+        var fields = new List<AppField> { new() { Id = 1, AppTableId = 80, Fid = 1, TypeCode = "Number", Name = "F1" }, field };
+        _store.TryStartAsync(Arg.Any<long>(), Arg.Any<long>(), Arg.Any<int>(), Arg.Any<long>(), Arg.Any<CancellationToken>()).Returns(true);
+        var sizes = new System.Collections.Concurrent.ConcurrentBag<int>();
+        var factory = Substitute.For<IReportWorkerFactory>();
+        factory.Create().Returns(_ => { var (r, f) = Projectors(); return new SummaryWorker(WatchedRepo(count, 0, _ => { }, sizes.Add), r, f); });
+        var cache = new RuntimeCacheOptions { Enabled = true, BatchSize = 5000 };   // ParallelBatchSize and MaxWorkers as shipped
+
+        await BuilderWithWorkers(RangeRepo(count), factory, new ReportSummaryOptions { ParallelWorkers = 3, RangeIds = 100 }, null, cache).BuildFieldAsync(table, fields, field, 0);
+
+        sizes.Should().NotBeEmpty().And.OnlyContain(s => s == 5000);
+    }
+
+    [Fact]
     public async Task BuildFieldAsync_WhileSeveralWorkersRun_ReadsSmallerBatchesThanOneWorkerDoes()
     {
         const int count = 450;
