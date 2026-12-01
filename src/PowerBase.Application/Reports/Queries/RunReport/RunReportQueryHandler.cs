@@ -166,6 +166,7 @@ public class RunReportQueryHandler
     private bool _skipTotals;
     private readonly IMetadataCache? _cache;
     private readonly IReportWorkerFactory? _summaryWorkers;
+    private readonly ISummaryResourceMonitor? _summaryMonitor;
     private readonly Common.Configurations.ReportSummaryOptions? _summaryOptions;
 
     /// <summary>The fields as SQL is to read them: Ready stored fields as their c_{fid} stand-ins, translated formulas as their
@@ -205,10 +206,12 @@ public class RunReportQueryHandler
         IRelationshipRepository? relRepo = null,
         IMetadataCache? cache = null,
         IReportWorkerFactory? summaryWorkers = null,
-        Microsoft.Extensions.Options.IOptions<Common.Configurations.ReportSummaryOptions>? summaryOptions = null)
+        Microsoft.Extensions.Options.IOptions<Common.Configurations.ReportSummaryOptions>? summaryOptions = null,
+        ISummaryResourceMonitor? summaryMonitor = null)
     {
         _summaryWorkers = summaryWorkers;
         _summaryOptions = summaryOptions?.Value;
+        _summaryMonitor = summaryMonitor;
         _cache = cache;
         _materialized = materialized;
         _relRepo = relRepo;
@@ -2411,7 +2414,7 @@ public class RunReportQueryHandler
                 _recordRepo, _relationalProjector, _formulaProjector,
                 table, rowGroupSpecs, queryAggregations, allFields,
                 summaryFilterTree, access.RestrictToCreatedBy, seriesField, seriesMode, summarySort, ct,
-                new InMemorySummarizer.SummaryRunSettings(_logger, _summaryWorkers, _summaryOptions, Kind: "summary"))
+                new InMemorySummarizer.SummaryRunSettings(_logger, _summaryWorkers, _summaryOptions, Kind: "summary", Monitor: _summaryMonitor, TenantId: _queryContext.TenantId))
             : await _recordRepo.SummarizeAsync(
                 table, sql.RowGroups, queryAggregations, sql.Fields,
                 filterTree: summaryFilterTree, restrictToCreatedBy: access.RestrictToCreatedBy,
