@@ -31,9 +31,11 @@ public sealed class QbReportService
     private readonly IAppRepository _apps;
     private readonly QbReferenceTypes _referenceTypes;
 
+    private readonly IServiceProvider? _services;
     public QbReportService(IReportRepository reports, IAppTableRepository tables, IAppFieldRepository fields, IUserRepository users,
-        IAppAccessService access, GetReportQueryHandler getReport, RunReportQueryHandler runReport, QbUserValueResolver userValues, IAppRepository apps, QbReferenceTypes referenceTypes)
+        IAppAccessService access, GetReportQueryHandler getReport, RunReportQueryHandler runReport, QbUserValueResolver userValues, IAppRepository apps, QbReferenceTypes referenceTypes, IServiceProvider? services = null)
     {
+        _services = services;
         _referenceTypes = referenceTypes;
         _apps = apps;
         _userValues = userValues;
@@ -58,6 +60,23 @@ public sealed class QbReportService
         if (table.PublicId != tableId)
             throw QbApiException.NotFound($"Report with Id \"{reportId}\" not found.");
         return (report, table);
+    }
+
+    /// <summary>
+    /// getTableReports: every report of the table the caller can see, oldest first (Quickbase lists by report id), each
+    /// in the getReport shape. The table's hidden "Default Report Settings" record is not a report and is left out.
+    /// </summary>
+    public async Task<IReadOnlyList<QbReportResponse>> GetTableReportsAsync(Guid tableId, CancellationToken ct)
+    {
+        var settings = await _reports.GetDefaultSettingsRecordAsync(tableId, ct);
+        var list = new List<QbReportResponse>();
+        foreach (var r in (await _reports.ListByTableAsync(tableId, ct)).OrderBy(r => r.Id))
+        {
+            if (settings is not null && r.Id == settings.Id) continue;
+            try { list.Add(await GetReportAsync(r.PublicId, tableId, ct)); }
+            catch (QbApiException e) when (e.StatusCode is 403 or 404) { } // not visible to this caller
+        }
+        return list;
     }
 
     public async Task<QbReportResponse> GetReportAsync(Guid reportId, Guid tableId, CancellationToken ct)
@@ -97,7 +116,8 @@ public sealed class QbReportService
                 SortBy = type != "table" ? null : SortBy(report.ReportType, def),
                 GroupBy = type == "chart" ? null : GroupBy(report.ReportType, def),
             },
-            Properties = Properties(type, def),
+            Properties = Properties(type, def, type == "table" ? SortBy(report.ReportType, def) : null),
+            ReportCaching = new Dictionary<string, object?> { ["behavior"] = "table" },
             UsedLast = null,
             UsedCount = null,
         };
@@ -142,12 +162,28 @@ public sealed class QbReportService
         var m => Kebab(m),
     };
 
-    private static IDictionary<string, object?> Properties(string type, ReportDefinition def)
+    /// <summary>A report whose first sort is Date Modified newest first is Quickbase's "only new or changed records" report
+    /// (its List Changes); API_DoQuery treats it the same way (QbXmlQueryActions.Qyopts).</summary>
+    public static bool OnlyNewOrChanged(IReadOnlyList<QbSortBy>? sort) =>
+        sort is { Count: > 0 } && sort[0].FieldId == QbIds.DATE_MODIFIED_FID && sort[0].Order == "DESC";
+
+    /// <summary>The first sort of a stored report definition (getAppTables default sort), or null.</summary>
+    public static QbSortBy? FirstSort(Report report)
+    {
+        try
+        {
+            var def = System.Text.Json.JsonSerializer.Deserialize<ReportDefinition>(report.Definition) ?? new ReportDefinition();
+            return SortBy(report.ReportType, def).FirstOrDefault();
+        }
+        catch (System.Text.Json.JsonException) { return null; }
+    }
+
+    private static IDictionary<string, object?> Properties(string type, ReportDefinition def, IReadOnlyList<QbSortBy>? sort = null)
     {
         if (type == "table")
             return new Dictionary<string, object?>
             {
-                ["displayOnlyNewOrChangedRecords"] = false,
+                ["displayOnlyNewOrChangedRecords"] = OnlyNewOrChanged(sort),
                 ["showRowNumbers"] = true,
             };
         if (type == "summary")
@@ -205,6 +241,37 @@ public sealed class QbReportService
         var (report, table) = await LoadAsync(reportId, tableId, "member", ct);
         var start = skip ?? 0;
         var take = Math.Min(top ?? DEFAULT_TOP, MAX_TOP);
+
+        // A plain table report runs as the same query API_DoQuery qid= runs (filter, columns, sort), so its rows come back in
+        // Quickbase's order: choice lists, blank numbers / boxes, ties by the table's default sort then Record ID#.
+        if (report.ReportType == "Table" && _services?.GetService(typeof(QbRecordService)) is QbRecordService records)
+        {
+            var shape = await GetReportAsync(reportId, tableId, ct);
+            if (shape.Query.FormulaFields.Count == 0 && shape.Query.GroupBy is not { Count: > 0 })
+            {
+                var request = new QbQueryRequest
+                {
+                    From = QbIds.Format(tableId),
+                    Select = (shape.Query.Fields ?? Array.Empty<long>()).Select(f => System.Text.Json.JsonSerializer.SerializeToElement(f)).ToList(),
+                    Where = string.IsNullOrWhiteSpace(shape.Query.Filter) ? null : shape.Query.Filter,
+                    SortBy = shape.Query.SortBy is { Count: > 0 } sb
+                        ? System.Text.Json.JsonSerializer.SerializeToElement(sb.Select(s => new { fieldId = s.FieldId, order = s.Order }))
+                        : System.Text.Json.JsonSerializer.SerializeToElement(false),
+                    Options = new QbQueryOptions { Skip = start, Top = take },
+                };
+                var run = await records.QueryAsync(request, ct);
+                return new QbRunReportResponse
+                {
+                    Data = run.Data,
+                    Fields = run.Fields,
+                    Metadata = new QbRunMetadata
+                    {
+                        TotalRecords = run.Metadata.TotalRecords, NumRecords = run.Metadata.NumRecords, NumFields = run.Metadata.NumFields,
+                        Skip = start, Top = top,
+                    },
+                };
+            }
+        }
 
         var fields = await _fields.ListByTableAsync(table.Id, ct);
         var byFid = fields.Where(f => f.Fid.HasValue).GroupBy(f => (long)f.Fid!.Value).ToDictionary(g => g.Key, g => g.First());
@@ -282,6 +349,9 @@ public sealed class QbReportService
             }
             return cells;
         }).ToList();
+        if (isTable)
+            await _userValues.EnrichNamedUsersAsync(await _apps.GetPublicIdByIdAsync(table.AppId, ct), data,
+                QbRecordService.NamedUserKeys(columns.Select(c => c.FieldId).Distinct(), byFid, refTypes), ct);
 
         return new QbRunReportResponse
         {

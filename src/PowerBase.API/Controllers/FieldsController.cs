@@ -189,7 +189,8 @@ public class FieldsController : ControllerBase
             request.IsUnique, request.IsEncrypted, request.IsAutoFill, request.Settings, request.CommitMessage,
             request.SnapshotSourceFid, request.SnapshotEditable, IsSharedValues: request.IsSharedValues,
             InitializeSnapshotForExisting: request.InitializeSnapshotForExisting,
-            CheckExistingForDuplicates: request.CheckExistingForDuplicates), ct);
+            CheckExistingForDuplicates: request.CheckExistingForDuplicates,
+            HelpText: request.HelpText), ct);
         return NoContent();
     }
 
@@ -305,7 +306,7 @@ public class FieldsController : ControllerBase
 
     /// <summary>Soft-delete a field (does not run DROP COLUMN).</summary>
     [HttpDelete("tables/{tableId:guid}/fields/{publicId:guid}")]
-    [RequireAppPermission(PermissionCodes.FieldsUpdate, AppAccessResolver.ByTableId)]
+    [RequireAppPermission(PermissionCodes.FieldsDelete, AppAccessResolver.ByTableId)]
     [ProducesResponseType(StatusCodes.Status204NoContent)]
     [ProducesResponseType(StatusCodes.Status401Unauthorized)]
     [ProducesResponseType(StatusCodes.Status404NotFound)]
@@ -317,7 +318,7 @@ public class FieldsController : ControllerBase
 
     /// <summary>Soft-delete multiple fields.</summary>
     [HttpDelete("tables/{tableId:guid}/fields")]
-    [RequireAppPermission(PermissionCodes.FieldsUpdate, AppAccessResolver.ByTableId)]
+    [RequireAppPermission(PermissionCodes.FieldsDelete, AppAccessResolver.ByTableId)]
     [ProducesResponseType(StatusCodes.Status204NoContent)]
     [ProducesResponseType(StatusCodes.Status401Unauthorized)]
     public async Task<IActionResult> BulkDelete(

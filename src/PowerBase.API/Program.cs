@@ -469,6 +469,15 @@ builder.Services.AddScoped<IUserRepository, UserRepository>();
 builder.Services.AddScoped<ITenantRepository, TenantRepository>();
 builder.Services.AddScoped<ISystemRoleRepository, SystemRoleRepository>();
 builder.Services.AddScoped<IAuditRepository, AuditRepository>();
+// Application log (App Settings > Application Audit) — its own logs database, see AppLogMiddleware / migrations/logs.
+builder.Services.AddSingleton<PowerBase.Infrastructure.Persistence.LogsConnectionFactory>();
+builder.Services.AddSingleton<PowerBase.Application.AppLogs.IAppLogRepository, PowerBase.Infrastructure.AppLogs.AppLogRepository>();
+builder.Services.AddSingleton<PowerBase.Infrastructure.AppLogs.AppLogQueue>();
+builder.Services.AddSingleton<PowerBase.Application.AppLogs.IAppLogQueue>(sp => sp.GetRequiredService<PowerBase.Infrastructure.AppLogs.AppLogQueue>());
+builder.Services.AddScoped<PowerBase.Infrastructure.AppLogs.AppLogCollector>();
+builder.Services.AddScoped<PowerBase.Application.AppLogs.IAppLogCollector>(sp => sp.GetRequiredService<PowerBase.Infrastructure.AppLogs.AppLogCollector>());
+builder.Services.AddScoped<PowerBase.Application.AppLogs.AppLogQueryHandler>();
+builder.Services.AddHostedService<PowerBase.API.Workers.AppLogWriterWorker>();
 builder.Services.AddScoped<IAppFieldRepository, AppFieldRepository>();
 builder.Services.AddScoped<IFieldVersionRepository, FieldVersionRepository>();
 builder.Services.AddScoped<IFieldTypeRepository, FieldTypeRepository>();
@@ -667,6 +676,10 @@ builder.Services.AddScoped<DeleteAppRoleCommandHandler>();
 builder.Services.AddScoped<UpdateAppRoleCommandHandler>();
 builder.Services.AddScoped<PowerBase.Application.Apps.Commands.SetDefaultAppRole.SetDefaultAppRoleCommandHandler>();
 builder.Services.AddScoped<PowerBase.Application.Apps.Commands.SetAppRoleHomePage.SetAppRoleHomePageCommandHandler>();
+builder.Services.AddScoped<PowerBase.Application.Apps.Queries.GetRoleUiSettings.GetRoleUiSettingsQueryHandler>();
+builder.Services.AddScoped<PowerBase.Application.Relationships.RelationshipTableAccess>();
+builder.Services.AddScoped<PowerBase.Application.Apps.Queries.GetRoleTableExclusions.GetRoleTableExclusionsQueryHandler>();
+builder.Services.AddScoped<PowerBase.Application.Apps.Commands.UpdateRoleUiSettings.UpdateRoleUiSettingsCommandHandler>();
 builder.Services.AddScoped<PowerBase.Application.Pages.Queries.ResolveHomePage.ResolveHomePageQueryHandler>();
 builder.Services.AddScoped<PowerBase.Application.Apps.Queries.GetTablePermissions.GetTablePermissionsQueryHandler>();
 builder.Services.AddScoped<PowerBase.Application.Apps.Commands.UpdateTablePermissions.UpdateTablePermissionsCommandHandler>();
@@ -927,6 +940,7 @@ app.UseMiddleware<PowerBase.API.QuickbaseApi.Xml.QbXmlTokenMiddleware>();
 app.UseMiddleware<JwtMiddleware>();
 app.UseMiddleware<PowerBase.API.Middleware.RequestOriginMiddleware>();
 PowerBase.API.Middleware.TenantRateLimiting.UseTenantRateLimiting(app);   // after JwtMiddleware: the tenant is known
+app.UseMiddleware<PowerBase.API.Middleware.AppLogMiddleware>();
 app.MapControllers();
 // Liveness of the search pipeline (workers, outbox backlog, search service): counts and times only, no record data. Point an uptime probe
 // or Azure Monitor availability test at it.

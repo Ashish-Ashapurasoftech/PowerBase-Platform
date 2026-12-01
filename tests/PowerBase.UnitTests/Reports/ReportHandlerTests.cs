@@ -179,6 +179,38 @@ public class ReportHandlerTests
         result.All(r => r.Name == "My Report").Should().BeTrue();
     }
 
+    // Hidden reports are unlisted everywhere except where one is being picked (the dashboard designer), which asks for them.
+    [Fact]
+    public async Task ListReports_ByDefault_DoesNotAskForHiddenReports()
+    {
+        var app = new App { Id = 1, PublicId = Guid.NewGuid(), Name = "App" };
+        _appRepo.GetIdByPublicIdAsync(app.PublicId).Returns(app.Id);
+        _reportRepo.ListByAppAsync(app.Id, Arg.Any<CancellationToken>(), Arg.Any<bool>()).Returns(new List<Report>());
+        var sut = new ListReportsQueryHandler(_reportRepo, _appRepo, _tableRepo);
+
+        await sut.HandleAsync(new ListReportsQuery(app.PublicId));
+
+        await _reportRepo.Received(1).ListByAppAsync(app.Id, Arg.Any<CancellationToken>(), false);
+        await _reportRepo.DidNotReceive().ListByAppAsync(app.Id, Arg.Any<CancellationToken>(), true);
+    }
+
+    [Fact]
+    public async Task ListReports_WhenAskedToIncludeHidden_PassesItToTheRepository()
+    {
+        var app = new App { Id = 1, PublicId = Guid.NewGuid(), Name = "App" };
+        var table = MakeTable();
+        var hidden = MakeReport(table.Id);
+        hidden.Visibility = "Hidden";
+        _appRepo.GetIdByPublicIdAsync(app.PublicId).Returns(app.Id);
+        _reportRepo.ListByAppAsync(app.Id, Arg.Any<CancellationToken>(), true).Returns(new List<Report> { MakeReport(table.Id), hidden });
+        var sut = new ListReportsQueryHandler(_reportRepo, _appRepo, _tableRepo);
+
+        var result = await sut.HandleAsync(new ListReportsQuery(app.PublicId, IncludeHidden: true));
+
+        result.Should().HaveCount(2);
+        result.Should().Contain(r => r.Visibility == "Hidden");
+    }
+
     // --- RunReportQueryHandler ---
 
     [Fact]
@@ -347,7 +379,7 @@ public class ReportHandlerTests
     }
 
     [Fact]
-    public async Task RunReport_ReportBuilderWithoutTableAccess_MasksDataAndReturnsCountAndColumns()
+    public async Task RunReport_ReportBuilderWithoutTableAccess_GetsEmptyResult()
     {
         var table = MakeTable();
         var field1 = MakeField(1);
@@ -386,11 +418,11 @@ public class ReportHandlerTests
 
         var result = await sut.HandleAsync(new RunReportQuery(report.PublicId, 1, 20));
 
-        result.IsDataMasked.Should().BeTrue();
-        result.TotalCount.Should().Be(1);
-        result.Columns.Should().ContainSingle(c => c.FieldId == 1L);
-        // After fix: Table-type masked preview must return EMPTY Items — requirement says
-        // "row counts and aggregate outputs only — never raw record data".
+        // Data Permissions alone decide: View records = None means nothing at all, even for a report builder
+        // (the former masked builder preview was removed).
+        result.IsDataMasked.Should().BeFalse();
+        result.TotalCount.Should().Be(0);
+        result.Columns.Should().BeEmpty();
         result.Items.Should().BeEmpty();
     }
 
@@ -434,7 +466,7 @@ public class ReportHandlerTests
     }
 
     [Fact]
-    public async Task RunReport_TableType_MaskedPreview_ReturnsOnlyCountAndColumns_NoRows()
+    public async Task RunReport_ReportBuilder_WithoutTableAccess_GetsNothing_NoCountNoColumns()
     {
         // Arrange: genuine report builder (has reports:create) with NO table data access.
         // Must receive count + column structure ONLY — zero individual rows.
@@ -473,10 +505,11 @@ public class ReportHandlerTests
 
         var result = await sut.HandleAsync(new RunReportQuery(report.PublicId, 1, 20));
 
-        result.IsDataMasked.Should().BeTrue();
-        result.TotalCount.Should().Be(42);            // count is exposed so builder can see scale
-        result.Columns.Should().ContainSingle(c => c.FieldId == 1L); // structure visible
-        result.Items.Should().BeEmpty();              // ZERO individual rows — no raw data at all
+        // No masked preview any more: no count, no structure, no rows for a table the user may not view.
+        result.IsDataMasked.Should().BeFalse();
+        result.TotalCount.Should().Be(0);
+        result.Columns.Should().BeEmpty();
+        result.Items.Should().BeEmpty();
     }
 
     // --- What a table report reads and projects ---
