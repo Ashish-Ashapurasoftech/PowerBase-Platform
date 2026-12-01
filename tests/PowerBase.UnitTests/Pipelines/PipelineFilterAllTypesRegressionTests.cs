@@ -106,7 +106,9 @@ public class PipelineFilterAllTypesRegressionTests
     internal static readonly HashSet<string> ReportOperators = new(StringComparer.OrdinalIgnoreCase)
     {
         "wildcard", "not-wildcard", "not_wildcard", "includes", "not-includes", "not_includes", "during", "not-during", "not_during",
-        "is-current-user", "is_current_user", "is-not-current-user", "is_not_current_user"
+        "is-current-user", "is_current_user", "is-not-current-user", "is_not_current_user",
+        // "is between" a start and an end date: covered by PipelineFilterBetweenTests.
+        "between", "is-between", "not-between", "is-not-between"
     };
 
     public static IEnumerable<object[]> FieldsAndOperators() =>

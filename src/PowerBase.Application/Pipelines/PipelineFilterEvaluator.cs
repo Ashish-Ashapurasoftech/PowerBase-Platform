@@ -21,6 +21,11 @@ public class TriggerFilterRule
     // Records configuration fail deserialization.
     [JsonConverter(typeof(FilterScalarStringJsonConverter))]
     public string? Value { get; set; }
+    /// <summary>The end of an "is between" rule's range (the start is <see cref="Value"/>); both ends are included.</summary>
+    [JsonConverter(typeof(FilterScalarStringJsonConverter))]
+    public string? ValueEnd { get; set; }
+    /// <summary>The app's date format (MM-DD-YYYY, DD-MM-YYYY, …) a typed "is between" date is written in.</summary>
+    public string? FormatString { get; set; }
     public string? Type { get; set; } // "rule" or "nested"
     public List<TriggerFilterGroup>? Groups { get; set; }
 }
@@ -62,7 +67,7 @@ public static class PipelineFilterEvaluator
     public static readonly Dictionary<string, string[]> AllowedOperatorsByTypeCategory = new()
     {
         ["NUMBER"] = new[] { "equals", "=", "is", "not_equals", "not-equals", "<>", "!=", "is_not", "is-not", "greater_than", "greater-than", ">", "is-after", "after", "greater_than_or_equals", "greater-than-or-equal", "greater-than-or-equals", ">=", "is-on-or-after", "on-or-after", "on_or_after", "less_than", "less-than", "<", "is-before", "before", "less_than_or_equals", "less-than-or-equal", "less-than-or-equals", "<=", "is-on-or-before", "on-or-before", "on_or_before", "is_blank", "is-blank", "is-null", "is-empty", "is_empty", "is_not_blank", "is-not-blank", "is-not-null", "is-not-empty", "is_not_empty" },
-        ["DATE"] = new[] { "equals", "=", "is", "not_equals", "not-equals", "<>", "!=", "is_not", "is-not", "greater_than", "greater-than", ">", "is-after", "after", "greater_than_or_equals", "greater-than-or-equal", "greater-than-or-equals", ">=", "is-on-or-after", "on-or-after", "on_or_after", "less_than", "less-than", "<", "is-before", "before", "less_than_or_equals", "less-than-or-equal", "less-than-or-equals", "<=", "is-on-or-before", "on-or-before", "on_or_before", "is_blank", "is-blank", "is-null", "is-empty", "is_empty", "is_not_blank", "is-not-blank", "is-not-null", "is-not-empty", "is_not_empty", "during", "not-during", "not_during" },
+        ["DATE"] = new[] { "equals", "=", "is", "not_equals", "not-equals", "<>", "!=", "is_not", "is-not", "greater_than", "greater-than", ">", "is-after", "after", "greater_than_or_equals", "greater-than-or-equal", "greater-than-or-equals", ">=", "is-on-or-after", "on-or-after", "on_or_after", "less_than", "less-than", "<", "is-before", "before", "less_than_or_equals", "less-than-or-equal", "less-than-or-equals", "<=", "is-on-or-before", "on-or-before", "on_or_before", "is_blank", "is-blank", "is-null", "is-empty", "is_empty", "is_not_blank", "is-not-blank", "is-not-null", "is-not-empty", "is_not_empty", "during", "not-during", "not_during" , "between", "is-between", "not-between", "is-not-between" },
         // A time of day (Time, Formula_Time, a Lookup of a Time): equal / before / after — no "is during", a time is in no period.
         ["TIME"] = new[] { "equals", "=", "is", "not_equals", "not-equals", "<>", "!=", "is_not", "is-not", "greater_than", "greater-than", ">", "is-after", "after", "greater_than_or_equals", "greater-than-or-equal", "greater-than-or-equals", ">=", "is-on-or-after", "on-or-after", "on_or_after", "less_than", "less-than", "<", "is-before", "before", "less_than_or_equals", "less-than-or-equal", "less-than-or-equals", "<=", "is-on-or-before", "on-or-before", "on_or_before", "is_blank", "is-blank", "is-null", "is-empty", "is_empty", "is_not_blank", "is-not-blank", "is-not-null", "is-not-empty", "is_not_empty" },
         ["BOOLEAN"] = new[] { "equals", "=", "is", "not_equals", "not-equals", "<>", "!=", "is_not", "is-not", "is_true", "is-true", "is_false", "is-false", "is_blank", "is-blank", "is-null", "is-empty", "is_empty", "is_not_blank", "is-not-blank", "is-not-null", "is-not-empty", "is_not_empty" },
@@ -1123,6 +1128,27 @@ public static class PipelineFilterEvaluator
     /// ("Record Owner → Email"); see <see cref="PipelineUserFieldFilter"/>. Without it only the Id detail is known.</param>
     /// <param name="currentUserId">Who "the current user" is — for a trigger, the person whose change fired it. Without it no record is
     /// "the current user's".</param>
+    /// <summary>True for "is between" / "is not between" (a date range rule: <see cref="TriggerFilterRule.Value"/> to
+    /// <see cref="TriggerFilterRule.ValueEnd"/>).</summary>
+    public static bool IsBetweenOperator(string? op, out bool negated)
+    {
+        var clean = (op ?? string.Empty).Trim().ToLowerInvariant().Replace('_', '-');
+        negated = clean is "not-between" or "is-not-between";
+        return negated || clean is "between" or "is-between";
+    }
+
+    /// <summary>A typed filter date (any date operator, and both ends of "is between") as the comparison reads it: a date typed in the app's format (12-31-2020 for MM-DD-YYYY,
+    /// 31-12-2020 for DD-MM-YYYY) becomes yyyy-MM-dd; an ISO date, a relative day or a value that is not a date stays as it is.</summary>
+    public static string? BetweenDate(string? value, string? formatString)
+    {
+        if (string.IsNullOrWhiteSpace(value) || !PowerBase.Application.Imports.ImportDateFormats.IsDate(formatString)) return value;
+        // An ISO date or date-time (a picked earlier step's value, an older saved rule) is already unambiguous: kept with its time.
+        if (Regex.IsMatch(value.Trim(), @"^\d{4}-\d{1,2}-\d{1,2}([T ].*)?$")) return value;
+        return PowerBase.Application.Imports.ImportDateFormats.TryParseDate(value, formatString!, null, false, out var date, out _)
+            ? date.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)
+            : value;
+    }
+
     public static bool EvaluateRule(TriggerFilterRule rule, IReadOnlyDictionary<long, object?> valuesSource, IReadOnlyList<AppField> fields, ILogger? logger = null,
         IReadOnlyDictionary<long, PipelineUserDetails>? users = null, long? currentUserId = null)
     {
@@ -1135,6 +1161,16 @@ public static class PipelineFilterEvaluator
         }
 
         if (string.IsNullOrEmpty(rule.Field)) return true;
+
+        // "is between": on or after the start AND on or before the end (both ends included); "is not between" is the opposite.
+        if (IsBetweenOperator(rule.Operator, out var notBetween))
+        {
+            var from = new TriggerFilterRule { Field = rule.Field, Operator = "is-on-or-after", Value = BetweenDate(rule.Value, rule.FormatString) };
+            var to = new TriggerFilterRule { Field = rule.Field, Operator = "is-on-or-before", Value = BetweenDate(rule.ValueEnd, rule.FormatString) };
+            var inside = EvaluateRule(from, valuesSource, fields, logger, users, currentUserId)
+                && EvaluateRule(to, valuesSource, fields, logger, users, currentUserId);
+            return notBetween ? !inside : inside;
+        }
 
         if (IsCurrentUserOperator(rule.Operator, out var notCurrent))
         {
@@ -1183,6 +1219,8 @@ public static class PipelineFilterEvaluator
         var op = rule.Operator ?? "is";
 
         var typeCategory = GetTypeCategory(field);
+        // A date typed in the filter's value field is written in the app's date format (31-12-2020 for DD-MM-YYYY).
+        if (typeCategory == "DATE") rightVal = BetweenDate(rightVal, rule.FormatString) ?? string.Empty;
         // A File (or a Lookup of one) is matched by its files' names, not the stored JSON.
         if (IsFileField(field)) return EvaluateFileOperator(leftVal, op, rightVal, logger);
         // "is" / "is not" on a list (Multi-select, User list, a formula or lookup returning one) compares the items, in any order —

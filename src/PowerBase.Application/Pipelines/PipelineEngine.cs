@@ -4659,6 +4659,8 @@ public partial class PipelineEngine : IPipelineEngine
                     var rightVal = EvaluateTokens(rule.Right, payloadJson, executionPath, allSteps);
 
                     var leftCategory = await ResolveRuleTypeCategoryAsync(rule.Left, payloadJson, allSteps, fieldRepo, tableRepo, ct);
+                    // A date typed on the right is written in the app's date format (31-12-2020 for DD-MM-YYYY), as in the filters.
+                    if (leftCategory == "DATE") rightVal = PipelineFilterEvaluator.BetweenDate(rightVal, rule.FormatString) ?? string.Empty;
 
                     // A formula on the right is a computed value (like a typed one), not another step's field: no field types to match.
                     if (!string.IsNullOrWhiteSpace(rule.Right) && !PipelineFormulaValue.IsFormula(rule.Right)
@@ -6218,6 +6220,8 @@ public partial class PipelineEngine : IPipelineEngine
         public string? Op { get; set; }
         [System.Text.Json.Serialization.JsonConverter(typeof(StringOrPrimitiveJsonConverter))]
         public string? Right { get; set; }
+        /// <summary>The app's date format (MM-DD-YYYY, DD-MM-YYYY, …) a typed date on the right is written in.</summary>
+        public string? FormatString { get; set; }
         public List<ConditionRuleGroup>? Groups { get; set; }
     }
 
@@ -6742,6 +6746,24 @@ public partial class PipelineEngine : IPipelineEngine
                 }
                 else field = ResolvePipelineField(rule.Field, fields);
 
+                // "is between" a start and an end date (both included); "is not between": before the start, after the end, or blank —
+                // the same records the trigger filters let through (see PipelineFilterEvaluator.IsBetweenOperator).
+                if (field.Fid.HasValue && subField is null && PipelineFilterEvaluator.IsBetweenOperator(rule.Operator, out var notBetween))
+                {
+                    var category = PipelineFilterEvaluator.GetTypeCategory(field);
+                    string Op(string dbOp) => category == "DATE" ? "date_" + dbOp : dbOp;
+                    var from = PipelineFilterEvaluator.BetweenDate(EvaluateTokens(rule.Value, payloadJson, executionPath, allSteps), rule.FormatString);
+                    var to = PipelineFilterEvaluator.BetweenDate(EvaluateTokens(rule.ValueEnd, payloadJson, executionPath, allSteps), rule.FormatString);
+                    var edges = new List<FilterNode>();
+                    if (MapCondition(field, null, Op(notBetween ? "lt" : "gte"), from, valueIsLikeEscaped: false, _logger) is { } startNode) edges.Add(startNode);
+                    if (MapCondition(field, null, Op(notBetween ? "gt" : "lte"), to, valueIsLikeEscaped: false, _logger) is { } endNode) edges.Add(endNode);
+                    if (notBetween)
+                        edges.Add(new FilterNode { Condition = new FilterCondition { FieldId = field.Fid.Value, Operator = "isEmpty" } });
+                    if (edges.Count > 0)
+                        dbGroup.Nodes.Add(new FilterNode { Group = new FilterGroup { Logic = notBetween ? "or" : "and", Nodes = edges } });
+                    continue;
+                }
+
                 if (field.Fid.HasValue)
                 {
                     var rawValue = rule.Value;
@@ -6771,6 +6793,8 @@ public partial class PipelineEngine : IPipelineEngine
                     }
 
                     var evaluatedValue = EvaluateTokens(rawValue, payloadJson, executionPath, allSteps);
+                    // A date typed in the filter's value field is written in the app's date format (31-12-2020 for DD-MM-YYYY).
+                    if (fieldCategory == "DATE" && subField is null) evaluatedValue = PipelineFilterEvaluator.BetweenDate(evaluatedValue, rule.FormatString);
                     if (MapCondition(field, subField, dbOp, evaluatedValue, valueIsLikeEscaped: false, _logger) is { } node)
                         dbGroup.Nodes.Add(node);
                 }
