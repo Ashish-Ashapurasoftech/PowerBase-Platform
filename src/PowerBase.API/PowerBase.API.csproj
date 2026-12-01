@@ -17,6 +17,11 @@
   </ItemGroup>
 
   <ItemGroup>
+    <!-- The garbage collector compacts memory more readily (fewer gigabytes of freed-but-kept memory after heavy work). Value 0-9. -->
+    <RuntimeHostConfigurationOption Include="System.GC.ConserveMemory" Value="5" />
+  </ItemGroup>
+
+  <ItemGroup>
     <ProjectReference Include="..\PowerBase.Application\PowerBase.Application.csproj" />
     <ProjectReference Include="..\PowerBase.Infrastructure\PowerBase.Infrastructure.csproj" />
   </ItemGroup>
