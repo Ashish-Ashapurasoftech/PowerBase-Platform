@@ -84,16 +84,18 @@ public sealed class QbmMissingUsers(Func<SqlConnection> control, ITenantConnecti
     /// <summary>Gives the accounts the migration created (no password, never signed in) the name QuickBase shows for them, so
     /// Record Owner / Last Modified By read as in QuickBase ("Sarah Rieder", not "srieder" from an earlier run). Real PowerBase
     /// accounts are never renamed, and neither are users of the app being migrated: their names are kept by the users step
-    /// (unique in the app). A renamed person who is a user of another app keeps that app's stored name in step, so its user
-    /// cards still find them. A name another member of the tenant already has gets " (domain)". Each account is looked at once
-    /// per process.</summary>
+    /// (unique in the app). "No password, never signed in" also fits someone invited who hasn't accepted yet, so an account is
+    /// only renamed when it is a member of this tenant and of no other (deleted memberships count) and has no unused invitation.
+    /// A renamed person who is a user of another app keeps that app's stored name in step, so its user cards still find them.
+    /// A name another member of the tenant already has gets " (domain)"; names are cut to the column sizes. Each account is
+    /// looked at once per process.</summary>
     public async Task SyncNamesAsync(long tenantId, long appId, IReadOnlyDictionary<string, string?> qbNames, IReadOnlyDictionary<string, long> ids,
         CancellationToken ct = default)
     {
         var wanted = new Dictionary<long, (string Email, string Name)>();
         foreach (var (email, qbName) in qbNames)
             if (!string.IsNullOrWhiteSpace(qbName) && ids.TryGetValue(Normalize(email), out var id) && _named.TryAdd(id, 0))
-                wanted[id] = (email.Trim(), qbName.Trim());
+                wanted[id] = (email.Trim(), Cap(qbName.Trim(), MaxName));
         if (wanted.Count == 0) return;
 
         var appUsers = new HashSet<long>();
@@ -105,10 +107,10 @@ public sealed class QbmMissingUsers(Func<SqlConnection> control, ITenantConnecti
                 new { appId, ids = wanted.Keys.ToList() }, cancellationToken: ct)));
         }
         await using var conn = control();
-        var accounts = (await conn.QueryAsync<(long Id, string? Name)>(new CommandDefinition("""
-            SELECT Id, Name FROM core.[User]
-            WHERE Id IN @ids AND IsDeleted = 0 AND (HashedPassword IS NULL OR HashedPassword = '') AND LastLoginOn IS NULL
-            """, new { ids = wanted.Keys.ToList() }, cancellationToken: ct))).ToList();
+        var accounts = (await conn.QueryAsync<(long Id, string? Name)>(new CommandDefinition($"""
+            SELECT u.Id, u.Name FROM core.[User] u
+            WHERE u.Id IN @ids AND {RenameableSql}
+            """, new { ids = wanted.Keys.ToList(), tenantId }, cancellationToken: ct))).ToList();
         foreach (var (id, current) in accounts)
         {
             if (appUsers.Contains(id)) continue;
@@ -119,13 +121,15 @@ public sealed class QbmMissingUsers(Func<SqlConnection> control, ITenantConnecti
                 WHERE u.Id <> @id AND u.IsDeleted = 0 AND u.Name = @qbName
                 """, new { tenantId, id, qbName }, cancellationToken: ct)) > 0;
             var at = email.IndexOf('@');
-            var name = taken && at > 0 ? $"{qbName} ({email[(at + 1)..]})" : qbName;
+            var suffix = taken && at > 0 ? $" ({email[(at + 1)..]})" : "";
+            var name = Cap(Cap(qbName, Math.Max(1, MaxName - suffix.Length)) + suffix, MaxName);
             if (string.Equals(current, name, StringComparison.Ordinal)) continue;
             var (_, first, last) = SplitName(name, email);
-            await conn.ExecuteAsync(new CommandDefinition("""
-                UPDATE core.[User] SET Name = @name, FirstName = @first, LastName = @last, ModifiedOn = SYSUTCDATETIME()
-                WHERE Id = @id AND (HashedPassword IS NULL OR HashedPassword = '') AND LastLoginOn IS NULL
-                """, new { id, name, first, last }, cancellationToken: ct));
+            // The same checks again in the UPDATE, in case the account signed in or was invited meanwhile.
+            if (await conn.ExecuteAsync(new CommandDefinition($"""
+                UPDATE u SET Name = @name, FirstName = @first, LastName = @last, ModifiedOn = SYSUTCDATETIME()
+                FROM core.[User] u WHERE u.Id = @id AND {RenameableSql}
+                """, new { id, name, first, last, tenantId }, cancellationToken: ct)) == 0) continue;
             if (tenant is not null)
             {
                 await using var t = await tenant.CreateAsync(ct);
@@ -133,11 +137,20 @@ public sealed class QbmMissingUsers(Func<SqlConnection> control, ITenantConnecti
                     "UPDATE meta.AppUser SET UserName = @name WHERE UserId = @id AND IsDeleted = 0 AND AppId <> @appId",
                     new { id, name, appId }, cancellationToken: ct));
             }
-            _renamed.Enqueue($"'{current}' -> '{name}'");
+            _renamed.Enqueue(id.ToString(System.Globalization.CultureInfo.InvariantCulture)); // ids only: no names in the log
         }
     }
 
-    /// <summary>Renames done since the last call (for the operator's log).</summary>
+    /// <summary>Accounts renamed by the migration: created by it (no password, never signed in), a member of this tenant only
+    /// (a deleted membership elsewhere counts as elsewhere), and no unused invitation. Alias <c>u</c> = core.[User].</summary>
+    private const string RenameableSql = """
+        u.IsDeleted = 0 AND (u.HashedPassword IS NULL OR u.HashedPassword = '') AND u.LastLoginOn IS NULL
+        AND EXISTS (SELECT 1 FROM meta.TenantUser tu WHERE tu.UserId = u.Id AND tu.TenantId = @tenantId AND tu.IsDeleted = 0)
+        AND NOT EXISTS (SELECT 1 FROM meta.TenantUser o WHERE o.UserId = u.Id AND o.TenantId <> @tenantId)
+        AND NOT EXISTS (SELECT 1 FROM audit.InviteToken i WHERE i.UserId = u.Id AND i.UsedOn IS NULL)
+        """;
+
+    /// <summary>User ids of the accounts renamed since the last call (for the operator's log; no names).</summary>
     public IReadOnlyList<string> TakeRenamed()
     {
         var list = new List<string>();
@@ -207,9 +220,20 @@ public sealed class QbmMissingUsers(Func<SqlConnection> control, ITenantConnecti
     /// before the @.</summary>
     public static (string Name, string? First, string? Last) SplitName(string? qbName, string email)
     {
-        var name = string.IsNullOrWhiteSpace(qbName) ? email.Split('@')[0] : qbName.Trim();
+        var name = Cap(string.IsNullOrWhiteSpace(qbName) ? email.Split('@')[0] : qbName.Trim(), MaxName);
         var space = name.IndexOf(' ');
-        return space > 0 ? (name, name[..space], name[(space + 1)..].Trim()) : (name, name, null);
+        return space > 0 ? (name, Cap(name[..space], MaxPart), Cap(name[(space + 1)..].Trim(), MaxPart)) : (name, Cap(name, MaxPart), null);
+    }
+
+    // core.[User]: Name NVARCHAR(200), FirstName / LastName NVARCHAR(100).
+    private const int MaxName = 200, MaxPart = 100;
+
+    /// <summary>At most <paramref name="max"/> characters, never cutting a surrogate pair in half.</summary>
+    public static string Cap(string value, int max)
+    {
+        if (value.Length <= max) return value;
+        var cut = char.IsHighSurrogate(value[max - 1]) ? max - 1 : max;
+        return value[..cut].TrimEnd();
     }
 
     private static string Normalize(string email) => email.Trim().ToUpperInvariant();
