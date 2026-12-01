@@ -24,14 +24,16 @@ public static class MatchStream
         FilterGroup? physicalFilter, FilterGroup? formulaFilter, long? restrictToCreatedBy,
         [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken ct = default,
         IReadOnlySet<long>? sqlLookupFids = null,
-        int batchSize = BatchSize)
+        int batchSize = BatchSize,
+        long startAfterId = 0, long? upToId = null)
     {
-        long afterId = 0;
+        // startAfterId / upToId: only the records with Id in (startAfterId, upToId], for a worker that reads its own range of the table.
+        long afterId = startAfterId;
         while (true)
         {
             ct.ThrowIfCancellationRequested();
             var batch = await recordRepo.ListBatchAfterIdAsync(table, readFields, afterId, batchSize, physicalFilter,
-                restrictToCreatedBy, ct, sqlLookupFids);
+                restrictToCreatedBy, ct, sqlLookupFids, upToId);
             if (batch.Count == 0) yield break;
             afterId = Convert.ToInt64(batch[^1]["Id"], System.Globalization.CultureInfo.InvariantCulture);
 

@@ -16,7 +16,12 @@ public sealed class RuntimeCacheQueue : IRuntimeCacheQueue
 {
     private readonly Channel<RuntimeCacheJob> _channel = Channel.CreateBounded<RuntimeCacheJob>(
         new BoundedChannelOptions(1000) { FullMode = BoundedChannelFullMode.DropWrite });
+    // Priority jobs (a report asking for its own fields) have their own channel, read by their own loop, so one long app-wide build never
+    // holds them back.
+    private readonly Channel<RuntimeCacheJob> _priority = Channel.CreateBounded<RuntimeCacheJob>(
+        new BoundedChannelOptions(1000) { FullMode = BoundedChannelFullMode.DropWrite });
     private readonly ConcurrentDictionary<RuntimeCacheJob, byte> _waiting = new();
+    private readonly ConcurrentDictionary<RuntimeCacheJob, byte> _running = new();
     private readonly ConcurrentDictionary<long, byte> _changed = new();
     private readonly ConcurrentDictionary<long, byte> _known = new();
 
@@ -26,8 +31,14 @@ public sealed class RuntimeCacheQueue : IRuntimeCacheQueue
     {
         _known.TryAdd(job.TenantId, 0);
         _lastQueued[job] = DateTime.UtcNow;
-        return _waiting.TryAdd(job, 0) && (_channel.Writer.TryWrite(job) || !_waiting.TryRemove(job, out _));
+        var channel = job.ReportId is null ? _channel : _priority;
+        return _waiting.TryAdd(job, 0) && (channel.Writer.TryWrite(job) || !_waiting.TryRemove(job, out _));
     }
+
+    public bool IsRunning(RuntimeCacheJob job) => _running.ContainsKey(job);
+
+    /// <summary>The worker is done with the job (finished, failed or cancelled).</summary>
+    internal void Finished(RuntimeCacheJob job) => _running.TryRemove(job, out _);
 
     public DateTime? LastQueuedUtc(RuntimeCacheJob job) => _lastQueued.TryGetValue(job, out var at) ? at : null;
 
@@ -66,10 +77,16 @@ public sealed class RuntimeCacheQueue : IRuntimeCacheQueue
         return tenants;
     }
 
-    internal async IAsyncEnumerable<RuntimeCacheJob> ReadAllAsync([System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken ct)
+    internal IAsyncEnumerable<RuntimeCacheJob> ReadAllAsync(CancellationToken ct) => Read(_channel, ct);
+
+    /// <summary>The priority jobs: a report's own fields.</summary>
+    internal IAsyncEnumerable<RuntimeCacheJob> ReadPriorityAsync(CancellationToken ct) => Read(_priority, ct);
+
+    private async IAsyncEnumerable<RuntimeCacheJob> Read(Channel<RuntimeCacheJob> channel, [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken ct)
     {
-        await foreach (var job in _channel.Reader.ReadAllAsync(ct))
+        await foreach (var job in channel.Reader.ReadAllAsync(ct))
         {
+            _running[job] = 0;   // set before it leaves the waiting list, so a report never sees it as neither
             _waiting.TryRemove(job, out _);
             yield return job;
         }
@@ -87,15 +104,19 @@ public sealed class RuntimeCacheWorker(RuntimeCacheQueue queue, IServiceProvider
     private const int CleanupEveryTicks = 600;   // 10 minutes
 
     protected override Task ExecuteAsync(CancellationToken stoppingToken) =>
-        Task.WhenAll(WarmLoopAsync(stoppingToken), RefreshLoopAsync(stoppingToken));
+        Task.WhenAll(WarmLoopAsync(queue.ReadAllAsync(stoppingToken), stoppingToken), WarmLoopAsync(queue.ReadPriorityAsync(stoppingToken), stoppingToken),
+            RefreshLoopAsync(stoppingToken));
 
-    private async Task WarmLoopAsync(CancellationToken stoppingToken)
+    /// <summary>Works through one channel of jobs, one at a time. There are two of these loops: app-wide jobs, and priority jobs (a report's
+    /// own fields), so a report waits for its fields only, never behind the whole app. A field is claimed in the database before it is built
+    /// (rt.RuntimeFieldCacheState), so the two loops never build the same one twice.</summary>
+    private async Task WarmLoopAsync(IAsyncEnumerable<RuntimeCacheJob> jobs, CancellationToken stoppingToken)
     {
-        await foreach (var job in queue.ReadAllAsync(stoppingToken))
+        await foreach (var job in jobs.WithCancellation(stoppingToken))
         {
-            if (!options.Value.Enabled) continue;
             try
             {
+                if (!options.Value.Enabled) continue;
                 using var scope = services.CreateScope();
                 var sp = scope.ServiceProvider;
                 var context = (QueryContext)sp.GetRequiredService<IQueryContext>();
@@ -105,12 +126,16 @@ public sealed class RuntimeCacheWorker(RuntimeCacheQueue queue, IServiceProvider
                 catch (NotFoundException) { }
                 if (user is null) continue;
                 context.SetUserIdentity(user.Id, user.SystemRoleCode == SystemRoleCodes.SuperAdmin, user.Name, user.Email, new HashSet<string>(), string.Empty);
-                await sp.GetRequiredService<RuntimeCacheBuilder>().WarmAppAsync(job.AppId, user.Id, stoppingToken);
+                await sp.GetRequiredService<RuntimeCacheBuilder>().WarmAppAsync(job.AppId, user.Id, job.ReportId, stoppingToken);
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { break; }
             catch (Exception ex)
             {
-                logger.LogWarning(ex, "Runtime cache: warm job failed (tenant {TenantId}, user {UserId}, app {AppId}).", job.TenantId, job.UserId, job.AppId);
+                logger.LogWarning(ex, "Runtime cache: warm job failed (tenant {TenantId}, user {UserId}, app {AppId}, report {ReportId}).", job.TenantId, job.UserId, job.AppId, job.ReportId);
+            }
+            finally
+            {
+                queue.Finished(job);
             }
         }
     }

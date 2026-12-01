@@ -12,8 +12,8 @@ namespace PowerBase.Application.RuntimeCache;
 /// <summary>
 /// Phase P7 of PLAN_Runtime_Field_Cache.md: whether a report must wait for its runtime field cache ("Preparing the report, please wait…").
 /// A report waits only for the fields the background warm-up builds for it (its saved filters / group levels, kinds Shared and
-/// UserPerRecord, a cacheable value type), only while a build is running or was queued within <see cref="WaitForQueuedJob"/>, and
-/// never for a failed build — so it can never wait forever. Anything else runs at once on the dynamic path (always correct).
+/// UserPerRecord, a cacheable value type), only while a build or this report's own job is running or was queued within
+/// <see cref="WaitForQueuedJob"/>, and never for a failed build — so it ends when the job ends. Anything else runs at once on the dynamic path (always correct).
 /// </summary>
 public static class RuntimeReportReadiness
 {
@@ -52,14 +52,20 @@ public static class RuntimeReportReadiness
         if (pending.Count == 0) return null;
 
         var now = utcNow ?? DateTime.UtcNow;
-        var job = new RuntimeCacheJob(tenantId, userId, table.AppId);
+        // A priority job for this report only: it runs beside the app-wide jobs, never behind them.
+        var job = new RuntimeCacheJob(tenantId, userId, table.AppId, report.Id);
         var lastQueued = queue.LastQueuedUtc(job);
-        if (lastQueued is null || now - lastQueued.Value > RequeueAfter)
+        var running = queue.IsRunning(job);
+        // Queued again only when it is neither running (a second copy would only repeat its work) nor queued lately.
+        if (!running && (lastQueued is null || now - lastQueued.Value > RequeueAfter))
         {
             queue.Enqueue(job);
             lastQueued = now;
         }
-        var building = pending.Any(fid => Has(fid, RuntimeCacheStatus.Building));
+        lastQueued ??= now;
+        // Waits while a field is being built, and while the job for this report is running (it may still be working out what to build, or be
+        // between two fields): only a job that is merely queued, and has not started, is waited for just WaitForQueuedJob.
+        var building = pending.Any(fid => Has(fid, RuntimeCacheStatus.Building)) || running;
         if (!building && now - lastQueued.Value > WaitForQueuedJob) return null;   // nothing is coming: do not keep the user waiting
         return Math.Min(99, ready * 100 / wanted.Count);
     }

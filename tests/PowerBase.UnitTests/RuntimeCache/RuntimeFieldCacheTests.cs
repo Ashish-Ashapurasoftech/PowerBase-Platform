@@ -8,6 +8,7 @@ using FluentAssertions;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using NSubstitute;
+using PowerBase.Application.Common.Configurations;
 using PowerBase.Application.Common.Interfaces;
 using PowerBase.Application.Compute;
 using PowerBase.Application.Formulas;
@@ -170,6 +171,159 @@ public class RuntimeFieldCacheTests
     [Fact]
     public async Task WarmAppAsync_CacheSwitchedOff_DoesNothing() =>
         (await Builder(enabled: false).WarmAppAsync(1, 9)).Should().Be(0);
+
+    // ── Several workers over id ranges ────────────────────────────────────────────────────
+
+    private static IReadOnlyDictionary<string, object?> NumberRow(long id) => new Dictionary<string, object?> { ["Id"] = id, ["f_1"] = (decimal)id };
+
+    /// <summary>A repository over ids 1..count that answers a range read like the real one: Id above afterId, up to upToId, at most a batch.</summary>
+    private static IRecordRepository RangeRepo(int count, int delayMs = 0)
+    {
+        var repo = Substitute.For<IRecordRepository>();
+        repo.ListBatchAfterIdAsync(default!, default!, default, default, default, default, default, default, default).ReturnsForAnyArgs(async ci =>
+        {
+            if (delayMs > 0) await Task.Delay(delayMs);   // a read that takes a while, so the workers really overlap
+            var (after, size, upTo) = (ci.ArgAt<long>(2), ci.ArgAt<int>(3), ci.ArgAt<long?>(8));
+            return (IReadOnlyList<IReadOnlyDictionary<string, object?>>)
+                Enumerable.Range(1, count).Select(i => (long)i).Where(i => i > after && (upTo is null || i <= upTo)).Take(size).Select(NumberRow).ToList();
+        });
+        repo.GetIdBoundsAsync(default!, default).ReturnsForAnyArgs(Task.FromResult<(long Min, long Max)?>((1, count)));
+        return repo;
+    }
+
+    private static (IRelationalProjector Relational, IFormulaProjector Formulas) Projectors()
+    {
+        var relational = Substitute.For<IRelationalProjector>();
+        relational.ProjectAsync(default!, default!, default!, default).ReturnsForAnyArgs(ci =>
+            Task.FromResult<IReadOnlyList<IReadOnlyDictionary<long, object?>>>(
+                ci.ArgAt<IReadOnlyList<IReadOnlyDictionary<string, object?>>>(2).Select(_ => (IReadOnlyDictionary<long, object?>)new Dictionary<long, object?>()).ToList()));
+        var formulas = Substitute.For<IFormulaProjector>();
+        formulas.GetFormulaDependencies(default!, default!).ReturnsForAnyArgs(new HashSet<long> { 1 });
+        formulas.Project(default!, default!, default, default).ReturnsForAnyArgs(ci =>
+            ci.ArgAt<IReadOnlyList<IReadOnlyDictionary<string, object?>>>(1)
+                .Select(r => (IReadOnlyDictionary<long, object?>)new Dictionary<long, object?> { [14] = (decimal)r["f_1"]! * 2 }).ToList());
+        return (relational, formulas);
+    }
+
+    private RuntimeCacheBuilder BuilderWithWorkers(IRecordRepository mainRepo, IReportWorkerFactory? factory, ReportSummaryOptions summary, ISummaryResourceMonitor? monitor = null)
+    {
+        var (relational, formulas) = Projectors();
+        return new RuntimeCacheBuilder(
+            Substitute.For<IAppTableRepository>(), Substitute.For<IAppFieldRepository>(), Substitute.For<IReportRepository>(), mainRepo,
+            relational, formulas, Substitute.For<IMaterializedFieldState>(), _store,
+            Options.Create(new RuntimeCacheOptions { Enabled = true, BatchSize = 100 }), NullLogger<RuntimeCacheBuilder>.Instance,
+            factory, monitor, Options.Create(summary));
+    }
+
+    [Fact]
+    public async Task BuildFieldAsync_SeveralWorkers_WorkOutEveryRecordOnce_AndTheRunningTotalEndsAtTheCount()
+    {
+        const int count = 450;   // ranges of 100 ids: 5 ranges, 3 workers
+        var table = new AppTable { Id = 80, AppId = 1 };
+        var field = Formula(14, "Formula_Number", "[F1] * 2");
+        var fields = new List<AppField> { new() { Id = 1, AppTableId = 80, Fid = 1, TypeCode = "Number", Name = "F1" }, field };
+        _store.TryStartAsync(0, 80, 14, field.Id, Arg.Any<CancellationToken>()).Returns(true);
+        var ids = new System.Collections.Concurrent.ConcurrentBag<long>();
+        var totals = new System.Collections.Concurrent.ConcurrentBag<int>();
+        _store.WriteAsync(0, 80, 14, Arg.Do<IReadOnlyList<RuntimeCacheValue>>(v => { foreach (var x in v) ids.Add(x.RecordId); }), Arg.Do<int>(totals.Add), Arg.Any<CancellationToken>())
+            .Returns(Task.CompletedTask);
+        var factory = Substitute.For<IReportWorkerFactory>();
+        factory.Create().Returns(_ => { var (r, f) = Projectors(); return new SummaryWorker(RangeRepo(count), r, f); });
+
+        var ok = await BuilderWithWorkers(RangeRepo(count), factory, new ReportSummaryOptions { ParallelWorkers = 3, RangeIds = 100 })
+            .BuildFieldAsync(table, fields, field, cacheKey: 0);
+
+        ok.Should().BeTrue();
+        ids.OrderBy(i => i).Should().Equal(Enumerable.Range(1, count).Select(i => (long)i), "no record is worked out twice or missed");
+        totals.Max().Should().Be(count);
+        totals.Should().OnlyContain(t => t <= count);
+        factory.ReceivedCalls().Count(c => c.GetMethodInfo().Name == nameof(IReportWorkerFactory.Create)).Should().BeInRange(1, 3);
+        await _store.Received(1).FinishAsync(0, 80, 14, true, null, Arg.Any<CancellationToken>());
+    }
+
+    [Fact]
+    public async Task BuildFieldAsync_OneWorkerOrNoFactory_ReadsSequentiallyAsBefore()
+    {
+        const int count = 450;
+        var table = new AppTable { Id = 80, AppId = 1 };
+        var field = Formula(14, "Formula_Number", "[F1] * 2");
+        var fields = new List<AppField> { new() { Id = 1, AppTableId = 80, Fid = 1, TypeCode = "Number", Name = "F1" }, field };
+        _store.TryStartAsync(0, 80, 14, field.Id, Arg.Any<CancellationToken>()).Returns(true);
+        var written = new System.Collections.Concurrent.ConcurrentBag<long>();
+        _store.WriteAsync(0, 80, 14, Arg.Do<IReadOnlyList<RuntimeCacheValue>>(v => { foreach (var x in v) written.Add(x.RecordId); }), Arg.Any<int>(), Arg.Any<CancellationToken>())
+            .Returns(Task.CompletedTask);
+        var factory = Substitute.For<IReportWorkerFactory>();
+
+        await BuilderWithWorkers(RangeRepo(count), factory, new ReportSummaryOptions { ParallelWorkers = 1 }).BuildFieldAsync(table, fields, field, 0);
+        await BuilderWithWorkers(RangeRepo(count), null, new ReportSummaryOptions { ParallelWorkers = 0 }).BuildFieldAsync(table, fields, field, 0);
+
+        factory.DidNotReceiveWithAnyArgs().Create();
+        written.Should().HaveCount(count * 2);
+    }
+
+    [Fact]
+    public async Task BuildFieldAsync_AutomaticMode_AsksTheMonitorHowManyMayWork()
+    {
+        const int count = 450;
+        var table = new AppTable { Id = 80, AppId = 1 };
+        var field = Formula(14, "Formula_Number", "[F1] * 2");
+        var fields = new List<AppField> { new() { Id = 1, AppTableId = 80, Fid = 1, TypeCode = "Number", Name = "F1" }, field };
+        _store.TryStartAsync(0, 80, 14, field.Id, Arg.Any<CancellationToken>()).Returns(true);
+        var factory = Substitute.For<IReportWorkerFactory>();
+        factory.Create().Returns(_ => { var (r, f) = Projectors(); return new SummaryWorker(RangeRepo(count, delayMs: 60), r, f); });
+        var monitor = Substitute.For<ISummaryResourceMonitor>();
+        monitor.AllowedWorkers(default, default).ReturnsForAnyArgs(2);
+
+        await BuilderWithWorkers(RangeRepo(count), factory, new ReportSummaryOptions { ParallelWorkers = 0, RangeIds = 100 }, monitor)
+            .BuildFieldAsync(table, fields, field, 0);
+
+        monitor.ReceivedWithAnyArgs().AllowedWorkers(default, default);
+    }
+
+    // ── A priority job builds only the asking report's fields ─────────────────────────────
+
+    [Fact]
+    public async Task WarmAppAsync_ForOneReport_BuildsOnlyTheFieldsThatReportUses()
+    {
+        var table = new AppTable { Id = 80, AppId = 1 };
+        AppField Lookup(int fid) => new()
+        {
+            Id = 1000 + fid, AppTableId = 80, Fid = fid, TypeCode = "Lookup", Name = $"L{fid}",
+            Settings = JsonSerializer.Serialize(new { SourceTableId = 99, ReferenceFid = 6, SourceFid = 7, SourceTypeCode = "Text", ResultTypeCode = "Text" })
+        };
+        Report FilteringOn(long reportId, long fid) => new()
+        {
+            Id = reportId, AppTableId = 80,
+            Definition = JsonSerializer.Serialize(new ReportDefinition
+            {
+                FilterTree = new FilterGroup { Nodes = [new FilterNode { Condition = new FilterCondition { FieldId = fid, Operator = "eq", Value = "x" } }] }
+            })
+        };
+        var tables = Substitute.For<IAppTableRepository>();
+        tables.ListByAppAsync(1, Arg.Any<CancellationToken>()).Returns(new List<AppTable> { table });
+        var fieldRepo = Substitute.For<IAppFieldRepository>();
+        fieldRepo.ListByTableAsync(80, Arg.Any<CancellationToken>()).Returns(new List<AppField> { Lookup(30), Lookup(31) });
+        var reports = Substitute.For<IReportRepository>();
+        reports.ListAllByAppAsync(1, Arg.Any<CancellationToken>()).Returns(new List<Report> { FilteringOn(5, 30), FilteringOn(6, 31) });
+        var materialized = Substitute.For<IMaterializedFieldState>();
+        materialized.RuntimeFieldIdsAsync(Arg.Any<CancellationToken>()).Returns(new HashSet<long> { 1030, 1031 });
+        _store.StatesAsync(80, Arg.Any<IReadOnlyCollection<long>>(), Arg.Any<CancellationToken>()).Returns(new Dictionary<(long, int), RuntimeCacheStatus>());
+        _store.TryStartAsync(Arg.Any<long>(), Arg.Any<long>(), Arg.Any<int>(), Arg.Any<long>(), Arg.Any<CancellationToken>()).Returns(false);
+        var (relational, formulas) = Projectors();
+        RuntimeCacheBuilder NewBuilder() => new(tables, fieldRepo, reports, _records, relational, formulas, materialized, _store,
+            Options.Create(new RuntimeCacheOptions { Enabled = true }), NullLogger<RuntimeCacheBuilder>.Instance);
+
+        await NewBuilder().WarmAppAsync(1, 9, reportId: 5);
+
+        await _store.Received().TryStartAsync(0, 80, 30, 1030, Arg.Any<CancellationToken>());
+        await _store.DidNotReceive().TryStartAsync(Arg.Any<long>(), Arg.Any<long>(), 31, Arg.Any<long>(), Arg.Any<CancellationToken>());
+
+        _store.ClearReceivedCalls();
+        await NewBuilder().WarmAppAsync(1, 9);
+
+        await _store.Received().TryStartAsync(0, 80, 30, 1030, Arg.Any<CancellationToken>());
+        await _store.Received().TryStartAsync(0, 80, 31, 1031, Arg.Any<CancellationToken>());
+    }
 
     // ── P6: data update → cache update ─────────────────────────────────────────────────────────────────
 

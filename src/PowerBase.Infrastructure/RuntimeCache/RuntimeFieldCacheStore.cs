@@ -64,8 +64,9 @@ public sealed class RuntimeFieldCacheStore : TenantRepositoryBase, IRuntimeField
         END
         """;
 
+    // Done only grows: several workers of one build report their running total in whatever order their writes finish.
     private const string ProgressSql = """
-        UPDATE rt.RuntimeFieldCacheState SET Done = @done, ModifiedOn = SYSUTCDATETIME()
+        UPDATE rt.RuntimeFieldCacheState SET Done = CASE WHEN @done > Done THEN @done ELSE Done END, ModifiedOn = SYSUTCDATETIME()
         WHERE CacheKey = @cacheKey AND TableId = @tableId AND Fid = @fid
         """;
 

@@ -61,7 +61,7 @@ public class RuntimeReportReadinessTests
 
         (await Run()).Should().Be(0);
 
-        _queue.Received(1).Enqueue(new RuntimeCacheJob(Tenant, User, App));
+        _queue.Received(1).Enqueue(new RuntimeCacheJob(Tenant, User, App, ReportId: 5));   // a priority job for this report only
     }
 
     [Fact]
@@ -99,6 +99,27 @@ public class RuntimeReportReadinessTests
 
         (await Run()).Should().BeNull("the warm-up was queued 3 minutes ago and no build started");
         _queue.DidNotReceive().Enqueue(Arg.Any<RuntimeCacheJob>());
+    }
+
+    [Fact]
+    public async Task TheReportsJobIsRunning_KeepsWaiting_HoweverLongAgoItWasQueued()
+    {
+        States();   // nothing is Building yet: the job is still working out what to build, or is between two fields
+        _queue.LastQueuedUtc(Arg.Any<RuntimeCacheJob>()).Returns(Now.AddMinutes(-45));
+        _queue.IsRunning(new RuntimeCacheJob(Tenant, User, App, ReportId: 5)).Returns(true);
+
+        (await Run()).Should().Be(0);
+        _queue.DidNotReceive().Enqueue(Arg.Any<RuntimeCacheJob>());
+    }
+
+    [Fact]
+    public async Task AnotherReportsJobRunning_DoesNotKeepThisReportWaiting()
+    {
+        States();
+        _queue.LastQueuedUtc(Arg.Any<RuntimeCacheJob>()).Returns(Now.AddMinutes(-5));
+        _queue.IsRunning(new RuntimeCacheJob(Tenant, User, App, ReportId: 6)).Returns(true);
+
+        (await Run()).Should().BeNull();
     }
 
     [Fact]

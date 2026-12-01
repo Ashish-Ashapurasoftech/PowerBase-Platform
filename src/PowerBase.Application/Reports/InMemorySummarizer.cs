@@ -195,12 +195,8 @@ internal static class InMemorySummarizer
         public long Batches, Rows, ReadWaitTicks, RelationalTicks, FormulaTicks, AccumulateTicks;
         /// <summary>Most workers that were reading a range at the same moment.</summary>
         public int PeakWorkers = 1;
-        public int ActiveWorkers;
         public static double Ms(long ticks) => ticks * 1000.0 / Stopwatch.Frequency;
     }
-
-    /// <summary>How long a worker that automatic mode holds back waits before it asks again.</summary>
-    private const int AutoWaitMilliseconds = 500;
 
     private static long Since(long start) => Stopwatch.GetTimestamp() - start;
 
@@ -210,78 +206,34 @@ internal static class InMemorySummarizer
         Plan plan, SummaryRunSettings? settings, string kind, RunStats stats, CancellationToken ct)
     {
         var options = settings?.Options ?? new ReportSummaryOptions();
-        // 0 = automatic (as many workers as the live load allows, up to MaxAutoWorkers), 1 = sequential, 2–8 = that many, always.
-        var auto = options.ParallelWorkers == 0 && settings?.Workers is not null;
-        var workers = auto ? Math.Clamp(options.MaxAutoWorkers, 1, 8) : Math.Clamp(options.ParallelWorkers, 1, 8);
-        (long Min, long Max)? bounds = null;
-        var rangeIds = Math.Max(BatchSize, options.RangeIds);
-        if (workers > 1 && settings?.Workers is not null)
-            bounds = await recordRepo.GetIdBoundsAsync(plan.Table, ct);
+        var parts = await RangeWorkers.RunAsync(recordRepo, plan.Table, settings?.Workers, options, settings?.Monitor, settings?.TenantId ?? 0, BatchSize,
+            () => new Dictionary<GroupKey, GroupState>(GroupKeyComparer.Instance),
+            (worker, local, afterId, upToId, token) =>
+                ProcessRangeAsync(worker.Records, worker.Relational, worker.Formulas, plan, local, afterId, upToId, kind, stats, token),
+            active => RaisePeak(stats, active), ct);
 
-        // Only worth splitting when there are at least two ranges; a small table is read by one worker.
-        if (bounds is not { } b || b.Max - b.Min + 1 <= rangeIds)
+        if (parts is null)
         {
+            // One worker (the default), no worker factory, or a table of fewer than two ranges: the sequential loop.
             var groups = new Dictionary<GroupKey, GroupState>(GroupKeyComparer.Instance);
             await ProcessRangeAsync(recordRepo, relationalProjector, formulaProjector, plan, groups, afterId: 0, upToId: null, kind, stats, ct);
             return groups;
         }
 
-        var rangeCount = (b.Max - b.Min) / rangeIds + 1;
-        workers = (int)Math.Min(workers, rangeCount);
-        long nextRange = -1;
-        using var stop = CancellationTokenSource.CreateLinkedTokenSource(ct);
-
-        // How many workers may work now. Fixed modes: all of them. Automatic: what the monitor says (two without one).
-        int Allowed() => !auto ? workers : Math.Clamp(settings!.Monitor?.AllowedWorkers(settings.TenantId, workers) ?? Math.Min(2, workers), 1, workers);
-
-        var tasks = Enumerable.Range(0, workers).Select(index => Task.Run(async () =>
-        {
-            SummaryWorker? worker = null;
-            try
-            {
-                var local = new Dictionary<GroupKey, GroupState>(GroupKeyComparer.Instance);
-                while (true)
-                {
-                    stop.Token.ThrowIfCancellationRequested();
-                    // A worker above the number the live load allows waits and asks again (worker 0 never waits); the ranges it leaves
-                    // are taken by the others. Once no range is left it falls through and ends.
-                    if (index > 0 && Volatile.Read(ref nextRange) + 1 < rangeCount && index >= Allowed())
-                    {
-                        await Task.Delay(AutoWaitMilliseconds, stop.Token);
-                        continue;
-                    }
-                    var range = Interlocked.Increment(ref nextRange);
-                    if (range >= rangeCount) return local;
-                    worker ??= settings!.Workers!.Create();
-                    // Ids [lo, hi]: the batch query takes Id > afterId, so afterId is one below the range.
-                    var lo = b.Min + range * rangeIds;
-                    var active = Interlocked.Increment(ref stats.ActiveWorkers);
-                    int seen;
-                    while (active > (seen = Volatile.Read(ref stats.PeakWorkers)) && Interlocked.CompareExchange(ref stats.PeakWorkers, active, seen) != seen) { }
-                    try
-                    {
-                        await ProcessRangeAsync(worker.Records, worker.Relational, worker.Formulas, plan, local, afterId: lo - 1, upToId: lo + rangeIds - 1, kind, stats, stop.Token);
-                    }
-                    finally { Interlocked.Decrement(ref stats.ActiveWorkers); }
-                }
-            }
-            catch
-            {
-                stop.Cancel();   // one worker failed: the others stop reading instead of finishing a result nobody will use
-                throw;
-            }
-            finally { worker?.Dispose(); }
-        }, CancellationToken.None)).ToArray();
-
-        var parts = await Task.WhenAll(tasks);
         var merged = parts[0];
-        for (var i = 1; i < parts.Length; i++)
+        for (var i = 1; i < parts.Count; i++)
             foreach (var (key, state) in parts[i])
             {
                 if (merged.TryGetValue(key, out var existing)) existing.Merge(state);
                 else merged[key] = state;
             }
         return merged;
+    }
+
+    private static void RaisePeak(RunStats stats, int active)
+    {
+        int seen;
+        while (active > (seen = Volatile.Read(ref stats.PeakWorkers)) && Interlocked.CompareExchange(ref stats.PeakWorkers, active, seen) != seen) { }
     }
 
     /// <summary>

@@ -38,5 +38,10 @@
     <Exec Command="dotnet run --project ..\PowerBase.Migrator\PowerBase.Migrator.csproj -- migrate tenants" IgnoreExitCode="true" />
   </Target>  
 
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="PowerBase.UnitTests" />
+  </ItemGroup>
+
 </Project>
       

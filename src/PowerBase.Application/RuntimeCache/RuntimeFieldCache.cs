@@ -189,8 +189,10 @@ public static class RuntimeCacheValues
     }
 }
 
-/// <summary>A request to warm one app's runtime field cache for one user (app open, P7).</summary>
-public sealed record RuntimeCacheJob(long TenantId, long UserId, long AppId);
+/// <summary>A request to warm one app's runtime field cache for one user (app open, P7). With <paramref name="ReportId"/> it is a priority job
+/// for just the fields that report filters or groups on: a report that finds them missing asks for it, and it runs beside the app-wide jobs
+/// instead of behind them.</summary>
+public sealed record RuntimeCacheJob(long TenantId, long UserId, long AppId, long? ReportId = null);
 
 /// <summary>The in-process queue the background builder reads (one entry per tenant / user / app at a time).</summary>
 public interface IRuntimeCacheQueue
@@ -203,6 +205,10 @@ public interface IRuntimeCacheQueue
 
     /// <summary>When this job was last queued on this instance (null = never).</summary>
     DateTime? LastQueuedUtc(RuntimeCacheJob job);
+
+    /// <summary>True while this instance is working on the job (it left the queue and has not finished). A report keeps waiting for a job that
+    /// is running, however long it takes; one that is only queued is waited for a short while (<see cref="RuntimeReportReadiness.WaitForQueuedJob"/>).</summary>
+    bool IsRunning(RuntimeCacheJob job);
 
     /// <summary>A user logged out of a tenant: their own cached values are removed soon, unless another session of theirs is live (P8).</summary>
     void UserLoggedOut(long tenantId, long userId);

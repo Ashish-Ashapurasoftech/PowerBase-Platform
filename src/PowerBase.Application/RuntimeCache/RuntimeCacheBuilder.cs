@@ -5,6 +5,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
+using PowerBase.Application.Common.Configurations;
 using PowerBase.Application.Common.Interfaces;
 using PowerBase.Application.Compute;
 using PowerBase.Application.Formulas;
@@ -25,13 +26,16 @@ namespace PowerBase.Application.RuntimeCache;
 public sealed class RuntimeCacheBuilder(
     IAppTableRepository tableRepo, IAppFieldRepository fieldRepo, IReportRepository reportRepo, IRecordRepository recordRepo,
     IRelationalProjector relationalProjector, IFormulaProjector formulaProjector, IMaterializedFieldState materialized,
-    IRuntimeFieldCacheStore store, IOptions<RuntimeCacheOptions> options, ILogger<RuntimeCacheBuilder> logger)
+    IRuntimeFieldCacheStore store, IOptions<RuntimeCacheOptions> options, ILogger<RuntimeCacheBuilder> logger,
+    IReportWorkerFactory? workers = null, ISummaryResourceMonitor? monitor = null, IOptions<ReportSummaryOptions>? summaryOptions = null,
+    IQueryContext? queryContext = null)
 {
     /// <summary>Changes taken from the outbox per refresh round.</summary>
     public const int RefreshBatch = 5000;
 
-    /// <summary>Builds every missing cache of the app for <paramref name="userId"/>. Returns how many fields were built.</summary>
-    public async Task<int> WarmAppAsync(long appId, long userId, CancellationToken ct = default)
+    /// <summary>Builds every missing cache of the app for <paramref name="userId"/>, or only the fields <paramref name="reportId"/> filters or
+    /// groups on (a priority job: a report that is waiting for them). Returns how many fields were built.</summary>
+    public async Task<int> WarmAppAsync(long appId, long userId, long? reportId = null, CancellationToken ct = default)
     {
         if (!options.Value.Enabled) return 0;
         var tables = await tableRepo.ListByAppAsync(appId, ct);
@@ -43,7 +47,8 @@ public sealed class RuntimeCacheBuilder(
             fieldsByTable[t.Id] = (await fieldRepo.ListByTableAsync(t.Id, ct))
                 .Select(f => runtimeIds.Contains(f.Id) ? WithMode(f, MaterializeModes.NotAllowed) : f).ToList();
         var schema = new ComputeSchema(fieldsByTable.Values.SelectMany(f => f).ToList(), tables.ToDictionary(t => t.Id, t => appId), new HashSet<long>());
-        var scan = RuntimeFieldUsageScanner.Scan(schema, await reportRepo.ListAllByAppAsync(appId, ct));
+        var reports = (await reportRepo.ListAllByAppAsync(appId, ct)).Where(r => reportId is null || r.Id == reportId).ToList();
+        var scan = RuntimeFieldUsageScanner.Scan(schema, reports);
 
         var built = 0;
         foreach (var use in scan.Group1)
@@ -78,15 +83,30 @@ public sealed class RuntimeCacheBuilder(
             if (info is not null)
                 await store.SetReadsAsync(cacheKey, table.Id, fid, info.ReadsUnlistedTables ? [0L] : info.ReadsTables.ToList(), ct);
             var used = Used(allFields, field, fid);
-            await foreach (var batch in MatchStream.MatchesAsync(recordRepo, relationalProjector, formulaProjector, table, allFields,
-                               ReportFieldPruning.FieldsToRead(allFields, used), ReportFieldPruning.FieldsToProject(allFields, used),
-                               ReportFieldPruning.FieldsForFormulas(allFields, used), null, null, null, ct,
-                               batchSize: Math.Max(100, options.Value.BatchSize)))
+            var readFields = ReportFieldPruning.FieldsToRead(allFields, used);
+            var projectFields = ReportFieldPruning.FieldsToProject(allFields, used);
+            var formulaFields = ReportFieldPruning.FieldsForFormulas(allFields, used);
+            var batchSize = Math.Max(100, options.Value.BatchSize);
+
+            // Works out and writes the records of one id range (the whole table when upToId is null) with the given repository and projectors.
+            async Task StreamAsync(IRecordRepository records, IRelationalProjector relational, IFormulaProjector formulas, long afterId, long? upToId, CancellationToken token)
             {
-                var values = batch.Select(p => RuntimeCacheValues.ToValue(Convert.ToInt64(p.Row["Id"]), p.Computed.GetValueOrDefault(fid), column)).ToList();
-                done += values.Count;
-                await store.WriteAsync(cacheKey, table.Id, fid, values, done, ct);
+                await foreach (var batch in MatchStream.MatchesAsync(records, relational, formulas, table, allFields, readFields, projectFields, formulaFields,
+                                   null, null, null, token, batchSize: batchSize, startAfterId: afterId, upToId: upToId))
+                {
+                    var values = batch.Select(p => RuntimeCacheValues.ToValue(Convert.ToInt64(p.Row["Id"]), p.Computed.GetValueOrDefault(fid), column)).ToList();
+                    var total = Interlocked.Add(ref done, values.Count);
+                    await store.WriteAsync(cacheKey, table.Id, fid, values, total, token);
+                }
             }
+
+            // Several workers over id ranges, as many as the load allows (Reports:Summary:ParallelWorkers; 0 = automatic): the same code and
+            // limits as a summary run. One worker, no worker factory or a small table: the sequential read, as before.
+            var parts = await RangeWorkers.RunAsync<object?>(recordRepo, table, workers, summaryOptions?.Value ?? new ReportSummaryOptions(), monitor,
+                queryContext?.TenantId ?? 0, batchSize, () => null,
+                (worker, _, afterId, upToId, token) => StreamAsync(worker.Records, worker.Relational, worker.Formulas, afterId, upToId, token),
+                null, ct);
+            if (parts is null) await StreamAsync(recordRepo, relationalProjector, formulaProjector, 0, null, ct);
             await store.FinishAsync(cacheKey, table.Id, fid, true, null, ct);
             logger.LogInformation("Runtime cache: built table {TableId} field {Fid} (key {CacheKey}), {Count} records.", table.Id, fid, cacheKey, done);
             return true;
