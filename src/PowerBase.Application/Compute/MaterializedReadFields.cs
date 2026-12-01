@@ -189,7 +189,9 @@ public static class MaterializedReadFields
     /// Every other stored text is a 400-character sort key, which may be cut.</summary>
     public static bool IsFullTextStored(AppField field) =>
         field.TypeCode == "Formula_RichText"
-        || (field.TypeCode == "Summary" && SummaryFunctions.Normalize(FormulaTypeMap.ParseSummarySettings(field.Settings)?.Function) == SummaryFunctions.CombinedText);
+        || (field.TypeCode == "Summary" && SummaryFunctions.Normalize(FormulaTypeMap.ParseSummarySettings(field.Settings)?.Function) == SummaryFunctions.CombinedText)
+        // A Lookup of rich text (a RichText field or a rich-text formula): the parent's whole text, as the projector shows it.
+        || (field.TypeCode == "Lookup" && ValueTypeOf(field) is "RichText" or "Formula_RichText");
 }
 
 /// <summary>
