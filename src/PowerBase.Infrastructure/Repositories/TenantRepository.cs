@@ -103,12 +103,12 @@ public class TenantRepository : ControlRepositoryBase, ITenantRepository
     private const string ListUsersSql = """
         SELECT u.PublicId AS UserPublicId, u.Email, u.Name,
                r.PublicId AS RolePublicId, r.Name AS RoleName,
-               tu.IsOwner, tu.IsActive, tu.JoinedOn
+               tu.IsOwner, tu.IsActive, tu.JoinedOn, u.IsActive AS AccountActive
         FROM meta.TenantUser tu
         JOIN core.[User] u ON u.Id = tu.UserId
         LEFT JOIN meta.TenantRole r ON r.Id = tu.TenantRoleId AND r.IsDeleted = 0
         WHERE tu.TenantId = @tenantId
-          AND tu.IsDeleted = 0 AND tu.IsActive = 1
+          AND tu.IsDeleted = 0
         """;
     private const string GetTenantUserByUserPublicIdSql = """
         SELECT tu.Id, tu.TenantId, tu.UserId, tu.TenantRoleId, tu.IsOwner, tu.IsActive, tu.IsDeleted,
@@ -367,16 +367,14 @@ public class TenantRepository : ControlRepositoryBase, ITenantRepository
             parameters.Add("RoleName", roleName);
         }
 
-        if (!string.IsNullOrWhiteSpace(status))
+        // Active members by default (as before); "pending" = inactive memberships only; "all" = both.
+        if (status is not null && status.Equals("pending", StringComparison.OrdinalIgnoreCase))
         {
-            if (status.Equals("active", StringComparison.OrdinalIgnoreCase))
-            {
-                sql.Append(" AND tu.IsActive = 1");
-            }
-            else if (status.Equals("pending", StringComparison.OrdinalIgnoreCase))
-            {
-                sql.Append(" AND tu.IsActive = 0");
-            }
+            sql.Append(" AND tu.IsActive = 0");
+        }
+        else if (status is null || !status.Equals("all", StringComparison.OrdinalIgnoreCase))
+        {
+            sql.Append(" AND tu.IsActive = 1");
         }
 
         sql.Append(" ORDER BY tu.JoinedOn");
