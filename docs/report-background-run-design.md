@@ -1,7 +1,40 @@
 # Background runs for heavy Summary reports (design)
 
-Status: proposed, nothing built. Owner decisions are listed in section 11. This is decision D4 of
+Status: proposed, nothing built. Revised on 2026-12-01 after reading the runtime field cache (section 0). Owner decisions are in section 11. This is decision D4 of
 `report-performance-decisions.md`, now with measured numbers.
+
+## 0. Update: what the latest code already does (checked 2026-12-01)
+
+The branch now also carries the team's **runtime field cache** (`RuntimeCache` folder, `PLAN_Runtime_Field_Cache.md`, tenant
+migrations 105 and 106, `RuntimeCacheWorker`). It overlaps with this design, so the plan below changes:
+
+- A never-stored computed field that a report filters or groups on (here: User - Name and the Lookup the filter uses) is
+  cached per record in `rt.RuntimeFieldValue` by a background builder. A Summary run then groups and filters on it **in SQL**,
+  which takes seconds instead of minutes, with no job at all. This is the better fix for this report whenever it works.
+- The run endpoint already answers **`202 {"status":"preparing","progressPercent":n}`** while that cache is being built,
+  and the Angular viewer already shows "Preparing this report, please wait... (n%)" and asks again. So the 202 response, the
+  progress panel and the re-ask loop that this design needs already exist.
+- `RuntimeCache__Enabled` is `true` on the UAT API.
+
+What I saw on UAT (2026-12-01, 09:53 to 09:55 UTC, deploy of merge `6ac96bea`): the full report returned `202 preparing 0%` for
+two minutes, with no build ever reported as started; then the request fell through to the in-memory path (by design:
+`RuntimeReportReadiness` stops waiting after 2 minutes when nothing is building), which takes about 5.7 minutes and so
+hits Azure's 230 s limit. For users that is worse than before: two minutes of "preparing", then the same timeout.
+I could not see why the builder did not start (no log or database access from here); see the first step below.
+
+Revised order of work:
+
+1. **Make the runtime cache build for this report** (owner: the team that wrote it). Check that tenant migrations 105 and 106
+   ran on `Powerbase_17`, that `RuntimeCacheWorker` picks the queued job, and what `rt.RuntimeFieldCacheState` says for the two
+   fields. If both become Ready the report is a SQL query and nothing else here is needed for it.
+2. **Keep the in-memory path fast** for what the cache cannot hold (UserPerRecord fields that are too big, Volatile fields,
+   a cold cache, a report on a table where nothing is cached): this is the work already shipped (field pruning, the search
+   index fix, automatic workers).
+3. **Build the background run in this document as the fallback** for step 2, and make it **reuse the existing 202 contract**
+   (`status`, `progressPercent`) and the existing progress panel, adding only `jobId`, `asOf` and the previous answer.
+   The job also fixes the "two minutes of waiting, then a timeout" case: when the cache is not coming, start a job
+   instead of falling through to a request that cannot finish.
+4. Cheap report changes (group by the User field, no seconds in the Hour label) still shrink both the cache and the job.
 
 ## 1. Why
 
@@ -69,11 +102,11 @@ Non-goals
 ## 5. API contract
 
 Existing `POST /reports/{id}/run` keeps its body and its `ApiResponse<ReportRunResponse>` shape.
-New, only for a caller that sent `Prefer: respond-async` and a heavy report:
+New, only for a caller that sent `Prefer: respond-async` and a heavy report. It extends the `202 {status:"preparing", progressPercent}` answer the runtime cache already returns, so existing clients that only read those two fields keep working:
 
 ```
 202 Accepted   Location: /reports/{id}/run-jobs/{jobId}
-{ "data": { "run": { "status": "Running", "jobId": "...", "progress": {...}, "previous": { "asOf": "...", "result": {...} } | null } } }
+{ "data": { "status": "preparing", "progressPercent": 37, "jobId": "...", "progress": {...}, "previous": { "asOf": "...", "result": {...} } | null } }
 ```
 
 - `GET  /reports/{id}/run-jobs/{jobId}`: status and progress (`Pending`, `InProgress`, `Completed`,
