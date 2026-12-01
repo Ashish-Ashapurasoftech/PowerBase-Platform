@@ -113,7 +113,9 @@ public sealed class QbUserDirectoryReader(HttpClient http, QuickBaseClientOption
         return emails;
     }
 
-    private async Task<bool?> IsRegisteredAsync(string email, CancellationToken ct)
+    /// <summary>QuickBase's "Registered" for an email (API_GetUserInfo isVerified): true, false, or null when QuickBase
+    /// doesn't know the email.</summary>
+    public async Task<bool?> IsRegisteredAsync(string email, CancellationToken ct)
     {
         var doc = await XmlAsync("main", "API_GetUserInfo", $"<email>{SecurityElement.Escape(email)}</email>", ct, allowError: true);
         var verified = (string?)doc.Descendants("isVerified").FirstOrDefault();

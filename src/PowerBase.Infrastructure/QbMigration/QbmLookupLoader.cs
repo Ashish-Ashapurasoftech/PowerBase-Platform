@@ -5,8 +5,10 @@ namespace PowerBase.Infrastructure.QbMigration;
 
 /// <summary>Loads, for one chunk of QuickBase rows, the PowerBase user ids and parent record ids the transformer needs.
 /// Used by the loader and by validation, so both resolve values the same way.</summary>
+/// <param name="createMissingUsers">Loading: a QuickBase user with no PowerBase account gets an inactive one, so Record Owner,
+/// Last Modified By and User fields keep the person QuickBase has. Validating: only existing accounts are looked up.</param>
 public sealed class QbmLookupLoader(QbmPowerBaseReader pb, QbUserParentIndexes? userParents = null, QbmParentKeyCache? parentKeys = null,
-    QbKeyIndexes? selfKeys = null)
+    QbKeyIndexes? selfKeys = null, bool createMissingUsers = false)
 {
     /// <summary>Users and parent keys the chunk refers to, fetched in one go per chunk.</summary>
     public async Task<IQbValueLookups> LoadAsync(QbmTableContext ctx, IReadOnlyList<QbRow> rows, CancellationToken ct)
@@ -14,12 +16,18 @@ public sealed class QbmLookupLoader(QbmPowerBaseReader pb, QbUserParentIndexes? 
         var userFids = ctx.Mappings.Where(m => m.Action == QbFieldAction.System && m.Qb.Id is QbSystemFids.RecordOwner or QbSystemFids.LastModifiedBy
                                                || m.Action == QbFieldAction.Load && m.PbTypeCode is "User" or "MultiUser")
             .Select(m => m.Qb.Id).ToHashSet();
-        var emails = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var names = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
         foreach (var row in rows)
             foreach (var fid in userFids)
                 if (row.Values.TryGetValue(fid, out var v))
-                    foreach (var email in Emails(v)) emails.Add(email);
-        var users = await pb.UserIdsAsync(ctx.TenantId, emails, ct);
+                    foreach (var (email, name) in Users(v)) names.TryAdd(email, name);
+        var users = await pb.UserIdsAsync(ctx.TenantId, names.Keys, ct);
+
+        // Users who aren't tenant members: an existing account is used as it is; when loading, anyone else gets an inactive one.
+        var missing = names.Where(n => !users.ContainsKey(n.Key.Trim().ToUpperInvariant())).ToDictionary(n => n.Key, n => n.Value);
+        if (missing.Count > 0)
+            foreach (var (email, id) in await pb.MissingUsers.ResolveAsync(ctx.TenantId, missing, ctx.Options.FallbackUserId, createMissingUsers, ct))
+                users[email] = id;
 
         var references = new Dictionary<int, IReadOnlyDictionary<string, long>>();
         foreach (var (pbFid, rel) in ctx.ReferencesByKey)
@@ -54,10 +62,12 @@ public sealed class QbmLookupLoader(QbmPowerBaseReader pb, QbUserParentIndexes? 
         return new Lookups(users, references, parents);
     }
 
-    private static IEnumerable<string> Emails(JsonElement v) => v.ValueKind switch
+    /// <summary>QuickBase returns a user as an object with email, id and name (a list of them for a multi-user field).</summary>
+    private static IEnumerable<(string Email, string? Name)> Users(JsonElement v) => v.ValueKind switch
     {
-        JsonValueKind.Object when v.TryGetProperty("email", out var e) && e.GetString() is { Length: > 0 } s => [s],
-        JsonValueKind.Array => v.EnumerateArray().SelectMany(Emails),
+        JsonValueKind.Object when v.TryGetProperty("email", out var e) && e.GetString() is { Length: > 0 } s =>
+            [(s, v.TryGetProperty("name", out var n) && n.ValueKind == JsonValueKind.String ? n.GetString() : null)],
+        JsonValueKind.Array => v.EnumerateArray().SelectMany(Users),
         _ => [],
     };
 

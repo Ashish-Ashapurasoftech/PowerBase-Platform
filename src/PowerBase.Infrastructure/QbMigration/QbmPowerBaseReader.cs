@@ -12,6 +12,9 @@ namespace PowerBase.Infrastructure.QbMigration;
 /// Plain SQL against the same tables the repositories read, so the worker doesn't need the API's service graph.</summary>
 public sealed class QbmPowerBaseReader(ITenantConnectionFactory tenant, Func<SqlConnection> control, IEncryptionService? encryption = null)
 {
+    /// <summary>Accounts for QuickBase users who aren't tenant members (see <see cref="QbmMissingUsers"/>), cached per reader.</summary>
+    public QbmMissingUsers MissingUsers { get; } = new(control);
+
     public sealed record PbTable(long Id, long AppId, string Name, string? Alias, long? KeyFieldId);
 
     /// <summary>A Reference field on a child table and the parent field its value must match.</summary>

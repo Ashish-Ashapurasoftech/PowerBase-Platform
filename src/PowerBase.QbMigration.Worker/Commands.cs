@@ -219,7 +219,7 @@ public sealed class Commands(Composition c)
         _log.LogInformation("Run {Run}: {Count} chunks to load with {Workers} workers via {Queue}", runId, pending.Count, workers, queue);
         await state.SetRunStatusAsync(runId, "loading", ct);
 
-        var processor = new QbmChunkProcessor(c.QuickBase(), c.Loader(), state, c.PowerBase(), c.Logs.CreateLogger<QbmChunkProcessor>());
+        var processor = new QbmChunkProcessor(c.QuickBase(), c.Loader(), state, LoadingReader(), c.Logs.CreateLogger<QbmChunkProcessor>());
         if (queue == "servicebus")
         {
             var connection = c.Config["ServiceBus:ConnectionString"];
@@ -524,6 +524,15 @@ public sealed class Commands(Composition c)
     /// "Registered" status, "None" for users without a role, Super Users as tenant Administrators. No invitation email is sent.
     /// With --qbl, the built-in Administrator / Participant / Viewer roles get QuickBase's "Manage users" and "Edit app" switches.
     /// Without --apply nothing is written: every user is listed with what would happen. Run it before the load.</summary>
+    /// <summary>The PowerBase reader for loading and syncing: people QuickBase names on records who have no PowerBase account
+    /// are created with QuickBase's Registered status (see QbmMissingUsers).</summary>
+    private QbmPowerBaseReader LoadingReader()
+    {
+        var pb = c.PowerBase();
+        pb.MissingUsers.IsRegistered = c.UserDirectory().IsRegisteredAsync;
+        return pb;
+    }
+
     public async Task<int> UsersAsync(long runId, string? qblPath, bool apply, bool allowSuperUsers, bool activateMembers, CancellationToken ct)
     {
         // Every issue row this step stores has its emails masked; the full addresses are only in the operator's log.
@@ -762,7 +771,7 @@ public sealed class Commands(Composition c)
         _log.LogInformation("Step: {What}", dryRun ? "counting changes (dry run, nothing is written)" : "changed and deleted records");
         var pending = await state.PendingChunksAsync(runId, ct);
         var contexts = await ContextsAsync(run, ct, ["loading", "loaded", "validated"]);
-        var syncer = new QbmSyncer(c.QuickBase(), c.Loader(), state, c.PowerBase(), _log);
+        var syncer = new QbmSyncer(c.QuickBase(), c.Loader(), state, LoadingReader(), _log);
         var problems = _blockedTables.Count > 0 || (dryRun && conflicts && !overwritePowerBase);
         if (_blockedTables.Count > 0) _log.LogError("Not synced (fields changed since map): {Tables}", string.Join(", ", _blockedTables));
         long changedTotal = 0, deletedTotal = 0, newTotal = 0;
@@ -809,7 +818,7 @@ public sealed class Commands(Composition c)
         var state = c.State();
         var contexts = await ContextsAsync(run, ct, ["loading", "loaded", "validated"]);
         if (contexts.Count == 0) return false;
-        var syncer = new QbmSyncer(c.QuickBase(), c.Loader(), state, c.PowerBase(), _log);
+        var syncer = new QbmSyncer(c.QuickBase(), c.Loader(), state, LoadingReader(), _log);
         var starts = new Dictionary<long, DateTime>();
         foreach (var (id, ctx) in contexts) starts[id] = await syncer.SinceAsync(ctx, options, ct);
         var activity = await state.AppActivityAsync(run.PbAppId, starts.Values.Min(), ct);

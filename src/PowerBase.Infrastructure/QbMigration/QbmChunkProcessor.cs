@@ -20,8 +20,10 @@ public sealed record QbmTableContext(
 /// <summary>Loads one chunk end to end: read every QuickBase record of the range, resolve users and parent keys for the
 /// chunk, transform, write in one transaction. The chunk only counts as done when the write committed; any failure
 /// leaves it not done so the queue delivers it again (the write is replay-safe).</summary>
+/// <param name="createMissingUsers">QuickBase users with no PowerBase account get an inactive one (see QbmMissingUsers).</param>
 public sealed class QbmChunkProcessor(
-    IQuickBaseClient client, QbmChunkLoader loader, QbmStateStore store, QbmPowerBaseReader pb, ILogger<QbmChunkProcessor> logger)
+    IQuickBaseClient client, QbmChunkLoader loader, QbmStateStore store, QbmPowerBaseReader pb, ILogger<QbmChunkProcessor> logger,
+    bool createMissingUsers = true)
 {
     public enum Outcome { Loaded, AlreadyDone, Split }
 
@@ -51,7 +53,10 @@ public sealed class QbmChunkProcessor(
                 throw new InvalidOperationException($"Chunk {chunkId} timed out and can't be split further.", ex);
             }
 
-            var lookups = await new QbmLookupLoader(pb, _userParents, _parentKeys, _selfKeys).LoadAsync(ctx, rows, ct);
+            var lookups = await new QbmLookupLoader(pb, _userParents, _parentKeys, _selfKeys, createMissingUsers).LoadAsync(ctx, rows, ct);
+            if (pb.MissingUsers.TakeCreated() is { Count: > 0 } created)
+                logger.LogInformation("{Table}: {Count} QuickBase user(s) without a PowerBase account added as users, status as in QuickBase (no app access, no email): {Emails}",
+                    ctx.PbTable.Name, created.Count, string.Join(", ", created));
             var transformer = new QbValueTransformer(ctx.Mappings, lookups, ctx.Options, ctx.ReferencesByKey.Keys.ToList());
             var issues = new List<QbIssue>();
             var transformed = rows.Select(r => transformer.Transform(r, issues)).ToList();

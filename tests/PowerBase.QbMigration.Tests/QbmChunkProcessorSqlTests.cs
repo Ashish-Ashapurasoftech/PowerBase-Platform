@@ -83,7 +83,8 @@ public sealed class QbmChunkProcessorSqlTests : IAsyncLifetime
 
     private QbmChunkProcessor Processor(IQuickBaseClient qb) =>
         new(qb, new QbmChunkLoader(_factory, Substitute.For<IEncryptionService>()), _state,
-            new QbmPowerBaseReader(_factory, () => new SqlConnection(SqlDb.ConnectionString)), NullLogger<QbmChunkProcessor>.Instance);
+            new QbmPowerBaseReader(_factory, () => new SqlConnection(SqlDb.ConnectionString)), NullLogger<QbmChunkProcessor>.Instance,
+            createMissingUsers: false); // the scratch core.[User] here can't take inserts; creation is checked on a real tenant
 
     private async Task<long> ChunkAsync(long from, long to)
     {
@@ -109,12 +110,12 @@ public sealed class QbmChunkProcessorSqlTests : IAsyncLifetime
         await using var c = new SqlConnection(SqlDb.ConnectionString);
         var rows = (await c.QueryAsync<(long Id, string Name, string? Owner, long CreatedBy)>(
             $"SELECT Id, f_6, f_7, CreatedBy FROM data.t_{_tableId} ORDER BY Id")).ToList();
-        rows.Should().Equal((11L, "one", "8801", 8801L), (12L, "two", null, 5L), (15L, "three", null, 5L));
+        rows.Should().Equal((11L, "one", "8801", 8801L), (12L, "two", "8802", 5L), (15L, "three", null, 5L));
 
         var issues = (await c.QueryAsync<(string Code, long QbRecordId)>(
             "SELECT Code, QbRecordId FROM qbm.Issue WHERE TableMapId = @t AND Code = 'QBM_USER_NOT_MAPPED' ORDER BY QbRecordId", new { t = _tableId })).ToList();
-        // outsider@x.com exists but is not a member of this tenant: not used.
-        issues.Should().Equal(("QBM_USER_NOT_MAPPED", 12L), ("QBM_USER_NOT_MAPPED", 15L));
+        // outsider@x.com has an account but isn't a member of this tenant: the account is used, as QuickBase names that person.
+        issues.Should().Equal(("QBM_USER_NOT_MAPPED", 15L));
         (await c.ExecuteScalarAsync<string>("SELECT Status FROM qbm.Chunk WHERE Id = @chunk", new { chunk })).Should().Be("done");
     }
 
@@ -198,6 +199,6 @@ public sealed class QbmChunkProcessorSqlTests : IAsyncLifetime
 
         (await processor.ProcessAsync(Context(), chunk, new QbRange(10, 20))).Should().Be(QbmChunkProcessor.Outcome.Loaded);
         (await c.ExecuteScalarAsync<int>($"SELECT COUNT(*) FROM data.t_{_tableId}")).Should().Be(3);
-        (await c.ExecuteScalarAsync<int>("SELECT COUNT(*) FROM qbm.Issue WHERE ChunkId = @chunk AND Code = 'QBM_USER_NOT_MAPPED'", new { chunk })).Should().Be(2);
+        (await c.ExecuteScalarAsync<int>("SELECT COUNT(*) FROM qbm.Issue WHERE ChunkId = @chunk AND Code = 'QBM_USER_NOT_MAPPED'", new { chunk })).Should().Be(1);
     }
 }
