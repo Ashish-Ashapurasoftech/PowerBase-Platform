@@ -13,6 +13,7 @@ using Azure.Search.Documents.Indexes.Models;
 using Azure.Search.Documents.Models;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging;
+using PowerBase.Application.Common.Configurations;
 using PowerBase.Application.Common.Interfaces;
 using PowerBase.Application.Search;
 
@@ -108,12 +109,19 @@ public class AzureSearchService : IAzureSearchService
             _searchIndexClient = null;
         }
         
-        IsGridSearchEnabled = (bool.TryParse(configuration["UseAzureAiForGridSearch"], out var b1) && b1)
-                           || (bool.TryParse(configuration["AzureAiSearch:UseAzureAiForGridSearch"], out var b2) && b2);
+        // Where each functionality reads from (appsettings.json "DataProviders"), with the older UseAzureAiFor... switches as the fallback.
+        _dataProviders = DataProviderSettings.From(key => configuration[key]);
     }
 
+    private readonly DataProviderSettings _dataProviders;
+
+    public DataProvider ProviderFor(DataFeature feature) => _dataProviders.Of(feature);
+    public int LimitFor(DataLimit limit) => _dataProviders.Limit(limit);
+
+    /// <summary>The effective provider of every functionality and the setting that decided it, for logs and the health output.</summary>
+    public IReadOnlyList<string> DescribeDataProviders() => _dataProviders.Describe();
+
     public bool IsEnabled => _isEnabled;
-    public bool IsGridSearchEnabled { get; }
 
     private DateTime _lastHealthCheckTime = DateTime.MinValue;
     private bool _cachedHealthState = false;

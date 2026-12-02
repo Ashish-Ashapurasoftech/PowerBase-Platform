@@ -117,8 +117,7 @@ public sealed class CopyRecordsExecutor(IServiceProvider services)
         // cutoff from the copy; chunking fetches every one of them, just across more queries.
         const int sqlIdChunkSize = 2000;
 
-        // Performance: when Azure AI Search grid-search is enabled (same UseAzureAiForGridSearch flag Reports and pipeline
-        // Search Records use), find the candidate source records through the search index instead of scanning the source
+        // Performance: when Azure AI Search is the provider of this step (appsettings.json DataProviders:PipelineCopyRecords), find the candidate source records through the search index instead of scanning the source
         // table — but only when the index can answer the filter exactly (every condition on a plain-text physical field that
         // is both searchable and filterable; see PipelineAiSearchPlanner). Anything else is read from SQL. Every candidate id
         // is paged out of the index (no ceiling), and the candidates are then read from SQL with the COMPLETE filter applied
@@ -127,7 +126,7 @@ public sealed class CopyRecordsExecutor(IServiceProvider services)
         List<long>? aiCandidateIds = null;
         var azureSearch = services.GetService<IAzureSearchService>();
         var copyLogger = services.GetService<ILogger<CopyRecordsExecutor>>();
-        if (azureSearch != null && azureSearch.IsGridSearchEnabled)
+        if (azureSearch != null && azureSearch.UsesAzureAi(DataFeature.PipelineCopyRecords))
         {
             var pipelineOptions = services.GetService<IOptions<PipelineExecutionOptions>>()?.Value ?? new PipelineExecutionOptions();
             var aiPlan = PipelineAiSearchPlanner.Evaluate(effectiveFilter, sourceFields, new PipelineAiSearchPlanOptions(pipelineOptions.AiSearchPatternOperators));

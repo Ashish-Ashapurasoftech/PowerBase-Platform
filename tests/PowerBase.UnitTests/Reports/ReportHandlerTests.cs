@@ -366,7 +366,7 @@ public class ReportHandlerTests
                 VisibleFields = ci.Arg<IReadOnlyList<AppField>>(),
                 EditableFieldIds = new HashSet<long>(),
             }));
-        _searchService.IsGridSearchEnabled.Returns(false);
+        _searchService.UseAzure(grid: false);
 
         var sut = new RunReportQueryHandler(_reportRepo, _tableRepo, _fieldRepo, _recordRepo, _enforcer, _userRepo, _formulaProjector, _relationalProjector, _searchService, _appUserRepo, _queryContext, Substitute.For<ILogger<RunReportQueryHandler>>());
 

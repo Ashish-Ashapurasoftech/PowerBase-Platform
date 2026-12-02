@@ -19,6 +19,11 @@ Not covered by an event: direct SQL edits and migrations. Use the admin backfill
 
 | Key | Default | Meaning |
 |---|---|---|
+| `DataProviders:{Feature}` | `Auto` | **The central switchboard.** Per functionality: `Sql` (the index is not asked at all), `AzureAiSearch`, or `Auto` (take `DataProviders:Default`, then the two older switches below). Features: `ReportGrid`, `ReportFilter`, `QuickSearch`, `ComputedFields`, `Lookup`, `Summary`, `GlobalSearch`, `PipelineSearchRecords`, `PipelineCopyRecords`. App Service: `DataProviders__ReportGrid=Sql`. Needs a restart. Writing to the index is not affected. |
+| `DataProviders:Limits:{Name}` | see file | Tuning numbers (`RelationshipMaxParents` 50, `RelationshipMaxDocuments` 2000, `ReportMaxHandOver` 2000, `ReportLagRecheckLimit` 100, `ReportIndexVisibilitySeconds` 5, `GlobalSearchCandidateBatch` 100, `GlobalSearchMaxCandidates` 1000, `GlobalSearchPendingLimit` 200, `GlobalSearchSqlMaxTables` 100, `GlobalSearchSqlPerTable` 50). |
+| `PipelineExecution:AiSearch*` | see file | Pipeline index guards: lag seconds, pattern operators, minimum table rows, count guard, field settle hours, limited-read matches, guard cache seconds. |
+| `AzureAiSearch:UseAzureAiForGridSearch` | `false` | Older switch: report page, report filters, quick search, pipeline Search / Copy Records. Used only for a feature `DataProviders` leaves on `Auto`. |
+| `AzureAiSearch:UseAzureAiForRelationships` | follows the one above | Older switch: stored Lookup / Summary / Formula values, Lookups and Summaries. Used only for a feature left on `Auto`. |
 | `AzureAiSearch:IndexName` | `powerbase-records-index` | The shared index. |
 | `AzureAiSearch:ShardCount` | `1` | `N > 1`: tenants spread over `pb-shard-001..N` by tenant id. A tenant is never split. Changing it needs a full reindex. |
 | `AzureAiSearch:IsMultipleIndex` + `DedicatedTenantIds` | `false` / empty | Listed tenants get their own index `pb-tenant-{id}`. |

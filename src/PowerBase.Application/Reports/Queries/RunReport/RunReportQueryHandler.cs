@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Text.Json;
 using Microsoft.Extensions.Logging;
 using PowerBase.Application.Common.Caching;
+using PowerBase.Application.Common.Configurations;
 using PowerBase.Application.Common.Interfaces;
 using PowerBase.Application.Compute;
 using PowerBase.Application.Formulas;
@@ -125,16 +126,18 @@ public class RunReportQueryHandler
     // Azure AI Search returns GUIDs; injecting >2000 into SQL causes severe performance and
     // parameter-limit issues. A search with more matches than this is answered in SQL instead,
     // never cut to the first ones.
-    private const int AiSearchMaxResults = 2000;
+    // appsettings.json DataProviders:Limits:ReportMaxHandOver (default 2000; never above 2000, the SQL parameter budget).
+    private int AiSearchMaxResults => Math.Min(_searchService.Limit(DataLimit.ReportMaxHandOver), 2000);
 
     /// <summary>At most this many records the index has not caught up with are re-checked in SQL next to the index's answer; with
     /// more, the whole question goes to SQL. While some are re-checked, the index hands over fewer ids (the SQL parameter budget above
-    /// is shared with them and with the re-checked condition).</summary>
-    private const int IndexLagRecheckLimit = 100;
+    /// is shared with them and with the re-checked condition). appsettings.json DataProviders:Limits:ReportLagRecheckLimit (default 100).</summary>
+    private int IndexLagRecheckLimit => _searchService.Limit(DataLimit.ReportLagRecheckLimit);
 
     /// <summary>Azure AI Search makes an indexed document findable shortly after the write is accepted (near-real-time refresh), so a
-    /// record changed within this long is re-checked too, even once the outbox says the index has it.</summary>
-    private static readonly TimeSpan IndexVisibilityDelay = TimeSpan.FromSeconds(5);
+    /// record changed within this long is re-checked too, even once the outbox says the index has it.
+    /// appsettings.json DataProviders:Limits:ReportIndexVisibilitySeconds (default 5).</summary>
+    private TimeSpan IndexVisibilityDelay => TimeSpan.FromSeconds(_searchService.Limit(DataLimit.ReportIndexVisibilitySeconds));
 
     private readonly ISearchOutbox? _searchOutbox;
 
@@ -607,15 +610,20 @@ public class RunReportQueryHandler
         // in the index, through the same stand-in of its value type the indexer wrote. The search-side builders get these lists; SQL and
         // the projectors keep their own. Records the index is behind on are still re-checked in SQL (IndexLag), and a field job
         // rewriting the field stops it (FieldsBeingRewritten), exactly as for a plain field.
-        var inSearch = _materialized is not null
-            ? await Timed("insearch", _materialized.SearchIndexedFieldsAsync(ct))
-            : allFields.Where(f => f.IsInSearchIndex).ToDictionary(f => f.Id, f => f.SearchExact);
+        // DataProviders:ComputedFields = Sql: none of them counts as being in the index. Their filters and sorts stay in SQL / memory, and their
+        // values are read from SQL, while the report's own page, plain-field filters and quick search still use the index (ReportGrid etc.).
+        var computedFromIndex = _searchService.UsesAzureAi(DataFeature.ComputedFields);
+        IReadOnlyDictionary<long, bool> inSearch = !computedFromIndex
+            ? new Dictionary<long, bool>()
+            : _materialized is not null
+                ? await Timed("insearch", _materialized.SearchIndexedFieldsAsync(ct))
+                : allFields.Where(f => f.IsInSearchIndex).ToDictionary(f => f.Id, f => f.SearchExact);
         var searchFilterFields = PowerBase.Application.Search.SearchIndexedFields.For(allFields, inSearch);
         var searchSortFields = PowerBase.Application.Search.SearchIndexedFields.For(allFields, inSearch, forSort: true);
         // The computed fields the index has no value for: a condition on one keeps the whole question in SQL / memory.
         var notInSearchFids = computedFids.Except(PowerBase.Application.Search.SearchIndexedFields.Fids(allFields, inSearch)).ToHashSet();
 
-        var searchOrderBy = BuildSearchOrderBy(sortFields, searchSortFields);
+        var searchOrderBy = BuildSearchOrderBy(sortFields, searchSortFields, computedFromIndex);
         var canSortInSearch = sortFields.Count == 0 || searchOrderBy != null;
         var hasSearchableFields = allFields.Any(f => f.IsSearchable || f.IsFilterable);
 
@@ -665,11 +673,13 @@ public class RunReportQueryHandler
         var roleHidesSearchableText = allFields.Any(f => f.IsSearchable && !visibleKeys.Contains(f.Fid.HasValue ? (long)f.Fid.Value : f.Id));
 
         var hasAiTrigger = effectiveFilterTree != null || !string.IsNullOrWhiteSpace(quickSearch) || hasFormulaSorts || hasFormulaFilters || isAppEncrypted;
-        var shouldTryFastAiPaging = _searchService.IsGridSearchEnabled
+        var shouldTryFastAiPaging = _searchService.UsesAzureAi(DataFeature.ReportGrid)
             && hasSearchableFields
             && canExpressEffectiveFilter
             && canSortInSearch
             && quickSearchFitsIndex
+            // The page's quick search text goes to the index with the rest of the question, so DataProviders:QuickSearch = Sql keeps such a run in SQL.
+            && (string.IsNullOrWhiteSpace(quickSearch) || _searchService.UsesAzureAi(DataFeature.QuickSearch))
             && (string.IsNullOrWhiteSpace(quickSearch) || !roleHidesSearchableText)
             && !access.RestrictToCreatedBy.HasValue
             && !FormulaFilterSorter.TreeContainsFormulaField(userFilterTree, notInSearchFids)
@@ -684,6 +694,14 @@ public class RunReportQueryHandler
         // fast path, the quick search and the filter pre-search alike). Without an outbox to ask, any change in the last 15 seconds
         // sends the whole question to SQL, as before.
         IndexLag? indexLag = null;
+        // Set once an index call of this run itself failed (the service answered with an error, not SQL or the hydration after it): the quick
+        // search and the filter pre-search below then go straight to SQL instead of sending the same failing question to the index again.
+        var aiFailedThisRun = false;
+        async Task<T> AiCallAsync<T>(Func<Task<T>> call)
+        {
+            try { return await call(); }
+            catch (Exception ex) when (ex is not OperationCanceledException) { aiFailedThisRun = true; throw; }
+        }
         async Task<IndexLag> IndexLagAsync()
         {
             if (indexLag != null) return indexLag;
@@ -764,11 +782,12 @@ public class RunReportQueryHandler
         string? fastPathBlocker = FastPathBlocker();
         string? FastPathBlocker()
         {
-            if (!_searchService.IsGridSearchEnabled) return "grid search disabled";
+            if (!_searchService.UsesAzureAi(DataFeature.ReportGrid)) return "DataProviders:ReportGrid is Sql";
             if (!hasSearchableFields) return "no searchable/filterable field";
             if (!canExpressEffectiveFilter) return "filter cannot be expressed in the index";
             if (!canSortInSearch) return "sort field not sortable in the index";
             if (!quickSearchFitsIndex) return "exact or field-limited quick search";
+            if (!string.IsNullOrWhiteSpace(quickSearch) && !_searchService.UsesAzureAi(DataFeature.QuickSearch)) return "DataProviders:QuickSearch is Sql";
             if (!string.IsNullOrWhiteSpace(quickSearch) && roleHidesSearchableText) return "quick search with a searchable field hidden from the role";
             if (access.RestrictToCreatedBy.HasValue) return "RestrictToCreatedBy (CreatedBy not in index)";
             if (FormulaFilterSorter.TreeContainsFormulaField(userFilterTree, notInSearchFids)) return "filter on a computed field not in the index";
@@ -834,9 +853,9 @@ public class RunReportQueryHandler
                     aiFieldsToRead, allFields, needRecordIdForRemainingProjections: needRecordId, needAuditColumns: needAuditColumns, inSearchComputed: inSearch);
 
                 var aiDocResult = hydrationPlan.SelectSlots.Count > 0
-                    ? await _searchService.SearchRecordsWithDocumentsPagedAsync(
+                    ? await AiCallAsync(() => _searchService.SearchRecordsWithDocumentsPagedAsync(
                         _queryContext.TenantId, table.Id, quickSearch, odata, page, pageSize,
-                        hydrationPlan.SelectSlots, searchOrderBy, targetIndex, ct)
+                        hydrationPlan.SelectSlots, searchOrderBy, targetIndex, ct))
                     : null;
 
                 if (aiDocResult is null && !hasAiTrigger)
@@ -870,8 +889,8 @@ public class RunReportQueryHandler
                     }
                     else
                     {
-                        var (pagedIds, totalFromIds) = await _searchService.SearchRecordsPagedAsync(
-                            _queryContext.TenantId, table.Id, quickSearch, odata, page, pageSize, searchOrderBy, targetIndex, ct);
+                        var (pagedIds, totalFromIds) = await AiCallAsync(() => _searchService.SearchRecordsPagedAsync(
+                            _queryContext.TenantId, table.Id, quickSearch, odata, page, pageSize, searchOrderBy, targetIndex, ct));
                         totalMatches = totalFromIds;
                         if (totalMatches == 0 || pagedIds.Count == 0)
                             return new PagedReportRunResult { Page = page, PageSize = pageSize, Columns = columns, TotalCount = 0 };
@@ -1009,7 +1028,7 @@ public class RunReportQueryHandler
         }
 
         // How many ids the index may hand over: fewer while some records are re-checked, which share the SQL parameter budget.
-        int IndexHandOverLimit(IndexLag lag) => lag.PendingIds.Count > 0 ? AiSearchMaxResults - 2 * IndexLagRecheckLimit : AiSearchMaxResults;
+        int IndexHandOverLimit(IndexLag lag) => lag.PendingIds.Count > 0 ? Math.Max(1, AiSearchMaxResults - 2 * IndexLagRecheckLimit) : AiSearchMaxResults;
 
         if (!string.IsNullOrWhiteSpace(quickSearch))
         {
@@ -1052,7 +1071,7 @@ public class RunReportQueryHandler
 
             // Not while the index is too far behind this table (it would miss records it does not hold yet), nor for a question the
             // index cannot answer the same way SQL does (exact match, chosen fields).
-            var useAiSearch = _searchService.IsGridSearchEnabled && hasSearchable && quickSearchFitsIndex
+            var useAiSearch = !aiFailedThisRun && _searchService.UsesAzureAi(DataFeature.QuickSearch) && hasSearchable && quickSearchFitsIndex
                 && await CanAskIndexAsync(qsGroup) && !(await IndexLagAsync()).TextBeingRewritten && await _searchService.IsHealthyAsync(ct);
             var aiSearchSucceeded = false;
 
@@ -1065,8 +1084,8 @@ public class RunReportQueryHandler
                     var targetIndex = PowerBase.Application.Search.SearchSlotResolver.IsWideTable(allFields)
                         ? PowerBase.Application.Search.SearchSlotResolver.GetTableIndexName(table.Id)
                         : null;
-                    var (aiMatches, aiTotal) = await _searchService.SearchRecordsPagedAsync(
-                        _queryContext.TenantId, table.Id, quickSearch, null, 1, handOver, null, targetIndex, ct);
+                    var (aiMatches, aiTotal) = await AiCallAsync(() => _searchService.SearchRecordsPagedAsync(
+                        _queryContext.TenantId, table.Id, quickSearch, null, 1, handOver, null, targetIndex, ct));
                     if (aiTotal > aiMatches.Count)
                     {
                         // More matches than one ID list can carry: using only the first ones would cut the report (and its count and
@@ -1117,7 +1136,7 @@ public class RunReportQueryHandler
         // SQL + in-memory path below instead, which evaluates the formula.
         // Not while the index is too far behind this table: it would leave out records it does not hold yet. While it is behind on a
         // few, those are decided by the same filter in SQL.
-        if (_searchService.IsGridSearchEnabled && userFilterTree != null && hasSearchableFields
+        if (!aiFailedThisRun && _searchService.UsesAzureAi(DataFeature.ReportFilter) && userFilterTree != null && hasSearchableFields
             && OData.ODataFilterBuilder.CanExpress(userFilterTree, searchFilterFields)
             && !FormulaFilterSorter.TreeContainsFormulaField(userFilterTree, notInSearchFids)
             && await CanAskIndexAsync(userFilterTree) && !(await IndexLagAsync()).Rewrites(userFilterTree))
@@ -1819,7 +1838,7 @@ public class RunReportQueryHandler
         return Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(text)));
     }
 
-    private static List<string>? BuildSearchOrderBy(IReadOnlyList<SortSpec>? sortFields, IReadOnlyList<AppField> allFields)
+    private static List<string>? BuildSearchOrderBy(IReadOnlyList<SortSpec>? sortFields, IReadOnlyList<AppField> allFields, bool computedFromIndex = true)
     {
         if (sortFields == null || sortFields.Count == 0) return null;
         var isWide = PowerBase.Application.Search.SearchSlotResolver.IsWideTable(allFields);
@@ -1828,7 +1847,7 @@ public class RunReportQueryHandler
         {
             var f = allFields.FirstOrDefault(x => (x.Fid.HasValue && x.Fid.Value == s.FieldId) || x.Id == s.FieldId);
             if (f == null) return null; // unknown field -> cannot order in search
-            if (PhysicalNaming.IsComputedTypeCode(f.TypeCode) && (!f.IsInSearchIndex || !f.SearchExact)) return null; // dynamic or unindexed formula not in search slots
+            if (PhysicalNaming.IsComputedTypeCode(f.TypeCode) && (!computedFromIndex || !f.IsInSearchIndex || !f.SearchExact)) return null; // switched off, or a dynamic / unindexed formula not in search slots
             if (!f.IsSearchable && !f.IsFilterable) return null;
 
             var slot = PowerBase.Application.Search.SearchSlotResolver.ResolveSlotName(f, allFields);

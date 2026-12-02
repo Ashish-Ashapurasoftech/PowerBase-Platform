@@ -146,7 +146,7 @@ public class AiSearchHydrationTests
         var searchOutbox = Substitute.For<ISearchOutbox>();
 
         queryContext.TenantId.Returns(17L);
-        searchService.IsGridSearchEnabled.Returns(true);
+        searchService.UseAzure(grid: true);
         searchService.IsHealthyAsync(Arg.Any<CancellationToken>()).Returns(true);
         searchOutbox.ListPendingRecordsAsync(Arg.Any<long>(), Arg.Any<int>(), Arg.Any<CancellationToken>())
             .Returns(new List<Guid>());
@@ -223,7 +223,7 @@ public class AiSearchHydrationTests
         var searchOutbox = Substitute.For<ISearchOutbox>();
 
         queryContext.TenantId.Returns(17L);
-        searchService.IsGridSearchEnabled.Returns(true);
+        searchService.UseAzure(grid: true);
         searchService.IsHealthyAsync(Arg.Any<CancellationToken>()).Returns(true);
         searchOutbox.ListPendingRecordsAsync(Arg.Any<long>(), Arg.Any<int>(), Arg.Any<CancellationToken>())
             .Returns(new List<Guid>());
