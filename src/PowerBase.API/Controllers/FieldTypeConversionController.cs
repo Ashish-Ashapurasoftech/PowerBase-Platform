@@ -63,7 +63,7 @@ public class FieldTypeConversionController : ControllerBase
     public async Task<IActionResult> Change(Guid tableId, Guid publicId, [FromBody] ChangeFieldTypeRequest request, CancellationToken ct)
     {
         var result = await _changeHandler.HandleAsync(
-            new ChangeFieldTypeCommand(tableId, publicId, request.TargetTypeCode, request.CommitMessage), ct);
+            new ChangeFieldTypeCommand(tableId, publicId, request.TargetTypeCode, request.CommitMessage, request.ReportLinkTarget), ct);
         return Ok(new ApiResponse<ChangeFieldTypeResultDto>(result));
     }
 }

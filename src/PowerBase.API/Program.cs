@@ -694,6 +694,8 @@ builder.Services.AddScoped<PowerBase.Application.Relationships.Commands.UpdatePr
 builder.Services.AddScoped<PowerBase.Application.Relationships.Commands.UpdateParentLink.UpdateParentLinkCommandHandler>();
 builder.Services.AddScoped<PowerBase.Application.Relationships.Commands.AddFormSection.AddRelationshipFormSectionCommandHandler>();
 builder.Services.AddScoped<PowerBase.Application.Relationships.Commands.UpdateLookupSource.UpdateLookupSourceCommandHandler>();
+builder.Services.AddScoped<PowerBase.Application.Relationships.Commands.UpdateReferenceFormula.UpdateReferenceFormulaCommandHandler>();
+builder.Services.AddScoped<PowerBase.Application.Relationships.CalculatedReferenceRecalculator>();
 builder.Services.AddScoped<PowerBase.Application.Relationships.Queries.GetLookupSourceOptionsQueryHandler>();
 builder.Services.AddScoped<PowerBase.Application.Relationships.RelationshipFieldFactory>();
 builder.Services.AddScoped<PowerBase.Application.Relationships.RelationshipKeyCarryOverService>();

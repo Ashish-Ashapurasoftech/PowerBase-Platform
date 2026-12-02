@@ -15,6 +15,7 @@ using PowerBase.Application.Relationships.Commands.UpdateLookupSource;
 using PowerBase.Application.Relationships.Commands.UpdateParentLink;
 using PowerBase.Application.Relationships.Commands.UpdateProxyField;
 using PowerBase.Application.Relationships.Commands.UpdateReferenceFilter;
+using PowerBase.Application.Relationships.Commands.UpdateReferenceFormula;
 using PowerBase.Application.Relationships.Commands.UpdateSummaryField;
 using PowerBase.Application.Relationships.Queries;
 using PowerBase.Application.Records.Queries.ListRecords;
@@ -44,6 +45,7 @@ public class RelationshipsController : ControllerBase
     private readonly AddRelationshipFormSectionCommandHandler _addFormSection;
     private readonly UpdateLookupSourceCommandHandler _updateLookupSource;
     private readonly GetLookupSourceOptionsQueryHandler _lookupSourceOptions;
+    private readonly UpdateReferenceFormulaCommandHandler _updateReferenceFormula;
 
     /// <summary>Per-table Fields / Forms checks for relationship actions (Roles > Advanced Permissions).</summary>
     private RelationshipTableAccess TableAccess => HttpContext.RequestServices.GetRequiredService<RelationshipTableAccess>();
@@ -66,8 +68,10 @@ public class RelationshipsController : ControllerBase
         UpdateParentLinkCommandHandler updateParentLink,
         AddRelationshipFormSectionCommandHandler addFormSection,
         UpdateLookupSourceCommandHandler updateLookupSource,
-        GetLookupSourceOptionsQueryHandler lookupSourceOptions)
+        GetLookupSourceOptionsQueryHandler lookupSourceOptions,
+        UpdateReferenceFormulaCommandHandler updateReferenceFormula)
     {
+        _updateReferenceFormula = updateReferenceFormula;
         _createHandler = createHandler;
         _deleteHandler = deleteHandler;
         _queries = queries;
@@ -280,6 +284,21 @@ public class RelationshipsController : ControllerBase
             new UpdateLookupSourceCommand(tableId, fieldId, request.RelationshipId, request.SourceFid, request.CommitMessage), ct);
         var result = await _lookupSourceOptions.HandleAsync(tableId, fieldId, ct);
         return Ok(new ApiResponse<LookupSourceOptionsDto>(result));
+    }
+
+    /// <summary>Switch a Reference between "chosen by the user" and "calculated by a formula". A blank expression makes it a
+    /// normal Reference (records keep their parents); a formula makes it calculated and gives every record the parent the
+    /// formula points at, replacing what was picked.</summary>
+    [HttpPut("tables/{tableId:guid}/fields/{fieldId:guid}/reference-formula")]
+    [RequireAppPermission(PermissionCodes.FieldsUpdate, AppAccessResolver.ByTableId)]
+    [ProducesResponseType(typeof(ApiResponse<UpdateReferenceFormulaResult>), StatusCodes.Status200OK)]
+    [ProducesResponseType(StatusCodes.Status400BadRequest)]
+    [ProducesResponseType(StatusCodes.Status404NotFound)]
+    public async Task<IActionResult> UpdateReferenceFormula(Guid tableId, Guid fieldId, [FromBody] UpdateReferenceFormulaRequest request, CancellationToken ct)
+    {
+        var result = await _updateReferenceFormula.HandleAsync(
+            new UpdateReferenceFormulaCommand(tableId, fieldId, request.Expression, request.CommitMessage), ct);
+        return Ok(new ApiResponse<UpdateReferenceFormulaResult>(result));
     }
 
     /// <summary>Set the dependent-dropdown conditions of the relationship's Reference field (empty clears them).</summary>

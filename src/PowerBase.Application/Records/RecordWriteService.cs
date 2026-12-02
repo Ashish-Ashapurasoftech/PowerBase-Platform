@@ -156,6 +156,10 @@ public sealed class RecordWriteService : IRecordWriteService
         SnapshotWriteGuard.EnsureUnchanged(fields, fieldValues, (f, submitted) =>
             existingByFid.TryGetValue(f.Fid!.Value, out var stored) && AreValuesEqual(stored, submitted, f.TypeCode));
 
+        // A calculated Reference (one made from a Formula field) is never chosen by the user: whatever is sent for it is
+        // dropped here and the formula decides the parent below.
+        fieldValues = CalculatedReferenceResolver.WithoutCalculated(fields, fieldValues);
+
         // Reference fields must point at an existing parent record; a value submitted as a
         // human key is resolved to the parent row Id here.
         var refOverrides = await ReferenceWriteValidator.ValidateAsync(
@@ -170,6 +174,17 @@ public sealed class RecordWriteService : IRecordWriteService
         // "Add Data" values) arrive as userPublicId Guid(s) — resolve to the long id the column
         // actually stores. See UserFieldValueResolver's doc comment for why.
         await UserFieldValueResolver.ResolveAsync(_userRepo, fields, effectiveValues, ct);
+
+        // Calculated References: the parent each one's formula points at, worked out from the record as it will be after this
+        // write (stored values with the written ones on top). Only those whose formula reads a field this write changes.
+        if (CalculatedReferenceResolver.CalculatedFields(fields).Count > 0)
+        {
+            var recordAfterWrite = new Dictionary<long, object?>(existingByFid);
+            foreach (var kvp in effectiveValues) recordAfterWrite[kvp.Key] = kvp.Value;
+            foreach (var (fid, parentRecordId) in await CalculatedReferenceResolver.ResolveAsync(
+                         table, fields, recordAfterWrite, effectiveValues.Keys.ToList(), _tableRepo, _fieldRepo, _recordRepo, _relRepo, _engine, ct))
+                effectiveValues[fid] = parentRecordId;
+        }
 
         // Field-level Required / Unique / Format constraints (Quickbase-style) — checked against
         // the final values about to be persisted, excluding this record itself from the Unique

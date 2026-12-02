@@ -10,7 +10,7 @@ public sealed class FieldTypeChangeDryRunResult
     public IReadOnlyList<ColumnConversionSample> Samples { get; init; } = [];
     /// <summary>Converted values that repeat an earlier one (what a Unique field can't keep).</summary>
     public int DuplicateValues { get; init; }
-    /// <summary>SingleSelect target only: the choices the converted values produce.</summary>
+    /// <summary>SingleSelect / MultiSelect target only: the choices the converted values produce.</summary>
     public SelectChoiceBuilder? Choices { get; init; }
 }
 
@@ -24,7 +24,7 @@ public static class FieldTypeChangeDryRun
     public static async Task<FieldTypeChangeDryRunResult> RunAsync(
         FieldTypeChangePlan plan, IFieldColumnConversionService columns, int sampleSize, CancellationToken ct)
     {
-        var choices = plan.TargetTypeCode == "SingleSelect" ? new SelectChoiceBuilder() : null;
+        var choices = plan.TargetTypeCode is "SingleSelect" or "MultiSelect" ? new SelectChoiceBuilder() : null;
         var seen = new HashSet<string>(StringComparer.Ordinal);
         var duplicates = 0;
 
@@ -34,7 +34,10 @@ public static class FieldTypeChangeDryRun
             var key = converted.Value is decimal d ? d.ToString("0.##########", CultureInfo.InvariantCulture)
                 : Convert.ToString(converted.Value, CultureInfo.InvariantCulture) ?? "";
             if (!seen.Add(key)) duplicates++;
-            choices?.Add(key);
+            if (plan.TargetTypeCode == "MultiSelect")
+                foreach (var item in FieldValueConverter.MultiSelectItems(key)) choices?.Add(item);
+            else
+                choices?.Add(key);
             return converted;
         }
 
@@ -51,11 +54,12 @@ public static class FieldTypeChangeDryRun
                 var preview = await columns.PreviewAsync(plan.Table, plan.Field, _ => new ConvertedValue(null, true), sampleSize, ct);
                 return Result(preview.TotalRows, preview.NonEmpty, preview.NonEmpty, preview.Samples);
             }
-            case ConversionKind.FormulaToScalar:
+            case ConversionKind.FormulaToScalar or ConversionKind.ComputedToScalar:
             {
+                // Each live record's current value (formula result, or the Lookup / Summary / Report Link value).
                 int nonEmpty = 0, lost = 0;
                 var samples = new List<ColumnConversionSample>();
-                foreach (var (rowId, before) in plan.FormulaValues ?? new Dictionary<long, object?>())
+                foreach (var (rowId, before) in plan.EvaluatedValues ?? new Dictionary<long, object?>())
                 {
                     var after = Track(plan.Convert(before));
                     if (before is null || before is string s && string.IsNullOrWhiteSpace(s)) continue;
@@ -63,9 +67,19 @@ public static class FieldTypeChangeDryRun
                     if (after.Lost) lost++;
                     if (samples.Count < sampleSize) samples.Add(new ColumnConversionSample(rowId, before, after.Value));
                 }
-                return Result(plan.FormulaValues?.Count ?? 0, nonEmpty, lost, samples);
+                return Result(plan.EvaluatedValues?.Count ?? 0, nonEmpty, lost, samples);
             }
-            default: // Formula → Formula stores nothing
+            case ConversionKind.ToReportLink when plan.Constraints.Role == RelationshipRole.None && !FieldTypeConversionMatrix.IsFormula(plan.Field.TypeCode):
+            {
+                // A stored column is dropped: everything in it is discarded, like Scalar → Formula.
+                var preview = await columns.PreviewAsync(plan.Table, plan.Field, _ => new ConvertedValue(null, true), sampleSize, ct);
+                return Result(preview.TotalRows, preview.NonEmpty, preview.NonEmpty, preview.Samples);
+            }
+            case ConversionKind.ToReportLink: // from a formula / Lookup / Summary: nothing is stored
+            case ConversionKind.FormulaToFormula or ConversionKind.ComputedToFormula:
+                // No stored values before or after: the new formula starts computing its own.
+                return Result(0, 0, 0, []);
+            default: // Reference → Formula: its stored key column is left as it is (not run by Change Type)
                 return Result(0, 0, 0, []);
         }
 

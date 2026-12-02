@@ -371,6 +371,32 @@ public class FieldValueConverterTests
     [Fact]
     public void FormulaUserToText_Email() => Conv("17", "Formula_User", "Text", UserCtx).Should().Be("mahesh@x.com");
 
+    // ── MultiSelect target / File source ──
+
+    [Fact]
+    public void ToMultiSelect_SplitsOnSemicolonTrimsAndDropsRepeats() =>
+        Conv("Red; Green;;red", "Text", "MultiSelect").Should().Be("[\"Red\",\"Green\"]");
+
+    [Fact]
+    public void ToMultiSelect_CommaIsNotASeparator() => Conv("a, b", "Text", "MultiSelect").Should().Be("[\"a, b\"]");
+
+    [Fact]
+    public void ToMultiSelect_FromNumber() => Conv(5m, "Number", "MultiSelect").Should().Be("[\"5\"]");
+
+    [Fact]
+    public void ToMultiSelect_OnlySeparators_IsLost() =>
+        FieldValueConverter.Convert(" ; ;", "Text", "MultiSelect").Should().Be(new ConvertedValue(null, true));
+
+    [Fact]
+    public void File_ToNumber_ReadsTheFileNameText() => Conv("[{\"name\":\"invoice 42.pdf\"}]", "File", "Number").Should().Be(42m);
+
+    [Fact]
+    public void File_ToMultiSelect_UsesFileNames() =>
+        Conv("[{\"name\":\"a.pdf\"},{\"name\":\"b.jpg\"}]", "File", "MultiSelect").Should().Be("[\"a.pdf, b.jpg\"]");
+
+    [Fact]
+    public void File_ToBoolean_ReadsTheFileNameText() => Conv("[{\"name\":\"yes\"}]", "File", "Boolean").Should().Be(true);
+
     // ── File target ──
 
     [Fact]

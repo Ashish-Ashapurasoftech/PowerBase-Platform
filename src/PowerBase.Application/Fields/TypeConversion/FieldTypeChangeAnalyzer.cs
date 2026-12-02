@@ -60,7 +60,9 @@ public sealed class FieldTypeChangeAnalyzer
         var isKey = relationships.Any(r =>
             (r.ParentTableId == table.Id && table.KeyFieldId == field.Id) || r.DisplayKeyFieldId == field.Id);
         var isUniqueLocked = field.IsUnique && RelationshipKeyRules.IsUniqueLocked(table, field, relationships);
-        return new FieldConversionConstraints(field.IsSystem, isKey, isUniqueLocked);
+        var baseline = new FieldConversionConstraints(field.IsSystem, isKey, isUniqueLocked);
+        var tableFields = await _fieldRepo.ListByTableAsync(table.Id, ct);
+        return await RelationshipFieldFacts.ApplyAsync(baseline, table, field, tableFields, _relRepo, _tableRepo, _fieldRepo, ct);
     }
 
     /// <summary>Why a unique key can't take the change: its converted values would repeat. Null when they don't.</summary>
@@ -84,8 +86,10 @@ public sealed class FieldTypeChangeAnalyzer
         // Encrypted fields (encrypted app, or the field's own Encrypted setting) are converted too: values are decrypted,
         // converted and re-encrypted by FieldColumnConversionService. Only SQL Always Encrypted tenants are refused, here,
         // so the preview shows why and nothing starts.
-        if (check.IsAllowed && check.Kind is not ConversionKind.FormulaToFormula && _columns is not null
-            && await _columns.GetEncryptionBlockerAsync(table, field, targetTypeCode, ct) is { } encryptionBlocker)
+        // A Lookup / Summary / Report Link has no column (like a formula), so only the new type can store ciphertext: it is
+        // checked as a column-less field, not by its own type code (which isn't on the encryption-exempt list).
+        if (check.IsAllowed && check.Kind is not (ConversionKind.FormulaToFormula or ConversionKind.ComputedToFormula or ConversionKind.ToReportLink) && _columns is not null
+            && await _columns.GetEncryptionBlockerAsync(table, AsEncryptionProbe(field, constraints), targetTypeCode, ct) is { } encryptionBlocker)
             impact.Blockers.Add(encryptionBlocker);
 
         try
@@ -113,6 +117,16 @@ public sealed class FieldTypeChangeAnalyzer
         }
 
         await CollectSummaryUpdatesAsync(table, field, targetTypeCode, impact, ct);
+
+        // A Report Link has no column or value type, so nothing can read it: lookups and summaries over the field would break.
+        if (check.IsAllowed && check.Kind == ConversionKind.ToReportLink)
+        {
+            if (impact.LookupUpdates.Count > 0)
+                impact.Blockers.Add($"{impact.LookupUpdates.Count} lookup(s) read this field: change or remove them before it becomes a Report Link.");
+            // SummaryDependencyGuard may already have named these summaries.
+            if (impact.SummaryUpdates.Count > 0 && !impact.Blockers.Any(b => b.Contains("summary field(s)")))
+                impact.Blockers.Add($"{impact.SummaryUpdates.Count} summary field(s) summarise this field: change or remove them before it becomes a Report Link.");
+        }
 
         if (field.Fid is int fid)
             impact.Usage = await _fieldRepo.GetFieldUsageAsync(table.Id, field.Id, fid, table.AppId, ct);
@@ -191,6 +205,17 @@ public sealed class FieldTypeChangeAnalyzer
             }
         }
     }
+
+    /// <summary>The field as the encryption check should see its current storage: a computed relationship field as a
+    /// column-less "Formula" (exempt from encryption), every other field as it is.</summary>
+    private static AppField AsEncryptionProbe(AppField field, FieldConversionConstraints constraints) =>
+        constraints.Role is RelationshipRole.Lookup or RelationshipRole.Summary or RelationshipRole.ReportLink
+            ? new AppField
+            {
+                Id = field.Id, PublicId = field.PublicId, AppTableId = field.AppTableId, Fid = field.Fid, Name = field.Name, Label = field.Label,
+                TypeCode = "Formula", IsSystem = field.IsSystem, IsEncrypted = field.IsEncrypted,
+            }
+            : field;
 
     private static AppField WithType(AppField f, string typeCode, string? settings) => new()
     {

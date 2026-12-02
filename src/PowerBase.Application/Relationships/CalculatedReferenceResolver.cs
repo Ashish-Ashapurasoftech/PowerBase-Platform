@@ -1,0 +1,267 @@
+using PowerBase.Application.Common.Interfaces;
+using PowerBase.Application.Formulas;
+using PowerBase.Domain.Constants;
+using PowerBase.Domain.Entities;
+using PowerBase.Domain.FieldSettings;
+using PowerBase.Formula;
+using PowerBase.Formula.Evaluation;
+using PowerBase.Formula.Types;
+
+namespace PowerBase.Application.Relationships;
+
+/// <summary>
+/// Works out the parent of a calculated Reference — one whose <see cref="ReferenceSettings.FormulaExpression"/> is set,
+/// because it was made from a Formula field. The user does not pick the parent: the formula returns the parent's key
+/// value, and the parent record with that key becomes the reference. The stored column is the same parent Record ID a
+/// picked Reference holds, so lookups, summaries, joins and filters are unchanged.
+/// <para>Called from every record write (create, update) with the values about to be stored. A value submitted for a
+/// calculated Reference is ignored (<see cref="WithoutCalculated"/>); the formula result replaces it. A formula that
+/// returns nothing, or a key no parent has, leaves the reference blank. When the key matches several parents (a
+/// non-unique key) the first is used.</para>
+/// </summary>
+public static class CalculatedReferenceResolver
+{
+    /// <summary>The Reference fields of the table that are calculated, with their settings.</summary>
+    public static IReadOnlyList<(AppField Field, ReferenceSettings Settings)> CalculatedFields(IReadOnlyList<AppField> fields)
+    {
+        List<(AppField, ReferenceSettings)>? found = null;
+        foreach (var f in fields)
+        {
+            if (f.TypeCode != "Reference" || !f.Fid.HasValue) continue;
+            var s = FormulaTypeMap.ParseReferenceSettings(f.Settings);
+            if (s is null || string.IsNullOrWhiteSpace(s.FormulaExpression) || s.ParentTableId is null) continue;
+            (found ??= []).Add((f, s));
+        }
+        return found ?? (IReadOnlyList<(AppField, ReferenceSettings)>)[];
+    }
+
+    /// <summary>The submitted values without those for calculated References: a user, form or API call cannot choose the
+    /// parent of a calculated Reference, so what they send for it is dropped before the write is checked.</summary>
+    public static IReadOnlyDictionary<long, object?> WithoutCalculated(IReadOnlyList<AppField> fields, IReadOnlyDictionary<long, object?> values)
+    {
+        var calculated = CalculatedFields(fields);
+        if (calculated.Count == 0 || values.Count == 0) return values;
+        var skip = calculated.Select(c => (long)c.Field.Fid!.Value).ToHashSet();
+        if (!values.Keys.Any(skip.Contains)) return values;
+        return values.Where(kv => !skip.Contains(kv.Key)).ToDictionary(kv => kv.Key, kv => kv.Value);
+    }
+
+    /// <summary>The parent Record ID (or null: no parent) for each calculated Reference that needs working out, by Fid.
+    /// <paramref name="values"/> is the record as it will be stored (on an update: the stored values with the written ones on
+    /// top). <paramref name="writtenFids"/> is what this write changes; on an update a Reference is only recalculated when
+    /// its formula reads one of those fields (or reads a field chosen per record). Null = a new record: all are worked out.
+    /// A formula that no longer compiles is left alone — the stored parent stays.</summary>
+    public static async Task<Dictionary<long, object?>> ResolveAsync(
+        AppTable table,
+        IReadOnlyList<AppField> fields,
+        IReadOnlyDictionary<long, object?> values,
+        IReadOnlyCollection<long>? writtenFids,
+        IAppTableRepository tableRepo,
+        IAppFieldRepository fieldRepo,
+        IRecordRepository recordRepo,
+        IRelationshipRepository? relRepo,
+        FormulaEngine engine,
+        CancellationToken ct)
+    {
+        var result = new Dictionary<long, object?>();
+        var calculated = CalculatedFields(fields);
+        if (calculated.Count == 0) return result;
+
+        var schema = new AppFieldSchema(fields);
+        var aliasSchema = await AppTableAliasSchema.BuildAsync(tableRepo, table.AppId, ct);
+        var crossTable = new CrossTableQueryContext(tableRepo, fieldRepo, recordRepo, table);
+        var context = new CrossTableRecordContext(new StructuredValueContext(new ValuesRecordContext(values), fields), crossTable);
+        var options = new EvaluationOptions { TableId = table.PublicId.ToString(), UtcNow = DateTime.UtcNow };
+
+        foreach (var (field, settings) in calculated)
+        {
+            var fid = (long)field.Fid!.Value;
+            var expected = FormulaTypeMap.ParseExpected(settings.FormulaResultType) ?? FormulaType.Text;
+            var compiled = engine.Compile(settings.FormulaExpression!, schema, expected, aliasSchema);
+            if (compiled.HasErrors) continue;
+
+            if (writtenFids is not null
+                && !compiled.UsesDynamicFieldReference
+                && !compiled.ReferencedFieldIds.Any(writtenFids.Contains))
+                continue;
+
+            string? keyText;
+            try { keyText = KeyText(FormulaRawValue.ToRaw(engine.Evaluate(compiled, context, options))); }
+            catch (FormulaEvaluationException) { continue; }
+
+            result[fid] = string.IsNullOrWhiteSpace(keyText)
+                ? null
+                : await FindParentRecordIdAsync(settings, keyText, tableRepo, fieldRepo, recordRepo, relRepo, ct);
+        }
+        return result;
+    }
+
+    /// <summary>Why <paramref name="storedExpression"/> can't decide a Reference's parent, or null when it can. The formula runs
+    /// while a record is saved, on the values being saved, so it may read only the record's own stored fields: not another
+    /// Formula, Lookup, Summary or Reference (their values are worked out afterwards, from the saved record), not a field
+    /// chosen per record, and not the Reference itself.</summary>
+    public static string? FindProblem(
+        FormulaEngine engine, IReadOnlyList<AppField> fields, AppField reference, string storedExpression, FormulaType expected,
+        PowerBase.Formula.Binding.ITableAliasSchema? aliasSchema = null)
+    {
+        var compiled = engine.Compile(storedExpression, new AppFieldSchema(fields), expected, aliasSchema);
+        if (compiled.HasErrors)
+        {
+            var first = compiled.Diagnostics.FirstOrDefault(d => d.Severity == PowerBase.Formula.Diagnostics.FormulaSeverity.Error);
+            return first is null ? "The formula has errors." : $"The formula has an error: {first.Message}";
+        }
+        if (compiled.UsesDynamicFieldReference)
+            return "The formula reads a field chosen per record, so it can't decide a parent.";
+
+        foreach (var fid in compiled.ReferencedFieldIds)
+        {
+            var field = fields.FirstOrDefault(f => f.Fid == fid);
+            if (field is null) continue;
+            var name = string.IsNullOrWhiteSpace(field.Label) ? field.Name : field.Label;
+            if (field.Id == reference.Id)
+                return "The formula can't read this field itself.";
+            if (field.TypeCode == "Reference" || PhysicalNaming.IsComputedTypeCode(field.TypeCode))
+                return $"The formula reads '{name}', whose value is worked out after a record is saved. Use only fields that hold what the user types.";
+        }
+        return null;
+    }
+
+    /// <summary>The parent Record ID (null: none) for every row, from the Reference's formula. Used when a Reference becomes
+    /// calculated, to give the records it already has their parents. Each row is evaluated on its stored values; the keys the
+    /// formula returns are looked up in the parent in a few batches (not one query per record).</summary>
+    public static async Task<Dictionary<long, long?>> ResolveRowsAsync(
+        AppTable table,
+        IReadOnlyList<AppField> fields,
+        ReferenceSettings settings,
+        IReadOnlyList<IReadOnlyDictionary<string, object?>> rows,
+        IAppTableRepository tableRepo,
+        IAppFieldRepository fieldRepo,
+        IRecordRepository recordRepo,
+        IRelationshipRepository? relRepo,
+        FormulaEngine engine,
+        CancellationToken ct)
+    {
+        var parentIdByRow = new Dictionary<long, long?>(rows.Count);
+        var expected = FormulaTypeMap.ParseExpected(settings.FormulaResultType) ?? FormulaType.Text;
+        var aliasSchema = await AppTableAliasSchema.BuildAsync(tableRepo, table.AppId, ct);
+        var compiled = engine.Compile(settings.FormulaExpression!, new AppFieldSchema(fields), expected, aliasSchema);
+        if (compiled.HasErrors) return parentIdByRow;
+
+        var parent = await tableRepo.GetByIdAsync(settings.ParentTableId!.Value, ct);
+        var rel = settings.RelationshipId is long relId && relRepo is not null ? await relRepo.GetByIdAsync(relId, ct) : null;
+        var key = KeyFieldResolver.ResolveDisplayKey(rel, parent, await fieldRepo.ListByTableAsync(parent.Id, ct));
+
+        var fidToColumn = fields.Where(f => f.Fid.HasValue).ToDictionary(f => (long)f.Fid!.Value, f => PhysicalNaming.GetPhysicalColumnName(f));
+        var crossTable = new CrossTableQueryContext(tableRepo, fieldRepo, recordRepo, table);
+        var options = new EvaluationOptions { TableId = table.PublicId.ToString(), UtcNow = DateTime.UtcNow };
+
+        // Each row's key (typed for the parent's key column), then one lookup per batch of distinct keys.
+        var typedKeyByRow = new Dictionary<long, object>();
+        foreach (var row in rows)
+        {
+            if (!row.TryGetValue("Id", out var idValue) || idValue is null) continue;
+            var rowId = Convert.ToInt64(idValue);
+            parentIdByRow[rowId] = null;
+
+            var context = new CrossTableRecordContext(new StructuredValueContext(new RowRecordContext(row, fidToColumn), fields), crossTable);
+            string? keyText;
+            try { keyText = KeyText(FormulaRawValue.ToRaw(engine.Evaluate(compiled, context, options))); }
+            catch (FormulaEvaluationException) { continue; }
+            if (KeyFieldResolver.ConvertToColumnType(key, keyText) is { } typed) typedKeyByRow[rowId] = typed;
+        }
+
+        var parentIdByKey = new Dictionary<object, long>();
+        foreach (var batch in typedKeyByRow.Values.Distinct().Chunk(1000))
+            foreach (var (typedKey, parentId) in await recordRepo.GetIdsByColumnValuesAsync(parent, KeyFieldResolver.ColumnName(key), batch, ct))
+                parentIdByKey.TryAdd(typedKey, parentId);
+
+        foreach (var (rowId, typedKey) in typedKeyByRow)
+            if (parentIdByKey.TryGetValue(typedKey, out var found)) parentIdByRow[rowId] = found;
+        return parentIdByRow;
+    }
+
+    /// <summary>
+    /// Works the calculated References out again for records a bulk write stored without running their formulas (file
+    /// imports, mass update, Power Flows creates, bulk upserts, Copy Records), and writes the parents that changed. Call it
+    /// AFTER the write has committed: the column is set on its own connection. Whatever the bulk write put into a calculated
+    /// Reference is replaced by what its formula returns.
+    /// <para><paramref name="writtenFids"/>: the fields the write set. A Reference is recalculated when its formula reads one of
+    /// them, reads a field chosen per record, or the Reference itself was written. Null = new records: every one is worked out.</para>
+    /// Returns the number of records whose parent changed; when some did, the field is pushed to the search index again.
+    /// </summary>
+    public static async Task<int> RecalculateRecordsAsync(
+        AppTable table,
+        IReadOnlyList<AppField> fields,
+        IReadOnlyCollection<long> recordIds,
+        IReadOnlyCollection<long>? writtenFids,
+        IAppTableRepository tableRepo,
+        IAppFieldRepository fieldRepo,
+        IRecordRepository recordRepo,
+        IRelationshipRepository? relRepo,
+        FormulaEngine engine,
+        IMessagePublisher? publisher,
+        IQueryContext? queryContext,
+        CancellationToken ct,
+        ISearchFieldJobs? fieldJobs = null)
+    {
+        var calculated = CalculatedFields(fields);
+        if (calculated.Count == 0 || recordIds.Count == 0) return 0;
+
+        var schema = new AppFieldSchema(fields);
+        var aliasSchema = await AppTableAliasSchema.BuildAsync(tableRepo, table.AppId, ct);
+        var total = 0;
+        foreach (var (field, settings) in calculated)
+        {
+            var fid = (long)field.Fid!.Value;
+            if (writtenFids is not null && !writtenFids.Contains(fid))
+            {
+                var expected = FormulaTypeMap.ParseExpected(settings.FormulaResultType) ?? FormulaType.Text;
+                var compiled = engine.Compile(settings.FormulaExpression!, schema, expected, aliasSchema);
+                if (compiled.HasErrors) continue;
+                if (!compiled.UsesDynamicFieldReference && !compiled.ReferencedFieldIds.Any(writtenFids.Contains)) continue;
+            }
+
+            var changed = 0;
+            foreach (var chunk in recordIds.Distinct().Chunk(1000))
+            {
+                var rows = await recordRepo.GetRowsByIdsAsync(table, fields, chunk, ct);
+                if (rows.Count == 0) continue;
+                var parentIdByRow = await ResolveRowsAsync(table, fields, settings, rows.Values.ToList(),
+                    tableRepo, fieldRepo, recordRepo, relRepo, engine, ct);
+                changed += await recordRepo.SetReferenceColumnAsync(table, field, parentIdByRow, ct);
+            }
+            if (changed > 0)
+                await PowerBase.Application.Search.SearchFieldReindex.RequestAsync(publisher, queryContext, table, field, ct, fieldJobs);
+            total += changed;
+        }
+        return total;
+    }
+
+    /// <summary>The formula's result as the culture-independent key text used to look a parent up.</summary>
+    private static string? KeyText(object? raw) => raw switch
+    {
+        null => null,
+        DateTime d => d.TimeOfDay == TimeSpan.Zero ? d.ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture) : d.ToString("yyyy-MM-ddTHH:mm:ss", System.Globalization.CultureInfo.InvariantCulture),
+        DateOnly d => d.ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture),
+        _ => KeyFieldResolver.FormatForSubmit(raw).Trim(),
+    };
+
+    /// <summary>The Record ID of the parent whose key equals <paramref name="keyText"/>, or null when no parent has it.
+    /// The key is matched strictly as a key (never as a Record ID, even when it looks like a number): the parent's display
+    /// key for this relationship, else the table's key, else its Record ID# itself.</summary>
+    private static async Task<object?> FindParentRecordIdAsync(
+        ReferenceSettings settings, string keyText, IAppTableRepository tableRepo, IAppFieldRepository fieldRepo,
+        IRecordRepository recordRepo, IRelationshipRepository? relRepo, CancellationToken ct)
+    {
+        var parent = await tableRepo.GetByIdAsync(settings.ParentTableId!.Value, ct);
+        var rel = settings.RelationshipId is long relId && relRepo is not null ? await relRepo.GetByIdAsync(relId, ct) : null;
+        var parentFields = await fieldRepo.ListByTableAsync(parent.Id, ct);
+        var key = KeyFieldResolver.ResolveDisplayKey(rel, parent, parentFields);
+
+        var typed = KeyFieldResolver.ConvertToColumnType(key, keyText);
+        if (typed is null) return null;
+
+        var matches = await recordRepo.GetIdsByColumnValuesAsync(parent, KeyFieldResolver.ColumnName(key), [typed], ct);
+        return matches.Count > 0 ? matches.Values.First() : null;
+    }
+}
