@@ -760,7 +760,12 @@ builder.Services.AddScoped<PowerBase.Application.Relationships.RelationshipKeyCa
 builder.Services.AddScoped<PowerBase.Application.Relationships.IReferenceRelinkService, PowerBase.Application.Relationships.ReferenceRelinkService>();
 builder.Services.AddScoped<PowerBase.Application.Relationships.IReferenceRelinkQueue, PowerBase.Infrastructure.Repositories.ReferenceRelinkQueue>();
 builder.Services.AddHostedService<PowerBase.API.Workers.ReferenceRelinkWorker>();
-builder.Services.AddHostedService<PowerBase.API.Workers.RuntimeCacheWorker>();
+// RuntimeCache:Where: "Api" (default) builds in this process, as before; "Compute" only hands the jobs to the ComputeWorker (tenant migration 108),
+// which builds, shares the ranges between its replicas and keeps the cache in step, so users' requests never compete with a build.
+if (builder.Configuration.GetValue<string>("RuntimeCache:Where")?.Equals(PowerBase.Application.RuntimeCache.RuntimeCacheOptions.WhereCompute, StringComparison.OrdinalIgnoreCase) == true)
+    builder.Services.AddHostedService<PowerBase.API.Workers.RuntimeCacheJobForwarder>();
+else
+    builder.Services.AddHostedService<PowerBase.API.Workers.RuntimeCacheWorker>();
 // Gives memory the runtime kept after heavy work back to the container while it is high and no cache build runs (MemoryTrim section).
 builder.Services.Configure<PowerBase.API.Workers.MemoryTrimOptions>(builder.Configuration.GetSection(PowerBase.API.Workers.MemoryTrimOptions.SectionName));
 builder.Services.AddHostedService<PowerBase.API.Workers.MemoryTrimmer>();

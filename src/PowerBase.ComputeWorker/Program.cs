@@ -74,6 +74,22 @@ builder.Services.AddScoped<ISearchOutbox, PowerBase.Infrastructure.Repositories.
 builder.Services.AddScoped<ISearchFieldJobs, PowerBase.Infrastructure.Repositories.SearchFieldJobRepository>();
 builder.Services.AddScoped<ComputeSearchNotifier>();
 
+// Runtime field cache (RuntimeCache:Where = Compute): the cache of never-stored fields is built here instead of in the API. The same classes
+// the API uses; the settings must be the same on both sides (RuntimeCache:*, Reports:Summary:*, SqlWorkload:*).
+builder.Services.Configure<PowerBase.Application.RuntimeCache.RuntimeCacheOptions>(builder.Configuration.GetSection(PowerBase.Application.RuntimeCache.RuntimeCacheOptions.SectionName));
+builder.Services.Configure<PowerBase.Application.Common.Configurations.ReportSummaryOptions>(builder.Configuration.GetSection(PowerBase.Application.Common.Configurations.ReportSummaryOptions.SectionName));
+builder.Services.Configure<PowerBase.Application.Common.Configurations.SqlWorkloadOptions>(builder.Configuration.GetSection(PowerBase.Application.Common.Configurations.SqlWorkloadOptions.SectionName));
+builder.Services.AddSingleton<HeavyReadGovernor>();
+builder.Services.AddScoped<PowerBase.Application.Reports.IReportWorkerFactory, ReportWorkerFactory>();
+builder.Services.AddSingleton<PowerBase.Application.Reports.ISummaryResourceMonitor, SummaryResourceMonitor>();
+builder.Services.AddScoped<IReportRepository, PowerBase.Infrastructure.Repositories.ReportRepository>();
+builder.Services.AddScoped<IAuditRepository, PowerBase.Infrastructure.Repositories.AuditRepository>();
+builder.Services.AddScoped<PowerBase.Application.RuntimeCache.IRuntimeFieldCacheStore, PowerBase.Infrastructure.RuntimeCache.RuntimeFieldCacheStore>();
+builder.Services.AddSingleton<PowerBase.Application.RuntimeCache.RuntimeBuildLimiter>();
+builder.Services.AddScoped<PowerBase.Application.RuntimeCache.RuntimeCacheBuilder>();
+builder.Services.AddScoped<PowerBase.Application.RuntimeCache.RuntimeCacheJobExecutor>();
+builder.Services.AddHostedService<RuntimeCacheComputeWorker>();
+
 builder.Services.AddHostedService<ComputeQueueWorker>();
 builder.Services.AddHostedService<ComputeOutboxRelay>();
 builder.Services.AddHostedService<ReplicaHeartbeatWriter>();

@@ -53,6 +53,32 @@ public sealed class RuntimeCacheOptions
 
     /// <summary>Seconds between two sweeps of every tenant for a build that started somewhere else.</summary>
     public int HelpSweepSeconds { get; set; } = 30;
+
+    public const string WhereApi = "Api", WhereCompute = "Compute";
+
+    /// <summary>Which process builds the cache: <c>Api</c> (the default: the API's own worker, as before) or <c>Compute</c> (the API only writes
+    /// a job to rt.RuntimeCacheJob; the ComputeWorker builds, shares the ranges between its replicas, keeps the cache in step with record
+    /// changes and cleans up). Needs tenant migration 108 and the same RuntimeCache / Reports:Summary settings on the ComputeWorker. Read at
+    /// start: changing it restarts the API.</summary>
+    public string Where { get; set; } = WhereApi;
+
+    /// <summary>True when the ComputeWorker builds the cache.</summary>
+    public bool BuildsInCompute => string.Equals(Where, WhereCompute, StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>Seconds between two looks of a ComputeWorker replica for jobs the API wrote.</summary>
+    public int JobPollSeconds { get; set; } = 3;
+
+    /// <summary>Seconds between two looks of a ComputeWorker replica at record changes waiting to be applied to the cache.</summary>
+    public int RefreshPollSeconds { get; set; } = 3;
+
+    /// <summary>How long a claimed job belongs to the replica that took it; renewed every minute while it runs.</summary>
+    public int JobLeaseMinutes { get; set; } = 5;
+
+    /// <summary>How long the API keeps a report waiting for a job nobody has claimed (the ComputeWorker is down or not set up).</summary>
+    public int JobUnclaimedMinutes { get; set; } = 2;
+
+    /// <summary>The longest the API follows a job it handed over.</summary>
+    public int JobFollowMinutes { get; set; } = 90;
 }
 
 public enum RuntimeCacheStatus : byte { Queued = 0, Building = 1, Ready = 2, Failed = 3 }
@@ -108,6 +134,24 @@ public interface IRuntimeFieldCacheStore
     /// <summary>Where the build of one field stands.</summary>
     Task<RuntimeBuildProgress> RangeProgressAsync(long cacheKey, long tableId, int fid, int maxAttempts, CancellationToken ct = default);
 
+    // ── Jobs handed from the API to the ComputeWorker (tenant migration 108) ──────────────────────────────────────────────────────────
+
+    /// <summary>Writes the job for the current tenant unless it is already queued or running. False when the table does not exist (migration 108).</summary>
+    Task<bool> EnqueueJobAsync(RuntimeCacheJob job, CancellationToken ct = default);
+
+    /// <summary>Takes the oldest queued job (or one whose lease ran out) of the current tenant: a priority job (one report's fields) or an app-wide
+    /// one. Null when there is none.</summary>
+    Task<RuntimeCacheJob?> ClaimJobAsync(string owner, TimeSpan lease, bool priority, CancellationToken ct = default);
+
+    /// <summary>Extends the lease of a job the owner is running.</summary>
+    Task RenewJobAsync(RuntimeCacheJob job, string owner, TimeSpan lease, CancellationToken ct = default);
+
+    /// <summary>The job is over (done or failed): removes it.</summary>
+    Task CompleteJobAsync(RuntimeCacheJob job, CancellationToken ct = default);
+
+    /// <summary>Whether the job is still waiting, running, or gone.</summary>
+    Task<RuntimeJobState> JobStateAsync(RuntimeCacheJob job, CancellationToken ct = default);
+
     // ── P6: keeping the cache in step with data changes (decision D1) ─────────────────────────────────────────
 
     /// <summary>Records record changes in the data write's own transaction (no-op while the cache is off or before migration 106).</summary>
@@ -153,6 +197,12 @@ public sealed record RuntimeCacheChange(long Id, long TableId, long? RecordId, I
 
 /// <summary>A cached field the refresher looks after.</summary>
 public sealed record RuntimeCachedField(long CacheKey, long TableId, int Fid, long FieldId, RuntimeCacheStatus Status);
+
+/// <summary>Where a job handed to the ComputeWorker stands: None = not in the table (done, or never written).</summary>
+public enum RuntimeJobStatus { None = 0, Queued = 1, Running = 2 }
+
+/// <summary>The state of one job and when it was requested.</summary>
+public sealed record RuntimeJobState(RuntimeJobStatus Status, DateTime? RequestedOnUtc);
 
 /// <summary>One slice of a field's build that an API instance has claimed: the records with Id &gt; <paramref name="After"/> and Id &lt;=
 /// <paramref name="UpTo"/>, worked out as <paramref name="UserId"/> (the user whose job started the build).</summary>

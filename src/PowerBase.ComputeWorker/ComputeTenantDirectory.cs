@@ -16,6 +16,10 @@ public sealed class ComputeTenantDirectory
     public Task<IReadOnlyList<long>> ListComputeTenantsAsync(CancellationToken ct) =>
         ListAsync("SELECT Id FROM meta.Tenant WHERE IsDeleted = 0 AND ProvisioningState = 'Ready' AND ComputeEnabled = 1", ct);
 
+    /// <summary>Every tenant that is ready and not deleted (the runtime field cache is not behind the compute switch).</summary>
+    public Task<IReadOnlyList<long>> ListReadyTenantsAsync(CancellationToken ct) =>
+        ListAsync("SELECT Id FROM meta.Tenant WHERE IsDeleted = 0 AND ProvisioningState = 'Ready'", ct);
+
     /// <summary>Tenants with a read replica switched on (ReadReplicaEnabled = 1 and a mode). Their heartbeat is written by this worker.</summary>
     public Task<IReadOnlyList<long>> ListReplicaTenantsAsync(CancellationToken ct) =>
         ListAsync("SELECT Id FROM meta.Tenant WHERE IsDeleted = 0 AND ProvisioningState = 'Ready' AND ReadReplicaEnabled = 1 AND ReadReplicaMode > 0", ct);

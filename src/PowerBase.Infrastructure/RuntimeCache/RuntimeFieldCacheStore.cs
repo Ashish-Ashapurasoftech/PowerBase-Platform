@@ -504,4 +504,98 @@ public sealed class RuntimeFieldCacheStore : TenantRepositoryBase, IRuntimeField
             return new RuntimeBuildProgress(0, 0, 0, 0, 0, null, null);
         }
     }
+
+    // ── Jobs handed from the API to the ComputeWorker (tenant migration 108) ────────────────────────────────────────────────────
+
+    // New, or a running job whose lease ran out (its replica died): queued again. A queued or live running job is left alone.
+    private const string EnqueueJobSql = """
+        MERGE rt.RuntimeCacheJob WITH (HOLDLOCK) AS j
+        USING (SELECT @userId AS UserId, @appId AS AppId, @reportId AS ReportId) AS k
+            ON j.UserId = k.UserId AND j.AppId = k.AppId AND j.ReportId = k.ReportId
+        WHEN NOT MATCHED THEN
+            INSERT (UserId, AppId, ReportId, Status) VALUES (@userId, @appId, @reportId, 0)
+        WHEN MATCHED AND j.Status = 1 AND j.LeaseUntil < SYSUTCDATETIME() THEN
+            UPDATE SET Status = 0, ClaimedBy = NULL, LeaseUntil = NULL, RequestedOn = SYSUTCDATETIME();
+        """;
+
+    private const string ClaimJobSql = """
+        ;WITH next AS (
+            SELECT TOP (1) *
+            FROM rt.RuntimeCacheJob WITH (UPDLOCK, READPAST, ROWLOCK)
+            WHERE (Status = 0 OR (Status = 1 AND LeaseUntil < SYSUTCDATETIME()))
+              AND ((@priority = 1 AND ReportId <> 0) OR (@priority = 0 AND ReportId = 0))
+            ORDER BY RequestedOn)
+        UPDATE next SET Status = 1, ClaimedBy = @owner, LeaseUntil = DATEADD(SECOND, @leaseSeconds, SYSUTCDATETIME())
+        OUTPUT inserted.UserId, inserted.AppId, inserted.ReportId;
+        """;
+
+    internal sealed class JobRow
+    {
+        public long UserId { get; set; }
+        public long AppId { get; set; }
+        public long ReportId { get; set; }
+    }
+
+    public async Task<bool> EnqueueJobAsync(RuntimeCacheJob job, CancellationToken ct = default)
+    {
+        try
+        {
+            await using var connection = await OpenConnectionAsync(ct);
+            await connection.ExecuteAsync(new CommandDefinition(EnqueueJobSql, new { userId = job.UserId, appId = job.AppId, reportId = job.ReportId ?? 0L }, cancellationToken: ct));
+            return true;
+        }
+        catch (SqlException ex) when (ex.Number == InvalidObjectName)
+        {
+            return false;   // migration 108 not applied
+        }
+    }
+
+    public async Task<RuntimeCacheJob?> ClaimJobAsync(string owner, TimeSpan lease, bool priority, CancellationToken ct = default)
+    {
+        try
+        {
+            await using var connection = await OpenConnectionAsync(ct);
+            var row = (await connection.QueryAsync<JobRow>(new CommandDefinition(ClaimJobSql,
+                new { owner, leaseSeconds = (int)Math.Max(30, lease.TotalSeconds), priority = priority ? 1 : 0 }, cancellationToken: ct))).FirstOrDefault();
+            return row is null ? null : new RuntimeCacheJob(QueryContext.TenantId, row.UserId, row.AppId, row.ReportId == 0 ? null : row.ReportId);
+        }
+        catch (SqlException ex) when (ex.Number == InvalidObjectName)
+        {
+            return null;
+        }
+    }
+
+    public async Task RenewJobAsync(RuntimeCacheJob job, string owner, TimeSpan lease, CancellationToken ct = default)
+    {
+        await using var connection = await OpenConnectionAsync(ct);
+        await connection.ExecuteAsync(new CommandDefinition("""
+            UPDATE rt.RuntimeCacheJob SET LeaseUntil = DATEADD(SECOND, @leaseSeconds, SYSUTCDATETIME())
+            WHERE UserId = @userId AND AppId = @appId AND ReportId = @reportId AND ClaimedBy = @owner AND Status = 1
+            """, new { owner, leaseSeconds = (int)Math.Max(30, lease.TotalSeconds), userId = job.UserId, appId = job.AppId, reportId = job.ReportId ?? 0L }, cancellationToken: ct));
+    }
+
+    public async Task CompleteJobAsync(RuntimeCacheJob job, CancellationToken ct = default)
+    {
+        await using var connection = await OpenConnectionAsync(ct);
+        await connection.ExecuteAsync(new CommandDefinition(
+            "DELETE rt.RuntimeCacheJob WHERE UserId = @userId AND AppId = @appId AND ReportId = @reportId",
+            new { userId = job.UserId, appId = job.AppId, reportId = job.ReportId ?? 0L }, cancellationToken: ct));
+    }
+
+    public async Task<RuntimeJobState> JobStateAsync(RuntimeCacheJob job, CancellationToken ct = default)
+    {
+        try
+        {
+            await using var connection = await OpenConnectionAsync(ct);
+            var row = (await connection.QueryAsync<(byte Status, DateTime RequestedOn)>(new CommandDefinition(
+                "SELECT Status, RequestedOn FROM rt.RuntimeCacheJob WHERE UserId = @userId AND AppId = @appId AND ReportId = @reportId",
+                new { userId = job.UserId, appId = job.AppId, reportId = job.ReportId ?? 0L }, cancellationToken: ct))).ToList();
+            if (row.Count == 0) return new RuntimeJobState(RuntimeJobStatus.None, null);
+            return new RuntimeJobState(row[0].Status == 1 ? RuntimeJobStatus.Running : RuntimeJobStatus.Queued, DateTime.SpecifyKind(row[0].RequestedOn, DateTimeKind.Utc));
+        }
+        catch (SqlException ex) when (ex.Number == InvalidObjectName)
+        {
+            return new RuntimeJobState(RuntimeJobStatus.None, null);
+        }
+    }
 }
