@@ -136,6 +136,102 @@ public class RelationshipFieldFactsTests
     }
 
     [Fact]
+    public async Task ReportLink_WithEncryptedSource_IsBlocked()
+    {
+        var src = new AppField { Id = 7, AppTableId = 1, Fid = 8, TypeCode = "Text", IsEncrypted = true };
+        var link = new AppField { Id = 102, AppTableId = 1, Fid = 22, TypeCode = "ReportLink", Settings = """{"sourceFid":8}""" };
+        var c = await Apply(link, src, link);
+        c.RoleBlockedReason.Should().Be("This report link's source field is encrypted; its values can't be kept as plain data yet.");
+    }
+
+    [Fact]
+    public async Task ReportLink_WithLookupSourceOfAnEncryptedField_IsBlocked()
+    {
+        _fields.GetByFidInTableAsync(2, 10, Arg.Any<CancellationToken>())
+            .Returns(new AppField { Id = 5, AppTableId = 2, Fid = 10, TypeCode = "Text", IsEncrypted = true });
+        var src = new AppField { Id = 7, AppTableId = 1, Fid = 8, TypeCode = "Lookup",
+            Settings = """{"sourceTableId":2,"sourceFid":10,"resultTypeCode":"Text"}""" };
+        var link = new AppField { Id = 102, AppTableId = 1, Fid = 22, TypeCode = "ReportLink", Settings = """{"sourceFid":8}""" };
+        var c = await Apply(link, src, link);
+        c.RoleBlockedReason.Should().Be("This report link's source field is encrypted; its values can't be kept as plain data yet.");
+    }
+
+    [Fact]
+    public async Task ReportLink_WithPlainSource_IsNotBlocked()
+    {
+        var src = new AppField { Id = 7, AppTableId = 1, Fid = 8, TypeCode = "Text" };
+        var link = new AppField { Id = 102, AppTableId = 1, Fid = 22, TypeCode = "ReportLink", Settings = """{"sourceFid":8}""" };
+        (await Apply(link, src, link)).RoleBlockedReason.Should().BeNull();
+    }
+
+    // ---- summaries of encrypted values ------------------------------------------------------------------------------
+
+    private const string EncryptedSummaryReason = "This summary's field is encrypted; its values can't be kept as plain data yet.";
+
+    private static AppField Summary(string function) => new()
+    {
+        Id = 101, AppTableId = 1, Fid = 21, TypeCode = "Summary",
+        Settings = $$"""{"function":"{{function}}","childTableId":3,"targetFid":9,"targetTypeCode":"Text","resultTypeCode":"Text"}""",
+    };
+
+    private void ChildFieldIsEncrypted() =>
+        _fields.GetByFidInTableAsync(3, 9, Arg.Any<CancellationToken>())
+            .Returns(new AppField { Id = 9, AppTableId = 3, Fid = 9, TypeCode = "Text", IsEncrypted = true });
+
+    [Fact]
+    public async Task SummaryMaxOfAnEncryptedField_IsBlocked()
+    {
+        ChildFieldIsEncrypted();
+        (await Apply(Summary("Max"))).RoleBlockedReason.Should().Be(EncryptedSummaryReason);
+    }
+
+    [Fact]
+    public async Task SummaryMaxOfALookupOfAnEncryptedField_IsBlocked()
+    {
+        _fields.GetByFidInTableAsync(3, 9, Arg.Any<CancellationToken>()).Returns(new AppField
+        {
+            Id = 9, AppTableId = 3, Fid = 9, TypeCode = "Lookup", Settings = """{"sourceTableId":2,"sourceFid":10,"resultTypeCode":"Text"}""",
+        });
+        _fields.GetByFidInTableAsync(2, 10, Arg.Any<CancellationToken>())
+            .Returns(new AppField { Id = 5, AppTableId = 2, Fid = 10, TypeCode = "Text", IsEncrypted = true });
+
+        (await Apply(Summary("Max"))).RoleBlockedReason.Should().Be(EncryptedSummaryReason);
+    }
+
+    [Theory]
+    [InlineData("Count")]
+    [InlineData("DistinctCount")]
+    public async Task SummaryCountOfAnEncryptedField_IsNotBlocked(string function)
+    {
+        // A count reveals no value of the encrypted field.
+        ChildFieldIsEncrypted();
+        var f = Summary(function);
+        f.Settings = f.Settings!.Replace("\"resultTypeCode\":\"Text\"", "\"resultTypeCode\":\"Number\"");
+
+        (await Apply(f)).RoleBlockedReason.Should().BeNull();
+    }
+
+    [Fact]
+    public async Task SummaryMaxOfAPlainField_IsNotBlocked()
+    {
+        _fields.GetByFidInTableAsync(3, 9, Arg.Any<CancellationToken>())
+            .Returns(new AppField { Id = 9, AppTableId = 3, Fid = 9, TypeCode = "Text" });
+        (await Apply(Summary("Max"))).RoleBlockedReason.Should().BeNull();
+    }
+
+    [Fact]
+    public async Task ReportLink_WithASummarySourceOfAnEncryptedField_IsBlocked()
+    {
+        ChildFieldIsEncrypted();
+        var src = Summary("Max");
+        src.Id = 7; src.Fid = 8;
+        var link = new AppField { Id = 102, AppTableId = 1, Fid = 22, TypeCode = "ReportLink", Settings = """{"sourceFid":8}""" };
+
+        (await Apply(link, src, link)).RoleBlockedReason
+            .Should().Be("This report link's source field is encrypted; its values can't be kept as plain data yet.");
+    }
+
+    [Fact]
     public async Task Summary_WithRangeValue_IsBlocked()
     {
         var f = new AppField { Id = 101, AppTableId = 1, Fid = 21, TypeCode = "Summary", Settings = """{"function":"Max","resultTypeCode":"DateRange"}""" };

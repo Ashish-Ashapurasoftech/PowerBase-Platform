@@ -36,7 +36,7 @@ public class ReferenceWriteValidatorStoredParentTests
     }
 
     /// <summary>Tasks: Task Type (fid 7) and Activity (fid 8), filtered on Activities.Task Type = the form's Task Type.</summary>
-    private static List<AppField> TaskFields(bool showAllWhenBlank = false, bool filterDisabled = false)
+    private static List<AppField> TaskFields(bool showAllWhenBlank = false, bool filterDisabled = false, bool calculated = false)
     {
         var tree = new FilterGroup
         {
@@ -49,6 +49,8 @@ public class ReferenceWriteValidatorStoredParentTests
             FilterTree = JsonSerializer.Serialize(tree),
             ShowAllWhenBlank = showAllWhenBlank ? true : null,
             FilterDisabled = filterDisabled ? true : null,
+            FormulaExpression = calculated ? "[Task_Type]" : null,
+            FormulaResultType = calculated ? "Text" : null,
         };
         return
         [
@@ -134,6 +136,18 @@ public class ReferenceWriteValidatorStoredParentTests
         StoredActivityMatches(false);
 
         await Validate(TaskFields(), new() { [7] = "Testing" }, existing: null);
+
+        await _records.DidNotReceiveWithAnyArgs().MatchesReferenceFilterAsync(default!, default, default!, default);
+    }
+
+    [Fact]
+    public async Task CalculatedReference_StoredParentNoLongerMatches_IsNotRejected()
+    {
+        // Its formula works the parent out again after this check (CalculatedReferenceResolver), and a parent the filter no
+        // longer allows is cleared there — refusing the save would leave the user no way to fix it.
+        StoredActivityMatches(false);
+
+        await Validate(TaskFields(calculated: true), new() { [7] = "Testing" }, StoredDevelopmentWriteCode);
 
         await _records.DidNotReceiveWithAnyArgs().MatchesReferenceFilterAsync(default!, default, default!, default);
     }

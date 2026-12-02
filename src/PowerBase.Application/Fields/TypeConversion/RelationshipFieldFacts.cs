@@ -45,7 +45,9 @@ public static class RelationshipFieldFacts
                 var valueType = NormalizeOrNull(FieldValueTypes.Of(field));
                 var blocked = SummaryFunctions.Normalize(settings?.Function) == SummaryFunctions.CombinedText
                     ? "A Combined Text summary can't change type."
-                    : ValueTypeBlockedReason(valueType);
+                    : await SummarizesEncryptedValuesAsync(settings, fields, ct)
+                        ? "This summary's field is encrypted; its values can't be kept as plain data yet."
+                        : ValueTypeBlockedReason(valueType);
                 return baseline with { Role = RelationshipRole.Summary, ValueTypeCode = valueType, RoleBlockedReason = blocked };
             }
             case "ReportLink":
@@ -53,16 +55,23 @@ public static class RelationshipFieldFacts
                 var sourceFid = FormulaTypeMap.ParseReportLinkSettings(field.Settings)?.SourceFid;
                 var source = sourceFid is null ? null : tableFields.FirstOrDefault(f => f.Fid == sourceFid && f.Id != field.Id);
                 // The matched value comes from the source field; a lookup source's display settings are its root's.
-                var settingsField = source is not null && SummaryLookupSources.IsLookup(source)
-                    ? (await WalkLookupChainAsync(source, fields, ct)).Root
-                    : source;
+                var (lookupRoot, lookupEncrypted) = source is not null && SummaryLookupSources.IsLookup(source)
+                    ? await WalkLookupChainAsync(source, fields, ct)
+                    : (null, false);
+                var settingsField = source is not null && SummaryLookupSources.IsLookup(source) ? lookupRoot : source;
+                // Freezing would copy decrypted values into a new column: refused, as for a lookup of an encrypted field.
+                var sourceEncrypted = source is not null && (source.IsEncrypted || lookupEncrypted
+                    || (source.TypeCode == "Summary"
+                        && await SummarizesEncryptedValuesAsync(FormulaTypeMap.ParseSummarySettings(source.Settings), fields, ct)));
                 var valueType = NormalizeOrNull(source is null
                     ? "Number"
                     : FieldValueTypes.Of(source)
                       ?? (SummaryLookupSources.IsLookup(source) ? (settingsField is null ? null : FieldValueTypes.Of(settingsField)) : source.TypeCode));
-                var blocked = valueType is null
-                    ? "This report link's value type is unknown; it can't change type."
-                    : ValueTypeBlockedReason(valueType);
+                var blocked = sourceEncrypted
+                    ? "This report link's source field is encrypted; its values can't be kept as plain data yet."
+                    : valueType is null
+                        ? "This report link's value type is unknown; it can't change type."
+                        : ValueTypeBlockedReason(valueType);
                 return baseline with
                 {
                     Role = RelationshipRole.ReportLink, ValueTypeCode = valueType, RoleBlockedReason = blocked,
@@ -111,6 +120,20 @@ public static class RelationshipFieldFacts
 
         var key = await fields.GetByIdInTableAsync(keyFieldId.Value, rel.ParentTableId, ct);
         return key is null ? "Number" : Normalize(FieldValueTypes.Of(key) ?? key.TypeCode);
+    }
+
+    /// <summary>True when a summary's value is worked out from an encrypted field's values (its summarized field, or the
+    /// field a lookup it summarizes reaches, is encrypted): freezing it would store a value derived from decrypted data
+    /// (a Max/Min copies one outright). A Count, Exists or Distinct Count reveals no value and isn't counted.</summary>
+    private static async Task<bool> SummarizesEncryptedValuesAsync(SummarySettings? settings, IAppFieldRepository fields, CancellationToken ct)
+    {
+        if (settings?.ChildTableId is not long tableId || settings.TargetFid is not int fid) return false;
+        if (SummaryFunctions.Normalize(settings.Function) is SummaryFunctions.Count or SummaryFunctions.Exists or SummaryFunctions.DistinctCount)
+            return false;
+        var target = await fields.GetByFidInTableAsync(tableId, fid, ct);
+        if (target is null) return false;
+        if (target.IsEncrypted) return true;
+        return SummaryLookupSources.IsLookup(target) && (await WalkLookupChainAsync(target, fields, ct)).Encrypted;
     }
 
     /// <summary>The lookup's root source field (following lookup-of-lookup chains; null when a link in the chain is
