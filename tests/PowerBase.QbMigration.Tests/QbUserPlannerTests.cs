@@ -105,4 +105,16 @@ public class QbUserPlannerTests
         QbmBuiltInRoleSync.EditAppCodes.Should().NotContain("pages:read");
         QbmBuiltInRoleSync.Target(["records:read", "pages:read"], new PblRole { Name = "Viewer" }).Should().Contain("pages:read");
     }
+    [Theory]
+    [InlineData("None", false, true, false, false)]
+    [InlineData("none", false, true, false, false)]
+    [InlineData("None", true, true, true, true)]
+    [InlineData("Viewer", false, true, true, true)]
+    [InlineData("Viewer", false, false, true, false)]
+    public void QuickBase_role_None_means_no_access_and_inactive_memberships(string role, bool superUser, bool registered, bool access, bool memberActive)
+    {
+        var plan = new QbUserPlan("a@y.com", "A", null, null, role, registered, superUser, role, null);
+        plan.HasAccess.Should().Be(access);
+        plan.MembershipActive.Should().Be(memberActive);
+    }
 }

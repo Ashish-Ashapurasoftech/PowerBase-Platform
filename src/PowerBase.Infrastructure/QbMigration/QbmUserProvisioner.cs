@@ -11,11 +11,12 @@ namespace PowerBase.Infrastructure.QbMigration;
 /// <item>Account: created with QuickBase's status (Registered → active and email verified, otherwise inactive). An account the
 /// migration created earlier (no password, never signed in) is brought to QuickBase's status. A real PowerBase account (has a
 /// password or has signed in) is never changed.</item>
-/// <item>Tenant membership: added if missing with the same status; tenant "User" role, or tenant "Administrator" for a QuickBase
+/// <item>Tenant membership: added if missing, active only when QuickBase says Registered and the user has access (QuickBase's
+/// "None" role = no access → inactive); tenant "User" role, or tenant "Administrator" for a QuickBase
 /// Super User. A membership of a real account is never changed, except that (a) with --activate-tenant-members an inactive one is
 /// activated when QuickBase says Registered (role never changed, never deactivated), and (b) for a QuickBase Super User it is raised
 /// to tenant Administrator (and activated when Registered), because Super User is tenant Administrator.</item>
-/// <item>App membership: the exact role and status, added or corrected.</item>
+/// <item>App membership: the exact role, and the same status as the tenant membership; added or corrected.</item>
 /// </list></summary>
 public sealed class QbmUserProvisioner(ITenantConnectionFactory tenant, Func<SqlConnection> control)
 {
@@ -124,24 +125,25 @@ public sealed class QbmUserProvisioner(ITenantConnectionFactory tenant, Func<Sql
             var member = userId == 0 ? null : await c.QuerySingleOrDefaultAsync<MemberRow>(new CommandDefinition(
                 "SELECT TenantRoleId, IsActive FROM meta.TenantUser WHERE TenantId = @tenantId AND UserId = @userId", new { tenantId, userId }, tx, cancellationToken: ct));
             string tenantAction;
+            var memberActive = p.MembershipActive; // QuickBase "None" role: inactive whatever Registered says
             var wantRole = p.IsSuperUser ? tenantRoles.Administrator : member?.TenantRoleId ?? tenantRoles.User;
             if (member is null)
             {
-                tenantAction = $"added ({(p.IsSuperUser ? "Administrator" : "User")}, {(p.IsActive ? "active" : "inactive")})";
+                tenantAction = $"added ({(p.IsSuperUser ? "Administrator" : "User")}, {(memberActive ? "active" : "inactive")})";
                 if (!dryRun)
                     await c.ExecuteAsync(new CommandDefinition("""
                         INSERT INTO meta.TenantUser (TenantId, UserId, TenantRoleId, IsOwner, IsActive, InvitedBy, CreatedBy)
                         VALUES (@tenantId, @userId, @wantRole, 0, @active, @addedBy, @addedBy)
-                        """, new { tenantId, userId, wantRole, active = p.IsActive, addedBy }, tx, cancellationToken: ct));
+                        """, new { tenantId, userId, wantRole, active = memberActive, addedBy }, tx, cancellationToken: ct));
             }
             else if (existing?.OwnedByMigration != false)
             {
-                var changed = member.IsActive != p.IsActive || member.TenantRoleId != wantRole;
-                tenantAction = changed ? $"corrected ({(wantRole == tenantRoles.Administrator ? "Administrator" : "User")}, {(p.IsActive ? "active" : "inactive")})" : "unchanged";
+                var changed = member.IsActive != memberActive || member.TenantRoleId != wantRole;
+                tenantAction = changed ? $"corrected ({(wantRole == tenantRoles.Administrator ? "Administrator" : "User")}, {(memberActive ? "active" : "inactive")})" : "unchanged";
                 if (changed && !dryRun)
                     await c.ExecuteAsync(new CommandDefinition(
                         "UPDATE meta.TenantUser SET IsActive = @active, TenantRoleId = @wantRole WHERE TenantId = @tenantId AND UserId = @userId",
-                        new { active = p.IsActive, wantRole, tenantId, userId }, tx, cancellationToken: ct));
+                        new { active = memberActive, wantRole, tenantId, userId }, tx, cancellationToken: ct));
             }
             else if (p.IsSuperUser)
             {
@@ -161,14 +163,14 @@ public sealed class QbmUserProvisioner(ITenantConnectionFactory tenant, Func<Sql
                         "UPDATE meta.TenantUser SET TenantRoleId = @administrator, IsActive = CASE WHEN @activate = 1 THEN 1 ELSE IsActive END WHERE TenantId = @tenantId AND UserId = @userId",
                         new { administrator = tenantRoles.Administrator, activate, tenantId, userId }, tx, cancellationToken: ct));
             }
-            else if (p.IsActive && !member.IsActive && !activateMemberships)
+            else if (memberActive && !member.IsActive && !activateMemberships)
             {
                 // Someone may have deactivated this person in PowerBase on purpose: only an explicit operator flag re-activates.
                 tenantAction = "inactive in PowerBase (not changed)";
                 warning = (warning is null ? "" : warning + " ") +
                     "QuickBase says Registered but the tenant membership is inactive; left as it is (--activate-tenant-members activates it).";
             }
-            else if (p.IsActive && !member.IsActive)
+            else if (memberActive && !member.IsActive)
             {
                 // A real account: only an inactive membership of this tenant is activated when QuickBase says Registered. Its role,
                 // the account itself and its other tenants are never touched, and an active membership is never deactivated.
@@ -186,7 +188,7 @@ public sealed class QbmUserProvisioner(ITenantConnectionFactory tenant, Func<Sql
 
             // App membership
             var roleId = roleIds[p.AppRoleName];
-            var status = p.IsActive ? "Active" : "InActive";
+            var status = memberActive ? "Active" : "InActive";
             await using var t = await tenant.CreateAsync(ct);
             var appUser = userId == 0 ? null : await t.QuerySingleOrDefaultAsync<AppUserRow>(new CommandDefinition(
                 "SELECT TOP 1 Id, AppRoleId, Status, UserName FROM meta.AppUser WHERE AppId = @appId AND UserId = @userId AND IsDeleted = 0 ORDER BY Id",

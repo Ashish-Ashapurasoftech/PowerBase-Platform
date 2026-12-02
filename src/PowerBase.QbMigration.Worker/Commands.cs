@@ -609,7 +609,8 @@ public sealed class Commands(Composition c)
         foreach (var o in outcomes)
         {
             _log.LogInformation("{Email} | QuickBase: {QbRoles}, {Reg} | PowerBase: {Role}, {Status}{Super} | account {Account} | tenant {Tenant} | app {App}{Note}",
-                o.Plan.Email, o.Plan.QbRoles, o.Plan.IsActive ? "Registered" : "not registered", o.Plan.AppRoleName, o.Plan.IsActive ? "active" : "inactive",
+                o.Plan.Email, o.Plan.QbRoles, o.Plan.IsActive ? "Registered" : "not registered", o.Plan.AppRoleName,
+                o.Plan.MembershipActive ? "active" : o.Plan.IsActive ? "account active, memberships inactive (no access in QuickBase)" : "inactive",
                 o.Plan.IsSuperUser ? ", Super User" : "", o.Account, o.Tenant, o.App, o.Plan.Note is null ? "" : $" | {o.Plan.Note}");
             if (o.Warning is not null)
             {
@@ -619,13 +620,14 @@ public sealed class Commands(Composition c)
         }
         var changed = outcomes.Count(o => (o.Account != "unchanged" && !o.Account.StartsWith("existing")) || o.Tenant.StartsWith("added")
                                           || o.Tenant.StartsWith("corrected") || o.Tenant.StartsWith("activated") || o.App != "unchanged");
-        _log.LogInformation("{Mode}: {Users} users ({Active} active, {Inactive} inactive); {Changes} with changes.", dryRun ? "Dry run" : "Done",
-            outcomes.Count, outcomes.Count(o => o.Plan.IsActive), outcomes.Count(o => !o.Plan.IsActive), changed);
+        _log.LogInformation("{Mode}: {Users} users ({Active} active, {Inactive} inactive, of whom {NoAccess} with QuickBase role 'None' keep an inactive membership); {Changes} with changes.",
+            dryRun ? "Dry run" : "Done", outcomes.Count, outcomes.Count(o => o.Plan.MembershipActive), outcomes.Count(o => !o.Plan.MembershipActive),
+            outcomes.Count(o => !o.Plan.HasAccess), changed);
         if (dryRun) _log.LogInformation("Nothing was written. Add --apply to write it.");
         else
         {
-            reportIssues.Add(new QbIssue("info", "QBM_USERS", $"{outcomes.Count} users as in QuickBase ({outcomes.Count(o => o.Plan.IsActive)} active, " +
-                $"{outcomes.Count(o => !o.Plan.IsActive)} inactive); {changed} added or corrected; no invitation emails."));
+            reportIssues.Add(new QbIssue("info", "QBM_USERS", $"{outcomes.Count} users as in QuickBase ({outcomes.Count(o => o.Plan.MembershipActive)} active, " +
+                $"{outcomes.Count(o => !o.Plan.MembershipActive)} inactive, {outcomes.Count(o => !o.Plan.HasAccess)} with role 'None'); {changed} added or corrected; no invitation emails."));
             await SaveIssuesAsync(reportIssues);
         }
         return ExitOk;

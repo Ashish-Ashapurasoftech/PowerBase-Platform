@@ -166,6 +166,53 @@ public sealed class QbmUserProvisionerSqlTests : IAsyncLifetime
         (await MembershipAsync(_tenant)).Should().Be((AdministratorRole, true));
     }
 
+    private QbUserPlan NonePlan(bool registered) =>
+        new(_email, "Chaim W", "Chaim", "W", QbUserPlanner.NoneRoleName, registered, false, "none", null);
+
+    private async Task<(bool Active, bool Verified)> AccountAsync()
+    {
+        await using var c = new SqlConnection(SqlDb.ConnectionString);
+        return await c.QuerySingleAsync<(bool, bool)>("SELECT IsActive, IsEmailVerified FROM core.[User] WHERE Id = @userId", new { userId = _userId });
+    }
+
+    private async Task<string?> AppStatusAsync()
+    {
+        await using var c = new SqlConnection(SqlDb.ConnectionString);
+        return await c.ExecuteScalarAsync<string?>("SELECT Status FROM meta.AppUser WHERE AppId = @app AND UserId = @userId AND IsDeleted = 0", new { app = _app, userId = _userId });
+    }
+
+    [SqlFact]
+    public async Task QuickBase_role_None_keeps_tenant_and_app_memberships_inactive_while_the_account_follows_Registered()
+    {
+        // An account an earlier run created (no password, never signed in), with an active membership of this tenant.
+        await using (var c = new SqlConnection(SqlDb.ConnectionString))
+            await c.ExecuteAsync("""
+                INSERT INTO core.[User] (Id, EmailNormalized, Email, Name, HashedPassword, LastLoginOn, IsActive, IsEmailVerified, IsDeleted)
+                VALUES (@userId, @normalized, @email, 'Chaim W', '', NULL, 0, 0, 0);
+                INSERT INTO meta.TenantUser (TenantId, UserId, TenantRoleId, IsOwner, IsActive, IsDeleted) VALUES (@tenant, @userId, @userRole, 0, 1, 0);
+                """, new { userId = _userId, normalized = _email.ToUpperInvariant(), email = _email, tenant = _tenant, userRole = UserRole });
+        _roles[QbUserPlanner.NoneRoleName] = AppRoleId + 1;
+
+        var outcome = await ApplyAsync(NonePlan(registered: true));
+
+        (await AccountAsync()).Should().Be((true, true), "the account still follows QuickBase's Registered");
+        (await MembershipAsync(_tenant)).Should().Be((UserRole, false), "no access in QuickBase, so nobody can sign in to the tenant");
+        (await AppStatusAsync()).Should().Be("InActive");
+        outcome.Tenant.Should().StartWith("corrected");
+    }
+
+    [SqlFact]
+    public async Task QuickBase_role_None_never_activates_a_real_accounts_inactive_membership_even_with_the_activate_flag()
+    {
+        await SeedRealAccountAsync(tenantMembershipActive: false);
+        _roles[QbUserPlanner.NoneRoleName] = AppRoleId + 1;
+
+        await ApplyAsync(NonePlan(registered: true), activate: true);
+
+        (await MembershipAsync(_tenant)).Should().Be((UserRole, false));
+        (await AppStatusAsync()).Should().Be("InActive");
+    }
+
     [SqlFact]
     public async Task An_ordinary_user_with_a_real_account_keeps_the_tenant_role_they_have()
     {

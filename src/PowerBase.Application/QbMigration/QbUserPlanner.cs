@@ -14,11 +14,20 @@ public sealed record QbUserDirectory(IReadOnlyList<QbRole> RoleOrder, IReadOnlyL
 
 /// <summary>What the migration gives one user in PowerBase.</summary>
 /// <param name="AppRoleName">The PowerBase app role (same name as the QuickBase role).</param>
-/// <param name="IsActive">Registered in QuickBase: account, tenant membership and app membership active, email verified.</param>
+/// <param name="IsActive">Registered in QuickBase: account active and email verified; the tenant and app memberships too when the
+/// user has access (<see cref="MembershipActive"/>).</param>
 /// <param name="IsSuperUser">QuickBase Super User (account/realm admin): tenant Administrator and app Administrator in PowerBase.</param>
 /// <param name="QbRoles">Every role QuickBase lists for the user, for the report.</param>
 public sealed record QbUserPlan(string Email, string Name, string? FirstName, string? LastName, string AppRoleName, bool IsActive,
-    bool IsSuperUser, string QbRoles, string? Note);
+    bool IsSuperUser, string QbRoles, string? Note)
+{
+    /// <summary>False for QuickBase's "None" role: such a person can't open the app in QuickBase, so in PowerBase their tenant
+    /// and app memberships stay inactive (nobody can sign in through a password reset), whatever QuickBase's Registered says.</summary>
+    public bool HasAccess => IsSuperUser || !string.Equals(AppRoleName, QbUserPlanner.NoneRoleName, StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>Tenant and app memberships active: Registered in QuickBase and has access to the app.</summary>
+    public bool MembershipActive => IsActive && HasAccess;
+}
 
 public sealed record QbUserPlanResult(IReadOnlyList<QbUserPlan> Users, IReadOnlyList<string> MissingRoles, IReadOnlyList<string> Warnings)
 {
@@ -30,7 +39,8 @@ public sealed record QbUserPlanResult(IReadOnlyList<QbUserPlan> Users, IReadOnly
 /// <list type="bullet">
 /// <item>Registered in QuickBase → active everywhere and email verified; anything else → inactive.</item>
 /// <item>The exact QuickBase role, matched by name; several roles → the first in QuickBase's role order (QuickBase's precedence).</item>
-/// <item>QuickBase's built-in "None" role (no role assigned) → a PowerBase role named "None" without permissions; status still follows Registered.</item>
+/// <item>QuickBase's built-in "None" role (no role assigned) → a PowerBase role named "None" without permissions; the account still
+/// follows Registered, but the tenant and app memberships stay inactive (no access in QuickBase, so no sign-in in PowerBase).</item>
 /// <item>QuickBase Super User (listed with role id 0) → app Administrator and tenant Administrator. Never PowerBase's platform Super Admin.</item>
 /// <item>A role PowerBase doesn't have stops the migration: roles and their permissions come from the QBL import, never from defaults.</item>
 /// </list></summary>
