@@ -27,6 +27,12 @@ public static class ProcessMetrics
             description: "Managed heap size (last known, no forced collection)");
         Meter.CreateObservableGauge("pb.process.gc_committed", () => GC.GetGCMemoryInfo().TotalCommittedBytes, unit: "By",
             description: "Memory the garbage collector has committed");
+        Meter.CreateObservableGauge("pb.process.gc_total_available", () => GC.GetGCMemoryInfo().TotalAvailableMemoryBytes, unit: "By",
+            description: "Memory the garbage collector believes it may use (the container limit, or the host when no limit is seen)");
+        Meter.CreateObservableCounter("pb.process.gc_gen0_collections", () => (long)GC.CollectionCount(0),
+            description: "Gen 0 collections since start");
+        Meter.CreateObservableCounter("pb.process.gc_gen1_collections", () => (long)GC.CollectionCount(1),
+            description: "Gen 1 collections since start");
         Meter.CreateObservableCounter("pb.process.gc_gen2_collections", () => (long)GC.CollectionCount(2),
             description: "Gen 2 (full) collections since start");
         Meter.CreateObservableCounter("pb.process.gc_pause_ms", () => GC.GetTotalPauseDuration().TotalMilliseconds, unit: "ms",

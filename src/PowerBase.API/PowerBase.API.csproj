@@ -4,6 +4,12 @@
     <TargetFramework>net8.0</TargetFramework>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
+    <!-- Workstation GC, not the Web SDK default Server GC. On a 4-core / 16 GB instance Server GC let the heap grow to 7-14 GB of uncollected
+         garbage (one full collection in 45 minutes, 21 s of total pause on one server), which stalled requests for seconds, kept autoscale at its
+         maximum (scale-in needs memory under 50%) and tripped the memory guards. UAT first got this as the app setting DOTNET_gcServer=0
+         (2026-12-02); this makes it part of the build. -->
+    <ServerGarbageCollection>false</ServerGarbageCollection>
+    <ConcurrentGarbageCollection>true</ConcurrentGarbageCollection>
   </PropertyGroup>
 
   <ItemGroup>
