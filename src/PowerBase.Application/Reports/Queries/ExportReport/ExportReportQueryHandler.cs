@@ -27,6 +27,7 @@ public class ExportReportQueryHandler
     private readonly ISummaryResourceMonitor? _summaryMonitor;
     private readonly Common.Configurations.ReportSummaryOptions? _summaryOptions;
     private readonly Microsoft.Extensions.Logging.ILogger<ExportReportQueryHandler>? _logger;
+    private readonly IQueryPlanGuard? _queryGuard;
 
     /// <summary>Rows per page when the whole export is plain SQL (no calculated filter or sort left): paged, never capped.</summary>
     public const int SqlExportPageSize = 5000;
@@ -46,8 +47,10 @@ public class ExportReportQueryHandler
         IReportWorkerFactory? summaryWorkers = null,
         Microsoft.Extensions.Options.IOptions<Common.Configurations.ReportSummaryOptions>? summaryOptions = null,
         ISummaryResourceMonitor? summaryMonitor = null,
-        Microsoft.Extensions.Logging.ILogger<ExportReportQueryHandler>? logger = null)
+        Microsoft.Extensions.Logging.ILogger<ExportReportQueryHandler>? logger = null,
+        IQueryPlanGuard? queryGuard = null)
     {
+        _queryGuard = queryGuard;
         _summaryWorkers = summaryWorkers;
         _summaryOptions = summaryOptions?.Value;
         _summaryMonitor = summaryMonitor;
@@ -224,6 +227,8 @@ public class ExportReportQueryHandler
             // A calculated filter or sort SQL can't evaluate: every physically matching row is streamed in Id batches, projected
             // and filtered batch by batch (no row limit — the file holds every match), then put in the report's order.
             pairs = [];
+            // About to stream every match of the table: the guard says whether it is too big for an interactive request.
+            if (_queryGuard is not null) await _queryGuard.EnsureMayStreamAsync(table, QueryGuardEntry.Export, ct: ct);
             await foreach (var matches in MatchStream.MatchesAsync(_recordRepo, _relationalProjector, _formulaProjector, table, allFields,
                                sqlFields, allFields, allFields, physicalFilterTree, formulaConditions, access.RestrictToCreatedBy, ct))
                 pairs.AddRange(matches);

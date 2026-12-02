@@ -1,4 +1,5 @@
 using System.Globalization;
+using Microsoft.Extensions.Logging;
 using PowerBase.Application.Common.Interfaces;
 using PowerBase.Application.Reports;
 using PowerBase.Domain.Constants;
@@ -19,10 +20,16 @@ namespace PowerBase.Application.Formulas;
 /// The repository calls are async; these are invoked from the synchronous evaluator,
 /// so they block. Like QuickBase formula-queries, this path is comparatively
 /// expensive — the budget keeps a runaway formula from issuing unbounded queries.
+///
+/// The budget and the row cap are limits, not answers: past them a call still returns what it always did (empty / null / false, or
+/// the first <see cref="MaxRowsPerQuery"/> ids), but the context now records that it happened (<see cref="BudgetExhausted"/>,
+/// <see cref="RowCapHit"/>, and the counts) and logs one warning per kind, so a value computed from a truncated read is observable
+/// instead of silently wrong.
 /// </summary>
 public sealed class CrossTableQueryContext
 {
-    private const int MaxRowsPerQuery = 1000;
+    public const int DefaultQueryBudget = 500;
+    public const int MaxRowsPerQuery = 1000;
 
     private readonly IAppTableRepository _tableRepo;
     private readonly IAppFieldRepository _fieldRepo;
@@ -30,35 +37,66 @@ public sealed class CrossTableQueryContext
     private readonly AppTable? _currentTable;
     private readonly Dictionary<string, Resolved?> _cache = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, string?> _nameCache = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ILogger? _logger;
+    private readonly int _queryBudget;
     private int _budget;
+    private int _budgetRefusals;
+    private int _rowCapHits;
+    private int _budgetWarned;
+    private int _rowCapWarned;
 
     private sealed record Resolved(AppTable Table, IReadOnlyList<AppField> Fields);
 
     public CrossTableQueryContext(
         IAppTableRepository tableRepo, IAppFieldRepository fieldRepo, IRecordRepository recordRepo,
-        AppTable? currentTable, int queryBudget = 500)
+        AppTable? currentTable, int queryBudget = DefaultQueryBudget, ILogger? logger = null)
     {
+        _logger = logger;
         _tableRepo = tableRepo;
         _fieldRepo = fieldRepo;
         _recordRepo = recordRepo;
         _currentTable = currentTable;
+        _queryBudget = queryBudget;
         _budget = queryBudget;
     }
 
+    /// <summary>True once a call was refused (answered empty / null / false) because the query budget was spent: every value computed
+    /// after that point from a cross-table read may be wrong.</summary>
+    public bool BudgetExhausted => Volatile.Read(ref _budgetRefusals) > 0;
+
+    /// <summary>How many calls were refused because the query budget was spent.</summary>
+    public int BudgetRefusals => Volatile.Read(ref _budgetRefusals);
+
+    /// <summary>True once a <see cref="QueryRecords"/> matched more than <see cref="MaxRowsPerQuery"/> records, so the ids returned
+    /// are only the first <see cref="MaxRowsPerQuery"/> (a count, sum or list over them is partial).</summary>
+    public bool RowCapHit => Volatile.Read(ref _rowCapHits) > 0;
+
+    /// <summary>How many <see cref="QueryRecords"/> calls were cut at <see cref="MaxRowsPerQuery"/>.</summary>
+    public int RowCapHits => Volatile.Read(ref _rowCapHits);
+
+    /// <summary>Either limit was hit: some cross-table value computed through this context is incomplete.</summary>
+    public bool Incomplete => BudgetExhausted || RowCapHit;
+
     public IReadOnlyList<long> QueryRecords(string tableId, RecordQuery query)
     {
-        if (!TakeBudget() || Resolve(tableId) is not { } r) return Array.Empty<long>();
+        if (!TakeBudget("QueryRecords", tableId) || Resolve(tableId) is not { } r) return Array.Empty<long>();
         var filter = ToFilterGroup(query);
-        var rows = Block(_recordRepo.ListAsync(r.Table, r.Fields, 1, MaxRowsPerQuery, filter));
-        var ids = new List<long>(rows.Count);
+        // One row more than the cap is asked for only to tell "exactly the cap" from "cut": the caller still gets at most the cap.
+        var rows = Block(_recordRepo.ListAsync(r.Table, r.Fields, 1, MaxRowsPerQuery + 1, filter));
+        var truncated = rows.Count > MaxRowsPerQuery;
+        if (truncated) NoteRowCapHit(tableId);
+        var ids = new List<long>(Math.Min(rows.Count, MaxRowsPerQuery));
         foreach (var row in rows)
+        {
+            if (ids.Count == MaxRowsPerQuery) break;
             if (TryGetLong(row, "Id", out var id)) ids.Add(id);
+        }
         return ids;
     }
 
     public long? FindRecordByField(string tableId, long fid, string value)
     {
-        if (!TakeBudget() || Resolve(tableId) is not { } r) return null;
+        if (!TakeBudget("FindRecordByField", tableId) || Resolve(tableId) is not { } r) return null;
         var filter = new FilterGroup { Logic = "and", Nodes = { Node(fid, "eq", value) } };
         var rows = Block(_recordRepo.ListAsync(r.Table, r.Fields, 1, 1, filter));
         return rows.Count > 0 && TryGetLong(rows[0], "Id", out var id) ? id : null;
@@ -66,13 +104,13 @@ public sealed class CrossTableQueryContext
 
     public bool RecordExists(string tableId, long recordId)
     {
-        if (!TakeBudget() || Resolve(tableId) is not { } r) return false;
+        if (!TakeBudget("RecordExists", tableId) || Resolve(tableId) is not { } r) return false;
         return Block(_recordRepo.ExistsAsync(r.Table, recordId));
     }
 
     public IReadOnlyList<object?> GetFieldValues(string tableId, IReadOnlyList<long> recordIds, long fid)
     {
-        if (recordIds.Count == 0 || !TakeBudget() || Resolve(tableId) is not { } r) return Array.Empty<object?>();
+        if (recordIds.Count == 0 || !TakeBudget("GetFieldValues", tableId) || Resolve(tableId) is not { } r) return Array.Empty<object?>();
 
         var field = r.Fields.FirstOrDefault(f => f.Fid == (int)fid);
         var col = field?.PhysicalColumnName ?? PhysicalNaming.ColumnName((int)fid);
@@ -91,7 +129,7 @@ public sealed class CrossTableQueryContext
         if (string.IsNullOrWhiteSpace(tableName) || _currentTable is null) return string.Empty;
 
         if (_nameCache.TryGetValue(tableName, out var cached)) return cached ?? string.Empty;
-        if (!TakeBudget()) return string.Empty;
+        if (!TakeBudget("ResolveTableId", tableName)) return string.Empty;
 
         var tables = Block(_tableRepo.ListByAppAsync(_currentTable.AppId));
         var match = tables.FirstOrDefault(t => string.Equals(t.Name, tableName, StringComparison.OrdinalIgnoreCase));
@@ -163,7 +201,27 @@ public sealed class CrossTableQueryContext
         _ => null,
     };
 
-    private bool TakeBudget() => _budget-- > 0;
+    private bool TakeBudget(string operation, string? target)
+    {
+        // The same arithmetic as ever (a call is served while the budget before it was above zero); only the refusal is now noted.
+        if (Interlocked.Decrement(ref _budget) >= 0) return true;
+
+        Interlocked.Increment(ref _budgetRefusals);
+        if (Interlocked.Exchange(ref _budgetWarned, 1) == 0)
+            _logger?.LogWarning(
+                "[CrossTable] query budget of {Budget} spent: {Operation} on table {Table} was answered empty, and so will every later cross-table call of this evaluation. Formula values that read other tables may be incomplete.",
+                _queryBudget, operation, string.IsNullOrEmpty(target) ? "(current)" : target);
+        return false;
+    }
+
+    private void NoteRowCapHit(string tableId)
+    {
+        Interlocked.Increment(ref _rowCapHits);
+        if (Interlocked.Exchange(ref _rowCapWarned, 1) == 0)
+            _logger?.LogWarning(
+                "[CrossTable] a query on table {Table} matched more than {MaxRows} records and was cut at that limit: a formula that counts, sums or lists them is incomplete.",
+                string.IsNullOrEmpty(tableId) ? "(current)" : tableId, MaxRowsPerQuery);
+    }
 
     private static T Block<T>(Task<T> task) => task.GetAwaiter().GetResult();
 

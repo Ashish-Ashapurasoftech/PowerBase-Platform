@@ -10,6 +10,9 @@ public class PagedRecordResult
 {
     public IReadOnlyList<Records.RecordResult> Items { get; init; } = [];
     public int TotalCount { get; init; }
+    /// <summary>True when <c>Reports:CountCap</c> is set and more records matched than it: <see cref="TotalCount"/> is then the cap,
+    /// "at least this many". Always false with the default (exact) count.</summary>
+    public bool TotalCountIsCapped { get; init; }
     public int Page { get; init; }
     public int PageSize { get; init; }
 }
@@ -24,6 +27,8 @@ public class ListRecordsQueryHandler
     private readonly IFormulaProjector _formulaProjector;
     private readonly IRelationalProjector _relationalProjector;
     private readonly Compute.IMaterializedFieldState? _materialized;
+    private readonly Microsoft.Extensions.Options.IOptions<Common.Configurations.ReportCountOptions>? _countOptions;
+    private readonly IQueryPlanGuard? _queryGuard;
 
     public ListRecordsQueryHandler(
         IAppTableRepository tableRepo,
@@ -33,8 +38,12 @@ public class ListRecordsQueryHandler
         IUserRepository userRepo,
         IFormulaProjector formulaProjector,
         IRelationalProjector relationalProjector,
-        Compute.IMaterializedFieldState? materialized = null)
+        Compute.IMaterializedFieldState? materialized = null,
+        Microsoft.Extensions.Options.IOptions<Common.Configurations.ReportCountOptions>? countOptions = null,
+        IQueryPlanGuard? queryGuard = null)
     {
+        _queryGuard = queryGuard;
+        _countOptions = countOptions;
         _materialized = materialized;
         _tableRepo = tableRepo;
         _fieldRepo = fieldRepo;
@@ -86,6 +95,10 @@ public class ListRecordsQueryHandler
             // Every physically matching row, in Id batches (one batch in memory at a time, no row limit): the matches are counted
             // and only the requested page's rows are kept. Project every field: a rule's formula may itself be hidden from the
             // role, or depend on hidden fields.
+            // About to stream every row of the table: the guard says whether it is too big for an interactive request
+            // (Observe, the default, only records it; Enforce refuses).
+            if (_queryGuard is not null) await _queryGuard.EnsureMayStreamAsync(table, QueryGuardEntry.ListRecords, ct: ct);
+
             var skipCount = (page - 1) * pageSize;
             var matchCount = 0;
             var pagePairs = new List<(IReadOnlyDictionary<string, object?> Row, IReadOnlyDictionary<long, object?> Computed)>();
@@ -118,8 +131,10 @@ public class ListRecordsQueryHandler
         var rows = await _recordRepo.ListAsync(
             table, listFields, page, pageSize,
             filterTree: effectiveFilter, restrictToCreatedBy: access.RestrictToCreatedBy, ct: ct);
-        var total = await _recordRepo.CountAsync(
-            table, sqlAllFields, filterTree: effectiveFilter, restrictToCreatedBy: access.RestrictToCreatedBy, ct: ct);
+        // Exact unless Reports:CountCap is set; then at most cap + 1 rows are read and the total says "at least cap".
+        var countCap = CountCap.From(_countOptions);
+        var (total, totalIsCapped) = CountCap.Apply(await _recordRepo.CountAsync(
+            table, sqlAllFields, filterTree: effectiveFilter, restrictToCreatedBy: access.RestrictToCreatedBy, ct: ct, cap: countCap), countCap);
 
         var relational = Relationships.ReferenceOriginalFallback.Apply(visibleFields, rows,
             await _relationalProjector.ProjectAsync(table, visibleFields, rows, ct));
@@ -130,6 +145,7 @@ public class ListRecordsQueryHandler
         {
             Items = rows.Select((r, i) => Records.RecordResult.FromRow(r, visibleFields, userNames, computed[i])).ToList(),
             TotalCount = total,
+            TotalCountIsCapped = totalIsCapped,
             Page = page,
             PageSize = pageSize,
         };

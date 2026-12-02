@@ -680,6 +680,7 @@ public class ReportsController : ControllerBase
             Fields = r.Fields,
         }).ToList(),
         TotalCount = result.TotalCount,
+        TotalCountIsCapped = result.TotalCountIsCapped,
         Page = result.Page,
         PageSize = result.PageSize,
         IsDataMasked = result.IsDataMasked,

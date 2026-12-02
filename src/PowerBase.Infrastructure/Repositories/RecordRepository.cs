@@ -664,9 +664,18 @@ public class RecordRepository : TenantRepositoryBase, IRecordRepository
         return rows.AsList();
     }
 
+    /// <summary>The count query: <c>COUNT(*)</c> over every match, or, with a cap, over at most <c>@cap + 1</c> matches (the extra row
+    /// tells "exactly the cap" from "more"), so a table of millions never reads more than cap + 1 index entries for a page's total.</summary>
+    internal static string BuildCountSql(string tableName, string fromAlias, string filterWhere, bool capped) => capped
+        ? $"SELECT COUNT(*) FROM (SELECT TOP (@cap + 1) 1 AS x FROM {tableName}{fromAlias} WHERE IsDeleted = 0{filterWhere}) counted"
+        : $"SELECT COUNT(*) FROM {tableName}{fromAlias} WHERE IsDeleted = 0{filterWhere}";
+
+    /// <inheritdoc />
     public async Task<int> CountAsync(AppTable table, IReadOnlyList<AppField> fields, FilterGroup? filterTree = null, long? restrictToCreatedBy = null, CancellationToken ct = default,
-        IReadOnlySet<long>? sqlLookupFids = null)
+        IReadOnlySet<long>? sqlLookupFids = null, int? cap = null)
     {
+        // No cap (the default) is today's exact count, byte for byte. A cap of zero or less means no cap too.
+        var limit = cap is > 0 ? Math.Min(cap.Value, int.MaxValue - 1) : (int?)null;
         var parameters = new DynamicParameters();
         var fieldLookup = BuildFieldLookup(fields);
         var filterWhere = BuildReportFilterWhere(filterTree, parameters, fieldLookup, sqlLookupFids) + BuildOwnerWhere(restrictToCreatedBy, parameters);
@@ -688,7 +697,7 @@ public class RecordRepository : TenantRepositoryBase, IRecordRepository
                 var fastCount = await ReadDataAsync(c => c.ExecuteScalarAsync<long>(new CommandDefinition(fastSql, cancellationToken: ct)), ct);
                 if (fastCount > 0)
                 {
-                    return (int)Math.Min(fastCount, int.MaxValue);
+                    return (int)Math.Min(fastCount, limit is { } l ? l + 1L : int.MaxValue);
                 }
             }
             catch
@@ -697,7 +706,8 @@ public class RecordRepository : TenantRepositoryBase, IRecordRepository
             }
         }
 
-        var sql = $"SELECT COUNT(*) FROM {PhysicalNaming.FullTableName(table.Id)}{ReportFromAlias(sqlLookupFids)} WHERE IsDeleted = 0{filterWhere}";
+        var sql = BuildCountSql(PhysicalNaming.FullTableName(table.Id), ReportFromAlias(sqlLookupFids), filterWhere, limit.HasValue);
+        if (limit.HasValue) parameters.Add("cap", limit.Value);
         return await ReadDataAsync(c => c.ExecuteScalarAsync<int>(new CommandDefinition(sql, parameters, commandTimeout: 0, cancellationToken: ct)), ct);
     }
 
@@ -1031,7 +1041,7 @@ public class RecordRepository : TenantRepositoryBase, IRecordRepository
         var physicalSort = orderBy?
             .Where(s => !sortLookup.TryGetValue(s.FieldId, out var sf) || !PhysicalNaming.IsComputedTypeCode(sf.TypeCode))
             .ToList();
-        var reportOrderBy = physicalSort is { Count: > 0 } ? BuildReportOrderBy(physicalSort, sortLookup, null) : "Id";
+        var reportOrderBy = physicalSort is { Count: > 0 } ? BuildReportOrderBy(physicalSort, sortLookup, null, idTiebreak: false) : "Id";
         var orderByExpr = physicalSort is { Count: > 0 } && reportOrderBy != "Id" ? reportOrderBy : searchColExpr;
 
         if (searchesCiphertext)
@@ -3306,20 +3316,31 @@ public class RecordRepository : TenantRepositoryBase, IRecordRepository
 
     /// <summary>ORDER BY for a report read: stored columns, and the Lookups in <paramref name="sqlLookupFids"/> as the parent
     /// column they pull down. Other calculated fields have no column and are skipped (the caller sorts them in memory); Id
-    /// when nothing sortable remains.</summary>
+    /// when nothing sortable remains.
+    /// <para>With <paramref name="idTiebreak"/> (the default) the key list always ends in <c>Id</c> — in the direction of the last sort,
+    /// ascending when there is none — so the order is total: rows whose sort values tie never repeat or vanish between OFFSET pages
+    /// (an index on (column, Id) can still serve it as a forward or a backward scan). Nothing is added when Id is already a key.
+    /// A caller that adds its own tiebreak (the reference picker) passes false.</para></summary>
     internal static string BuildReportOrderBy(IReadOnlyList<SortSpec>? sortFields, IReadOnlyDictionary<long, AppField> fieldLookup,
-        IReadOnlySet<long>? sqlLookupFids) =>
-        sortFields?.Count > 0
-            ? string.Join(", ", sortFields
-                .Select(s => (Sort: s, Column: fieldLookup.TryGetValue(s.FieldId, out var sf)
-                    ? (sqlLookupFids?.Contains(s.FieldId) == true && SummaryLookupSources.IsLookup(sf)
-                        ? LookupColumnExpr(sf, ReportRowAlias)
-                        : PhysicalNaming.IsComputedTypeCode(sf.TypeCode) ? null : ResolveColumnName(sf, s.FieldId))
-                    : PhysicalNaming.ColumnName((int)s.FieldId)))
-                .Where(x => x.Column is not null)
-                .Select(x => $"{x.Column} {(x.Sort.Desc ? "DESC" : "ASC")}")
-                .DefaultIfEmpty("Id"))
-            : "Id";
+        IReadOnlySet<long>? sqlLookupFids, bool idTiebreak = true)
+    {
+        if (sortFields is not { Count: > 0 }) return "Id";
+
+        var keys = sortFields
+            .Select(s => (Sort: s, Column: fieldLookup.TryGetValue(s.FieldId, out var sf)
+                ? (sqlLookupFids?.Contains(s.FieldId) == true && SummaryLookupSources.IsLookup(sf)
+                    ? LookupColumnExpr(sf, ReportRowAlias)
+                    : PhysicalNaming.IsComputedTypeCode(sf.TypeCode) ? null : ResolveColumnName(sf, s.FieldId))
+                : PhysicalNaming.ColumnName((int)s.FieldId)))
+            .Where(x => x.Column is not null)
+            .ToList();
+        if (keys.Count == 0) return "Id";
+
+        var terms = keys.Select(x => $"{x.Column} {(x.Sort.Desc ? "DESC" : "ASC")}").ToList();
+        if (idTiebreak && !keys.Any(x => string.Equals(x.Column, "Id", StringComparison.OrdinalIgnoreCase)))
+            terms.Add($"Id {(keys[^1].Sort.Desc ? "DESC" : "ASC")}");
+        return string.Join(", ", terms);
+    }
 
     /// <summary>Whether a Lookup condition is compiled to its parent column: always in a summary query (parentScope), and in
     /// a query that aliases the row holding the reference (lookupAlias) — for a report read, only the Lookups it was given.</summary>

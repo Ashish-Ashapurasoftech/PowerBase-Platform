@@ -47,4 +47,12 @@ public interface IFormulaProjector
     /// Null when the dependencies cannot be determined — the caller must then project everything.
     /// </summary>
     IReadOnlySet<long>? GetFormulaDependencies(IReadOnlyList<AppField> fields, IEnumerable<long> formulaFids) => null;
+
+    /// <summary>
+    /// True once a <see cref="Project"/> of this projector hit a cross-table limit (the 500-query budget, or the 1,000-row cap of a
+    /// GetRecords-style query): some formula values were computed from an empty or partial read. The values returned are unchanged;
+    /// this only makes the truncation observable to a caller that wants to flag the result as incomplete. Sticky for the projector's
+    /// lifetime (one request or job scope).
+    /// </summary>
+    bool CrossTableIncomplete => false;
 }

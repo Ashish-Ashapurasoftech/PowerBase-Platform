@@ -52,7 +52,7 @@ public class ReportLargeTableTests
             Settings = """{"relationshipId":1,"referenceFid":110,"sourceTableId":99,"sourceFid":8,"sourceTypeCode":"User"}""" },
     ];
 
-    private RunReportQueryHandler Handler(List<SortSpec>? sorts = null, FilterGroup? filter = null)
+    private RunReportQueryHandler Handler(List<SortSpec>? sorts = null, FilterGroup? filter = null, IQueryPlanGuard? guard = null)
     {
         var report = new Report
         {
@@ -76,7 +76,8 @@ public class ReportLargeTableTests
             .Returns(ci => ci.ArgAt<IReadOnlyList<IReadOnlyDictionary<string, object?>>>(1)
                 .Select(r => (IReadOnlyDictionary<long, object?>)new Dictionary<long, object?> { [Doubled] = (decimal)r[PhysicalNaming.ColumnName(Budget)]! * 2 }).ToList());
         return new RunReportQueryHandler(_reportRepo, _tableRepo, _fieldRepo, _recordRepo, _enforcer, _userRepo, _formulaProjector,
-            _relationalProjector, _searchService, _appUserRepo, _queryContext, Substitute.For<ILogger<RunReportQueryHandler>>(), _appRepo);
+            _relationalProjector, _searchService, _appUserRepo, _queryContext, Substitute.For<ILogger<RunReportQueryHandler>>(), _appRepo,
+            queryGuard: guard);
     }
 
     private static readonly Guid ReportId = Guid.NewGuid();
@@ -164,6 +165,49 @@ public class ReportLargeTableTests
         result.Totals[Doubled.ToString()].Sum.Should().Be((decimal)count * (count + 1), "a calculated total over every match");
         result.TotalsIncomplete.Should().BeFalse();
         await _recordRepo.DidNotReceiveWithAnyArgs().AggregateColumnsAsync(default!, default!, default!);
+    }
+
+    // ── The interactive cost guard (QueryGuard) ────────────────────────────────────────────────
+
+    [Fact]
+    public async Task The_guard_is_consulted_with_the_report_before_the_table_is_streamed()
+    {
+        const int count = InMemoryReadLimit.Rows + 10;
+        var guard = Substitute.For<IQueryPlanGuard>();
+        var sut = Handler(sorts: [new() { FieldId = Doubled, Desc = true }], guard: guard);
+        MoreMatchThanOneRead(count);
+
+        var result = await sut.HandleAsync(new RunReportQuery(ReportId, 1, 20));
+
+        result.TotalCount.Should().Be(count, "a guard that allows changes nothing");
+        await guard.Received(1).EnsureMayStreamAsync(_table, QueryGuardEntry.RunReport, ReportId.ToString(), Arg.Any<CancellationToken>());
+    }
+
+    [Fact]
+    public async Task A_refusing_guard_stops_the_report_before_any_batch_is_streamed()
+    {
+        const int count = InMemoryReadLimit.Rows + 10;
+        var guard = Substitute.For<IQueryPlanGuard>();
+        guard.EnsureMayStreamAsync(Arg.Any<AppTable>(), Arg.Any<string>(), Arg.Any<string?>(), Arg.Any<CancellationToken>())
+            .Returns(Task.FromException(new BadRequestException(QueryPlanGuard.ErrorCode, "too big")));
+        var sut = Handler(sorts: [new() { FieldId = Doubled, Desc = true }], guard: guard);
+        MoreMatchThanOneRead(count);
+
+        await sut.Invoking(h => h.HandleAsync(new RunReportQuery(ReportId, 1, 20))).Should().ThrowAsync<BadRequestException>();
+
+        await _recordRepo.DidNotReceiveWithAnyArgs().ListBatchAfterIdAsync(default!, default!, default, default, default, default, default, default);
+    }
+
+    [Fact]
+    public async Task A_report_that_fits_one_read_never_reaches_the_guard()
+    {
+        var guard = Substitute.For<IQueryPlanGuard>();
+        var sut = Handler(sorts: [new() { FieldId = Doubled, Desc = true }], guard: guard);
+        EveryMatchIs(Rows(3));
+
+        await sut.HandleAsync(new RunReportQuery(ReportId, 1, 20));
+
+        await guard.DidNotReceiveWithAnyArgs().EnsureMayStreamAsync(default!, default!, default, default);
     }
 
     [Fact]

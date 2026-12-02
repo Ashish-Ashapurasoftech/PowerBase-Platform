@@ -37,6 +37,9 @@ public class PagedReportRunResult
     public IReadOnlyList<RecordResult> Items { get; init; } = [];
     public IReadOnlyList<ReportColumnInfo> Columns { get; init; } = [];
     public int TotalCount { get; init; }
+    /// <summary>True when <c>Reports:CountCap</c> is set and a Table report's SQL count passed it: <see cref="TotalCount"/> is then the
+    /// cap, "at least this many". Always false with the default (exact) count.</summary>
+    public bool TotalCountIsCapped { get; init; }
     public int Page { get; init; }
     public int PageSize { get; init; }
     public bool IsDataMasked { get; init; }
@@ -174,6 +177,10 @@ public class RunReportQueryHandler
     private readonly IReportWorkerFactory? _summaryWorkers;
     private readonly ISummaryResourceMonitor? _summaryMonitor;
     private readonly Common.Configurations.ReportSummaryOptions? _summaryOptions;
+    private readonly Common.Configurations.ReportCountOptions? _countOptions;
+    private readonly IQueryPlanGuard? _queryGuard;
+    /// <summary>What the run is for, in the guard's once-a-minute log: the report's public id.</summary>
+    private string? _guardSubject;
 
     /// <summary>The fields as SQL is to read them: Ready stored fields as their c_{fid} stand-ins, translated formulas as their
     /// SQL-expression stand-ins. The projectors always get the original fields.</summary>
@@ -215,8 +222,12 @@ public class RunReportQueryHandler
         Microsoft.Extensions.Options.IOptions<Common.Configurations.ReportSummaryOptions>? summaryOptions = null,
         ISummaryResourceMonitor? summaryMonitor = null,
         RuntimeCache.IRuntimeFieldCacheStore? runtimeCache = null,
-        RuntimeCache.IRuntimeCacheQueue? runtimeQueue = null)
+        RuntimeCache.IRuntimeCacheQueue? runtimeQueue = null,
+        Microsoft.Extensions.Options.IOptions<Common.Configurations.ReportCountOptions>? countOptions = null,
+        IQueryPlanGuard? queryGuard = null)
     {
+        _queryGuard = queryGuard;
+        _countOptions = countOptions?.Value;
         _summaryWorkers = summaryWorkers;
         _summaryOptions = summaryOptions?.Value;
         _summaryMonitor = summaryMonitor;
@@ -368,6 +379,7 @@ public class RunReportQueryHandler
 
         _skipCount = query.SkipCount;
         _skipTotals = query.SkipTotals;
+        _guardSubject = report.PublicId.ToString();
         return await RunTableAsync(table, allFields, access, definition, page, pageSize, filterTree, sortFields,
             effectiveRuntimeFilters, query.QuickSearch, query.QuickSearchFieldIds, query.QuickSearchExact, isMaskedPreview, isAppEncrypted, ct);
     }
@@ -1189,6 +1201,9 @@ public class RunReportQueryHandler
 
         IReadOnlyList<RecordResult> items;
         int total;
+        var totalIsCapped = false;
+        // Reports:CountCap: null (the default) keeps the exact count; otherwise the SQL count reads at most cap + 1 rows.
+        var countCap = Records.CountCap.From(_countOptions);
         var totals = new Dictionary<string, ColumnTotal>();
         var totalsIncomplete = false;
         var totalsSkipped = false;
@@ -1239,6 +1254,9 @@ public class RunReportQueryHandler
             Step("read", allRows.Count);
             if (!readEveryMatch)
             {
+                // About to stream every match of the table: the guard says whether it is too big for an interactive request
+                // (Observe, the default, only records it; Enforce refuses before the stream starts).
+                if (_queryGuard is not null) await _queryGuard.EnsureMayStreamAsync(table, QueryGuardEntry.RunReport, _guardSubject, ct);
                 allRows = [];   // let the cut read go before streaming
                 // The same fields the single read used (narrowed or not, see narrowEveryRow above), plus what the totals need: they
                 // are now worked out over every match.
@@ -1383,23 +1401,23 @@ public class RunReportQueryHandler
                 using (_timing.Measure("names"))
                     userNames = await ResolveUserNamesAsync(rows, allFields, _userRepo, ct, computed);
                 (totals, totalsIncomplete) = await totalsTask;
-                total = _skipCount
-                    ? -1
-                    : totals.Count > 0
-                        ? (int)Math.Min(totals.Values.First().RowCount, int.MaxValue)
-                        : await Timed("count", _recordRepo.CountAsync(table, sqlFields, filterTree,
-                            restrictToCreatedBy: access.RestrictToCreatedBy, ct: ct, sqlLookupFids: sqlLookupFids));
+                if (_skipCount) total = -1;
+                else if (totals.Count > 0) total = (int)Math.Min(totals.Values.First().RowCount, int.MaxValue);   // exact, from the totals' own scan
+                else
+                    (total, totalIsCapped) = Records.CountCap.Apply(await Timed("count", _recordRepo.CountAsync(table, sqlFields, filterTree,
+                        restrictToCreatedBy: access.RestrictToCreatedBy, ct: ct, sqlLookupFids: sqlLookupFids, cap: countCap)), countCap);
             }
             else
             {
                 var countTask = _skipCount && (totalCols.Count == 0 || skipTotalsHere)
                     ? Task.FromResult(-1)
                     : Timed("count", _recordRepo.CountAsync(table, sqlFields, filterTree,
-                        restrictToCreatedBy: access.RestrictToCreatedBy, ct: ct, sqlLookupFids: sqlLookupFids));
-                total = await countTask;
+                        restrictToCreatedBy: access.RestrictToCreatedBy, ct: ct, sqlLookupFids: sqlLookupFids, cap: countCap));
+                (total, totalIsCapped) = Records.CountCap.Apply(await countTask, countCap);
+                // A capped count says only "more than the cap": it cannot prove that every match fits one in-memory read.
                 Task<(Dictionary<string, ColumnTotal> Totals, bool Incomplete)>? totalsTask = totalCols.Count > 0 && !skipTotalsHere
                     ? Timed("totals", TotalsOverAllMatchesAsync(table, allFields, selectedFields, totalCols, filterTree,
-                        access.RestrictToCreatedBy, fitsInMemory: total <= InMemoryReadLimit.Rows, sqlLookupFids, ct))
+                        access.RestrictToCreatedBy, fitsInMemory: !totalIsCapped && total <= InMemoryReadLimit.Rows, sqlLookupFids, ct))
                     : null;
                 if (skipTotalsHere) totalsSkipped = true;
                 rows = await rowsTask;
@@ -1434,6 +1452,7 @@ public class RunReportQueryHandler
             Items = items,
             Columns = columns,
             TotalCount = total,
+            TotalCountIsCapped = totalIsCapped,
             Page = page,
             PageSize = pageSize,
             IsDataMasked = isMaskedPreview,

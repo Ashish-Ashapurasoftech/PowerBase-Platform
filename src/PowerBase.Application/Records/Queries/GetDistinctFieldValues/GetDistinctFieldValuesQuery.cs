@@ -20,6 +20,7 @@ public class GetDistinctFieldValuesQueryHandler
     private readonly IRelationalProjector _relationalProjector;
     private readonly IFormulaProjector _formulaProjector;
     private readonly PowerBase.Application.Compute.IMaterializedFieldState? _materialized;
+    private readonly Records.IQueryPlanGuard? _queryGuard;
 
     public GetDistinctFieldValuesQueryHandler(
         IAppTableRepository tableRepo,
@@ -29,8 +30,10 @@ public class GetDistinctFieldValuesQueryHandler
         IRolePermissionEnforcer enforcer,
         IRelationalProjector relationalProjector,
         IFormulaProjector formulaProjector,
-        PowerBase.Application.Compute.IMaterializedFieldState? materialized = null)
+        PowerBase.Application.Compute.IMaterializedFieldState? materialized = null,
+        Records.IQueryPlanGuard? queryGuard = null)
     {
+        _queryGuard = queryGuard;
         _materialized = materialized;
         _tableRepo = tableRepo;
         _fieldRepo = fieldRepo;
@@ -70,7 +73,7 @@ public class GetDistinctFieldValuesQueryHandler
         // calculated field without a stored column becomes an id list, which is complete or refused (never the first rows only).
         var scope = await Records.ViewableRowIds.ResolveScopeAsync(
             access, table, fields, _recordRepo, _relationalProjector, _formulaProjector, ct,
-            _materialized is null ? null : await _materialized.ReadyFieldIdsAsync(ct));
+            _materialized is null ? null : await _materialized.ReadyFieldIdsAsync(ct), _queryGuard);
         if (scope.Kind == Records.ViewRowScopeKind.None) return new DistinctValuesResponse(new List<string>(), false);
 
         var (values, exceedsLimit) = scope.Kind == Records.ViewRowScopeKind.Sql
