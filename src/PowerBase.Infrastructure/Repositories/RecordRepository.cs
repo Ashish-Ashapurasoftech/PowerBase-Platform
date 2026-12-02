@@ -1211,6 +1211,37 @@ public class RecordRepository : TenantRepositoryBase, IRecordRepository
         return result;
     }
 
+    public async Task<int> SetReferenceColumnAsync(
+        AppTable child, AppField reference, IReadOnlyDictionary<long, long?> parentIdByRowId, CancellationToken ct = default)
+    {
+        if (parentIdByRowId.Count == 0) return 0;
+        var physicalTable = PhysicalNaming.FullTableName(child.Id);
+        var referenceColumn = PhysicalNaming.GetPhysicalColumnName(reference);
+
+        await using var connection = await ConnectionFactory.CreateAsync(ct);
+
+        // Only rows whose parent really changes are written (NULL-safe comparison), so a recalculation that finds nothing
+        // new leaves the table alone. Date Modified / Last Modified By are not touched: this is a schema change, not an edit.
+        var sql = $"""
+            UPDATE t
+            SET {referenceColumn} = m.parentId
+            FROM {physicalTable} t
+            JOIN OPENJSON(@links) WITH (id BIGINT '$.id', parentId BIGINT '$.parentId') m ON t.Id = m.id
+            WHERE t.IsDeleted = 0
+              AND ((t.{referenceColumn} IS NULL AND m.parentId IS NOT NULL)
+                OR (t.{referenceColumn} IS NOT NULL AND m.parentId IS NULL)
+                OR t.{referenceColumn} <> m.parentId)
+            """;
+        var changed = 0;
+        foreach (var batch in parentIdByRowId.Chunk(RelinkBatchSize))
+        {
+            var links = JsonSerializer.Serialize(batch.Select(p => new { id = p.Key, parentId = p.Value }));
+            changed += await connection.ExecuteAsync(new CommandDefinition(
+                sql, new { links }, commandTimeout: RelinkCommandTimeoutSeconds, cancellationToken: ct));
+        }
+        return changed;
+    }
+
     public async Task<IReadOnlyList<(Guid PublicId, long ParentId)>> LinkUnlinkedReferencesAsync(
         AppTable child, AppField reference, AppField original, IReadOnlyDictionary<long, long> parentIdByRowId,
         IDbTransaction? transaction = null, CancellationToken ct = default)

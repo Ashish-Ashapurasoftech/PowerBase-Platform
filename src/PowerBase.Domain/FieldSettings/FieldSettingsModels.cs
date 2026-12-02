@@ -631,6 +631,16 @@ public sealed class ReferenceSettings
     /// the relationship can restore the field) it is always set. Null for References saved before it existed.</summary>
     public string? ResultTypeCode { get; set; }
 
+    /// <summary>When set, this is a calculated Reference: the parent record is not picked by the user but worked out from
+    /// this formula (the Quickbase-style expression of the Formula field it was made from), which returns the parent's
+    /// key value. The stored column is still the parent's Record ID — the formula only decides what goes into it, each
+    /// time the record is saved. Null/blank = a normal Reference the user picks.</summary>
+    public string? FormulaExpression { get; set; }
+
+    /// <summary>The formula's result type (a <c>FormulaType</c> name: Text, Number, Date, DateTime…), matching the type of
+    /// the parent's key. Only meaningful together with <see cref="FormulaExpression"/>.</summary>
+    public string? FormulaResultType { get; set; }
+
     /// <summary>Dependent-dropdown conditions ("the values in this field depend on a selection in
     /// another field"). All conditions must hold (AND). Null/empty = every parent record is offered.</summary>
     public List<ReferenceFilterCondition>? FilterConditions { get; set; }

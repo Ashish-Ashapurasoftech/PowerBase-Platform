@@ -300,6 +300,12 @@ public class MassUpdateRecordsCommandHandler
         }
         if (indexMessages.Count > 0)
             _ = _messagePublisher.PublishBatchAsync(indexMessages, default);
+
+        // Calculated References (a Reference worked out by a formula): the mass update wrote the same values to every record,
+        // so each record's parent is worked out again from its own values, now that the write has committed.
+        await PowerBase.Application.Relationships.CalculatedReferenceResolver.RecalculateRecordsAsync(
+            table, fields, idMap.Values.ToList(), effectiveValues.Keys.ToList(), _tableRepo, _fieldRepo, _recordRepo, _relRepo,
+            _engine, _messagePublisher, _queryContext, ct);
         return affected;
     }
 }

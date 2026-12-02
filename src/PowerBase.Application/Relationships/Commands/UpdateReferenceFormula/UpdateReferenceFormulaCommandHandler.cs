@@ -1,0 +1,189 @@
+using PowerBase.Application.Common.Interfaces;
+using PowerBase.Application.FieldReferences;
+using PowerBase.Application.Fields.Versioning;
+using PowerBase.Application.Formulas;
+using PowerBase.Domain.Constants;
+using PowerBase.Domain.Entities;
+using PowerBase.Domain.Exceptions;
+using PowerBase.Domain.FieldSettings;
+using PowerBase.Formula;
+using PowerBase.Formula.Types;
+
+namespace PowerBase.Application.Relationships.Commands.UpdateReferenceFormula;
+
+/// <summary>Switch a Reference between "chosen by the user" and "calculated by a formula". A blank
+/// <paramref name="Expression"/> makes it a normal Reference; a formula makes it calculated.</summary>
+public record UpdateReferenceFormulaCommand(Guid TablePublicId, Guid FieldPublicId, string? Expression, string? CommitMessage = null);
+
+/// <summary>What the switch did: whether the Reference is calculated now, and how many records had their parent changed by it.</summary>
+public sealed record UpdateReferenceFormulaResult(bool IsCalculated, int RecordsChanged);
+
+/// <summary>
+/// Turns a Reference calculated, or back into a normal one.
+/// <list type="bullet">
+/// <item><b>To a formula</b>: the formula is checked (it must compile to the type of the parent's key and read only the
+/// record's own stored fields), saved on the Reference, and every record gets the parent its formula points at — replacing
+/// what was picked, which is why the screen asks first. A record whose formula finds no parent is left with none.</item>
+/// <item><b>To normal</b>: the formula is removed and every record keeps the parent it has; the field can be picked by hand again.</item>
+/// </list>
+/// Recorded as a field version. A second run with the same formula changes nothing.
+/// </summary>
+public class UpdateReferenceFormulaCommandHandler
+{
+    private const string ToFormulaMessage = "Reference is now calculated by a formula";
+    private const string ToNormalMessage = "Reference is now chosen by the user";
+
+    private readonly IRelationshipRepository _relRepo;
+    private readonly IAppTableRepository _tableRepo;
+    private readonly IAppFieldRepository _fieldRepo;
+    private readonly IRecordRepository _recordRepo;
+    private readonly FormulaEngine _engine;
+    private readonly FieldVersionService _versionService;
+    private readonly ITenantUnitOfWork _uow;
+    private readonly IAuditRepository _auditRepo;
+    private readonly IFieldReferenceIndexer _refIndexer;
+    private readonly IMessagePublisher? _publisher;
+    private readonly IQueryContext? _queryContext;
+    private readonly ISearchFieldJobs? _fieldJobs;
+
+    public UpdateReferenceFormulaCommandHandler(
+        IRelationshipRepository relRepo,
+        IAppTableRepository tableRepo,
+        IAppFieldRepository fieldRepo,
+        IRecordRepository recordRepo,
+        FormulaEngine engine,
+        FieldVersionService versionService,
+        ITenantUnitOfWork uow,
+        IAuditRepository auditRepo,
+        IFieldReferenceIndexer? refIndexer = null,
+        IMessagePublisher? publisher = null,
+        IQueryContext? queryContext = null,
+        ISearchFieldJobs? fieldJobs = null)
+    {
+        _relRepo = relRepo;
+        _tableRepo = tableRepo;
+        _fieldRepo = fieldRepo;
+        _recordRepo = recordRepo;
+        _engine = engine;
+        _versionService = versionService;
+        _uow = uow;
+        _auditRepo = auditRepo;
+        _refIndexer = refIndexer ?? NullFieldReferenceIndexer.Instance;
+        _publisher = publisher;
+        _queryContext = queryContext;
+        _fieldJobs = fieldJobs;
+    }
+
+    public async Task<UpdateReferenceFormulaResult> HandleAsync(UpdateReferenceFormulaCommand command, CancellationToken ct = default)
+    {
+        var table = await _tableRepo.GetByPublicIdAsync(command.TablePublicId, ct);
+        var field = await _fieldRepo.GetByPublicIdAsync(command.FieldPublicId, ct);
+        if (field is null || field.IsDeleted || field.AppTableId != table.Id || field.TypeCode != "Reference")
+            throw new NotFoundException("Reference field", command.FieldPublicId);
+
+        var settings = FormulaTypeMap.ParseReferenceSettings(field.Settings)
+            ?? throw Invalid("fieldId", "This reference field has no relationship.");
+        var rel = settings.RelationshipId is long relId ? await _relRepo.GetByIdAsync(relId, ct) : null;
+        if (rel is null || settings.ParentTableId is null)
+            throw Invalid("fieldId", "This reference field has no relationship.");
+
+        var wasCalculated = !string.IsNullOrWhiteSpace(settings.FormulaExpression);
+        var expression = command.Expression?.Trim();
+
+        // ── To a normal Reference ───────────────────────────────────────────────
+        if (string.IsNullOrWhiteSpace(expression))
+        {
+            if (!wasCalculated) return new UpdateReferenceFormulaResult(false, 0);
+            settings.FormulaExpression = null;
+            settings.FormulaResultType = null;
+            await SaveAsync(table, field, settings, command.CommitMessage ?? ToNormalMessage, ct);
+            await ReindexAsync(field, rel, ct);
+            await AuditAsync(table, field, "is now chosen by the user", ct);
+            return new UpdateReferenceFormulaResult(false, 0);
+        }
+
+        // ── To a calculated Reference ───────────────────────────────────────────
+        var childFields = await _fieldRepo.ListByTableAsync(table.Id, ct);
+        var parent = await _tableRepo.GetByIdAsync(rel.ParentTableId, ct);
+        var parentFields = await _fieldRepo.ListByTableAsync(parent.Id, ct);
+        var key = KeyFieldResolver.ResolveDisplayKey(rel, parent, parentFields);
+        var expected = key is null || key.Fid == 3
+            ? FormulaType.Number
+            : FormulaTypeMap.FieldType(key.TypeCode, key.Settings) ?? FormulaType.Text;
+
+        // Stored by field id, so a later rename of a field it reads can't break it (see FormulaCanonicalizer).
+        var stored = new FormulaCanonicalizer(childFields).ToStored(expression);
+        if (wasCalculated && string.Equals(settings.FormulaExpression, stored, StringComparison.Ordinal)
+            && string.Equals(settings.FormulaResultType, expected.ToString(), StringComparison.Ordinal))
+            return new UpdateReferenceFormulaResult(true, 0);   // nothing changed
+
+        var aliasSchema = await AppTableAliasSchema.BuildAsync(_tableRepo, table.AppId, ct);
+        var problem = CalculatedReferenceResolver.FindProblem(_engine, childFields, field, stored, expected, aliasSchema);
+        if (problem is not null) throw Invalid("expression", problem);
+
+        settings.FormulaExpression = stored;
+        settings.FormulaResultType = expected.ToString();
+
+        // Every record's parent, worked out before anything is saved: a formula that fails here leaves the field as it was.
+        var rows = await _recordRepo.ListAllRowsDecryptedAsync(table, childFields, ct);
+        var parentIdByRow = await CalculatedReferenceResolver.ResolveRowsAsync(
+            table, childFields, settings, rows, _tableRepo, _fieldRepo, _recordRepo, _relRepo, _engine, ct);
+
+        await SaveAsync(table, field, settings, command.CommitMessage ?? ToFormulaMessage, ct);
+        var changed = await _recordRepo.SetReferenceColumnAsync(table, field, parentIdByRow, ct);
+
+        // The column was rewritten with a set-based UPDATE, which no record write saw: push the field to the index again.
+        if (changed > 0)
+            await PowerBase.Application.Search.SearchFieldReindex.RequestAsync(_publisher, _queryContext, table, field, ct, _fieldJobs);
+        await ReindexAsync(field, rel, ct);
+        await AuditAsync(table, field, $"is now calculated by a formula ({changed} record(s) re-linked)", ct);
+        return new UpdateReferenceFormulaResult(true, changed);
+    }
+
+    private async Task SaveAsync(AppTable table, AppField field, ReferenceSettings settings, string commitMessage, CancellationToken ct)
+    {
+        var newSettings = RelationshipFieldFactory.Serialize(settings);
+        var before = FieldSnapshot.From(field);
+        var after = before with { Settings = newSettings };
+
+        await _uow.BeginAsync(ct);
+        try
+        {
+            var affected = await _fieldRepo.UpdateAsync(
+                field.PublicId, table.Id,
+                field.Label, field.Description,
+                field.IsRequired, field.DefaultValue,
+                field.IsSearchable, field.IsSortable,
+                field.IsFilterable, field.IsReportable, field.IsAuditable,
+                field.IsUnique, field.IsEncrypted, field.IsAutoFill, newSettings, ct, _uow.Transaction);
+            if (affected == 0) throw new NotFoundException("Reference field", field.PublicId);
+
+            await _versionService.CreateVersionIfChangedAsync(
+                field.Id, before, after, commitMessage,
+                FieldVersionChangeType.Update, restoredFromVersion: null, _uow.Transaction!, ct);
+
+            await _uow.CommitAsync(ct);
+        }
+        catch
+        {
+            await _uow.RollbackAsync(ct);
+            throw;
+        }
+        field.Settings = newSettings;
+    }
+
+    private async Task ReindexAsync(AppField field, Relationship rel, CancellationToken ct)
+    {
+        await _refIndexer.ReindexFieldAsync(field.PublicId, ct);
+        await _refIndexer.ReindexRelationshipAsync(rel.PublicId, ct);
+    }
+
+    private Task AuditAsync(AppTable table, AppField field, string what, CancellationToken ct) =>
+        _auditRepo.LogActivityAsync(
+            AuditActions.SchemaChanged, AuditEntityTypes.AppField, field.PublicId.ToString(),
+            $"Reference field '{(string.IsNullOrWhiteSpace(field.Label) ? field.Name : field.Label)}' on {table.Name} {what}",
+            appId: table.AppId, ct: ct, tableId: table.Id);
+
+    private static ValidationException Invalid(string key, string message) =>
+        new(new Dictionary<string, string[]> { [key] = [message] });
+}

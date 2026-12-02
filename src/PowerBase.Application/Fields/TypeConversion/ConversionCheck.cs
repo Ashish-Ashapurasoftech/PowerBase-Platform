@@ -13,6 +13,14 @@ public enum ConversionKind
     ScalarToFormula,
     /// <summary>No stored data; the expression is kept and recompiled against the new result type.</summary>
     FormulaToFormula,
+    /// <summary>A Lookup / Summary / Report Link's computed values are frozen into a new stored column.</summary>
+    ComputedToScalar,
+    /// <summary>A Lookup / Summary / Report Link becomes a formula: no values kept, empty expression.</summary>
+    ComputedToFormula,
+    /// <summary>A Reference becomes a formula returning its parent's key; the relationship is kept.</summary>
+    ReferenceToFormula,
+    /// <summary>Any field becomes a Report Link: it has no column, so stored values are discarded and the link's settings come from the request.</summary>
+    ToReportLink,
 }
 
 /// <summary>How much existing data the conversion can lose — drives the warning shown before Change Type.</summary>
@@ -42,11 +50,28 @@ public sealed record ConversionCheck(
         new(source, target, true, kind, loss, null);
 }
 
+/// <summary>The relationship-field kind a field is (None for every other type).</summary>
+public enum RelationshipRole { None, Lookup, Summary, ReportLink, Reference }
+
 /// <summary>Facts about the field (not its type) that restrict which targets are allowed.</summary>
 /// <param name="IsSystemField">Record ID#, Date Created, … — never convertible.</param>
 /// <param name="IsRelationshipKey">The field is a parent table's key / display key — only key-eligible targets.</param>
 /// <param name="IsUniqueLocked">The field is unique and a key (RelationshipKeyRules) — only targets that can be unique.</param>
-public sealed record FieldConversionConstraints(bool IsSystemField = false, bool IsRelationshipKey = false, bool IsUniqueLocked = false)
+/// <param name="Role">Lookup / Summary / Report Link / Reference, which have their own conversion rules.</param>
+/// <param name="ValueTypeCode">The type of value a Lookup / Summary / Report Link holds (drives data loss).</param>
+/// <param name="ReferenceKeyTypeCode">A Reference's parent key type (RecordId counts as Number).</param>
+/// <param name="RoleBlockedReason">When set, the relationship field can't change type, for this reason.</param>
+/// <param name="ValueSourceSettingsJson">A Lookup's root source field's settings (or a Report Link's source field's):
+/// the display options its values are read with (e.g. a Duration's unit), not the relationship field's own settings.</param>
+public sealed record FieldConversionConstraints(
+    bool IsSystemField = false,
+    bool IsRelationshipKey = false,
+    bool IsUniqueLocked = false,
+    RelationshipRole Role = RelationshipRole.None,
+    string? ValueTypeCode = null,
+    string? ReferenceKeyTypeCode = null,
+    string? RoleBlockedReason = null,
+    string? ValueSourceSettingsJson = null)
 {
     public static readonly FieldConversionConstraints None = new();
 }

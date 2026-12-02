@@ -100,6 +100,10 @@ public sealed class RecordCreatePreparer
     public async Task<Dictionary<long, object?>> BuildEffectiveValuesAsync(
         AppTable table, IReadOnlyList<AppField> fields, IReadOnlyDictionary<long, object?> submitted, CancellationToken ct)
     {
+        // A calculated Reference (one made from a Formula field) is never chosen by the user: whatever is submitted for it
+        // is dropped here and the formula decides the parent below.
+        submitted = CalculatedReferenceResolver.WithoutCalculated(fields, submitted);
+
         // Reference fields must point at an existing parent record; a value submitted as a
         // human key is resolved to the parent row Id here.
         var refOverrides = await ReferenceWriteValidator.ValidateAsync(fields, submitted, _tableRepo, _fieldRepo, _recordRepo, _relRepo, ct,
@@ -136,6 +140,11 @@ public sealed class RecordCreatePreparer
         // Snapshot: capture each snapshot field's source value now, once — it stays as it is afterwards.
         if (_snapshots is not null)
             await _snapshots.ApplyOnCreateAsync(table, fields, effectiveValues, ct);
+
+        // Calculated References: the parent each one's formula points at, worked out from the values about to be stored.
+        foreach (var (fid, parentRecordId) in await CalculatedReferenceResolver.ResolveAsync(
+                     table, fields, effectiveValues, null, _tableRepo, _fieldRepo, _recordRepo, _relRepo, _engine, ct))
+            effectiveValues[fid] = parentRecordId;
 
         return effectiveValues;
     }

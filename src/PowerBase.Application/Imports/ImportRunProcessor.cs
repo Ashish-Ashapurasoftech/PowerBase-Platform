@@ -37,7 +37,8 @@ public sealed class ImportRunProcessor(
     IOptions<ImportOptions> options,
     ILogger<ImportRunProcessor> logger,
     IReferenceOriginalFields? originals = null,
-    PowerBase.Application.Records.ISnapshotCaptureService? snapshots = null)
+    PowerBase.Application.Records.ISnapshotCaptureService? snapshots = null,
+    PowerBase.Application.Relationships.CalculatedReferenceRecalculator? calculatedReferences = null)
 {
     /// <summary>The issue table keeps this many rows per run for the run page; the feedback file has them all.</summary>
     private const int IssueCap = 5000;
@@ -213,7 +214,7 @@ public sealed class ImportRunProcessor(
         ImportPlan plan, ImportRun run, long maxId, ImportDataRuleGate? gate, ImportPassMode mode,
         Dictionary<int, HashSet<ulong>>? groups, int progressFrom, int progressTo, CancellationToken ct)
     {
-        var writer = new ImportChunkWriter(plan, store, records, gate, formulaEngine, run.TriggeredByUserId, mode, new ImportDuplicateTracker(groups), null, originals, snapshots);
+        var writer = new ImportChunkWriter(plan, store, records, gate, formulaEngine, run.TriggeredByUserId, mode, new ImportDuplicateTracker(groups), null, originals, snapshots, calculatedReferences);
         await writer.PrepareAsync(ct);
         var result = new PassResult(NewDetailsWriter(plan));
         await using var source = await OpenSourceAsync(plan, ct);

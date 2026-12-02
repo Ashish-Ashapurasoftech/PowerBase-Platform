@@ -8,7 +8,12 @@ using PowerBase.Domain.Exceptions;
 
 namespace PowerBase.Application.Fields.TypeConversion;
 
-public sealed record ChangeFieldTypeCommand(Guid TablePublicId, Guid FieldPublicId, string TargetTypeCode, string? CommitMessage);
+/// <summary>The table and field a Report Link matches (and, optionally, the field on this table whose value is matched;
+/// none = the record's Id). Needed only when the new type is Report Link.</summary>
+public sealed record ReportLinkTargetDto(Guid TargetTablePublicId, int TargetFid, int? SourceFid);
+
+public sealed record ChangeFieldTypeCommand(
+    Guid TablePublicId, Guid FieldPublicId, string TargetTypeCode, string? CommitMessage, ReportLinkTargetDto? ReportLinkTarget = null);
 
 /// <summary>
 /// Changes a field's type (docs/field-type-conversion.md). Order matters:
@@ -35,14 +40,17 @@ public sealed class ChangeFieldTypeCommandHandler
     private readonly IRelationshipRepository? _relRepo;
     private readonly ILogger<ChangeFieldTypeCommandHandler>? _logger;
     private readonly ISearchFieldJobs? _fieldJobs;
+    private readonly IAppTableRepository? _tableRepo;
 
     public ChangeFieldTypeCommandHandler(
         FieldTypeChangePlanner planner, FieldTypeChangeAnalyzer analyzer, IFieldColumnConversionService columns,
         IAppFieldRepository fieldRepo, ISchemaEngineService schemaEngine, IRecordRepository recordRepo,
         IAzureSearchService searchService, IMessagePublisher messagePublisher, IQueryContext queryContext,
         IAuditRepository auditRepo, IFieldReferenceIndexer? refIndexer = null, IRelationshipRepository? relRepo = null,
-        ILogger<ChangeFieldTypeCommandHandler>? logger = null, ISearchFieldJobs? fieldJobs = null)
+        ILogger<ChangeFieldTypeCommandHandler>? logger = null, ISearchFieldJobs? fieldJobs = null,
+        IAppTableRepository? tableRepo = null)
     {
+        _tableRepo = tableRepo;
         _logger = logger;
         _fieldJobs = fieldJobs;
         _relRepo = relRepo;
@@ -71,15 +79,23 @@ public sealed class ChangeFieldTypeCommandHandler
 
         var field = plan.Field;
         var kind = plan.Check.Kind!.Value;
+        // Reference → formula is set up on the field's page (it keeps the relationship); Change Type doesn't run it.
+        if (kind == ConversionKind.ReferenceToFormula)
+            throw new ValidationException(new Dictionary<string, string[]>
+            {
+                ["targetTypeCode"] = ["Set the formula on the field's page: Parent record › Calculated by a formula."],
+            });
         var targetType = plan.TargetType!;
+        // Report Link: the link's table and field come with the request; checked before anything is read or written.
+        var reportLinkSettings = kind == ConversionKind.ToReportLink ? await BuildReportLinkSettingsAsync(plan, command.ReportLinkTarget, ct) : null;
         var impact = await _analyzer.AnalyzeAsync(plan.App, plan.Table, field, plan.TableFields, plan.TargetTypeCode,
-            FieldTypeChangeSettings.Build(field, plan.TargetTypeCode, kind), ct);
+            reportLinkSettings ?? FieldTypeChangeSettings.Build(field, plan.TargetTypeCode, kind), ct);
         if (impact.Blockers.Count > 0)
             throw new ConflictException(string.Join(" ", impact.Blockers));
 
         // 2. Dry run: Unique and SingleSelect choices are settled before any data moves.
         var warnings = new List<string>();
-        var dryRun = field.IsUnique || plan.TargetTypeCode == "SingleSelect"
+        var dryRun = field.IsUnique || plan.TargetTypeCode is "SingleSelect" or "MultiSelect"
             ? await FieldTypeChangeDryRun.RunAsync(plan, _columns, sampleSize: 0, ct)
             : null;
 
@@ -90,9 +106,10 @@ public sealed class ChangeFieldTypeCommandHandler
         // Same per-type rules the field page enforces (FieldGeneralSettingsCapability). A formula has no column, so
         // it can't hold a unique index here.
         var capabilities = FieldGeneralSettingsCapability.Resolve(plan.TargetTypeCode, null);
-        var targetIsFormula = FieldTypeConversionMatrix.IsFormula(plan.TargetTypeCode);
+        // A Report Link has no column either.
+        var targetIsFormula = FieldTypeConversionMatrix.IsFormula(plan.TargetTypeCode) || kind == ConversionKind.ToReportLink;
         var keepUnique = field.IsUnique && !targetIsFormula && capabilities?.Unique != false && (dryRun?.DuplicateValues ?? 0) == 0;
-        var keepRequired = field.IsRequired && capabilities?.Required != false;
+        var keepRequired = field.IsRequired && capabilities?.Required != false && kind != ConversionKind.ToReportLink;
         if (field.IsUnique && !keepUnique)
             warnings.Add("\"Must be unique\" was turned off: the converted values repeat or the new type can't be unique.");
         if (field.IsRequired && !keepRequired)
@@ -103,7 +120,7 @@ public sealed class ChangeFieldTypeCommandHandler
         var metadata = new FieldTypeMetadata(
             targetType.Id,
             targetType.SqlDataType,
-            FieldTypeChangeSettings.Build(field, plan.TargetTypeCode, kind, dryRun?.Choices?.Choices),
+            reportLinkSettings ?? FieldTypeChangeSettings.Build(field, plan.TargetTypeCode, kind, dryRun?.Choices?.Choices),
             capabilities?.Default == false ? null : FieldTypeChangeSettings.BuildDefaultValue(field, plan.TargetTypeCode, plan.ConversionContext),
             keepUnique,
             keepRequired,
@@ -115,20 +132,29 @@ public sealed class ChangeFieldTypeCommandHandler
         if (field.Fid is int oldFid)
             SearchTableSlotInfo.From(plan.Table.Id, plan.TableFields).StoredSlots.TryGetValue(oldFid, out oldSlot);
 
-        // 3. Data + field type, all-or-nothing.
+        // 3. Data + field type, all-or-nothing. A Lookup / Summary / Report Link is frozen like a formula: every live
+        // record's current value is stored in the new column (the relationship settings were dropped above).
+        var freezesValues = kind is ConversionKind.FormulaToScalar or ConversionKind.ComputedToScalar;
         var result = kind switch
         {
             ConversionKind.ScalarToScalar or ConversionKind.NumericFamily =>
                 await _columns.ConvertAsync(plan.Table, field, metadata, plan.Convert, ct),
-            ConversionKind.FormulaToScalar =>
+            ConversionKind.FormulaToScalar or ConversionKind.ComputedToScalar =>
                 await _columns.CreateFromValuesAsync(plan.Table, field, metadata,
-                    (plan.FormulaValues ?? new Dictionary<long, object?>()).ToDictionary(p => p.Key, p => plan.Convert(p.Value).Value), ct),
+                    (plan.EvaluatedValues ?? new Dictionary<long, object?>()).ToDictionary(p => p.Key, p => plan.Convert(p.Value).Value), ct),
             ConversionKind.ScalarToFormula =>
                 await _columns.DropAsync(plan.Table, field, metadata, ct),
-            _ => await ApplyMetadataOnlyAsync(field, metadata, ct),
+            // A stored column is dropped; a formula, Lookup or Summary has none, so only its metadata changes.
+            ConversionKind.ToReportLink when plan.Constraints.Role == RelationshipRole.None && !FieldTypeConversionMatrix.IsFormula(field.TypeCode) =>
+                await _columns.DropAsync(plan.Table, field, metadata, ct),
+            ConversionKind.ToReportLink =>
+                await ApplyMetadataOnlyAsync(field, metadata, ct),
+            ConversionKind.FormulaToFormula or ConversionKind.ComputedToFormula =>
+                await ApplyMetadataOnlyAsync(field, metadata, ct),
+            _ => throw new InvalidOperationException($"Change Type can't run a {kind} conversion."),
         };
-        var valuesBlanked = kind == ConversionKind.FormulaToScalar
-            ? plan.FormulaValues!.Count(p => plan.Convert(p.Value).Lost)
+        var valuesBlanked = freezesValues
+            ? (plan.EvaluatedValues ?? new Dictionary<long, object?>()).Count(p => plan.Convert(p.Value).Lost)
             : result.ValuesLost;
 
         // 4. Dependents that keep a copy of the source type.
@@ -138,9 +164,10 @@ public sealed class ChangeFieldTypeCommandHandler
             warnings.Add($"{impact.BrokenFormulas.Count} formula(s) no longer work with the new type: "
                          + string.Join("; ", impact.BrokenFormulas.Select(b => $"{b.TableName} › {b.FieldLabel}")) + ".");
 
-        // A formula that was a reference proxy can't stay one once it is a stored field: the role moves to the
-        // relationship's next lookup (or is cleared).
-        if (kind == ConversionKind.FormulaToScalar && _relRepo is not null)
+        // A formula that was a reference proxy can't stay one once it is a stored field, and a lookup that changes type
+        // leaves its relationship: the role moves to the relationship's next lookup (or is cleared).
+        // A Report Link can't be a proxy either (only a Lookup or a formula can).
+        if ((kind is ConversionKind.FormulaToScalar or ConversionKind.ToReportLink || plan.Constraints.Role == RelationshipRole.Lookup) && _relRepo is not null)
             await PowerBase.Application.Relationships.ReferenceProxyRules.ReassignIfRemovedAsync(
                 plan.Table.Id, [field.Id], _relRepo, _fieldRepo, ct);
 
@@ -195,6 +222,38 @@ public sealed class ChangeFieldTypeCommandHandler
         await _refIndexer.ReindexFieldAsync(field.PublicId, ct);
 
         return new ChangeFieldTypeResultDto(field.TypeCode, plan.TargetTypeCode, result.RowsScanned, result.ValuesKept, valuesBlanked, warnings);
+    }
+
+    /// <summary>The Report Link settings from the request, checked by the same validator the field page uses.</summary>
+    private async Task<string> BuildReportLinkSettingsAsync(FieldTypeChangePlan plan, ReportLinkTargetDto? target, CancellationToken ct)
+    {
+        var field = plan.Field;
+        const string key = "reportLinkTarget";
+        ValidationException Invalid(string message) => new(new Dictionary<string, string[]> { [key] = [message] });
+        if (target is null || target.TargetTablePublicId == Guid.Empty || target.TargetFid <= 0)
+            throw new ValidationException(new Dictionary<string, string[]> { [key] = ["Choose the table and field this report link matches."] });
+        if (target.SourceFid is int sourceFid && sourceFid == field.Fid)
+            throw new ValidationException(new Dictionary<string, string[]> { [key] = ["A report link can't match on its own value. Choose another field."] });
+
+        // The target must exist in this app (a missing table is NotFound; another app's table is treated the same).
+        var tableRepo = _tableRepo ?? throw new InvalidOperationException("A table repository is required to check a report link's target.");
+        AppTable? targetTable;
+        try { targetTable = await tableRepo.GetByPublicIdAsync(target.TargetTablePublicId, ct); }
+        catch (NotFoundException) { targetTable = null; }
+        if (targetTable is null || targetTable.AppId != plan.Table.AppId)
+            throw Invalid("The report link's table doesn't exist in this app.");
+        var targetFields = await _fieldRepo.ListByTableAsync(targetTable.Id, ct);
+        if (!targetFields.Any(f => !f.IsDeleted && f.Fid == target.TargetFid))
+            throw Invalid("The report link's matching field doesn't exist in that table.");
+        if (target.SourceFid is int source && !plan.TableFields.Any(f => !f.IsDeleted && f.Fid == source))
+            throw Invalid("The report link's field in this table doesn't exist.");
+
+        // The target is in this app (checked above); the link's URL needs that app's PublicId.
+        var json = FieldTypeChangeSettings.ReportLinkSettingsJson(target, plan.App.PublicId, FieldTypeChangeSettings.LinkTextOf(field));
+        var errors = new PowerBase.Application.Fields.Settings.ReportLinkSettingsValidator().Validate(json);
+        if (errors.Count > 0)
+            throw new ValidationException(new Dictionary<string, string[]> { [key] = errors.SelectMany(e => e.Value).Distinct().ToArray() });
+        return json;
     }
 
     private async Task<ColumnConversionResult> ApplyMetadataOnlyAsync(AppField field, FieldTypeMetadata metadata, CancellationToken ct)

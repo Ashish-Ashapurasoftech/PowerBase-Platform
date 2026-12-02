@@ -619,6 +619,10 @@ public sealed class CopyRecordsExecutor(IServiceProvider services)
             // Snapshot fields of the new record take their source value now, once.
             if (services.GetService<PowerBase.Application.Records.ISnapshotCaptureService>() is { } snapshotCapture)
                 await snapshotCapture.ApplyOnCreateAsync(destination, destinationFields, values, ct);
+            // A calculated Reference (decided by a formula) gets the parent its formula returns; a copied value is replaced.
+            foreach (var (calcFid, calcParent) in await CalculatedReferenceResolver.ResolveAsync(
+                         destination, destinationFields, values, null, tableRepo, fieldRepo, records, relRepo, services.GetRequiredService<FormulaEngine>(), ct))
+                values[calcFid] = calcParent;
             var violations = await RecordConstraintValidator.CollectViolationsAsync(destination, destinationFields, values, records, true, null, ct, transaction: uow.Transaction, isDuplicate: isDuplicate);
             if (violations.Count > 0)
                 // Built (not thrown) so the message reads exactly as the validator's own exception would.
