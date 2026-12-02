@@ -28,7 +28,8 @@ public sealed class ImportMultiTargetRunner(
     IImportFileAccess fileAccess,
     ILogger<ImportMultiTargetRunner> logger,
     IReferenceOriginalFields? originals = null,
-    PowerBase.Application.Records.ISnapshotCaptureService? snapshots = null)
+    PowerBase.Application.Records.ISnapshotCaptureService? snapshots = null,
+    PowerBase.Application.Relationships.CalculatedReferenceRecalculator? calculatedReferences = null)
 {
     private const int IssueCap = 5000;
 
@@ -320,7 +321,7 @@ public sealed class ImportMultiTargetRunner(
                 var group = groups[g];
                 var (from, to) = GroupRange(progressFrom, progressTo, g, groups.Count);
                 var writers = group.Targets.Select(t => new ImportChunkWriter(t.Plan, store, records, t.Gate, formulaEngine, run.TriggeredByUserId, mode,
-                    trackers[t.TableIndex], t.Label, originals, snapshots)).ToList();
+                    trackers[t.TableIndex], t.Label, originals, snapshots, calculatedReferences)).ToList();
                 for (var w = 0; w < writers.Count; w++) if (!skipTables.Contains(group.Targets[w].TableIndex)) await writers[w].PrepareAsync(ct);
                 await using var source = await OpenSourceAsync(group, ct);
                 pass.Cursor = 0;

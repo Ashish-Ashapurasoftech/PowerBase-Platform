@@ -37,7 +37,7 @@ public class UsersController : ControllerBase
         _frontendBaseUrl = config["Frontend:BaseUrl"] ?? "http://localhost:4200";
     }
 
-    /// <summary>List all users in the current tenant.</summary>
+    /// <summary>List the users in the current tenant: active members by default; <c>status=pending</c> for inactive memberships, <c>status=all</c> for both.</summary>
     [HttpGet]
     [ProducesResponseType(typeof(ApiResponse<IReadOnlyList<TenantUserResponse>>), StatusCodes.Status200OK)]
     [ProducesResponseType(StatusCodes.Status401Unauthorized)]
@@ -150,5 +150,6 @@ public class UsersController : ControllerBase
         IsOwner = d.IsOwner,
         IsActive = d.IsActive,
         JoinedOn = d.JoinedOn,
+        AccountActive = d.AccountActive,
     };
 }
