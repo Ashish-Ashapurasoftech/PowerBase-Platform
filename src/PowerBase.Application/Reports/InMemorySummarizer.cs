@@ -267,7 +267,7 @@ internal static class InMemorySummarizer
         public Dimension(AppField field, string mode)
         {
             _read = ReaderFor(field);
-            _family = GroupByModeCategoryHelper.GetFamily(field.TypeCode);
+            _family = GroupByModeCategoryHelper.GetFamilyForSummaryOrChart(field);
             _mode = string.IsNullOrWhiteSpace(mode) ? "EqualValues" : mode;
         }
 
@@ -357,10 +357,9 @@ internal static class InMemorySummarizer
             _read = ReaderFor(field);
             _blankAsZero = TreatBlankAsZero(field);
 
-            var resultType = SummaryReportConfigValidator.GetFormulaResultType(field);
-            _category = FieldTypeCategoryHelper.GetSummarizableCategory(field.TypeCode, resultType);
-            _isBool = field.TypeCode is "Boolean" or "Formula_Bool"
-                || (field.TypeCode == "Formula" && string.Equals(resultType, "Bool", StringComparison.OrdinalIgnoreCase));
+            _category = FieldTypeCategoryHelper.GetSummarizableCategory(field);
+            var effectiveType = FieldValueTypes.Of(field);
+            _isBool = string.Equals(effectiveType, "Boolean", StringComparison.OrdinalIgnoreCase);
 
             Alias = $"{function}_{field.Name.Replace(" ", "_")}";
             IsSkipped = CreateAccumulator() is null;

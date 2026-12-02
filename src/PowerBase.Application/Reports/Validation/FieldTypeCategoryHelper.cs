@@ -1,3 +1,6 @@
+using PowerBase.Application.Relationships;
+using PowerBase.Domain.Entities;
+
 namespace PowerBase.Application.Reports.Validation;
 
 /// <summary>
@@ -63,6 +66,33 @@ public static class FieldTypeCategoryHelper
 
     public static IReadOnlyList<string> GetAllowedSummarizeByFunctions(string typeCode, string? formulaResultType = null) =>
         GetSummarizableCategory(typeCode, formulaResultType) switch
+        {
+            SummarizableCategory.Numeric => NumericGroupFunctions,
+            SummarizableCategory.Date => DateGroupFunctions,
+            _ => DistinctOnlyFunctions,
+        };
+
+    /// <summary>Field-aware overload: resolves <c>Lookup</c>, <c>Summary</c>, and generic
+    /// <c>Formula</c> value types so numeric/date lookups and summaries offer the same
+    /// Summarize-By functions as stored numeric/date fields.</summary>
+    public static SummarizableCategory GetSummarizableCategory(AppField field)
+    {
+        if (string.Equals(field.TypeCode, "Formula", StringComparison.OrdinalIgnoreCase))
+            return GetSummarizableCategory(field.TypeCode, SummaryReportConfigValidator.GetFormulaResultType(field));
+
+        if (field.TypeCode is "Lookup" or "Summary")
+        {
+            var valueType = FieldValueTypes.Of(field);
+            return string.IsNullOrWhiteSpace(valueType)
+                ? SummarizableCategory.DistinctOnly
+                : GetSummarizableCategory(valueType);
+        }
+
+        return GetSummarizableCategory(field.TypeCode);
+    }
+
+    public static IReadOnlyList<string> GetAllowedSummarizeByFunctions(AppField field) =>
+        GetSummarizableCategory(field) switch
         {
             SummarizableCategory.Numeric => NumericGroupFunctions,
             SummarizableCategory.Date => DateGroupFunctions,

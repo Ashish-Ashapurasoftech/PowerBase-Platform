@@ -10,6 +10,7 @@ namespace PowerBase.API.Controllers;
 
 [ApiController]
 [Route("audit-logs")]
+[RequireAuth]
 public class AuditLogsController : ControllerBase
 {
     private readonly ListAuditLogsQueryHandler _listHandler;

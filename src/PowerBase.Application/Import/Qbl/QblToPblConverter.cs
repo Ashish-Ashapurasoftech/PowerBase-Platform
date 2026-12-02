@@ -278,6 +278,8 @@ public static class QblToPblConverter
         // makes no further progress, then flag whatever's still unresolved.
         var tableNameByRef = tables.ToDictionary(t => t.LogicalRef, t => t.Name, StringComparer.Ordinal);
         ResolveRelationshipLookupsAndSummaries(relationships, relFieldsPerTable, fieldNameByRefPerTable, seenFieldNamesByTableRef, tableNameByRef, addressSubComponentOwnerByTableRef, issues);
+        // Every lookup has its name now: carry each reference's own Proxy field (not PowerBase's "first lookup" default).
+        ResolveRelationshipProxies(relationships, relFieldsPerTable, fieldNameByRefPerTable, issues);
 
         AttachReportLinks(tables, relationships, tableNodeByRef, relFieldsPerTable, fieldNameByRefPerTable, seenFieldNamesByTableRef, issues, appRef, allApps);
         // Whatever Reference/Lookup/Summary field never became part of a relationship keeps its place as a plain field.
@@ -419,6 +421,8 @@ public static class QblToPblConverter
 
                 table.Reports.Add(report);
             }
+
+            ConvertTableHomePageSettings(tableNode, table, roleNameByRef, issues);
 
             // Report-link fields: Quickbase's "File records" lists the Files of a Folder through Files' reference field.
             // A report link is not converted as a field (PowerBase makes its own per relationship), so the form sees it under a marked name
@@ -1171,7 +1175,7 @@ public static class QblToPblConverter
         string Kind, string FieldRef, string Name, string? Label, int? SourceId, string? Description, string? HelpText,
         string QblType, string PlaceholderType, string Definition, string MetadataJson);
 
-    private sealed record ReferenceFieldInfo(string FieldRef, string Name, string? Label, bool IsRequired, int? SourceId = null, string? FilterFieldRef = null, string? MatchFieldRef = null, string? Description = null, bool LinkToParent = false, PblFieldFlags? Flags = null);
+    private sealed record ReferenceFieldInfo(string FieldRef, string Name, string? Label, bool IsRequired, int? SourceId = null, string? FilterFieldRef = null, string? MatchFieldRef = null, string? Description = null, bool LinkToParent = false, PblFieldFlags? Flags = null, string? ProxyFieldRef = null);
     private sealed record LookupFieldInfo(string FieldRef, string Name, string? Label, string? TargetFieldRef, int? SourceId = null, string? Description = null, bool LinkToParent = false, PblFieldFlags? Flags = null);
     private sealed record SummaryFieldInfo(string FieldRef, string Name, string? Label, string Function, string? TargetFieldRef, string? Query = null, int? SourceId = null, string? Description = null, PblFieldFlags? Flags = null);
 
@@ -1232,7 +1236,9 @@ public static class QblToPblConverter
                     filterFieldRef = (conditionalMap.GetValueOrDefault("FilterField") as QblRef)?["Field"];
                     matchFieldRef = (conditionalMap.GetValueOrDefault("MatchField") as QblRef)?["Field"];
                 }
-                collector.References[relRef] = new ReferenceFieldInfo(fieldRef, name, NullIfBlank(label), fieldNode.PropertyBool("IsRequired"), fieldNode.SourceId, filterFieldRef, matchFieldRef, NullIfBlank(ResolveScalar(fieldNode, "Comments")), NestedBool(fieldNode, "Reference", "DisplayAsLinkToParent"), FlagsOf(fieldNode));
+                // Quickbase's "Proxy field" of this reference: the child field that stands in for it on forms and reports.
+                var proxyFieldRef = NestedRef(fieldNode, "Reference", "Proxy")?["Field"];
+                collector.References[relRef] = new ReferenceFieldInfo(fieldRef, name, NullIfBlank(label), fieldNode.PropertyBool("IsRequired"), fieldNode.SourceId, filterFieldRef, matchFieldRef, NullIfBlank(ResolveScalar(fieldNode, "Comments")), NestedBool(fieldNode, "Reference", "DisplayAsLinkToParent"), FlagsOf(fieldNode), proxyFieldRef);
                 return;
             }
             case "QB::Field::Lookup":
@@ -1410,6 +1416,31 @@ public static class QblToPblConverter
     /// relationship) resolve correctly regardless of which relationship happened to be
     /// processed first — a real pattern confirmed present in real QBL exports, not a
     /// hypothetical edge case.</summary>
+    /// <summary>Sets each relationship's <see cref="PblRelationship.ProxyFieldName"/> from the source Reference field's
+    /// <c>Reference: Proxy</c>. Without it PowerBase would make the relationship's first lookup the proxy, so a different
+    /// field than Quickbase's would act as the parent picker on forms.</summary>
+    private static void ResolveRelationshipProxies(
+        List<PblRelationship> relationships,
+        Dictionary<string, RelationshipFieldCollector> relFieldsPerTable,
+        Dictionary<string, Dictionary<string, string>> fieldNameByRefPerTable,
+        List<PblIssue> issues)
+    {
+        foreach (var rel in relationships)
+        {
+            if (!relFieldsPerTable.TryGetValue(rel.ChildTableRef, out var childFields)
+                || !childFields.References.TryGetValue(rel.LogicalRef, out var reference)
+                || reference.ProxyFieldRef is not { } proxyRef)
+                continue;
+
+            if (fieldNameByRefPerTable.TryGetValue(rel.ChildTableRef, out var names) && names.TryGetValue(proxyRef, out var proxyName))
+                rel.ProxyFieldName = proxyName;
+            else
+                issues.Add(Warning("QBL_REFERENCE_PROXY_UNAVAILABLE",
+                    $"The proxy field '{InferFieldName(proxyRef, null)}' of reference '{reference.Name}' was not converted; PowerBase uses the relationship's first lookup as its proxy instead.",
+                    rel.LogicalRef));
+        }
+    }
+
     private static void ResolveRelationshipLookupsAndSummaries(
         List<PblRelationship> relationships,
         Dictionary<string, RelationshipFieldCollector> relFieldsPerTable,
@@ -2104,15 +2135,29 @@ public static class QblToPblConverter
         var name = ResolveScalar(reportNode, "Name") ?? reportRef;
         var report = new PblReport { LogicalRef = Qualify(tableRef, reportRef), Name = name, ReportType = reportType };
 
+        // A Summary / Chart report can group, summarize or define a variable on one of its own report formulas.
+        string? ReportFormulaName(string formulaRef) => RegisterReportFormula(
+            formulaRef, report.ReportFormulas, reportNode, tableReportsAndCharts, name, "summary or chart value", "QBL_REPORT_FORMULA_NOT_CARRIED", reportRef, issues);
+
         if (reportType == "Chart")
         {
-            if (!ApplyChartReport(report, reportNode, fieldNameByRef, issues, reportRef))
+            if (!ApplyChartReport(report, reportNode, fieldNameByRef, issues, reportRef, ReportFormulaName))
                 return null;
         }
         else if (reportType == "Summary")
-            ApplySummaryReport(report, reportNode, fieldNameByRef, issues, reportRef);
+            ApplySummaryReport(report, reportNode, fieldNameByRef, issues, reportRef, ReportFormulaName);
+
+        // Summary / Chart: the report a click on a value drills down to (Quickbase "DrilldownReport"), a report of the same table.
+        if (reportType is "Summary" or "Chart"
+            && reportNode.Properties.TryGetValue("DrilldownReport", out var drillRaw) && drillRaw is QblRef drill
+            && (drill["Report"] ?? drill["Chart"]) is { } drillReportRef)
+            report.DrilldownReportRef = Qualify(tableRef, drillReportRef);
         else
+        {
             report.Columns.AddRange(ResolveReportColumns(reportNode, fieldNameByRef, reportRef, name, tableReportsAndCharts, report.ReportFormulas, issues));
+            // Quickbase's "Default columns" radio: the report shows the table's default columns, it does not list its own.
+            report.ColumnsMode = UsesTableDefaultColumns(reportNode) ? "Default" : "Custom";
+        }
 
         var sortKey = reportNode.Properties.ContainsKey("SortAndGroup") ? "SortAndGroup" : "Sort";
         if (reportNode.Properties.TryGetValue(sortKey, out var sortRaw) && sortRaw is List<object?> sortList)
@@ -2239,8 +2284,12 @@ public static class QblToPblConverter
     /// <summary>A Quickbase summary report's grouping (<c>GroupingAndCrosstabs.Rows</c> and the crosstab column) and its summarize columns
     /// (<c>Summary::Column</c>: a function over a field, or the record count). PowerBase needs at least one group; when the source has none
     /// that can be created the importer groups by Record ID# so the report still exists and can be repaired.</summary>
-    private static void ApplySummaryReport(PblReport report, QblResourceNode node, Dictionary<string, string> fieldNameByRef, List<PblIssue> issues, string reportRef)
+    private static void ApplySummaryReport(PblReport report, QblResourceNode node, Dictionary<string, string> fieldNameByRef, List<PblIssue> issues, string reportRef,
+        Func<string, string?>? reportFormulaName = null)
     {
+        // Before the columns: a column can show one of the report's summary formulas.
+        ApplySummaryVariablesAndFormulas(report, node, fieldNameByRef, issues, reportRef, reportFormulaName);
+
         if (node.Properties.TryGetValue("GroupingAndCrosstabs", out var gcRaw) && gcRaw is IReadOnlyDictionary<string, object?> gc)
         {
             if (gc.TryGetValue("Rows", out var rowsRaw) && rowsRaw is IEnumerable<object?> rows && rowsRaw is not string)
@@ -2248,13 +2297,13 @@ public static class QblToPblConverter
                 foreach (var row in rows)
                 {
                     if (row is not IReadOnlyDictionary<string, object?> r) continue;
-                    var group = SummaryGroup(r, fieldNameByRef, report.Name, issues, reportRef);
+                    var group = SummaryGroup(r, fieldNameByRef, report.Name, issues, reportRef, reportFormulaName);
                     if (group is not null) report.SummaryRows.Add(group);
                 }
             }
 
             if (gc.TryGetValue("Crosstabs", out var ctRaw) && ctRaw is IReadOnlyDictionary<string, object?> ct)
-                report.SummaryCrosstab = SummaryGroup(ct, fieldNameByRef, report.Name, issues, reportRef);
+                report.SummaryCrosstab = SummaryGroup(ct, fieldNameByRef, report.Name, issues, reportRef, reportFormulaName);
         }
 
         foreach (var (_, column) in node.ChildMap("Columns"))
@@ -2272,6 +2321,25 @@ public static class QblToPblConverter
                 continue;
             }
 
+            // A column that shows one of the report's summary formulas.
+            if (column.PropertyRef("Source")?["SummaryFormula"] is { } formulaKey)
+            {
+                if (report.SummaryFormulas.Any(f => f.Key == formulaKey))
+                    report.Aggregations.Add(new PblSummaryAggregation { Function = "Formula", SummaryFormulaKey = formulaKey,
+                        DisplayAs = string.Equals(ResolveScalar(column, "DisplayAs"), "PercentOfColumnTotal", StringComparison.OrdinalIgnoreCase) ? "PercentOfColumnTotal" : "Normal" });
+                continue; // a formula that could not be carried was reported where it was read
+            }
+
+            // A column that summarizes one of the report's own report formulas.
+            if (column.PropertyRef("Source")?["ReportFormula"] is { } columnFormulaRef)
+            {
+                var formulaFunction = MapSummarizeBy(ResolveScalar(column, "SummarizeBy"));
+                if (formulaFunction is not null && reportFormulaName?.Invoke(columnFormulaRef) is { } formulaName)
+                    report.Aggregations.Add(new PblSummaryAggregation { FieldName = formulaName, Function = formulaFunction,
+                        DisplayAs = string.Equals(ResolveScalar(column, "DisplayAs"), "PercentOfColumnTotal", StringComparison.OrdinalIgnoreCase) ? "PercentOfColumnTotal" : "Normal" });
+                continue;
+            }
+
             // "CountOfRecords" is the record count PowerBase always shows; anything else is a field reference.
             var fieldRef = column.PropertyRef("Source")?["Field"];
             if (fieldRef is null) continue;
@@ -2281,10 +2349,7 @@ public static class QblToPblConverter
                 continue;
             }
 
-            var function = ResolveScalar(column, "SummarizeBy") switch
-            {
-                "Total" => "Sum", "Average" => "Avg", "Maximum" => "Max", "Minimum" => "Min", _ => null,
-            };
+            var function = MapSummarizeBy(ResolveScalar(column, "SummarizeBy"));
             if (function is null)
             {
                 issues.Add(Warning("QBL_UNSUPPORTED_SUMMARY_REPORT_FUNCTION", $"Summary report '{report.Name}': summarize function '{ResolveScalar(column, "SummarizeBy")}' has no PowerBase equivalent; column skipped.", reportRef));
@@ -2296,6 +2361,115 @@ public static class QblToPblConverter
         }
     }
 
+    /// <summary>A Quickbase summary report / chart "Summarize by" in PowerBase's vocabulary; null when PowerBase has no equivalent.</summary>
+    private static string? MapSummarizeBy(string? summarizeBy) => summarizeBy switch
+    {
+        "Total" or "Sum" => "Sum",
+        "Average" => "Avg",
+        "Maximum" => "Max",
+        "Minimum" => "Min",
+        "DistinctCount" => "DistinctCount",
+        "StdDeviation" or "StandardDeviation" => "StdDev",
+        "Median" => "Median",
+        _ => null,
+    };
+
+    /// <summary>The abbreviation Quickbase puts after a summary variable's field name ("CPST Hours Approved (tot)").</summary>
+    private static string SummaryVariableSuffix(string function) => function switch
+    {
+        "Sum" => "tot", "Avg" => "avg", "Max" => "max", "Min" => "min", "StdDev" => "std", "Median" => "med", "DistinctCount" => "dct",
+        _ => function.ToLowerInvariant(),
+    };
+
+    /// <summary>A Summary or Chart report's <c>SummaryFormulas</c> and <c>SummaryVariables</c>. The export does not hold a variable's name:
+    /// Quickbase names it after its field and function ("CPST Hours Approved (tot)"), which is what the formulas refer to, so that name is
+    /// used — or, when a formula refers to the field under a slightly different spelling, the one the formula uses.</summary>
+    private static void ApplySummaryVariablesAndFormulas(PblReport report, QblResourceNode node, Dictionary<string, string> fieldNameByRef, List<PblIssue> issues, string reportRef,
+        Func<string, string?>? reportFormulaName = null)
+    {
+        var namesUsed = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var (key, formulaNode) in node.ChildMap("SummaryFormulas"))
+        {
+            if (!formulaNode.Type.StartsWith("QB::Report::SummaryFormula::", StringComparison.Ordinal))
+                continue;
+            var name = (NullIfBlank(ResolveScalar(formulaNode, "Label")) ?? NullIfBlank(ResolveScalar(formulaNode, "Name")) ?? key).Trim();
+            var expression = NullIfBlank(ResolveScalar(formulaNode, "Formula"));
+            if (expression is null)
+            {
+                issues.Add(Warning("QBL_SUMMARY_FORMULA_EMPTY", $"Summary formula '{name}' of report '{report.Name}' has no formula in Quickbase, so it was left out.", reportRef));
+                continue;
+            }
+            var (resultType, displayAs) = formulaNode.Type["QB::Report::SummaryFormula::".Length..] switch
+            {
+                "Numeric" => ("Number", (string?)null),
+                "NumericPercent" => ("Number", "Percent"),
+                "NumericCurrency" or "Currency" => ("Number", "Currency"),
+                "Checkbox" => ("Bool", null),
+                "Date" => ("Date", null),
+                "DateTime" => ("DateTime", null),
+                "TimeOfDay" => ("Time", null),
+                "Duration" => ("Duration", null),
+                _ => ("Text", (string?)null),
+            };
+            report.SummaryFormulas.Add(new PblSummaryFormula
+            {
+                Key = key, Name = name, ResultType = resultType, DisplayAs = displayAs, Expression = expression,
+                DecimalPlaces = int.TryParse(ResolveScalar(formulaNode, "DecimalPlaces"), out var places) ? places : null,
+            });
+            foreach (Match m in Regex.Matches(expression, @"\[([^\[\]]+)\]"))
+                namesUsed.Add(m.Groups[1].Value.Trim());
+        }
+
+        foreach (var (_, variableNode) in node.ChildMap("SummaryVariables"))
+        {
+            var fieldRef = variableNode.PropertyRef("Source")?["Field"];
+            var function = MapSummarizeBy(ResolveScalar(variableNode, "SummarizeBy"));
+            // A variable can summarize a field or one of the report's own report formulas.
+            string? fieldName = null;
+            if (fieldRef is not null) fieldNameByRef.TryGetValue(fieldRef, out fieldName);
+            else if (variableNode.PropertyRef("Source")?["ReportFormula"] is { } variableFormulaRef) fieldName = reportFormulaName?.Invoke(variableFormulaRef);
+            if (fieldName is null || function is null)
+            {
+                issues.Add(Warning("QBL_SUMMARY_VARIABLE_NOT_CARRIED",
+                    $"A summary variable of report '{report.Name}' ({(fieldRef is null ? "no field or a report formula that was not carried" : $"field '{InferFieldName(fieldRef, null)}'")}, '{ResolveScalar(variableNode, "SummarizeBy")}') could not be carried: its field was not converted or the function has no PowerBase equivalent.", reportRef));
+                continue;
+            }
+
+            var name = NullIfBlank(ResolveScalar(variableNode, "Name"))?.Trim();
+            if (name is null)
+            {
+                var standard = $"{fieldName} ({SummaryVariableSuffix(function)})";
+                name = namesUsed.Contains(standard)
+                    ? standard
+                    : namesUsed.FirstOrDefault(n => n.StartsWith(fieldName + " (", StringComparison.OrdinalIgnoreCase) && n.EndsWith(')')
+                        && !report.SummaryVariables.Any(v => string.Equals(v.Name, n, StringComparison.OrdinalIgnoreCase))) ?? standard;
+            }
+            report.SummaryVariables.Add(new PblSummaryVariable { Name = name, FieldName = fieldName, Function = function });
+        }
+
+        // A variable renamed in Quickbase keeps a name the export does not hold, so its formulas name something no variable is called.
+        // Where exactly one such name and one unreferenced variable are left for the same function ("(tot)", "(avg)" …) they are the same
+        // variable; anything more ambiguous is reported rather than guessed (two Totals could be either way round).
+        var unknownNames = namesUsed.Where(n => !report.SummaryVariables.Any(v => string.Equals(v.Name, n, StringComparison.OrdinalIgnoreCase))).ToList();
+        if (unknownNames.Count == 0)
+            return;
+        foreach (var group in report.SummaryVariables
+                     .Where(v => !namesUsed.Contains(v.Name))
+                     .GroupBy(v => SummaryVariableSuffix(v.Function)))
+        {
+            var candidates = unknownNames.Where(n => n.EndsWith($"({group.Key})", StringComparison.OrdinalIgnoreCase)).ToList();
+            if (group.Count() == 1 && candidates.Count == 1)
+            {
+                group.Single().Name = candidates[0];
+                unknownNames.Remove(candidates[0]);
+            }
+        }
+        if (unknownNames.Count > 0)
+            issues.Add(Warning("QBL_SUMMARY_VARIABLE_NAME_UNKNOWN",
+                $"Report '{report.Name}': its summary formulas use the variable name(s) {string.Join(", ", unknownNames.Select(n => $"'[{n}]'"))}, but the Quickbase export does not hold variable names (they were renamed in Quickbase). The variables were imported as {string.Join(", ", report.SummaryVariables.Select(v => $"'{v.Name}'"))}; rename them to match, and the formulas will work.",
+                reportRef));
+    }
+
     private static IReadOnlyDictionary<string, object?>? AsMap(object? value) => value as IReadOnlyDictionary<string, object?>;
 
     private static IReadOnlyDictionary<string, object?>? Prop(QblResourceNode node, string name) =>
@@ -2303,10 +2477,13 @@ public static class QblToPblConverter
 
     /// <summary>Pie, Bar, StackedBar and Gauge charts → a PowerBase chart report. Returns false (with the reason reported) when the chart cannot be
     /// expressed: it is grouped by a report formula, or it is a gauge that counts records (PowerBase's gauge measures a field).</summary>
-    private static bool ApplyChartReport(PblReport report, QblResourceNode node, Dictionary<string, string> fieldNameByRef, List<PblIssue> issues, string reportRef)
+    private static bool ApplyChartReport(PblReport report, QblResourceNode node, Dictionary<string, string> fieldNameByRef, List<PblIssue> issues, string reportRef,
+        Func<string, string?>? reportFormulaName = null)
     {
         var chart = new PblChart();
         var details = Prop(node, "DataDetails");
+        // Before the values: a chart can plot one of the report's summary formulas.
+        ApplySummaryVariablesAndFormulas(report, node, fieldNameByRef, issues, reportRef, reportFormulaName);
 
         PblSummaryGroup? Group(IReadOnlyDictionary<string, object?>? item, string what)
         {
@@ -2316,7 +2493,10 @@ public static class QblToPblConverter
             var fieldRef = source["Field"];
             if (fieldRef is null)
             {
-                issues.Add(Warning("QBL_UNSUPPORTED_CHART_GROUPING", $"Chart '{report.Name}': its {what} is a report formula, which PowerBase charts cannot group by; chart skipped.", reportRef));
+                // Grouped by one of the chart's own report formulas.
+                if (source["ReportFormula"] is { } formulaRef && reportFormulaName?.Invoke(formulaRef) is { } formulaName)
+                    return new PblSummaryGroup { FieldName = formulaName, GroupMode = GroupMode(item.TryGetValue("GroupBy", out var fgb) ? fgb?.ToString() : null) };
+                issues.Add(Warning("QBL_UNSUPPORTED_CHART_GROUPING", $"Chart '{report.Name}': its {what} is a report formula that could not be carried; chart skipped.", reportRef));
                 return new PblSummaryGroup { FieldName = "" };
             }
             if (!fieldNameByRef.TryGetValue(fieldRef, out var fieldName))
@@ -2330,9 +2510,18 @@ public static class QblToPblConverter
 
         void Aggregate(object? source, string? summarizeBy)
         {
+            if ((source as QblRef)?["SummaryFormula"] is { } formulaKey)
+            {
+                if (report.SummaryFormulas.Any(f => f.Key == formulaKey))
+                    report.Aggregations.Add(new PblSummaryAggregation { Function = "Formula", SummaryFormulaKey = formulaKey });
+                return;
+            }
             var fieldRef = (source as QblRef)?["Field"];
-            if (fieldRef is null || !fieldNameByRef.TryGetValue(fieldRef, out var fieldName)) return; // CountOfRecords (the default) or unavailable
-            var function = summarizeBy switch { "Total" or "Sum" => "Sum", "Average" => "Avg", "Maximum" => "Max", "Minimum" => "Min", _ => null };
+            string? fieldName = null;
+            if (fieldRef is not null) fieldNameByRef.TryGetValue(fieldRef, out fieldName);
+            else if ((source as QblRef)?["ReportFormula"] is { } valueFormulaRef) fieldName = reportFormulaName?.Invoke(valueFormulaRef);
+            if (fieldName is null) return; // CountOfRecords (the default) or unavailable
+            var function = MapSummarizeBy(summarizeBy);
             if (function is not null)
                 report.Aggregations.Add(new PblSummaryAggregation { FieldName = fieldName, Function = function });
         }
@@ -2409,9 +2598,16 @@ public static class QblToPblConverter
         return true;
     }
 
-    private static PblSummaryGroup? SummaryGroup(IReadOnlyDictionary<string, object?> item, Dictionary<string, string> fieldNameByRef, string reportName, List<PblIssue> issues, string reportRef)
+    private static PblSummaryGroup? SummaryGroup(IReadOnlyDictionary<string, object?> item, Dictionary<string, string> fieldNameByRef, string reportName, List<PblIssue> issues, string reportRef,
+        Func<string, string?>? reportFormulaName = null)
     {
-        var fieldRef = (item.TryGetValue("Source", out var s) ? s as QblRef : null)?["Field"];
+        var source = item.TryGetValue("Source", out var s) ? s as QblRef : null;
+        // Grouped by one of the report's own report formulas.
+        if (source?["ReportFormula"] is { } formulaRef)
+            return reportFormulaName?.Invoke(formulaRef) is { } formulaName
+                ? new PblSummaryGroup { FieldName = formulaName, GroupMode = GroupMode(item.TryGetValue("GroupBy", out var fgb) ? fgb?.ToString() : null) }
+                : null;
+        var fieldRef = source?["Field"];
         if (fieldRef is null) return null; // "None" crosstab, or a count source
         if (!fieldNameByRef.TryGetValue(fieldRef, out var fieldName))
         {
@@ -2422,6 +2618,13 @@ public static class QblToPblConverter
         var groupBy = item.TryGetValue("GroupBy", out var gb) ? gb?.ToString() : null;
         return new PblSummaryGroup { FieldName = fieldName, GroupMode = GroupMode(groupBy) };
     }
+
+    /// <summary>True when a Table report's <c>Columns</c> is the scalar <c>Default</c> (or is missing): Quickbase then shows the table's
+    /// default columns — the fields flagged "add to all new reports" — rather than a list of the report's own.</summary>
+    private static bool UsesTableDefaultColumns(QblResourceNode reportNode) =>
+        !reportNode.Properties.TryGetValue("Columns", out var raw)
+        || raw is null
+        || (raw is string text && (text.Length == 0 || string.Equals(text, "Default", StringComparison.OrdinalIgnoreCase)));
 
     private static List<string> ResolveReportColumns(
         QblResourceNode reportNode,
@@ -2439,6 +2642,11 @@ public static class QblToPblConverter
 
         if (raw is List<object?> list)
         {
+            // "Custom columns" with no field picked (Columns: []): imported the same, so — as in Quickbase — it shows "Report not available"
+            // until columns are chosen. The owner is told.
+            if (list.Count == 0)
+                issues.Add(Warning("QBL_REPORT_CUSTOM_COLUMNS_EMPTY", $"Report '{reportName}' is set to Custom columns in Quickbase but has no column selected. It was imported the same way, so, as in Quickbase, it shows 'Report not available' until columns are chosen.", reportRef));
+
             foreach (var item in list)
             {
                 var fieldRefValue = (item as QblRef)?["Field"];
@@ -2699,6 +2907,83 @@ public static class QblToPblConverter
         return connected;
     }
 
+    /// <summary>Maps Quickbase's <c>TableHomePageSettings</c> (<c>HomepageView</c> and <c>RoleViews</c>) into
+    /// <see cref="PblTable.HomePageSettings"/> after the table's reports have been converted.</summary>
+    private static void ConvertTableHomePageSettings(
+        QblResourceNode tableNode, PblTable table, Dictionary<string, string> roleNameByRef, List<PblIssue> issues)
+    {
+        if (!tableNode.Properties.TryGetValue("TableHomePageSettings", out var raw) || raw is not IReadOnlyDictionary<string, object?> homeRaw)
+            return;
+
+        var homepageView = homeRaw.TryGetValue("HomepageView", out var hv) ? hv?.ToString() : null;
+        var mode = string.Equals(homepageView, "BasedOnRole", StringComparison.OrdinalIgnoreCase)
+            ? DefaultReportModes.RoleBased
+            : DefaultReportModes.Everyone;
+
+        var convertedReportRefs = table.Reports.Select(r => r.LogicalRef).ToHashSet(StringComparer.Ordinal);
+        string? everyoneReportRef = null;
+        var roleReportRefs = new Dictionary<string, string>(StringComparer.Ordinal);
+
+        string? ResolveViewReportRef(object? entryObj, string who)
+        {
+            if (entryObj is not IReadOnlyDictionary<string, object?> entry || !entry.TryGetValue("View", out var viewRaw) || viewRaw is null)
+                return null;
+
+            if (viewRaw is QblBadRef)
+            {
+                issues.Add(Warning("QBL_HOMEPAGE_REPORT_UNAVAILABLE",
+                    $"Table '{table.Name}': home page report for {who} is a broken reference in the source file; skipped.",
+                    table.LogicalRef));
+                return null;
+            }
+
+            if (viewRaw is not QblRef refVal)
+                return null; // "DefaultReport" or "None"
+
+            var rawReportRef = refVal["Report"] ?? refVal["Chart"];
+            if (string.IsNullOrWhiteSpace(rawReportRef))
+                return null;
+
+            var qualified = Qualify(table.LogicalRef, rawReportRef);
+            if (convertedReportRefs.Contains(qualified))
+                return qualified;
+
+            issues.Add(Warning("QBL_HOMEPAGE_REPORT_UNAVAILABLE",
+                $"Table '{table.Name}': home page report '{InferFieldName(rawReportRef, null)}' for {who} was not imported, so that override was skipped.",
+                table.LogicalRef));
+            return null;
+        }
+
+        if (homeRaw.TryGetValue("RoleViews", out var roleViewsRaw) && roleViewsRaw is IReadOnlyDictionary<string, object?> roleViews)
+        {
+            if (roleViews.TryGetValue("Everyone", out var everyoneEntry))
+                everyoneReportRef = ResolveViewReportRef(everyoneEntry, "Everyone");
+
+            if (mode == DefaultReportModes.RoleBased)
+            {
+                foreach (var (roleKey, roleEntry) in roleViews)
+                {
+                    if (string.Equals(roleKey, "Everyone", StringComparison.OrdinalIgnoreCase))
+                        continue;
+
+                    var who = $"role '{roleNameByRef.GetValueOrDefault(roleKey, roleKey)}'";
+                    if (ResolveViewReportRef(roleEntry, who) is { } reportRef)
+                        roleReportRefs[roleKey] = reportRef;
+                }
+            }
+        }
+
+        if (mode == DefaultReportModes.RoleBased || everyoneReportRef is not null || roleReportRefs.Count > 0)
+        {
+            table.HomePageSettings = new PblTableHomePageSettings
+            {
+                Mode = mode,
+                EveryoneReportRef = everyoneReportRef,
+                RoleReportRefs = roleReportRefs,
+            };
+        }
+    }
+
     private static IReadOnlyDictionary<string, QblResourceNode> GetFormV2Nodes(QblResourceNode tableNode)
     {
         var result = new Dictionary<string, QblResourceNode>(StringComparer.Ordinal);
@@ -2956,6 +3241,11 @@ public static class QblToPblConverter
                     IsRequired = elementNode.PropertyBool("ForceRequireOnForm"),
                     DisplayAs = NullIfBlank(ResolveScalar(elementNode, "MultipleChoiceDisplayAs")),
                     GroupRef = groupRef,
+                    // "Filter choices by" a report of the parent table: the dropdown offers only that report's records.
+                    RecordPickerReportRef = elementNode.PropertyRef("FilterChoicesBy") is { } filterChoices
+                        && filterChoices["Table"] is { } choicesTableRef && filterChoices["Report"] is { } choicesReportRef
+                            ? Qualify(choicesTableRef, choicesReportRef)
+                            : null,
                 });
                 return result;
             }

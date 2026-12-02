@@ -29,12 +29,12 @@ public static class ViewableRowIds
             .ToHashSet();
         var (physical, formula) = FormulaFilterSorter.SplitFilterTree(access.ViewFilter, formulaFids);
 
-        // Fast bounded path: if the filter contains only physical fields (or no filter), query only row IDs directly
-        // with a 30-second timeout. Avoids loading 50,000 full entities and decrypting unused columns into memory.
+        // Fast path: if the filter contains only physical fields (or no filter), query only the row Ids directly — every one of them, with no
+        // row cap (a table with more records than any cap would otherwise lose the viewable ones beyond it).
         if (formula is null)
         {
             return await recordRepo.ListMatchingRowIdsAsync(
-                table, fields, physical, restrictToCreatedBy: access.RestrictToCreatedBy, maxRows: 10000, timeoutSeconds: 30, ct: ct);
+                table, fields, physical, restrictToCreatedBy: access.RestrictToCreatedBy, maxRows: int.MaxValue, timeoutSeconds: 120, ct: ct);
         }
 
         // Formula conditions require in-memory evaluation: select only fields needed by formula/physical filter.
@@ -43,23 +43,30 @@ public static class ViewableRowIds
         var minimalFields = fields.Where(f => f.Fid.HasValue && (neededFids.Contains(f.Fid.Value) || f.IsSystem)).ToList();
         if (minimalFields.Count == 0) minimalFields = fields.ToList();
 
-        var rows = await recordRepo.ListAllMatchingAsync(
-            table, minimalFields, physical, restrictToCreatedBy: access.RestrictToCreatedBy, ct: ct);
-        if (rows.Count > 0)
+        // The table is read in keyset batches (Id after the last one), each projected and judged on its own, so there is no cap on how many
+        // records are covered and memory holds one batch plus the Ids that passed — not the whole table.
+        var viewable = new List<long>();
+        long afterId = 0;
+        while (true)
         {
+            ct.ThrowIfCancellationRequested();
+            var rows = await recordRepo.ListBatchAfterIdAsync(
+                table, minimalFields, afterId, BatchSize, physical, access.RestrictToCreatedBy, ct);
+            if (rows.Count == 0) break;
+            afterId = Convert.ToInt64(rows[^1]["Id"], System.Globalization.CultureInfo.InvariantCulture);
+
             var relational = await relationalProjector.ProjectAsync(table, minimalFields, rows, ct);
             var computed = formulaProjector.Project(minimalFields, rows, relational, table);
-            rows = FormulaFilterSorter.ApplyFormulaFilters(rows.Zip(computed, (r, c) => (r, c)), formula, minimalFields)
-                .Select(p => p.Row)
-                .ToList();
-        }
+            foreach (var pair in FormulaFilterSorter.ApplyFormulaFilters(rows.Zip(computed, (r, c) => (r, c)), formula, minimalFields))
+                if (pair.Row.TryGetValue("Id", out var id) && id is not null)
+                    viewable.Add(Convert.ToInt64(id, System.Globalization.CultureInfo.InvariantCulture));
 
-        return rows
-            .Select(r => r.TryGetValue("Id", out var id) && id is not null ? Convert.ToInt64(id) : (long?)null)
-            .Where(id => id.HasValue)
-            .Select(id => id!.Value)
-            .ToList();
+            if (rows.Count < BatchSize) break;
+        }
+        return viewable;
     }
+
+    private const int BatchSize = 5000;
 
     private static void CollectReferencedFids(PowerBase.Application.Reports.FilterGroup? group, HashSet<long> fids)
     {

@@ -54,7 +54,7 @@ public sealed class SummaryReportConfigValidator : IReportConfigValidator
                 CommonReportValidationHelpers.AddError(errors, "groupByFieldId", $"Unknown field ID: {input.GroupByFieldId.Value}");
             if (!string.IsNullOrWhiteSpace(input.GroupByMode) && fieldMap.TryGetValue(input.GroupByFieldId.Value, out var groupByField))
             {
-                var allowed = GroupByModeCategoryHelper.GetAllowedGroupByModes(groupByField.TypeCode);
+                var allowed = GroupByModeCategoryHelper.GetAllowedGroupByModesForSummaryOrChart(groupByField);
                 if (!allowed.Contains(input.GroupByMode, StringComparer.OrdinalIgnoreCase))
                     CommonReportValidationHelpers.AddError(errors, "groupByMode",
                         $"groupByMode must be one of: {string.Join(", ", allowed)} for field type '{PowerBase.Application.Relationships.RelationshipTypeLabel.Of(groupByField)}'.");
@@ -139,7 +139,7 @@ public sealed class SummaryReportConfigValidator : IReportConfigValidator
 
             if (!string.IsNullOrWhiteSpace(level.GroupByMode) && fieldMap.TryGetValue(level.FieldId, out var field))
             {
-                var allowed = GroupByModeCategoryHelper.GetAllowedGroupByModes(field.TypeCode);
+                var allowed = GroupByModeCategoryHelper.GetAllowedGroupByModesForSummaryOrChart(field);
                 if (!allowed.Contains(level.GroupByMode, StringComparer.OrdinalIgnoreCase))
                     CommonReportValidationHelpers.AddError(errors, "rowGroupLevels",
                         $"groupByMode must be one of: {string.Join(", ", allowed)} for field type '{PowerBase.Application.Relationships.RelationshipTypeLabel.Of(field)}'.");
@@ -163,7 +163,7 @@ public sealed class SummaryReportConfigValidator : IReportConfigValidator
 
         if (!string.IsNullOrWhiteSpace(chart.SeriesMode) && fieldMap.TryGetValue(seriesFieldId, out var seriesField))
         {
-            var allowed = GroupByModeCategoryHelper.GetAllowedGroupByModes(seriesField.TypeCode);
+            var allowed = GroupByModeCategoryHelper.GetAllowedGroupByModesForSummaryOrChart(seriesField);
             if (!allowed.Contains(chart.SeriesMode, StringComparer.OrdinalIgnoreCase))
                 CommonReportValidationHelpers.AddError(errors, "chart.seriesMode",
                     $"seriesMode must be one of: {string.Join(", ", allowed)} for field type '{PowerBase.Application.Relationships.RelationshipTypeLabel.Of(seriesField)}'.");
@@ -186,8 +186,7 @@ public sealed class SummaryReportConfigValidator : IReportConfigValidator
             // A summary formula shows its own value; there is no Summarize-By function to check.
             if (SummaryFormulaFields.IsSummaryFormulaFid(agg.FieldId) && agg.Function == SummaryFormulaFields.AggregationFunction) continue;
 
-            var formulaResultType = GetFormulaResultType(field);
-            var allowed = FieldTypeCategoryHelper.GetAllowedSummarizeByFunctions(field.TypeCode, formulaResultType);
+            var allowed = FieldTypeCategoryHelper.GetAllowedSummarizeByFunctions(field);
             if (!allowed.Contains(agg.Function, StringComparer.OrdinalIgnoreCase))
             {
                 var fieldLabel = string.IsNullOrWhiteSpace(field.Label) ? field.Name : field.Label;

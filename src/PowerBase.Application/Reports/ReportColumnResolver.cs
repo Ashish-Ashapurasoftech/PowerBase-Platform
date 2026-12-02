@@ -5,8 +5,8 @@ using PowerBase.Domain.Entities;
 namespace PowerBase.Application.Reports;
 
 /// <summary>
-/// The fields a Table report shows, in order: its own explicit Columns, else the table's Default Report Settings columns
-/// (when the report is in "Default" columns mode), else every reportable field. Shared by the report runner and by the
+/// The fields a Table report shows, in order. "Custom" columns mode: exactly its own Columns (none left = no columns, the
+/// viewer's "Report not available"). "Default" mode: the table's Default Report Settings columns, else every reportable field. Shared by the report runner and by the
 /// record picker that is based on a report, so both read a report's columns the same way.
 /// </summary>
 internal static class ReportColumnResolver
@@ -34,6 +34,11 @@ internal static class ReportColumnResolver
                 .Select(id => fieldMap[id])
                 .ToList();
         }
+
+        // Custom columns are exactly the report's own list. When none of them can be shown (none picked, or every picked field is
+        // gone or hidden from this viewer) there are no columns — as in Quickbase ("Report not available") — not every field.
+        if (string.Equals(definition.ColumnsMode, "Custom", StringComparison.OrdinalIgnoreCase))
+            return selectedFields;
 
         if (selectedFields.Count == 0 && definition.ColumnsMode == "Default")
         {

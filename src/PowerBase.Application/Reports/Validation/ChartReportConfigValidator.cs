@@ -52,7 +52,7 @@ public sealed class ChartReportConfigValidator : IReportConfigValidator
         if (!string.IsNullOrWhiteSpace(input.GroupByMode) && input.GroupByFieldId.HasValue
             && fieldMap.TryGetValue(input.GroupByFieldId.Value, out var groupByField))
         {
-            var allowed = GroupByModeCategoryHelper.GetAllowedGroupByModes(groupByField.TypeCode);
+            var allowed = GroupByModeCategoryHelper.GetAllowedGroupByModesForSummaryOrChart(groupByField);
             if (!allowed.Contains(input.GroupByMode, StringComparer.OrdinalIgnoreCase))
                 CommonReportValidationHelpers.AddError(errors, "groupByMode",
                     $"groupByMode must be one of: {string.Join(", ", allowed)} for field type '{PowerBase.Application.Relationships.RelationshipTypeLabel.Of(groupByField)}'.");
@@ -103,7 +103,7 @@ public sealed class ChartReportConfigValidator : IReportConfigValidator
         if (!string.IsNullOrWhiteSpace(chart.SeriesMode) && chart.SeriesFieldId is { } seriesModeFieldId
             && fieldMap.TryGetValue(seriesModeFieldId, out var seriesField))
         {
-            var allowed = GroupByModeCategoryHelper.GetAllowedGroupByModes(seriesField.TypeCode);
+            var allowed = GroupByModeCategoryHelper.GetAllowedGroupByModesForSummaryOrChart(seriesField);
             if (!allowed.Contains(chart.SeriesMode, StringComparer.OrdinalIgnoreCase))
                 CommonReportValidationHelpers.AddError(errors, "chart.seriesMode",
                     $"seriesMode must be one of: {string.Join(", ", allowed)} for field type '{PowerBase.Application.Relationships.RelationshipTypeLabel.Of(seriesField)}'.");

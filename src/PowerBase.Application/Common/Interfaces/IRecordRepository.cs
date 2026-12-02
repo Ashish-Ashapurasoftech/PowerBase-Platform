@@ -71,7 +71,7 @@ public interface IRecordRepository
         AppTable table, IReadOnlyList<AppField> fields,
         FilterGroup? filterTree = null,
         long? restrictToCreatedBy = null,
-        int maxRows = 10000,
+        int maxRows = int.MaxValue,
         int timeoutSeconds = 30,
         CancellationToken ct = default);
 

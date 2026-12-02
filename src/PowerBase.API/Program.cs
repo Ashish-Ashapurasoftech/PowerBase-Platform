@@ -684,6 +684,8 @@ builder.Services.AddScoped<PowerBase.Application.Records.RecordModifyGuard>();
 builder.Services.AddScoped<PowerBase.Application.Records.Queries.GetModifiableRecordIds.GetModifiableRecordIdsQueryHandler>();
 builder.Services.AddScoped<ListRecordsQueryHandler>();
 builder.Services.AddScoped<GetRecordQueryHandler>();
+builder.Services.AddScoped<PowerBase.Application.Records.IRecordVisibility, PowerBase.Application.Records.RecordVisibility>();
+builder.Services.AddScoped<PowerBase.Application.AuditLogs.AuditLogAccess>();
 builder.Services.AddScoped<PowerBase.Application.Records.Queries.SearchGlobalRecords.SearchGlobalRecordsQueryHandler>();
 builder.Services.AddScoped<PowerBase.Application.Search.Commands.BackfillSearchIndex.BackfillSearchIndexCommandHandler>();
 builder.Services.AddScoped<PowerBase.Application.Search.Commands.SanitizeEncryptedData.SanitizeEncryptedDataCommandHandler>();

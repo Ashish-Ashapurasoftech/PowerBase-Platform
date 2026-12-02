@@ -53,7 +53,8 @@ public class ReportHandlerTests
         Name = "My Report",
         ReportType = reportType,
         Visibility = "Personal",
-        Definition = JsonSerializer.Serialize(new ReportDefinition { Columns = columns ?? [] }),
+        // A report with no columns of its own is on Default columns (seeded reports and migration 107); a Custom one with none shows nothing.
+        Definition = JsonSerializer.Serialize(new ReportDefinition { Columns = columns ?? [], ColumnsMode = (columns ?? []).Count == 0 ? "Default" : "Custom" }),
         CreatedOn = DateTime.UtcNow,
     };
 
@@ -282,6 +283,32 @@ public class ReportHandlerTests
 
         result.Columns.Should().ContainSingle(c => c.FieldId == 1L);
         result.Columns.Should().NotContain(c => c.FieldId == 2L);
+    }
+
+    [Fact]
+    public async Task RunReport_CustomColumnsWithNonePicked_HasNoColumnsAndNoRows_LikeQuickbasesReportNotAvailable()
+    {
+        var table = MakeTable();
+        var field = MakeField(1, reportable: true);
+        var report = MakeReport(table.Id, []);
+        report.Definition = JsonSerializer.Serialize(new ReportDefinition { Columns = [], ColumnsMode = "Custom" });
+        _reportRepo.GetVisibleReportAsync(Arg.Any<Guid>()).Returns(report);
+        _tableRepo.GetByIdAsync(table.Id).Returns(table);
+        _fieldRepo.ListByTableAsync(table.Id).Returns(new List<AppField> { field });
+        _enforcer.GetTableAccessAsync(Arg.Any<AppTable>(), Arg.Any<IReadOnlyList<AppField>>(), Arg.Any<CancellationToken>())
+            .Returns(ci => Task.FromResult(new TableAccessContext
+            {
+                Unrestricted = true,
+                VisibleFields = ci.Arg<IReadOnlyList<AppField>>(),
+                EditableFieldIds = ci.Arg<IReadOnlyList<AppField>>().Where(f => !f.IsSystem).Select(f => f.Id).ToHashSet(),
+            }));
+        var sut = new RunReportQueryHandler(_reportRepo, _tableRepo, _fieldRepo, _recordRepo, _enforcer, _userRepo, _formulaProjector, _relationalProjector, _searchService, _appUserRepo, _queryContext, Substitute.For<ILogger<RunReportQueryHandler>>());
+
+        var result = await sut.HandleAsync(new RunReportQuery(report.PublicId, 1, 20));
+
+        result.NoColumnsAvailable.Should().BeTrue();
+        result.Columns.Should().BeEmpty();
+        result.Items.Should().BeEmpty();
     }
 
     [Fact]

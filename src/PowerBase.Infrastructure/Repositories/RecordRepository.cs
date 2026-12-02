@@ -774,16 +774,27 @@ public class RecordRepository : TenantRepositoryBase, IRecordRepository
             appEncrypted = (await GetEncryptionContextAsync(encConnection, table.AppId, null, ct)).IsAppEncrypted;
         if (!EncryptedRowFilter.TouchesEncrypted(filter, fields, appEncrypted)) return null;
 
-        var rows = await ListAllRowsDecryptedAsync(table, fields, ct);
-        if (restrictToCreatedBy.HasValue)
-            rows = rows.Where(r => r.TryGetValue("CreatedBy", out var cb) && cb is not null
-                && Convert.ToInt64(cb, System.Globalization.CultureInfo.InvariantCulture) == restrictToCreatedBy.Value).ToList();
-
+        // Read and judged in keyset batches of decrypted rows (no row cap, one batch in memory at a time); only the matching Ids are kept.
         var inMemoryFilter = PruneComputedConditions(filter, fields);
-        if (inMemoryFilter is null)
-            return rows.Where(r => r.TryGetValue("Id", out var id) && id is not null)
-                .Select(r => Convert.ToInt64(r["Id"], System.Globalization.CultureInfo.InvariantCulture)).ToList();
-        return EncryptedRowFilter.MatchingIds(rows, fields, inMemoryFilter);
+        var matching = new List<long>();
+        long afterId = 0;
+        const int batchSize = 5000;
+        while (true)
+        {
+            ct.ThrowIfCancellationRequested();
+            var rows = await ListBatchAfterIdAsync(table, fields, afterId, batchSize, null, restrictToCreatedBy, ct);
+            if (rows.Count == 0) break;
+            afterId = Convert.ToInt64(rows[^1]["Id"], System.Globalization.CultureInfo.InvariantCulture);
+
+            if (inMemoryFilter is null)
+                matching.AddRange(rows.Where(r => r.TryGetValue("Id", out var id) && id is not null)
+                    .Select(r => Convert.ToInt64(r["Id"], System.Globalization.CultureInfo.InvariantCulture)));
+            else
+                matching.AddRange(EncryptedRowFilter.MatchingIds(rows, fields, inMemoryFilter));
+
+            if (rows.Count < batchSize) break;
+        }
+        return matching;
     }
 
     /// <inheritdoc />
@@ -791,7 +802,7 @@ public class RecordRepository : TenantRepositoryBase, IRecordRepository
         AppTable table, IReadOnlyList<AppField> fields,
         FilterGroup? filterTree = null,
         long? restrictToCreatedBy = null,
-        int maxRows = 10000,
+        int maxRows = int.MaxValue,
         int timeoutSeconds = 30,
         CancellationToken ct = default)
     {

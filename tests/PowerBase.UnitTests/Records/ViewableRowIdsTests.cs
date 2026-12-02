@@ -48,8 +48,9 @@ public class ViewableRowIdsTests
         _recordRepo.ListMatchingRowIdsAsync(_table, Arg.Any<IReadOnlyList<AppField>>(), Arg.Any<FilterGroup?>(),
                 Arg.Any<long?>(), Arg.Any<int>(), Arg.Any<int>(), Arg.Any<CancellationToken>())
             .Returns(new[] { 1L, 2L });
-        _recordRepo.ListAllMatchingAsync(_table, Arg.Any<IReadOnlyList<AppField>>(), Arg.Any<FilterGroup?>(),
-                Arg.Any<IReadOnlyList<SortSpec>?>(), Arg.Any<long?>(), Arg.Any<CancellationToken>())
+        // The formula path reads the table in keyset batches (no row cap): one batch of two rows, shorter than the batch size, ends it.
+        _recordRepo.ListBatchAfterIdAsync(_table, Arg.Any<IReadOnlyList<AppField>>(), 0L, Arg.Any<int>(), Arg.Any<FilterGroup?>(),
+                Arg.Any<long?>(), Arg.Any<CancellationToken>())
             .Returns(Rows);
         _relational.ProjectAsync(_table, Arg.Any<IReadOnlyList<AppField>>(), Arg.Any<IReadOnlyList<IReadOnlyDictionary<string, object?>>>(), Arg.Any<CancellationToken>())
             .Returns(Rows.Select(_ => (IReadOnlyDictionary<long, object?>)new Dictionary<long, object?>()).ToList());
@@ -83,7 +84,7 @@ public class ViewableRowIdsTests
         (await Resolve(Access(rule))).Should().BeEquivalentTo(new[] { 1L, 2L });
         await _recordRepo.Received().ListMatchingRowIdsAsync(_table, _fields,
             Arg.Is<FilterGroup?>(g => g != null && g.Nodes.Single().Condition!.FieldId == DeptFid),
-            Arg.Any<long?>(), Arg.Any<int>(), 30, Arg.Any<CancellationToken>());
+            Arg.Any<long?>(), int.MaxValue, 120, Arg.Any<CancellationToken>());
     }
 
     [Fact]
@@ -100,7 +101,31 @@ public class ViewableRowIdsTests
         await Resolve(access);
 
         await _recordRepo.Received().ListMatchingRowIdsAsync(_table, _fields, Arg.Any<FilterGroup?>(),
-            77, Arg.Any<int>(), 30, Arg.Any<CancellationToken>());
+            77, int.MaxValue, 120, Arg.Any<CancellationToken>());
+    }
+
+    [Fact]
+    public async Task Rows_beyond_any_cap_are_still_covered_by_the_in_memory_path()
+    {
+        // 5,003 records: two keyset batches (the second is shorter, which ends the read). All of them are judged; nothing is cut off.
+        static IReadOnlyList<IReadOnlyDictionary<string, object?>> Batch(long from, int count) =>
+            Enumerable.Range(0, count).Select(i => (IReadOnlyDictionary<string, object?>)new Dictionary<string, object?> { ["Id"] = from + i }).ToList();
+        var first = Batch(1, 5000);
+        var second = Batch(5001, 3);
+        _recordRepo.ListBatchAfterIdAsync(_table, Arg.Any<IReadOnlyList<AppField>>(), 0L, Arg.Any<int>(), Arg.Any<FilterGroup?>(),
+            Arg.Any<long?>(), Arg.Any<CancellationToken>()).Returns(first);
+        _recordRepo.ListBatchAfterIdAsync(_table, Arg.Any<IReadOnlyList<AppField>>(), 5000L, Arg.Any<int>(), Arg.Any<FilterGroup?>(),
+            Arg.Any<long?>(), Arg.Any<CancellationToken>()).Returns(second);
+        _relational.ProjectAsync(_table, Arg.Any<IReadOnlyList<AppField>>(), Arg.Any<IReadOnlyList<IReadOnlyDictionary<string, object?>>>(), Arg.Any<CancellationToken>())
+            .Returns(call => ((IReadOnlyList<IReadOnlyDictionary<string, object?>>)call[2]).Select(_ => (IReadOnlyDictionary<long, object?>)new Dictionary<long, object?>()).ToList());
+        _formula.Project(Arg.Any<IReadOnlyList<AppField>>(), Arg.Any<IReadOnlyList<IReadOnlyDictionary<string, object?>>>(),
+                Arg.Any<IReadOnlyList<IReadOnlyDictionary<long, object?>>?>(), Arg.Any<AppTable?>())
+            .Returns(call => ((IReadOnlyList<IReadOnlyDictionary<string, object?>>)call[1]).Select(_ => (IReadOnlyDictionary<long, object?>)new Dictionary<long, object?> { [RegionFid] = "West" }).ToList());
+
+        var ids = await Resolve(Access(Rule(RegionFid, "West")));
+
+        ids.Should().HaveCount(5003);
+        ids!.Max().Should().Be(5003);
     }
 
     [Fact]
