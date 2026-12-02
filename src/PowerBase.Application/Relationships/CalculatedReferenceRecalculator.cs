@@ -18,7 +18,9 @@ public class CalculatedReferenceRecalculator(
     FormulaEngine engine,
     IMessagePublisher? publisher = null,
     IQueryContext? queryContext = null,
-    ISearchFieldJobs? fieldJobs = null)
+    ISearchFieldJobs? fieldJobs = null,
+    IUserRepository? userRepo = null,
+    IAppUserRepository? appUserRepo = null)
 {
     /// <summary>Recalculates the calculated References of <paramref name="recordIds"/>. <paramref name="writtenFids"/> is what the
     /// write set (null for new records). Does nothing, without a query, when the table has no calculated Reference.</summary>
@@ -28,6 +30,8 @@ public class CalculatedReferenceRecalculator(
     {
         if (recordIds.Count == 0 || CalculatedReferenceResolver.CalculatedFields(fields).Count == 0) return Task.FromResult(0);
         return CalculatedReferenceResolver.RecalculateRecordsAsync(
-            table, fields, recordIds, writtenFids, tableRepo, fieldRepo, recordRepo, relRepo, engine, publisher, queryContext, ct, fieldJobs);
+            table, fields, recordIds, writtenFids, tableRepo, fieldRepo, recordRepo, relRepo, engine, publisher, queryContext, ct, fieldJobs,
+            // User conditions in the Reference's dropdown filter compare user ids: a picked user / typed name is resolved first.
+            userRepo is null ? null : new ReferenceFilterUsers(userRepo, appUserRepo));
     }
 }

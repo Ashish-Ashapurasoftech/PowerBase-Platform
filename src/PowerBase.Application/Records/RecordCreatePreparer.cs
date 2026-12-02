@@ -143,7 +143,8 @@ public sealed class RecordCreatePreparer
 
         // Calculated References: the parent each one's formula points at, worked out from the values about to be stored.
         foreach (var (fid, parentRecordId) in await CalculatedReferenceResolver.ResolveAsync(
-                     table, fields, effectiveValues, null, _tableRepo, _fieldRepo, _recordRepo, _relRepo, _engine, ct))
+                     table, fields, effectiveValues, null, _tableRepo, _fieldRepo, _recordRepo, _relRepo, _engine, ct,
+                     new ReferenceFilterUsers(_userRepo, _appUserRepo)))
             effectiveValues[fid] = parentRecordId;
 
         return effectiveValues;

@@ -174,6 +174,9 @@ public static class ReferenceWriteValidator
                 if (StoredRowId(existingValues.GetValueOrDefault(field.Fid!.Value)) is not long storedRowId) continue;
                 var settings = FormulaTypeMap.ParseReferenceSettings(field.Settings);
                 if (settings?.ParentTableId is not long parentTableId || !ReferenceFilterResolver.HasFilter(settings)) continue;
+                // A calculated Reference isn't picked: its formula works the parent out again after this check, and a parent
+                // the filter no longer allows is cleared there (CalculatedReferenceResolver) rather than refusing the save.
+                if (!string.IsNullOrWhiteSpace(settings.FormulaExpression)) continue;
                 // A controlling field sent in this update — or, for a Lookup, the Reference it pulls through.
                 if (!ReferenceFilterResolver.ControllingFids(settings).Any(fid =>
                         LookupReferenceFid(fid) is int lookupRefFid ? values.ContainsKey(lookupRefFid) : values.ContainsKey(fid)))
@@ -206,7 +209,7 @@ public static class ReferenceWriteValidator
     /// gives a blank value. Known is false when it can't be worked out here — the Reference is neither sent nor stored, or
     /// the source has no column of its own (a Formula, Summary or another Lookup) — and the condition is then left out, as
     /// for any controlling field that isn't part of the write.</summary>
-    private static async Task<(bool Known, object? Value)> LookupValueAsync(
+    internal static async Task<(bool Known, object? Value)> LookupValueAsync(
         AppField lookup, IReadOnlyList<AppField> fields, IReadOnlyDictionary<long, object?> values,
         IReadOnlyDictionary<long, object?>? existingValues, IReadOnlyDictionary<long, object?> overrides,
         IAppTableRepository tableRepo, IAppFieldRepository fieldRepo, IRecordRepository recordRepo, CancellationToken ct)
@@ -249,7 +252,7 @@ public static class ReferenceWriteValidator
     /// <summary>A submitted or stored value as the culture-independent text the filter resolver reads: a date as
     /// ISO (stored values arrive as DateTime), a number with a '.' decimal point — plain ToString() would follow
     /// the server's culture and a date or decimal could then be misread.</summary>
-    private static string? InvariantText(object? value)
+    internal static string? InvariantText(object? value)
     {
         var inv = System.Globalization.CultureInfo.InvariantCulture;
         return value switch

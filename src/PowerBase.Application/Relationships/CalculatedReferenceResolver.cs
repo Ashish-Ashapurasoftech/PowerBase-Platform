@@ -50,7 +50,8 @@ public static class CalculatedReferenceResolver
     /// <paramref name="values"/> is the record as it will be stored (on an update: the stored values with the written ones on
     /// top). <paramref name="writtenFids"/> is what this write changes; on an update a Reference is only recalculated when
     /// its formula reads one of those fields (or reads a field chosen per record). Null = a new record: all are worked out.
-    /// A formula that no longer compiles is left alone — the stored parent stays.</summary>
+    /// A formula that no longer compiles is left alone — the stored parent stays. A parent the Reference's dropdown filter would
+    /// not offer (<see cref="PassesFilterAsync"/>) is not linked: the record gets no parent.</summary>
     public static async Task<Dictionary<long, object?>> ResolveAsync(
         AppTable table,
         IReadOnlyList<AppField> fields,
@@ -61,7 +62,8 @@ public static class CalculatedReferenceResolver
         IRecordRepository recordRepo,
         IRelationshipRepository? relRepo,
         FormulaEngine engine,
-        CancellationToken ct)
+        CancellationToken ct,
+        ReferenceFilterUsers? users = null)
     {
         var result = new Dictionary<long, object?>();
         var calculated = CalculatedFields(fields);
@@ -82,18 +84,118 @@ public static class CalculatedReferenceResolver
 
             if (writtenFids is not null
                 && !compiled.UsesDynamicFieldReference
-                && !compiled.ReferencedFieldIds.Any(writtenFids.Contains))
+                && !compiled.ReferencedFieldIds.Any(writtenFids.Contains)
+                && !ControllingFieldWritten(settings, fields, writtenFids))
                 continue;
 
             string? keyText;
             try { keyText = KeyText(FormulaRawValue.ToRaw(engine.Evaluate(compiled, context, options))); }
             catch (FormulaEvaluationException) { continue; }
 
-            result[fid] = string.IsNullOrWhiteSpace(keyText)
-                ? null
-                : await FindParentRecordIdAsync(settings, keyText, tableRepo, fieldRepo, recordRepo, relRepo, ct);
+            if (string.IsNullOrWhiteSpace(keyText)) { result[fid] = null; continue; }
+
+            var parent = await tableRepo.GetByIdAsync(settings.ParentTableId!.Value, ct);
+            var rel = settings.RelationshipId is long relId && relRepo is not null ? await relRepo.GetByIdAsync(relId, ct) : null;
+            var parentFields = await fieldRepo.ListByTableAsync(parent.Id, ct);
+            var parentId = await FindParentRecordIdAsync(parent, rel, parentFields, keyText, recordRepo, ct);
+            if (parentId is long id && ReferenceFilterResolver.HasFilter(settings))
+            {
+                var formValues = await ControllingValuesAsync(settings, fields, values, tableRepo, fieldRepo, recordRepo, null, ct);
+                if (!await PassesFilterAsync(settings, fields, parent, parentFields, id, formValues, tableRepo, fieldRepo, recordRepo, relRepo, users, ct))
+                    parentId = null;
+            }
+            result[fid] = parentId;
         }
         return result;
+    }
+
+    /// <summary>Whether the parent a formula found is one the Reference's dropdown would offer for this record — the same
+    /// check <see cref="ReferenceWriteValidator"/> makes for a parent picked by hand: literal conditions, conditions on this
+    /// record's own fields (<paramref name="formValues"/>, from <see cref="ControllingValuesAsync"/>), and user conditions
+    /// (<paramref name="users"/>). True when the Reference has no filter, or no condition applies.</summary>
+    private static async Task<bool> PassesFilterAsync(
+        ReferenceSettings settings, IReadOnlyList<AppField> fields, AppTable parent, IReadOnlyList<AppField> parentFields,
+        long parentRowId, IReadOnlyDictionary<int, string?> formValues,
+        IAppTableRepository tableRepo, IAppFieldRepository fieldRepo, IRecordRepository recordRepo, IRelationshipRepository? relRepo,
+        ReferenceFilterUsers? users, CancellationToken ct)
+    {
+        if (!ReferenceFilterResolver.HasFilter(settings)) return true;
+        var clauses = await ReferenceFilterResolver.BuildAsync(settings, fields, parentFields, formValues, tableRepo, fieldRepo, ct,
+            relRepo: relRepo, recordRepo: recordRepo, users: users);
+        return clauses.Count == 0 || await recordRepo.MatchesReferenceFilterAsync(parent, parentRowId, clauses, ct);
+    }
+
+    /// <summary>The filter's controlling values for one record (<paramref name="values"/>: Fid → value as it will be stored),
+    /// as the invariant text the filter compares. Only values known here are included; a condition whose controlling value
+    /// isn't known is left out, as the validator does for a controlling field that isn't part of a write:
+    /// <list type="bullet">
+    /// <item>a stored field of this table: its value;</item>
+    /// <item>a Lookup through a picked Reference: the source value on that parent (as the validator works it out);</item>
+    /// <item>a Formula, Summary, Report Link, another calculated Reference, or a Lookup through one: unknown — worked out
+    /// after the save.</item>
+    /// </list>
+    /// <paramref name="lookupCache"/> (bulk) keeps a Lookup's value per parent, so repeated parents are read once.</summary>
+    private static async Task<Dictionary<int, string?>> ControllingValuesAsync(
+        ReferenceSettings settings, IReadOnlyList<AppField> fields, IReadOnlyDictionary<long, object?> values,
+        IAppTableRepository tableRepo, IAppFieldRepository fieldRepo, IRecordRepository recordRepo,
+        Dictionary<string, (bool Known, object? Value)>? lookupCache, CancellationToken ct)
+    {
+        var formValues = new Dictionary<int, string?>();
+        foreach (var fid in ReferenceFilterResolver.ControllingFids(settings))
+        {
+            var field = fields.FirstOrDefault(f => f.Fid == fid);
+            if (field is null) continue;
+            (bool Known, object? Value) controlling;
+            if (field.TypeCode == "Lookup")
+                controlling = await LookupValueAsync(field, fields, values, tableRepo, fieldRepo, recordRepo, lookupCache, ct);
+            else if (values.TryGetValue(fid, out var value) && !PhysicalNaming.IsComputedTypeCode(field.TypeCode) && !IsCalculated(field))
+                controlling = (true, value);
+            else
+                continue;
+            if (controlling.Known) formValues[fid] = ReferenceWriteValidator.InvariantText(controlling.Value);
+        }
+        return formValues;
+    }
+
+    /// <summary>A controlling Lookup's value: the source field on the parent its Reference points at. Unknown when that
+    /// Reference is calculated (its parent isn't settled yet) or isn't among the values.</summary>
+    private static async Task<(bool Known, object? Value)> LookupValueAsync(
+        AppField lookup, IReadOnlyList<AppField> fields, IReadOnlyDictionary<long, object?> values,
+        IAppTableRepository tableRepo, IAppFieldRepository fieldRepo, IRecordRepository recordRepo,
+        Dictionary<string, (bool Known, object? Value)>? cache, CancellationToken ct)
+    {
+        if (FormulaTypeMap.ParseLookupSettings(lookup.Settings)?.ReferenceFid is not int refFid) return (false, null);
+        if (fields.FirstOrDefault(f => f.Fid == refFid && f.TypeCode == "Reference") is not { } reference || IsCalculated(reference))
+            return (false, null);
+        if (!values.TryGetValue(refFid, out var refValue)) return (false, null);
+
+        var key = lookup.Fid + "|" + ReferenceWriteValidator.InvariantText(refValue);
+        if (cache is not null && cache.TryGetValue(key, out var cached)) return cached;
+        var result = await ReferenceWriteValidator.LookupValueAsync(lookup, fields, values, null, NoOverrides,
+            tableRepo, fieldRepo, recordRepo, ct);
+        if (cache is not null) cache[key] = result;
+        return result;
+    }
+
+    private static readonly IReadOnlyDictionary<long, object?> NoOverrides = new Dictionary<long, object?>();
+
+    private static bool IsCalculated(AppField field) =>
+        field.TypeCode == "Reference" && !string.IsNullOrWhiteSpace(FormulaTypeMap.ParseReferenceSettings(field.Settings)?.FormulaExpression);
+
+    /// <summary>True when a write sets one of the filter's controlling fields (or, for a controlling Lookup, the Reference
+    /// it pulls through): the parent must be judged again even when the formula's result doesn't change.</summary>
+    private static bool ControllingFieldWritten(ReferenceSettings settings, IReadOnlyList<AppField> fields, IReadOnlyCollection<long> writtenFids)
+    {
+        if (!ReferenceFilterResolver.HasFilter(settings)) return false;
+        foreach (var fid in ReferenceFilterResolver.ControllingFids(settings))
+        {
+            if (writtenFids.Contains(fid)) return true;
+            if (fields.FirstOrDefault(f => f.Fid == fid) is { TypeCode: "Lookup" } lookup
+                && FormulaTypeMap.ParseLookupSettings(lookup.Settings)?.ReferenceFid is int refFid
+                && writtenFids.Contains(refFid))
+                return true;
+        }
+        return false;
     }
 
     /// <summary>Why <paramref name="storedExpression"/> can't decide a Reference's parent, or null when it can. The formula runs
@@ -139,7 +241,8 @@ public static class CalculatedReferenceResolver
         IRecordRepository recordRepo,
         IRelationshipRepository? relRepo,
         FormulaEngine engine,
-        CancellationToken ct)
+        CancellationToken ct,
+        ReferenceFilterUsers? users = null)
     {
         var parentIdByRow = new Dictionary<long, long?>(rows.Count);
         var expected = FormulaTypeMap.ParseExpected(settings.FormulaResultType) ?? FormulaType.Text;
@@ -149,7 +252,8 @@ public static class CalculatedReferenceResolver
 
         var parent = await tableRepo.GetByIdAsync(settings.ParentTableId!.Value, ct);
         var rel = settings.RelationshipId is long relId && relRepo is not null ? await relRepo.GetByIdAsync(relId, ct) : null;
-        var key = KeyFieldResolver.ResolveDisplayKey(rel, parent, await fieldRepo.ListByTableAsync(parent.Id, ct));
+        var parentFields = await fieldRepo.ListByTableAsync(parent.Id, ct);
+        var key = KeyFieldResolver.ResolveDisplayKey(rel, parent, parentFields);
 
         var fidToColumn = fields.Where(f => f.Fid.HasValue).ToDictionary(f => (long)f.Fid!.Value, f => PhysicalNaming.GetPhysicalColumnName(f));
         var crossTable = new CrossTableQueryContext(tableRepo, fieldRepo, recordRepo, table);
@@ -177,6 +281,30 @@ public static class CalculatedReferenceResolver
 
         foreach (var (rowId, typedKey) in typedKeyByRow)
             if (parentIdByKey.TryGetValue(typedKey, out var found)) parentIdByRow[rowId] = found;
+
+        // A parent the Reference's dropdown filter would not offer for that record is not linked (no parent), as for a single
+        // save. The filter depends on the parent and on the record's controlling values, so each distinct pair is judged once.
+        if (ReferenceFilterResolver.HasFilter(settings))
+        {
+            var rowById = rows.Where(r => r.TryGetValue("Id", out var id) && id is not null)
+                .ToDictionary(r => Convert.ToInt64(r["Id"]));
+            var verdicts = new Dictionary<string, bool>();
+            var lookupCache = new Dictionary<string, (bool Known, object? Value)>();
+            foreach (var (rowId, parentId) in parentIdByRow.Where(p => p.Value is not null).ToList())
+            {
+                var row = rowById[rowId];
+                var rowValues = new Dictionary<long, object?>();
+                foreach (var (fid, column) in fidToColumn)
+                    if (row.TryGetValue(column, out var v)) rowValues[fid] = v is DBNull ? null : v;
+                var formValues = await ControllingValuesAsync(settings, fields, rowValues, tableRepo, fieldRepo, recordRepo, lookupCache, ct);
+                var signature = parentId + "|" + string.Join("|", formValues.OrderBy(kv => kv.Key)
+                    .Select(kv => kv.Key + "=" + (kv.Value ?? "\0null")));
+                if (!verdicts.TryGetValue(signature, out var allowed))
+                    verdicts[signature] = allowed = await PassesFilterAsync(settings, fields, parent, parentFields, parentId!.Value,
+                        formValues, tableRepo, fieldRepo, recordRepo, relRepo, users, ct);
+                if (!allowed) parentIdByRow[rowId] = null;
+            }
+        }
         return parentIdByRow;
     }
 
@@ -202,7 +330,8 @@ public static class CalculatedReferenceResolver
         IMessagePublisher? publisher,
         IQueryContext? queryContext,
         CancellationToken ct,
-        ISearchFieldJobs? fieldJobs = null)
+        ISearchFieldJobs? fieldJobs = null,
+        ReferenceFilterUsers? users = null)
     {
         var calculated = CalculatedFields(fields);
         if (calculated.Count == 0 || recordIds.Count == 0) return 0;
@@ -218,7 +347,8 @@ public static class CalculatedReferenceResolver
                 var expected = FormulaTypeMap.ParseExpected(settings.FormulaResultType) ?? FormulaType.Text;
                 var compiled = engine.Compile(settings.FormulaExpression!, schema, expected, aliasSchema);
                 if (compiled.HasErrors) continue;
-                if (!compiled.UsesDynamicFieldReference && !compiled.ReferencedFieldIds.Any(writtenFids.Contains)) continue;
+                if (!compiled.UsesDynamicFieldReference && !compiled.ReferencedFieldIds.Any(writtenFids.Contains)
+                    && !ControllingFieldWritten(settings, fields, writtenFids)) continue;
             }
 
             var changed = 0;
@@ -227,7 +357,7 @@ public static class CalculatedReferenceResolver
                 var rows = await recordRepo.GetRowsByIdsAsync(table, fields, chunk, ct);
                 if (rows.Count == 0) continue;
                 var parentIdByRow = await ResolveRowsAsync(table, fields, settings, rows.Values.ToList(),
-                    tableRepo, fieldRepo, recordRepo, relRepo, engine, ct);
+                    tableRepo, fieldRepo, recordRepo, relRepo, engine, ct, users);
                 changed += await recordRepo.SetReferenceColumnAsync(table, field, parentIdByRow, ct);
             }
             if (changed > 0)
@@ -243,19 +373,20 @@ public static class CalculatedReferenceResolver
         null => null,
         DateTime d => d.TimeOfDay == TimeSpan.Zero ? d.ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture) : d.ToString("yyyy-MM-ddTHH:mm:ss", System.Globalization.CultureInfo.InvariantCulture),
         DateOnly d => d.ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture),
+        // A stored Number reads back as DECIMAL(18,4) (2.0000): without trailing zeros, so it matches a Record ID# key (2) or a
+        // Text key ("2") the same way the value typed into a form does.
+        decimal m => m.ToString("0.############################", System.Globalization.CultureInfo.InvariantCulture),
+        double n => n.ToString("0.############################", System.Globalization.CultureInfo.InvariantCulture),
         _ => KeyFieldResolver.FormatForSubmit(raw).Trim(),
     };
 
     /// <summary>The Record ID of the parent whose key equals <paramref name="keyText"/>, or null when no parent has it.
     /// The key is matched strictly as a key (never as a Record ID, even when it looks like a number): the parent's display
     /// key for this relationship, else the table's key, else its Record ID# itself.</summary>
-    private static async Task<object?> FindParentRecordIdAsync(
-        ReferenceSettings settings, string keyText, IAppTableRepository tableRepo, IAppFieldRepository fieldRepo,
-        IRecordRepository recordRepo, IRelationshipRepository? relRepo, CancellationToken ct)
+    private static async Task<long?> FindParentRecordIdAsync(
+        AppTable parent, Relationship? rel, IReadOnlyList<AppField> parentFields, string keyText,
+        IRecordRepository recordRepo, CancellationToken ct)
     {
-        var parent = await tableRepo.GetByIdAsync(settings.ParentTableId!.Value, ct);
-        var rel = settings.RelationshipId is long relId && relRepo is not null ? await relRepo.GetByIdAsync(relId, ct) : null;
-        var parentFields = await fieldRepo.ListByTableAsync(parent.Id, ct);
         var key = KeyFieldResolver.ResolveDisplayKey(rel, parent, parentFields);
 
         var typed = KeyFieldResolver.ConvertToColumnType(key, keyText);

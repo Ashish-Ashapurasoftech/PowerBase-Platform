@@ -305,7 +305,7 @@ public class MassUpdateRecordsCommandHandler
         // so each record's parent is worked out again from its own values, now that the write has committed.
         await PowerBase.Application.Relationships.CalculatedReferenceResolver.RecalculateRecordsAsync(
             table, fields, idMap.Values.ToList(), effectiveValues.Keys.ToList(), _tableRepo, _fieldRepo, _recordRepo, _relRepo,
-            _engine, _messagePublisher, _queryContext, ct);
+            _engine, _messagePublisher, _queryContext, ct, users: new ReferenceFilterUsers(_userRepo, _appUserRepo));
         return affected;
     }
 }

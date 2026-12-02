@@ -182,7 +182,8 @@ public sealed class RecordWriteService : IRecordWriteService
             var recordAfterWrite = new Dictionary<long, object?>(existingByFid);
             foreach (var kvp in effectiveValues) recordAfterWrite[kvp.Key] = kvp.Value;
             foreach (var (fid, parentRecordId) in await CalculatedReferenceResolver.ResolveAsync(
-                         table, fields, recordAfterWrite, effectiveValues.Keys.ToList(), _tableRepo, _fieldRepo, _recordRepo, _relRepo, _engine, ct))
+                         table, fields, recordAfterWrite, effectiveValues.Keys.ToList(), _tableRepo, _fieldRepo, _recordRepo, _relRepo, _engine, ct,
+                         new ReferenceFilterUsers(_userRepo, _appUserRepo)))
                 effectiveValues[fid] = parentRecordId;
         }
 

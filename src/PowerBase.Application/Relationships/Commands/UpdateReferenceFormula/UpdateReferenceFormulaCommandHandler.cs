@@ -45,6 +45,8 @@ public class UpdateReferenceFormulaCommandHandler
     private readonly IMessagePublisher? _publisher;
     private readonly IQueryContext? _queryContext;
     private readonly ISearchFieldJobs? _fieldJobs;
+    private readonly IUserRepository? _userRepo;
+    private readonly IAppUserRepository? _appUserRepo;
 
     public UpdateReferenceFormulaCommandHandler(
         IRelationshipRepository relRepo,
@@ -58,7 +60,9 @@ public class UpdateReferenceFormulaCommandHandler
         IFieldReferenceIndexer? refIndexer = null,
         IMessagePublisher? publisher = null,
         IQueryContext? queryContext = null,
-        ISearchFieldJobs? fieldJobs = null)
+        ISearchFieldJobs? fieldJobs = null,
+        IUserRepository? userRepo = null,
+        IAppUserRepository? appUserRepo = null)
     {
         _relRepo = relRepo;
         _tableRepo = tableRepo;
@@ -72,6 +76,8 @@ public class UpdateReferenceFormulaCommandHandler
         _publisher = publisher;
         _queryContext = queryContext;
         _fieldJobs = fieldJobs;
+        _userRepo = userRepo;
+        _appUserRepo = appUserRepo;
     }
 
     public async Task<UpdateReferenceFormulaResult> HandleAsync(UpdateReferenceFormulaCommand command, CancellationToken ct = default)
@@ -127,7 +133,8 @@ public class UpdateReferenceFormulaCommandHandler
         // Every record's parent, worked out before anything is saved: a formula that fails here leaves the field as it was.
         var rows = await _recordRepo.ListAllRowsDecryptedAsync(table, childFields, ct);
         var parentIdByRow = await CalculatedReferenceResolver.ResolveRowsAsync(
-            table, childFields, settings, rows, _tableRepo, _fieldRepo, _recordRepo, _relRepo, _engine, ct);
+            table, childFields, settings, rows, _tableRepo, _fieldRepo, _recordRepo, _relRepo, _engine, ct,
+            _userRepo is null ? null : new ReferenceFilterUsers(_userRepo, _appUserRepo));
 
         await SaveAsync(table, field, settings, command.CommitMessage ?? ToFormulaMessage, ct);
         var changed = await _recordRepo.SetReferenceColumnAsync(table, field, parentIdByRow, ct);
