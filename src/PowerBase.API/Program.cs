@@ -222,6 +222,13 @@ builder.Services.Configure<PowerBase.Application.Common.Configurations.SqlWorklo
 builder.Services.AddSingleton<PowerBase.Infrastructure.Services.HeavyReadGovernor>();
 // In-memory summary runs: slow-run log threshold and the (off by default) parallel id-range workers. See ReportSummaryOptions.
 builder.Services.Configure<PowerBase.Application.Common.Configurations.ReportSummaryOptions>(builder.Configuration.GetSection(PowerBase.Application.Common.Configurations.ReportSummaryOptions.SectionName));
+// Interactive cost guard (T-02): QueryGuard:Mode = Off | Observe (default: log + count what would be refused, refuse nothing) | Enforce;
+// QueryGuard:MaxInteractiveRows (default 50,000). The row estimate is the catalog count of the table, cached for a minute (unknown = allow).
+builder.Services.Configure<PowerBase.Application.Common.Configurations.QueryGuardOptions>(builder.Configuration.GetSection(PowerBase.Application.Common.Configurations.QueryGuardOptions.SectionName));
+builder.Services.AddScoped<PowerBase.Application.Common.Interfaces.ITableRowEstimator, PowerBase.Infrastructure.Services.TableRowEstimator>();
+builder.Services.AddScoped<PowerBase.Application.Records.IQueryPlanGuard, PowerBase.Application.Records.QueryPlanGuard>();
+// Reports:CountCap (T-02.7): 0 / unset = the exact total on every page, as ever; above 0 = a page's total reads at most that many rows + 1.
+builder.Services.Configure<PowerBase.Application.Common.Configurations.ReportCountOptions>(builder.Configuration.GetSection(PowerBase.Application.Common.Configurations.ReportCountOptions.SectionName));
 builder.Services.AddScoped<PowerBase.Application.Reports.IReportWorkerFactory, PowerBase.Infrastructure.Services.ReportWorkerFactory>();
 // Automatic mode (Reports:Summary:ParallelWorkers = 0): how many workers may work now, from the database load and this process's CPU.
 builder.Services.AddSingleton<PowerBase.Application.Reports.ISummaryResourceMonitor, PowerBase.Infrastructure.Services.SummaryResourceMonitor>();

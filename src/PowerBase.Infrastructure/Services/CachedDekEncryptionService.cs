@@ -1,6 +1,5 @@
 using System.Collections.Concurrent;
 using System.Security.Cryptography;
-using System.Text;
 using Azure.Identity;
 using Azure.Security.KeyVault.Secrets;
 using Microsoft.Extensions.Configuration;
@@ -14,8 +13,10 @@ namespace PowerBase.Infrastructure.Services;
 /// the wrapped DEK for every value it touches; reading millions of encrypted rows spends most of its time there.
 /// Registered as the API's IEncryptionService, wrapping <see cref="AesEncryptionService"/>: DEK generation is delegated
 /// to it so there is one place that creates keys.
+/// Values are sealed and opened through <see cref="AesGcmCodec"/>: the cipher object is reused per DEK per thread instead of built per
+/// value, the buffers are stack or pooled, and <see cref="TryDecryptDataAsync"/> reports a non-ciphertext without throwing.
 /// </summary>
-public sealed class CachedDekEncryptionService : IEncryptionService
+public sealed class CachedDekEncryptionService : IEncryptionService, IEncryptionTryDecrypt
 {
     private readonly IConfiguration _configuration;
     private readonly IEncryptionService _inner;
@@ -39,14 +40,21 @@ public sealed class CachedDekEncryptionService : IEncryptionService
     {
         if (string.IsNullOrEmpty(plaintext)) return plaintext;
         var dek = await GetDekAsync(wrappedDek, tenantId, appId, ct);
-        return Convert.ToBase64String(EncryptAesGcm(Encoding.UTF8.GetBytes(plaintext), dek));
+        return AesGcmCodec.EncryptToBase64(plaintext, dek);
     }
 
     public async Task<string> DecryptDataAsync(string ciphertext, string wrappedDek, long tenantId, long appId, CancellationToken ct = default)
     {
         if (string.IsNullOrEmpty(ciphertext)) return ciphertext;
         var dek = await GetDekAsync(wrappedDek, tenantId, appId, ct);
-        return Encoding.UTF8.GetString(DecryptAesGcm(Convert.FromBase64String(ciphertext), dek));
+        return AesGcmCodec.DecryptFromBase64(ciphertext, dek);
+    }
+
+    public async ValueTask<string?> TryDecryptDataAsync(string ciphertext, string wrappedDek, long tenantId, long appId, CancellationToken ct = default)
+    {
+        if (string.IsNullOrEmpty(ciphertext)) return ciphertext;
+        var dek = await GetDekAsync(wrappedDek, tenantId, appId, ct);
+        return AesGcmCodec.TryDecryptFromBase64(ciphertext, dek, out var plaintext) ? plaintext : null;
     }
 
     private async ValueTask<byte[]> GetDekAsync(string wrappedDek, long tenantId, long appId, CancellationToken ct)
@@ -93,22 +101,6 @@ public sealed class CachedDekEncryptionService : IEncryptionService
         {
             _keyLock.Release();
         }
-    }
-
-    private static byte[] EncryptAesGcm(byte[] plaintext, byte[] key)
-    {
-        using var aes = new AesGcm(key, tagSizeInBytes: 16);
-        var nonce = new byte[12];
-        RandomNumberGenerator.Fill(nonce);
-        var ciphertext = new byte[plaintext.Length];
-        var tag = new byte[16];
-        aes.Encrypt(nonce, plaintext, ciphertext, tag);
-
-        var result = new byte[nonce.Length + tag.Length + ciphertext.Length];
-        Buffer.BlockCopy(nonce, 0, result, 0, nonce.Length);
-        Buffer.BlockCopy(tag, 0, result, nonce.Length, tag.Length);
-        Buffer.BlockCopy(ciphertext, 0, result, nonce.Length + tag.Length, ciphertext.Length);
-        return result;
     }
 
     private static byte[] DecryptAesGcm(byte[] combined, byte[] key)

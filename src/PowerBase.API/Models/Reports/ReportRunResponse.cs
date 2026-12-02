@@ -7,6 +7,9 @@ public class ReportRunResponse
     public IReadOnlyList<ReportColumnDto> Columns { get; init; } = [];
     public IReadOnlyList<RecordResponse> Rows { get; init; } = [];
     public int TotalCount { get; init; }
+    /// <summary>True when TotalCount is a cap ("at least this many"): only with the Reports:CountCap option set, on a Table report
+    /// whose total was counted in SQL. Always false by default (the total is exact).</summary>
+    public bool TotalCountIsCapped { get; init; }
     public int Page { get; init; }
     public int PageSize { get; init; }
     public bool IsDataMasked { get; init; }

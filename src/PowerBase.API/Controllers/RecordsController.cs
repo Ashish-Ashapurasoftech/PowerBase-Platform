@@ -115,7 +115,7 @@ public class RecordsController : ControllerBase
     {
         var result = await _listHandler.HandleAsync(new ListRecordsQuery(tableId, page, pageSize, filterFid, filterValue), ct);
         var items = result.Items.Select(MapToResponse).ToList();
-        return Ok(new ApiListResponse<RecordResponse>(items, result.TotalCount, result.Page, result.PageSize));
+        return Ok(new ApiListResponse<RecordResponse>(items, result.TotalCount, result.Page, result.PageSize, result.TotalCountIsCapped));
     }
 
     /// <summary>Get a single record by its public ID.</summary>

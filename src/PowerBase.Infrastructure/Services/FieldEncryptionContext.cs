@@ -34,6 +34,10 @@ public sealed class FieldEncryptionContext
         _wrappedDek = wrappedDek;
     }
 
+    /// <summary>A context over an already-known wrapped DEK, without reading it from the tenant database (tests, and callers that hold it).</summary>
+    internal static FieldEncryptionContext Create(IEncryptionService encryptionService, long tenantId, long appId, string? wrappedDek, bool isAppEncrypted) =>
+        new(encryptionService, tenantId, appId, wrappedDek) { IsAppEncrypted = isAppEncrypted };
+
     /// <summary>Whether encryption is active (DEK is available).</summary>
     public bool IsActive => !string.IsNullOrEmpty(_wrappedDek);
 
@@ -215,62 +219,96 @@ public sealed class FieldEncryptionContext
     /// Any decryption failure is swallowed so legacy plaintext rows in a
     /// newly-encrypted app are returned as-is rather than crashing.
     /// </summary>
-    public async Task DecryptRowAsync(
+    public Task DecryptRowAsync(
         IDictionary<string, object?> row,
         IEnumerable<AppField> fields,
         CancellationToken ct = default)
     {
-        if (!IsActive) return;
+        if (!IsActive) return Task.CompletedTask;
+        return DecryptRowAsync(row, ColumnsToCheck(FieldsToEncrypt(fields)), ct);
+    }
 
-        var decryptedCols = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-
-        foreach (var f in FieldsToEncrypt(fields))
+    /// <summary>The columns a field's value can sit under in a row: its f_{fid} column, its mapped physical column, its bare Fid.
+    /// Worked out once per field, not once per row.</summary>
+    private static string[][] ColumnsToCheck(IEnumerable<AppField> fieldsToDecrypt) =>
+        fieldsToDecrypt.Select(f =>
         {
             var colsToCheck = new List<string> { PhysicalNaming.ColumnName(f.Fid!.Value) };
             if (!string.IsNullOrWhiteSpace(f.PhysicalColumnName) && !colsToCheck.Contains(f.PhysicalColumnName, StringComparer.OrdinalIgnoreCase))
                 colsToCheck.Add(f.PhysicalColumnName);
-            if (!colsToCheck.Contains(f.Fid.Value.ToString(), StringComparer.OrdinalIgnoreCase))
+            if (!colsToCheck.Contains(f.Fid!.Value.ToString(), StringComparer.OrdinalIgnoreCase))
                 colsToCheck.Add(f.Fid.Value.ToString());
+            return colsToCheck.ToArray();
+        }).ToArray();
 
+    private async Task DecryptRowAsync(IDictionary<string, object?> row, string[][] columnsByField, CancellationToken ct)
+    {
+        HashSet<string>? decryptedCols = null;
+
+        foreach (var colsToCheck in columnsByField)
+        {
             foreach (var col in colsToCheck)
             {
                 if (row.TryGetValue(col, out var val) && val is string cipher && !string.IsNullOrEmpty(cipher))
                 {
-                    try 
-                    { 
-                        row[col] = await _encryptionService.DecryptDataAsync(cipher, _wrappedDek!, _tenantId, _appId, ct);
-                        decryptedCols.Add(col);
+                    try
+                    {
+                        var plain = await DecryptOrNullAsync(cipher, ct);
+                        if (plain is null)
+                        {
+                            Console.WriteLine($"[DECRYPT ERROR] Col {col}: not a ciphertext of this app's key");
+                            continue;   // leave value as-is — may be a legacy plaintext row
+                        }
+                        row[col] = plain;
+                        (decryptedCols ??= new HashSet<string>(StringComparer.OrdinalIgnoreCase)).Add(col);
                     }
-                    catch (Exception ex) 
-                    { 
+                    catch (Exception ex)
+                    {
                         Console.WriteLine($"[DECRYPT ERROR] Col {col}: {ex.Message}");
-                        /* leave value as-is — may be a legacy plaintext row */ 
+                        /* leave value as-is — may be a legacy plaintext row */
                     }
                 }
             }
         }
 
-        // Safety Net: if row has any remaining string values that match ciphertext length/format, attempt to decrypt them
-        foreach (var (key, val) in row.ToList())
+        // Safety Net: if row has any remaining string values that match ciphertext length/format, attempt to decrypt them.
+        // Found without copying the row and without any crypto: only a value that LOOKS like a sealed value (Base64, nonce + tag
+        // or more) is tried, and a miss is a null, not an exception.
+        List<string>? candidates = null;
+        foreach (var (key, val) in row)
         {
-            if (decryptedCols.Contains(key)) continue;
-            if (val is string str && str.Length >= 40 && !str.Contains(' '))
+            if (decryptedCols is not null && decryptedCols.Contains(key)) continue;
+            if (val is string str && str.Length >= 40 && !str.Contains(' ') && AesGcmCodec.LooksLikeCiphertext(str))
+                (candidates ??= []).Add(key);
+        }
+        if (candidates is null) return;
+
+        foreach (var key in candidates)
+        {
+            try
             {
-                try
+                var decrypted = await DecryptOrNullAsync((string)row[key]!, ct);
+                if (!string.IsNullOrEmpty(decrypted))
                 {
-                    var decrypted = await _encryptionService.DecryptDataAsync(str, _wrappedDek!, _tenantId, _appId, ct);
-                    if (!string.IsNullOrEmpty(decrypted))
-                    {
-                        row[key] = decrypted;
-                    }
+                    row[key] = decrypted;
                 }
-                catch
-                {
-                    // Not ciphertext or decrypt failed, leave as-is
-                }
+            }
+            catch
+            {
+                // Not ciphertext or decrypt failed, leave as-is
             }
         }
     }
+
+    /// <summary>
+    /// The plaintext of <paramref name="value"/>, or <c>null</c> when it is not a ciphertext of this app's key. With a service that can
+    /// say so without throwing (<see cref="IEncryptionTryDecrypt"/>, both real ones) a miss costs nothing; any other service falls back
+    /// to <see cref="IEncryptionService.DecryptDataAsync"/>, whose failure is an exception the caller catches, as it always did.
+    /// </summary>
+    private async ValueTask<string?> DecryptOrNullAsync(string value, CancellationToken ct) =>
+        _encryptionService is IEncryptionTryDecrypt fast
+            ? await fast.TryDecryptDataAsync(value, _wrappedDek!, _tenantId, _appId, ct)
+            : await _encryptionService.DecryptDataAsync(value, _wrappedDek!, _tenantId, _appId, ct);
 
     /// <summary>Encrypts a single string value.</summary>
     public async Task<string> EncryptValueAsync(AppField field, string plainText, CancellationToken ct = default)
@@ -283,7 +321,7 @@ public sealed class FieldEncryptionContext
     public async Task<string> DecryptValueAsync(string value, CancellationToken ct = default)
     {
         if (!IsActive || string.IsNullOrEmpty(value)) return value;
-        try { return await _encryptionService.DecryptDataAsync(value, _wrappedDek!, _tenantId, _appId, ct); }
+        try { return await DecryptOrNullAsync(value, ct) ?? value; }
         catch { return value; }
     }
 
@@ -297,7 +335,8 @@ public sealed class FieldEncryptionContext
         var toDecrypt = FieldsToEncrypt(fields).ToList();
         if (toDecrypt.Count == 0) return;
 
+        var columnsByField = ColumnsToCheck(toDecrypt);
         foreach (var row in rows)
-            await DecryptRowAsync(row, toDecrypt, ct);
+            await DecryptRowAsync(row, columnsByField, ct);
     }
 }

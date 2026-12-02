@@ -1,5 +1,4 @@
 using System.Security.Cryptography;
-using System.Text;
 using Microsoft.Extensions.Configuration;
 using PowerBase.Application.Common.Interfaces;
 
@@ -8,7 +7,12 @@ using Azure.Security.KeyVault.Secrets;
 
 namespace PowerBase.Infrastructure.Services;
 
-public class AesEncryptionService : IEncryptionService
+/// <summary>
+/// The uncached service: the KEK is re-derived and the wrapped DEK re-opened for every value (see <see cref="CachedDekEncryptionService"/>
+/// for the cached one the API and the ComputeWorker use). Values themselves are sealed and opened through <see cref="AesGcmCodec"/> —
+/// no cipher object or scratch arrays built per value — with the same bytes as ever.
+/// </summary>
+public class AesEncryptionService : IEncryptionService, IEncryptionTryDecrypt
 {
     private readonly IConfiguration _configuration;
     private byte[]? _cachedMasterKey;
@@ -103,10 +107,7 @@ public class AesEncryptionService : IEncryptionService
         var dek = UnwrapDek(masterKey, wrappedDekBase64, tenantId, appId);
 
         // 2. Encrypt the plaintext using the DEK
-        var plaintextBytes = Encoding.UTF8.GetBytes(plaintext);
-        var ciphertextBytes = EncryptAesGcm(plaintextBytes, dek);
-
-        return Convert.ToBase64String(ciphertextBytes);
+        return AesGcmCodec.EncryptToBase64(plaintext, dek);
     }
 
     public async Task<string> DecryptDataAsync(string ciphertextBase64, string wrappedDekBase64, long tenantId, long appId, CancellationToken ct = default)
@@ -119,10 +120,16 @@ public class AesEncryptionService : IEncryptionService
         var dek = UnwrapDek(masterKey, wrappedDekBase64, tenantId, appId);
 
         // 2. Decrypt the ciphertext using the DEK
-        var ciphertextBytes = Convert.FromBase64String(ciphertextBase64);
-        var plaintextBytes = DecryptAesGcm(ciphertextBytes, dek);
+        return AesGcmCodec.DecryptFromBase64(ciphertextBase64, dek);
+    }
 
-        return Encoding.UTF8.GetString(plaintextBytes);
+    public async ValueTask<string?> TryDecryptDataAsync(string ciphertextBase64, string wrappedDekBase64, long tenantId, long appId, CancellationToken ct = default)
+    {
+        if (string.IsNullOrEmpty(ciphertextBase64)) return ciphertextBase64;
+
+        var masterKey = await GetMasterKeyAsync(ct);
+        var dek = UnwrapDek(masterKey, wrappedDekBase64, tenantId, appId);
+        return AesGcmCodec.TryDecryptFromBase64(ciphertextBase64, dek, out var plaintext) ? plaintext : null;
     }
 
     private byte[] UnwrapDek(byte[] masterKey, string wrappedDekBase64, long tenantId, long appId)

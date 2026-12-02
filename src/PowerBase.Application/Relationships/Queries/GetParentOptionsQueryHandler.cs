@@ -31,6 +31,7 @@ public class GetParentOptionsQueryHandler
     private readonly IUserRepository? _userRepo;
     private readonly IAppUserRepository? _appUserRepo;
     private readonly Compute.IMaterializedFieldState? _materialized;
+    private readonly Records.IQueryPlanGuard? _queryGuard;
 
     private async Task<IReadOnlySet<long>?> ReadyFieldIdsAsync(CancellationToken ct) =>
         _materialized is null ? null : await _materialized.ReadyFieldIdsAsync(ct);
@@ -53,8 +54,10 @@ public class GetParentOptionsQueryHandler
         IReportRepository? reportRepo = null,
         IUserRepository? userRepo = null,
         IAppUserRepository? appUserRepo = null,
-        Compute.IMaterializedFieldState? materialized = null)
+        Compute.IMaterializedFieldState? materialized = null,
+        Records.IQueryPlanGuard? queryGuard = null)
     {
+        _queryGuard = queryGuard;
         _materialized = materialized;
         _queryContext = queryContext;
         _enforcer = enforcer;
@@ -156,7 +159,7 @@ public class GetParentOptionsQueryHandler
                     // A rule on calculated fields: SQL through the stored columns when they are Ready (every parent row, any table
                     // size), else a complete id list worked out in memory, or a refusal — never the first rows only.
                     var scope = await Records.ViewableRowIds.ResolveScopeAsync(
-                        access, parent, parentFields, _recordRepo, _relationalProjector, _formulaProjector, ct, await ReadyFieldIdsAsync(ct));
+                        access, parent, parentFields, _recordRepo, _relationalProjector, _formulaProjector, ct, await ReadyFieldIdsAsync(ct), _queryGuard);
                     switch (scope.Kind)
                     {
                         case Records.ViewRowScopeKind.None:
@@ -353,7 +356,7 @@ public class GetParentOptionsQueryHandler
                     VisibleFields = parentFields,
                 };
                 var scope = await Records.ViewableRowIds.ResolveScopeAsync(
-                    byTree, parent, parentFields, _recordRepo, _relationalProjector, _formulaProjector, ct, await ReadyFieldIdsAsync(ct));
+                    byTree, parent, parentFields, _recordRepo, _relationalProjector, _formulaProjector, ct, await ReadyFieldIdsAsync(ct), _queryGuard);
                 // Through Ready stored columns the report's filter is SQL (resolved against the stand-ins, see FilterFieldsAsync);
                 // otherwise the complete id list of the rows passing it — an empty list when none does.
                 if (scope.Kind == Records.ViewRowScopeKind.Sql) filter = scope.Filter;

@@ -94,7 +94,7 @@ public class Phase4ReadPathTests
     {
         var total = Summary(8, "Sum");
         var lookup = new Dictionary<long, AppField> { [8] = MaterializedReadFields.StandIn(total)! };
-        RecordRepository.BuildReportOrderBy([new SortSpec { FieldId = 8, Desc = true }], lookup, null).Should().Be("c_8 DESC");
+        RecordRepository.BuildReportOrderBy([new SortSpec { FieldId = 8, Desc = true }], lookup, null).Should().Be("c_8 DESC, Id DESC");
     }
 
     [Fact]

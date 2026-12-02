@@ -342,20 +342,22 @@ public class GetFieldValueDynamicTests
     }
 
     [Fact]
-    public void A_formula_that_does_not_compile_reads_nothing_so_the_others_can_still_be_listed()
+    public void A_formula_that_does_not_compile_makes_the_dependencies_unknown_so_nothing_is_pruned()
     {
-        // Project() gives such a formula the value null without reading a field, so it must not make the whole report
-        // "unknown, read and project everything": a migrated table can hold a few formulas the engine does not support.
+        // A compile error is never read as "reads nothing" (the app-variable bug: a formula that only fails to compile because the
+        // schema it was given was incomplete lost its inputs to pruning). Unknown = null = the report keeps every field.
         var fields = new List<AppField>
         {
             Field(14, "Quantity", "Number"),
             Formula(40, "Broken", "NoSuchFunction([Quantity]) +"),
             Formula(41, "Uses broken", "[Broken] + [Quantity]"),
+            Formula(42, "Fine", "[Quantity] * 2"),
         };
 
         var projector = NewProjector();
 
-        projector.GetFormulaDependencies(fields, [40]).Should().BeEquivalentTo(new long[] { 40 });
-        projector.GetFormulaDependencies(fields, [41]).Should().NotBeNull().And.Contain(40L).And.Contain(14L);
+        projector.GetFormulaDependencies(fields, [40]).Should().BeNull();
+        projector.GetFormulaDependencies(fields, [41]).Should().BeNull("it reads a formula that does not compile");
+        projector.GetFormulaDependencies(fields, [42]).Should().BeEquivalentTo(new long[] { 42, 14 }, "an unrelated formula is still listed");
     }
 }

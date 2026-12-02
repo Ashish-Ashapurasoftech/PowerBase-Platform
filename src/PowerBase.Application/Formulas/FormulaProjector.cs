@@ -39,6 +39,8 @@ public sealed class FormulaProjector : IFormulaProjector
     /// once instead of once per batch.</summary>
     private readonly System.Collections.Concurrent.ConcurrentDictionary<long, Guid> _appPublicIds = new();
     private PreloadedVariables? _preloadedVariables;
+    private int _crossTableBudgetExhausted;
+    private int _crossTableRowCapHit;
 
     public FormulaProjector(
         FormulaEngine engine, IQueryContext queryContext, IFormulaRuntimeContext runtime,
@@ -148,7 +150,7 @@ public sealed class FormulaProjector : IFormulaProjector
         using (StageProfile.Begin("formula.a build options"))
             options = BuildOptions(table, fields);
         // Shared across rows so cross-table (GetRecords/…) metadata is resolved once and budgeted.
-        var crossTable = new CrossTableQueryContext(_tableRepo, _fieldRepo, _recordRepo, table);
+        var crossTable = new CrossTableQueryContext(_tableRepo, _fieldRepo, _recordRepo, table, logger: _logger);
         var fidToColMap = FidToColumn(fields);
 
         // UserToName/UserToEmail need the user directory, not just the id a record stores. Load every user the
@@ -242,7 +244,25 @@ public sealed class FormulaProjector : IFormulaProjector
 
             output.Add(map);
         }
+        NoteCrossTableLimits(crossTable);
         return output;
+    }
+
+    /// <summary>True once any <see cref="Project"/> of this projector (one request or job scope) had a cross-table call refused because
+    /// its query budget was spent: some formula values were computed from nothing, not from the other table.</summary>
+    public bool CrossTableBudgetExhausted => Volatile.Read(ref _crossTableBudgetExhausted) != 0;
+
+    /// <summary>True once any <see cref="Project"/> of this projector had a cross-table query cut at
+    /// <see cref="CrossTableQueryContext.MaxRowsPerQuery"/> records: some formula values were computed from a partial read.</summary>
+    public bool CrossTableRowCapHit => Volatile.Read(ref _crossTableRowCapHit) != 0;
+
+    /// <inheritdoc />
+    public bool CrossTableIncomplete => CrossTableBudgetExhausted || CrossTableRowCapHit;
+
+    private void NoteCrossTableLimits(CrossTableQueryContext crossTable)
+    {
+        if (crossTable.BudgetExhausted) Volatile.Write(ref _crossTableBudgetExhausted, 1);
+        if (crossTable.RowCapHit) Volatile.Write(ref _crossTableRowCapHit, 1);
     }
 
     /// <summary>
@@ -296,8 +316,10 @@ public sealed class FormulaProjector : IFormulaProjector
 
     private static bool UsesVariable(IReadOnlyList<AppField> formulaFields) =>
         formulaFields.Any(f =>
-            FormulaTypeMap.ExpressionAndType(f.TypeCode, f.Settings) is { } et
-            && et.Expression.Contains("[" + VariableIdReference.Prefix, StringComparison.OrdinalIgnoreCase));
+            FormulaTypeMap.ExpressionAndType(f.TypeCode, f.Settings) is { } et && NamesVariable(et.Expression));
+
+    private static bool NamesVariable(string expression) =>
+        expression.Contains("[" + VariableIdReference.Prefix, StringComparison.OrdinalIgnoreCase);
 
     private static Dictionary<long, string> FidToColumn(IReadOnlyList<AppField> fields) =>
         fields.Where(f => f.Fid.HasValue).ToDictionary(f => (long)f.Fid!.Value, f => f.PhysicalColumnName ?? string.Empty);
@@ -338,8 +360,33 @@ public sealed class FormulaProjector : IFormulaProjector
         return new AppVariableSchema(Block(_variableRepo.ListAsync(appId)));
     }
 
+    /// <summary>The variables of the app these fields belong to, for <see cref="GetFormulaDependencies"/>: null when there is no variable
+    /// repository or they cannot be read — a formula that names one then fails to compile, and the answer becomes "unknown".
+    /// Does not consume the variables <see cref="ProjectAsync"/> preloaded for the next <see cref="Project"/> call.</summary>
+    private AppVariableSchema? TryLoadVariableSchema(IReadOnlyList<AppField> fields)
+    {
+        if (_variableRepo is null || fields.Count == 0) return null;
+        try
+        {
+            var appId = Block(_tableRepo.GetByIdAsync(fields[0].AppTableId)).AppId;
+            return new AppVariableSchema(Block(_variableRepo.ListAsync(appId)));
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger?.LogWarning(ex, "[FormulaDependencies] the app's variables could not be read: formulas that name one count as unknown");
+            return null;
+        }
+    }
+
     private sealed record PreloadedVariables(long AppId, AppVariableSchema Schema);
 
+    /// <summary>
+    /// The fields the formulas (and, transitively, the formulas they read) need, or <c>null</c> — "unknown, keep every field" — when
+    /// that cannot be listed up front: a formula that picks a field per record, or ANY formula that does not compile. A compile error
+    /// is never read as "reads nothing": a formula that names an app variable (<c>[var_5|Tax]</c>) fails to compile without the variables,
+    /// so it is compiled with the app's variable schema, exactly as <see cref="Project"/> does, and a formula that still does not
+    /// compile (or whose variables could not be loaded) makes the whole answer "unknown" so report pruning cannot drop an input.
+    /// </summary>
     public IReadOnlySet<long>? GetFormulaDependencies(IReadOnlyList<AppField> fields, IEnumerable<long> formulaFids)
     {
         var schema = new AppFieldSchema(fields);
@@ -348,23 +395,30 @@ public sealed class FormulaProjector : IFormulaProjector
             .ToDictionary(f => (long)f.Fid!.Value);
         var result = new HashSet<long>();
         var pending = new Stack<long>(formulaFids);
+        AppVariableSchema? variables = null;
+        var variablesLoaded = false;
         while (pending.Count > 0)
         {
             var fid = pending.Pop();
             if (!result.Add(fid) || !formulaByFid.TryGetValue(fid, out var field)) continue;
             var exprAndType = FormulaTypeMap.ExpressionAndType(field.TypeCode, field.Settings);
-            // Project() gives a formula with no expression, or that does not compile, the value null without reading anything:
-            // it needs no other field, so the report need not read or project anything for it.
+            // Project() gives a formula with no expression the value null without reading anything: it needs no other field.
             if (exprAndType is not { } et)
             {
                 _logger?.LogWarning("[FormulaDependencies] formula {Fid} has no readable expression: it reads nothing", fid);
                 continue;
             }
-            var compiled = CompiledFormulaCache.GetOrCompile(_engine, et.Expression, schema, et.Type);
+            // The app's variables are read (once per call) only when a formula in this walk names one.
+            if (!variablesLoaded && NamesVariable(et.Expression))
+            {
+                variablesLoaded = true;
+                variables = TryLoadVariableSchema(fields);
+            }
+            var compiled = CompiledFormulaCache.GetOrCompile(_engine, et.Expression, schema, et.Type, variables);
             if (compiled.HasErrors)
             {
-                _logger?.LogWarning("[FormulaDependencies] formula {Fid} does not compile: it evaluates to null and reads nothing", fid);
-                continue;
+                _logger?.LogWarning("[FormulaDependencies] formula {Fid} does not compile: its reads are unknown, so every field is kept", fid);
+                return null;
             }
             // A field chosen per record can't be listed up front — the same "unknown, project everything" answer.
             if (compiled.UsesDynamicFieldReference)

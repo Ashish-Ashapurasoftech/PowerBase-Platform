@@ -44,7 +44,7 @@ public static class ViewableRowIds
     public static async Task<ViewRowScope> ResolveScopeAsync(
         TableAccessContext access, AppTable table, IReadOnlyList<AppField> fields,
         IRecordRepository recordRepo, IRelationalProjector relationalProjector, IFormulaProjector formulaProjector,
-        CancellationToken ct = default, IReadOnlySet<long>? readyFieldIds = null)
+        CancellationToken ct = default, IReadOnlySet<long>? readyFieldIds = null, IQueryPlanGuard? guard = null)
     {
         if (access.Unrestricted) return ViewRowScope.All;
         if (!access.CanView) return ViewRowScope.None;
@@ -77,6 +77,9 @@ public static class ViewableRowIds
         var minimalFields = fields.Where(f => f.Fid.HasValue && (neededFids.Contains(f.Fid.Value) || f.IsSystem)).ToList();
         if (minimalFields.Count == 0) minimalFields = fields.ToList();
 
+        // About to stream every row of the table: the guard says whether the table is too big for an interactive request.
+        if (guard is not null) await guard.EnsureMayStreamAsync(table, QueryGuardEntry.ViewableRows, ct: ct);
+
         // Every row, in Id batches: one batch in memory at a time, only the ids of the rows that pass are kept. No row limit.
         var ids = new List<long>();
         await foreach (var matches in MatchStream.MatchesAsync(recordRepo, relationalProjector, formulaProjector, table, minimalFields,
@@ -96,9 +99,9 @@ public static class ViewableRowIds
     public static async Task<IReadOnlyCollection<long>?> ResolveAsync(
         TableAccessContext access, AppTable table, IReadOnlyList<AppField> fields,
         IRecordRepository recordRepo, IRelationalProjector relationalProjector, IFormulaProjector formulaProjector,
-        CancellationToken ct = default, IReadOnlySet<long>? readyFieldIds = null)
+        CancellationToken ct = default, IReadOnlySet<long>? readyFieldIds = null, IQueryPlanGuard? guard = null)
     {
-        var scope = await ResolveScopeAsync(access, table, fields, recordRepo, relationalProjector, formulaProjector, ct, readyFieldIds);
+        var scope = await ResolveScopeAsync(access, table, fields, recordRepo, relationalProjector, formulaProjector, ct, readyFieldIds, guard);
         switch (scope.Kind)
         {
             case ViewRowScopeKind.All: return null;

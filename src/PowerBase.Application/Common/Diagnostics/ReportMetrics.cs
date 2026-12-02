@@ -32,6 +32,16 @@ public static class ReportMetrics
     private static readonly Counter<long> Batches = Meter.CreateCounter<long>("pb.report.batches", description: "Batches read by in-memory summary runs");
     private static readonly Counter<long> SlowRuns = Meter.CreateCounter<long>("pb.report.slow_runs", description: "Runs that took longer than the slow-run threshold");
 
+    private static readonly Counter<long> GuardWouldRefuse = Meter.CreateCounter<long>("pb.guard.would_refuse",
+        description: "Interactive requests the query guard (Observe mode) saw stream a table above QueryGuard:MaxInteractiveRows and let through");
+    private static readonly Counter<long> GuardRefused = Meter.CreateCounter<long>("pb.guard.refused",
+        description: "Interactive requests the query guard (Enforce mode) refused for streaming a table above QueryGuard:MaxInteractiveRows");
+
+    /// <summary>One request the query guard found streaming a too-big table: <c>pb.guard.would_refuse</c> (Observe, the request ran) or
+    /// <c>pb.guard.refused</c> (Enforce). <paramref name="entry"/> is the entry point (list_records, run_report, export, viewable_rows).</summary>
+    public static void RecordGuard(string entry, bool refused) =>
+        (refused ? GuardRefused : GuardWouldRefuse).Add(1, new KeyValuePair<string, object?>("entry", entry));
+
     public static void RecordStage(string kind, string stage, long startTimestamp) =>
         StageDuration.Record(Stopwatch.GetElapsedTime(startTimestamp).TotalMilliseconds,
             new KeyValuePair<string, object?>("kind", kind), new KeyValuePair<string, object?>("stage", stage));

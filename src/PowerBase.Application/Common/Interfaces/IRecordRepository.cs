@@ -246,8 +246,11 @@ public interface IRecordRepository
         Action<PowerBase.Application.Common.Models.SearchIndexMessage>? onIndexMessageCreated = null);
 
     /// <param name="sqlLookupFids">As for <see cref="ListAsync"/>.</param>
+    /// <param name="cap">Null (the default) is the exact count. With a cap, at most <c>cap + 1</c> matching rows are read: a result
+    /// above <paramref name="cap"/> means "more than the cap" (see <see cref="Records.CountCap.Apply"/>), and the query stops there
+    /// however large the table is.</param>
     Task<int> CountAsync(AppTable table, IReadOnlyList<AppField> fields, FilterGroup? filterTree = null, long? restrictToCreatedBy = null, CancellationToken ct = default,
-        IReadOnlySet<long>? sqlLookupFids = null);
+        IReadOnlySet<long>? sqlLookupFids = null, int? cap = null);
 
     /// <summary>
     /// Sum / non-blank count / row count of the given physical numeric (or checkbox) columns across
