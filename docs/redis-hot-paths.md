@@ -14,7 +14,7 @@ App Service uses `__` for `:`. Set these on **every** API instance and on the Co
 | `MetadataCache__Redis__InstanceName` | leave empty | Default `powerbase:{environment}:`, so UAT and prod can share one Redis. |
 | `MetadataCache__UseInMemoryCache` | see §2 | |
 | `MetadataCache__L2TimeoutMs` | `100` (default) | One slow read past this turns L2 off for 30 s on that instance (the log says "Metadata L2 cache (Redis) unavailable"). Raise to 200–300 if the logs show it. |
-| `ResultCache__Enabled` | `true` | Report result cache (Summary/Chart, unencrypted apps, ≤ 60 s). Only works with Redis configured. |
+| `ResultCache__Enabled` | `true` | Report result cache (Summary/Chart of unencrypted apps; every Table report; ≤ 60 s). Only works with Redis configured. |
 | `ReadReplica__Enabled` | unchanged | Independent of Redis. Cache versions are always read from the primary. |
 | `ServerTiming__Enabled` | `true` (default) | Needed for the measurements in §4. |
 

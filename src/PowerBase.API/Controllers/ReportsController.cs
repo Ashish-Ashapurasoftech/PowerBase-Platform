@@ -520,7 +520,8 @@ public class ReportsController : ControllerBase
 
     /// <summary>
     /// Runs the report, through the shared result cache when it is on (doc 23 §5 / doc 34): a Summary / Chart answer of an unencrypted
-    /// app, asked again by the same user with nothing changed (no data write in the tenant database, no metadata or permission change),
+    /// app, or any Table answer (the handler sets MayCacheResult), asked again by the same user with
+    /// nothing changed (no data write in the tenant database, no metadata or permission change),
     /// is sent back as the exact bytes sent the first time, for at most 60 s. Membership is checked by the attribute before this; the
     /// key holds the user and every permission version, so another user or a changed permission never gets this answer.
     /// </summary>

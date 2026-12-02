@@ -71,7 +71,7 @@ public class PagedReportRunResult
     /// Null otherwise.</summary>
     public CrosstabSummaryResult? CrosstabSummary { get; init; }
     /// <summary>Doc 23 §5: this answer may be shared through the report result cache — a Summary / Chart report of an unencrypted app,
-    /// not a masked preview. Never sent to the client (the response DTO does not carry it).</summary>
+    /// or any Table report; never a masked preview. Never sent to the client (the response DTO does not carry it).</summary>
     public bool MayCacheResult { get; set; }
 }
 
@@ -383,8 +383,12 @@ public class RunReportQueryHandler
         _skipCount = query.SkipCount;
         _skipTotals = query.SkipTotals;
         _guardSubject = report.PublicId.ToString();
-        return await RunTableAsync(table, allFields, access, definition, page, pageSize, filterTree, sortFields,
+        var tableResult = await RunTableAsync(table, allFields, access, definition, page, pageSize, filterTree, sortFields,
             effectiveRuntimeFilters, query.QuickSearch, query.QuickSearchFieldIds, query.QuickSearchExact, isMaskedPreview, isAppEncrypted, ct);
+        // Every Table answer may be shared through the report result cache (Redis, ≤ 60 s) — product decision, no encryption guard.
+        // The key (tenant, user, every permission/metadata version, the question) is built by the cache itself.
+        tableResult.MayCacheResult = !isMaskedPreview && !tableResult.IsDataMasked && tableResult.PreparingPercent is null;
+        return tableResult;
     }
 
     /// <summary>Saved filter tree (legacy flat Filters list supported) with the runtime filter tree AND'd on top; the

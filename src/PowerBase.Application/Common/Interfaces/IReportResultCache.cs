@@ -1,7 +1,8 @@
 namespace PowerBase.Application.Common.Interfaces;
 
 /// <summary>
-/// Doc 23 §5 / doc 34: shared cache (Redis) of finished Summary / Chart report answers of unencrypted apps, TTL ≤ 60 s. The key holds
+/// Doc 23 §5 / doc 34: shared cache (Redis) of finished Summary / Chart report answers of unencrypted apps, and of every Table report
+/// answer (the handler decides: <c>MayCacheResult</c>), TTL ≤ 60 s. The key holds
 /// the tenant, the user, every metadata / permission version (<see cref="IMetadataCache.VersionStampAsync"/>), the tenant database's
 /// rowversion counter (any data write in that database moves it) and a hash of the whole question. An answer is stored only when no
 /// write was open as it was read. Off unless ResultCache:Enabled and Redis is configured, and always off with read replicas on.
