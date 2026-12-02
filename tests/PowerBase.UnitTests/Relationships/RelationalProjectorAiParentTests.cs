@@ -53,7 +53,7 @@ public class RelationalProjectorAiParentTests
         });
 
         var search = Substitute.For<IAzureSearchService>();
-        search.IsGridSearchEnabled.Returns(true);
+        search.UseAzure(grid: true);
         search.IsHealthyAsync(default).ReturnsForAnyArgs(Task.FromResult(true));
         search.SearchDocumentsByFilterAsync(default, default, default, default, default, default, default).ReturnsForAnyArgs(ci =>
         {

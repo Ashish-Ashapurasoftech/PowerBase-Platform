@@ -576,7 +576,7 @@ public class CopyRecordsTests
         harness.SourceFields[0].IsSearchable = true;
         harness.SourceFields[0].SearchSlot = "str_01";
         harness.SourceFields[0].IsFilterable = true;
-        harness.AzureSearch.IsGridSearchEnabled.Returns(true);
+        harness.AzureSearch.UseAzure(grid: true);
         harness.AzureSearch.IsHealthyAsync(Arg.Any<CancellationToken>()).Returns(true);
     }
 
@@ -743,7 +743,7 @@ public class CopyRecordsTests
     public async Task Copy_GridSearchDisabled_NeverCallsAzureSearch()
     {
         using var harness = new Harness();
-        harness.AzureSearch.IsGridSearchEnabled.Returns(false);
+        harness.AzureSearch.UseAzure(grid: false);
 
         await harness.Run("{6.EX.'none'}");
 

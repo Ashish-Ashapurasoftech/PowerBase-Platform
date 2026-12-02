@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using Microsoft.Extensions.Logging;
 using System.Text.Json;
+using PowerBase.Application.Common.Configurations;
 using PowerBase.Application.Common.Diagnostics;
 using PowerBase.Application.Common.Formatting;
 using PowerBase.Application.Common.Interfaces;
@@ -378,8 +379,8 @@ public sealed class RelationalProjector : IRelationalProjector
         AppTable parentTable, IReadOnlyList<AppField> parentFields, IReadOnlyDictionary<int, AppField> parentFieldsByFid,
         IReadOnlyList<int> sourceFids, IEnumerable<AppField?> displayKeys, HashSet<long> parentIds, CancellationToken ct)
     {
-        if (_searchService is not { IsGridSearchEnabled: true } || _searchOutbox is null
-            || parentIds.Count == 0 || parentIds.Count > 50
+        if (_searchService is null || !_searchService.UsesAzureAi(DataFeature.Lookup) || _searchOutbox is null
+            || parentIds.Count == 0 || parentIds.Count > _searchService.Limit(DataLimit.RelationshipMaxParents)
             || !parentFieldsByFid.TryGetValue(3, out var idField))
             return null;
 
@@ -779,8 +780,8 @@ public sealed class RelationalProjector : IRelationalProjector
         AppTable childTable, IReadOnlyList<AppField> childFields, IReadOnlyDictionary<long, AppField> childFieldsByFid,
         int refFid, string function, SummarySettings s, IReadOnlyCollection<object> parentKeyValues, FilterGroup? filter, CancellationToken ct)
     {
-        if (_searchService is not { IsGridSearchEnabled: true } || _searchOutbox is null
-            || parentKeyValues.Count == 0 || parentKeyValues.Count > 50
+        if (_searchService is null || !_searchService.UsesAzureAi(DataFeature.Summary) || _searchOutbox is null
+            || parentKeyValues.Count == 0 || parentKeyValues.Count > _searchService.Limit(DataLimit.RelationshipMaxParents)
             || !string.IsNullOrWhiteSpace(s.TargetSubField)
             || HasParentFieldCondition(filter)
             || function is not (SummaryFunctions.Count or SummaryFunctions.DistinctCount or SummaryFunctions.Exists
@@ -836,7 +837,7 @@ public sealed class RelationalProjector : IRelationalProjector
             var targetIndex = isWide ? SearchSlotResolver.GetTableIndexName(childTable.Id) : null;
 
             var aiDocs = await _searchService.SearchDocumentsByFilterAsync(
-                _queryContext.TenantId, childTable.Id, combinedOdata, selectSlots, 2000, targetIndex, ct);
+                _queryContext.TenantId, childTable.Id, combinedOdata, selectSlots, _searchService.Limit(DataLimit.RelationshipMaxDocuments), targetIndex, ct);
             if (aiDocs is null) return null;
 
             var grouped = new Dictionary<string, List<object?>>(StringComparer.Ordinal);
@@ -918,8 +919,8 @@ public sealed class RelationalProjector : IRelationalProjector
         AppTable childTable, IReadOnlyList<AppField> childFields, IReadOnlyDictionary<long, AppField> childFieldsByFid,
         int refFid, IReadOnlyCollection<object> parentKeyValues, FilterGroup? filter, CancellationToken ct)
     {
-        if (_searchService is not { IsGridSearchEnabled: true } || _searchOutbox is null
-            || filter is null || parentKeyValues.Count == 0 || parentKeyValues.Count > 50
+        if (_searchService is null || !_searchService.UsesAzureAi(DataFeature.Summary) || _searchOutbox is null
+            || filter is null || parentKeyValues.Count == 0 || parentKeyValues.Count > _searchService.Limit(DataLimit.RelationshipMaxParents)
             || HasParentFieldCondition(filter)
             || !childFieldsByFid.TryGetValue(refFid, out var refField)
             || !SearchSlotResolver.IsSearchEligible(refField))
@@ -949,7 +950,7 @@ public sealed class RelationalProjector : IRelationalProjector
             if (plan.AiFields.Count > 0)
             {
                 var aiDocs = await _searchService.SearchDocumentsByFilterAsync(
-                    _queryContext.TenantId, childTable.Id, combinedOdata, plan.SelectSlots, 2000, targetIndex, ct);
+                    _queryContext.TenantId, childTable.Id, combinedOdata, plan.SelectSlots, _searchService.Limit(DataLimit.RelationshipMaxDocuments), targetIndex, ct);
                 if (aiDocs is not null)
                 {
                     if (aiDocs.Count == 0) return [];
@@ -964,7 +965,7 @@ public sealed class RelationalProjector : IRelationalProjector
             }
 
             var (aiIds, aiTotal) = await _searchService.SearchRecordsByFilterPagedAsync(
-                _queryContext.TenantId, childTable.Id, combinedOdata, 1, 2000, targetIndex, ct);
+                _queryContext.TenantId, childTable.Id, combinedOdata, 1, _searchService.Limit(DataLimit.RelationshipMaxDocuments), targetIndex, ct);
             if (aiTotal == 0) return [];
 
             IReadOnlyList<Guid> matchedIds;

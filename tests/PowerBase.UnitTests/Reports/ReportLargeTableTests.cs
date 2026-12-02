@@ -307,7 +307,7 @@ public class ReportLargeTableTests
 
     private void SearchIsOnAndMatches(long totalMatches)
     {
-        _searchService.IsGridSearchEnabled.Returns(true);
+        _searchService.UseAzure(grid: true);
         _searchService.IsHealthyAsync(Arg.Any<CancellationToken>()).Returns(true);
         _recordRepo.ListRecordsChangedSinceAsync(Arg.Any<AppTable>(), Arg.Any<DateTime>(), Arg.Any<long>(), Arg.Any<long>(), Arg.Any<int>(), Arg.Any<CancellationToken>())
             .Returns(new List<(long Id, DateTime ChangedOn)>());
@@ -526,7 +526,7 @@ public class ReportLargeTableTests
         _fieldRepo.ListByTableAsync(TableId, Arg.Any<CancellationToken>()).Returns(fields);
         _enforcer.GetTableAccessAsync(Arg.Any<AppTable>(), Arg.Any<IReadOnlyList<AppField>>(), Arg.Any<CancellationToken>())
             .Returns(new TableAccessContext { Unrestricted = true, ViewScope = RecordScopes.AllRecords, VisibleFields = fields, EditableFieldIds = new HashSet<long>() });
-        _searchService.IsGridSearchEnabled.Returns(true);
+        _searchService.UseAzure(grid: true);
         _searchService.IsHealthyAsync(Arg.Any<CancellationToken>()).Returns(true);
         _recordRepo.ListRecordsChangedSinceAsync(Arg.Any<AppTable>(), Arg.Any<DateTime>(), Arg.Any<long>(), Arg.Any<long>(), Arg.Any<int>(), Arg.Any<CancellationToken>())
             .Returns(new List<(long Id, DateTime ChangedOn)>());
@@ -585,7 +585,7 @@ public class ReportLargeTableTests
         _fieldRepo.ListByTableAsync(TableId, Arg.Any<CancellationToken>()).Returns(fields);
         _enforcer.GetTableAccessAsync(Arg.Any<AppTable>(), Arg.Any<IReadOnlyList<AppField>>(), Arg.Any<CancellationToken>())
             .Returns(new TableAccessContext { Unrestricted = true, ViewScope = RecordScopes.AllRecords, VisibleFields = fields, EditableFieldIds = new HashSet<long>() });
-        _searchService.IsGridSearchEnabled.Returns(true);
+        _searchService.UseAzure(grid: true);
         _searchService.IsHealthyAsync(Arg.Any<CancellationToken>()).Returns(true);
         _recordRepo.ListRecordsChangedSinceAsync(Arg.Any<AppTable>(), Arg.Any<DateTime>(), Arg.Any<long>(), Arg.Any<long>(), Arg.Any<int>(), Arg.Any<CancellationToken>())
             .Returns(new List<(long Id, DateTime ChangedOn)>());

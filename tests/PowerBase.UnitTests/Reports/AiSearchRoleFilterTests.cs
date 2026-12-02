@@ -141,7 +141,7 @@ public class AiSearchRoleFilterTests
             }));
 
         var row1Id = Guid.NewGuid();
-        _searchService.IsGridSearchEnabled.Returns(true);
+        _searchService.UseAzure(grid: true);
         _searchService.IsHealthyAsync(Arg.Any<CancellationToken>()).Returns(true);
         _formulaProjector.Project(Arg.Any<IReadOnlyList<AppField>>(), Arg.Any<IReadOnlyList<IReadOnlyDictionary<string, object?>>>(), Arg.Any<IReadOnlyList<IReadOnlyDictionary<long, object?>>?>(), Arg.Any<AppTable?>())
             .Returns([new Dictionary<long, object?>()]);

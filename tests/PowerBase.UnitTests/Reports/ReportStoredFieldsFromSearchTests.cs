@@ -83,7 +83,8 @@ public class ReportStoredFieldsFromSearchTests
     private readonly IMaterializedFieldState _materialized = Substitute.For<IMaterializedFieldState>();
     private readonly ILogger<RunReportQueryHandler> _logger = Substitute.For<ILogger<RunReportQueryHandler>>();
 
-    private (RunReportQueryHandler Sut, Guid ReportId) Arrange(IReadOnlyDictionary<long, bool> inSearch)
+    private (RunReportQueryHandler Sut, Guid ReportId) Arrange(IReadOnlyDictionary<long, bool> inSearch,
+        long filterFid = 105, string filterOperator = "gt", string filterValue = "5")
     {
         var table = new AppTable { Id = TableId, PublicId = Guid.NewGuid(), Name = "Projects", PhysicalTableName = PhysicalNaming.TableName(TableId) };
         var fields = Fields();
@@ -96,7 +97,7 @@ public class ReportStoredFieldsFromSearchTests
                 FilterTree = new FilterGroup
                 {
                     Logic = "and",
-                    Nodes = [new FilterNode { Condition = new FilterCondition { FieldId = 105, Operator = "gt", Value = "5" } }],
+                    Nodes = [new FilterNode { Condition = new FilterCondition { FieldId = filterFid, Operator = filterOperator, Value = filterValue } }],
                 },
             }),
         };
@@ -111,7 +112,7 @@ public class ReportStoredFieldsFromSearchTests
         _materialized.ReadyFieldIdsAsync(Arg.Any<CancellationToken>()).Returns(new HashSet<long> { 105 });
         _materialized.SearchIndexedFieldsAsync(Arg.Any<CancellationToken>()).Returns(inSearch);
 
-        _search.IsGridSearchEnabled.Returns(true);
+        _search.UseAzure(grid: true);
         _search.IsHealthyAsync(Arg.Any<CancellationToken>()).Returns(true);
         _recordRepo.ListRecordsChangedSinceAsync(Arg.Any<AppTable>(), Arg.Any<DateTime>(), Arg.Any<long>(), Arg.Any<long>(), Arg.Any<int>(), Arg.Any<CancellationToken>())
             .Returns(new List<(long Id, DateTime ChangedOn)>());
@@ -143,6 +144,31 @@ public class ReportStoredFieldsFromSearchTests
             Arg.Is<string?>(o => o != null && o.Contains("num_02")), 1, 20, Arg.Any<IReadOnlyList<string>?>(), Arg.Any<string?>(), Arg.Any<CancellationToken>());
         result.Items.Should().ContainSingle(string.Join(" | ", _logger.ReceivedCalls().SelectMany(c => c.GetArguments()).OfType<Exception>().Select(e => e.ToString())));
         result.TotalCount.Should().Be(1);
+    }
+
+    [Fact]
+    public async Task A_filter_on_an_in_AI_summary_stays_on_SQL_when_relationship_search_is_off()
+    {
+        var (sut, reportId) = Arrange(new Dictionary<long, bool> { [105] = true });
+        _search.UseAzure(grid: true, relationships: false);
+
+        await sut.HandleAsync(new RunReportQuery(reportId, 1, 20));
+
+        await _search.DidNotReceiveWithAnyArgs().SearchRecordsPagedAsync(default, default, default, default, default, default, default, default, default);
+        await _search.DidNotReceiveWithAnyArgs().SearchRecordsByFilterPagedAsync(default, default, default!, default, default, default, default);
+        await _materialized.DidNotReceive().SearchIndexedFieldsAsync(Arg.Any<CancellationToken>());   // not even asked which fields are in the index
+    }
+
+    [Fact]
+    public async Task A_filter_on_a_plain_field_still_uses_the_index_when_relationship_search_is_off()
+    {
+        var (sut, reportId) = Arrange(new Dictionary<long, bool> { [105] = true }, filterFid: 103, filterOperator: "eq", filterValue: "Engineering");
+        _search.UseAzure(grid: true, relationships: false);
+
+        await sut.HandleAsync(new RunReportQuery(reportId, 1, 20));
+
+        await _search.Received().SearchRecordsPagedAsync(Arg.Any<long>(), TableId, Arg.Any<string?>(),
+            Arg.Is<string?>(o => o != null && o.Contains("str_01")), 1, 20, Arg.Any<IReadOnlyList<string>?>(), Arg.Any<string?>(), Arg.Any<CancellationToken>());
     }
 
     [Fact]
