@@ -227,6 +227,9 @@ public class UpdateFieldCommandHandler
                 // Refuse the switch if a Summary field built on this field couldn't aggregate the new type.
                 await SummaryDependencyGuard.EnsureTypeChangeKeepsSummariesValidAsync(
                     existing, displayAs, _relRepo, _tableRepo, _fieldRepo, ct);
+                // …or if a Lookup of it used as another relationship's reference field would no longer suit that key.
+                if (await Relationships.LookupAsReference.FindTypeChangeProblemAsync(table, existing, displayAs, _relRepo, _tableRepo, _fieldRepo, ct) is { } lookupReferenceProblem)
+                    throw new ConflictException(lookupReferenceProblem);
 
                 // Bring a legacy INT (pre-migration Rating) column up to DECIMAL(18,4) first —
                 // a no-op for every field created after that migration, since Number/Currency/

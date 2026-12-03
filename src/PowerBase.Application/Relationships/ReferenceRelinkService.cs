@@ -75,6 +75,13 @@ public sealed class ReferenceRelinkService(
 
     private readonly Dictionary<long, IReadOnlyList<Target>> _targets = new();
 
+    /// <summary>A calculated Reference made from a Lookup (<c>ReferenceSettings.SourceLookupFid</c>) whose Lookup pulls
+    /// <see cref="Source"/> of this table through <see cref="UpstreamReference"/>: when a record's source value changes, the children
+    /// pointing at it get their calculated Reference worked out again.</summary>
+    private sealed record Dependent(AppTable Child, AppField UpstreamReference, AppField Source);
+
+    private readonly Dictionary<long, IReadOnlyList<Dependent>> _dependents = new();
+
     public async Task<RelinkSnapshot?> SnapshotAsync(
         AppTable parent, IReadOnlyList<AppField> fields, Guid recordPublicId, IEnumerable<long> writtenFids,
         IDbTransaction? transaction, CancellationToken ct = default)
@@ -83,10 +90,12 @@ public sealed class ReferenceRelinkService(
         {
             var written = writtenFids.ToHashSet();
             var targets = await TargetsAsync(parent, ct);
-            if (!targets.Any(t => written.Contains(t.Key.Fid!.Value))) return null;
+            var dependents = await DependentsAsync(parent, ct);
+            if (!targets.Any(t => written.Contains(t.Key.Fid!.Value)) && !dependents.Any(d => written.Contains(d.Source.Fid!.Value)))
+                return null;
 
             var row = await records.GetByPublicIdAsync(parent, fields, recordPublicId, transaction, ct);
-            var values = targets.Select(t => t.Key).DistinctBy(k => k.Id)
+            var values = targets.Select(t => t.Key).Concat(dependents.Select(d => d.Source)).DistinctBy(k => k.Id)
                 .ToDictionary(k => (long)k.Fid!.Value, k => row.GetValueOrDefault(PhysicalNaming.GetPhysicalColumnName(k)));
             return new RelinkSnapshot(Convert.ToInt64(row["Id"]), values);
         }
@@ -126,7 +135,9 @@ public sealed class ReferenceRelinkService(
         {
             var targets = await TargetsAsync(parent, ct);
             var keyFids = KeyFids(targets);
-            if (keyFids.Count == 0) return;
+            // A source value some child's Lookup-made Reference is worked out from: its children are worked out again.
+            var sourceFids = (await DependentsAsync(parent, ct)).Select(d => (long)d.Source.Fid!.Value).ToHashSet();
+            if (keyFids.Count == 0 && sourceFids.Count == 0) return;
 
             // Only a key this write set to a new, non-blank value: a child already had its chance to match the key the record held before.
             var changed = before
@@ -141,7 +152,11 @@ public sealed class ReferenceRelinkService(
                 .Where(r => calculatedKeyFids.Any(fid => written.TryGetValue(fid, out var now) && !SameKey(r.Values.GetValueOrDefault(fid), now)))
                 .Select(r => r.RecordId).ToList();
 
-            var queued = (changed.Count == 1 ? changed : []).Union(unlinkable).ToList();
+            var sourceChanged = sourceFids.Count == 0 ? [] : before
+                .Where(r => sourceFids.Any(fid => written.TryGetValue(fid, out var now) && !SameKey(r.Values.GetValueOrDefault(fid), now)))
+                .Select(r => r.RecordId).ToList();
+
+            var queued = (changed.Count == 1 ? changed : []).Union(unlinkable).Union(sourceChanged).ToList();
             if (queued.Count > 0) await queue.EnqueueAfterCommitAsync(parent.Id, queued, ct);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
@@ -159,7 +174,26 @@ public sealed class ReferenceRelinkService(
         catch (NotFoundException) { return 0; } // the table was deleted since the job was queued: nothing to link
 
         var targets = await TargetsAsync(parent, ct);
-        if (targets.Count == 0) return 0;
+        var dependents = await DependentsAsync(parent, ct);
+        if (targets.Count == 0 && dependents.Count == 0) return 0;
+
+        // Children whose Lookup-made Reference reads these records (through the Lookup's own Reference): worked out again from the
+        // Lookup's value as it is now, exactly as a save of each child would. Running it again changes nothing.
+        var recalculated = 0;
+        if (calculatedReferences is not null)
+            foreach (var dependent in dependents)
+            {
+                var childIds = new HashSet<long>();
+                foreach (var ids in parentRecordIds.Distinct().Chunk(ReadBatchSize))
+                    foreach (var row in await records.ListRowsByReferenceAsync(
+                                 dependent.Child, [dependent.UpstreamReference], dependent.UpstreamReference.Fid!.Value,
+                                 ids.Select(id => (object)id).ToList(), filterTree: null, ct: ct))
+                        if (row.TryGetValue("Id", out var id) && id is not null) childIds.Add(Convert.ToInt64(id));
+                if (childIds.Count == 0) continue;
+                var childFields = await fields.ListByTableAsync(dependent.Child.Id, ct);
+                recalculated += await calculatedReferences.RecalculateAsync(dependent.Child, childFields, childIds.ToList(), writtenFids: null, ct);
+            }
+        if (targets.Count == 0) return recalculated;
 
         // Each parent's key as it is now: it may have changed again, or the record been deleted (then it is not read), since the job
         // was queued. The repository returns the value decrypted.
@@ -175,7 +209,7 @@ public sealed class ReferenceRelinkService(
         // still linked to it are re-checked.
         var parents = parentRecordIds.Distinct()
             .Select(id => new RelinkParent(id, valuesById.TryGetValue(id, out var v) ? v : new Dictionary<long, object?>())).ToList();
-        var linked = 0;
+        var linked = recalculated;
         foreach (var target in targets)
             linked += await RelinkTargetAsync(parent, target, parents, ct);
         return linked;
@@ -281,9 +315,38 @@ public sealed class ReferenceRelinkService(
     }
 
     private static bool IsCalculated(AppField reference)
-        => !string.IsNullOrWhiteSpace(FormulaTypeMap.ParseReferenceSettings(reference.Settings)?.FormulaExpression);
+        => CalculatedReferenceResolver.IsCalculatedField(reference);
 
     private static IReadOnlySet<long> KeyFids(IReadOnlyList<Target> targets) => targets.Select(t => (long)t.Key.Fid!.Value).ToHashSet();
+
+    /// <summary>The Lookup-made calculated References whose Lookup pulls a field of <paramref name="parent"/> through a relationship in
+    /// which it is the parent, read once per scope.</summary>
+    private async Task<IReadOnlyList<Dependent>> DependentsAsync(AppTable parent, CancellationToken ct)
+    {
+        if (_dependents.TryGetValue(parent.Id, out var known)) return known;
+
+        var found = new List<Dependent>();
+        var rels = await relationships.ListByParentTableAsync(parent.Id, ct);
+        IReadOnlyList<AppField>? parentFields = null;
+        foreach (var childTableId in rels.Where(r => !r.IsDeleted).Select(r => r.ChildTableId).Distinct())
+        {
+            var childFields = await fields.ListByTableAsync(childTableId, ct);
+            foreach (var reference in childFields.Where(f => f.TypeCode == "Reference" && !f.IsDeleted))
+            {
+                if (FormulaTypeMap.ParseReferenceSettings(reference.Settings)?.SourceLookupFid is not int lookupFid) continue;
+                var lookup = childFields.FirstOrDefault(f => f.Fid == lookupFid && f.TypeCode == "Lookup" && !f.IsDeleted);
+                var ls = FormulaTypeMap.ParseLookupSettings(lookup?.Settings);
+                if (ls?.SourceTableId != parent.Id || ls.SourceFid is not int sourceFid || ls.ReferenceFid is not int upstreamFid) continue;
+                var upstream = childFields.FirstOrDefault(f => f.Fid == upstreamFid && f.TypeCode == "Reference" && !f.IsDeleted);
+                parentFields ??= await fields.ListByTableAsync(parent.Id, ct);
+                var source = parentFields.FirstOrDefault(f => f.Fid == sourceFid && !f.IsDeleted);
+                if (upstream is null || source is null || PhysicalNaming.IsComputedTypeCode(source.TypeCode)) continue;
+                var child = childTableId == parent.Id ? parent : await tables.GetByIdAsync(childTableId, ct);
+                found.Add(new Dependent(child, upstream, source));
+            }
+        }
+        return _dependents[parent.Id] = found;
+    }
 
     /// <summary>The relationships in which <paramref name="parent"/> is the parent and whose Reference keeps unmatched text, read once
     /// per scope (a request, or one job of the worker).</summary>

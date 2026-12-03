@@ -98,6 +98,9 @@ public class UpdateReferenceFormulaCommandHandler
         var rel = settings.RelationshipId is long relId ? await _relRepo.GetByIdAsync(relId, ct) : null;
         if (rel is null || settings.ParentTableId is null)
             throw Invalid("fieldId", "This reference field has no relationship.");
+        // Made from a Lookup: its parent comes from that Lookup's value, so it can't take a formula as well.
+        if (settings.SourceLookupFid is not null)
+            throw Invalid("fieldId", "This reference is worked out from a lookup field, so it can't have a formula.");
 
         var wasCalculated = !string.IsNullOrWhiteSpace(settings.FormulaExpression);
         var expression = command.Expression?.Trim();

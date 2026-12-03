@@ -29,11 +29,30 @@ public static class CalculatedReferenceResolver
         {
             if (f.TypeCode != "Reference" || !f.Fid.HasValue) continue;
             var s = FormulaTypeMap.ParseReferenceSettings(f.Settings);
-            if (s is null || string.IsNullOrWhiteSpace(s.FormulaExpression) || s.ParentTableId is null) continue;
+            if (!IsCalculated(s) || s!.ParentTableId is null) continue;
             (found ??= []).Add((f, s));
         }
         return found ?? (IReadOnlyList<(AppField, ReferenceSettings)>)[];
     }
+
+    /// <summary>True for a calculated Reference's settings: its parent is worked out from a formula
+    /// (<see cref="ReferenceSettings.FormulaExpression"/>) or from a child Lookup's value (<see cref="ReferenceSettings.SourceLookupFid"/>).</summary>
+    public static bool IsCalculated(ReferenceSettings? settings) =>
+        settings is not null && (!string.IsNullOrWhiteSpace(settings.FormulaExpression) || settings.SourceLookupFid is not null);
+
+    /// <summary>True when <paramref name="field"/> is a calculated Reference (see <see cref="IsCalculated(ReferenceSettings?)"/>).</summary>
+    public static bool IsCalculatedField(AppField? field) =>
+        field?.TypeCode == "Reference" && IsCalculated(FormulaTypeMap.ParseReferenceSettings(field.Settings));
+
+    /// <summary>The Lookup a Lookup-made calculated Reference reads, when it still exists and pulls through a stored Reference.</summary>
+    private static AppField? SourceLookupOf(ReferenceSettings settings, IReadOnlyList<AppField> fields) =>
+        settings.SourceLookupFid is int fid ? fields.FirstOrDefault(f => f.Fid == fid && f.TypeCode == "Lookup" && !f.IsDeleted) : null;
+
+    /// <summary>Whether a write of <paramref name="writtenFids"/> can change the Lookup's value: it sets the Reference the Lookup
+    /// pulls through (or the Lookup itself, which a client may send and which is then ignored).</summary>
+    private static bool LookupInputWritten(AppField lookup, IReadOnlyCollection<long> writtenFids) =>
+        writtenFids.Contains(lookup.Fid!.Value)
+        || (FormulaTypeMap.ParseLookupSettings(lookup.Settings)?.ReferenceFid is int refFid && writtenFids.Contains(refFid));
 
     /// <summary>The submitted values without those for calculated References: a user, form or API call cannot choose the
     /// parent of a calculated Reference, so what they send for it is dropped before the write is checked.</summary>
@@ -78,19 +97,32 @@ public static class CalculatedReferenceResolver
         foreach (var (field, settings) in calculated)
         {
             var fid = (long)field.Fid!.Value;
-            var expected = FormulaTypeMap.ParseExpected(settings.FormulaResultType) ?? FormulaType.Text;
-            var compiled = engine.Compile(settings.FormulaExpression!, schema, expected, aliasSchema);
-            if (compiled.HasErrors) continue;
-
-            if (writtenFids is not null
-                && !compiled.UsesDynamicFieldReference
-                && !compiled.ReferencedFieldIds.Any(writtenFids.Contains)
-                && !ControllingFieldWritten(settings, fields, writtenFids))
-                continue;
-
             string? keyText;
-            try { keyText = KeyText(FormulaRawValue.ToRaw(engine.Evaluate(compiled, context, options))); }
-            catch (FormulaEvaluationException) { continue; }
+            if (settings.SourceLookupFid is not null)
+            {
+                // Made from a Lookup: the key is the Lookup's value — the source field on the parent its own Reference points at.
+                if (SourceLookupOf(settings, fields) is not { } lookup) continue;
+                if (writtenFids is not null && !LookupInputWritten(lookup, writtenFids) && !ControllingFieldWritten(settings, fields, writtenFids))
+                    continue;
+                var lookupValue = await LookupValueAsync(lookup, fields, values, tableRepo, fieldRepo, recordRepo, null, ct);
+                if (!lookupValue.Known) continue;
+                keyText = KeyText(lookupValue.Value);
+            }
+            else
+            {
+                var expected = FormulaTypeMap.ParseExpected(settings.FormulaResultType) ?? FormulaType.Text;
+                var compiled = engine.Compile(settings.FormulaExpression!, schema, expected, aliasSchema);
+                if (compiled.HasErrors) continue;
+
+                if (writtenFids is not null
+                    && !compiled.UsesDynamicFieldReference
+                    && !compiled.ReferencedFieldIds.Any(writtenFids.Contains)
+                    && !ControllingFieldWritten(settings, fields, writtenFids))
+                    continue;
+
+                try { keyText = KeyText(FormulaRawValue.ToRaw(engine.Evaluate(compiled, context, options))); }
+                catch (FormulaEvaluationException) { continue; }
+            }
 
             var originalFid = OriginalFieldOf(settings, fields)?.Fid;
             if (string.IsNullOrWhiteSpace(keyText))
@@ -188,8 +220,7 @@ public static class CalculatedReferenceResolver
 
     private static readonly IReadOnlyDictionary<long, object?> NoOverrides = new Dictionary<long, object?>();
 
-    private static bool IsCalculated(AppField field) =>
-        field.TypeCode == "Reference" && !string.IsNullOrWhiteSpace(FormulaTypeMap.ParseReferenceSettings(field.Settings)?.FormulaExpression);
+    private static bool IsCalculated(AppField field) => IsCalculatedField(field);
 
     /// <summary>True when a write sets one of the filter's controlling fields (or, for a controlling Lookup, the Reference
     /// it pulls through): the parent must be judged again even when the formula's result doesn't change.</summary>
@@ -255,10 +286,20 @@ public static class CalculatedReferenceResolver
         Dictionary<long, string>? keyTextByRow = null)
     {
         var parentIdByRow = new Dictionary<long, long?>(rows.Count);
-        var expected = FormulaTypeMap.ParseExpected(settings.FormulaResultType) ?? FormulaType.Text;
-        var aliasSchema = await AppTableAliasSchema.BuildAsync(tableRepo, table.AppId, ct);
-        var compiled = engine.Compile(settings.FormulaExpression!, new AppFieldSchema(fields), expected, aliasSchema);
-        if (compiled.HasErrors) return parentIdByRow;
+        // Made from a Lookup: each row's key is the Lookup's value (read once per parent of the Lookup's own Reference).
+        var lookup = settings.SourceLookupFid is not null ? SourceLookupOf(settings, fields) : null;
+        if (settings.SourceLookupFid is not null && lookup is null) return parentIdByRow;
+        var lookupRefFid = lookup is null ? null : FormulaTypeMap.ParseLookupSettings(lookup.Settings)?.ReferenceFid;
+        var lookupRefField = lookupRefFid is int lrf ? fields.FirstOrDefault(f => f.Fid == lrf) : null;
+        var lookupValues = new Dictionary<string, (bool Known, object? Value)>();
+        CompiledFormula? compiled = null;
+        if (lookup is null)
+        {
+            var expected = FormulaTypeMap.ParseExpected(settings.FormulaResultType) ?? FormulaType.Text;
+            var aliasSchema = await AppTableAliasSchema.BuildAsync(tableRepo, table.AppId, ct);
+            compiled = engine.Compile(settings.FormulaExpression!, new AppFieldSchema(fields), expected, aliasSchema);
+            if (compiled.HasErrors) return parentIdByRow;
+        }
 
         var parent = await tableRepo.GetByIdAsync(settings.ParentTableId!.Value, ct);
         var rel = settings.RelationshipId is long relId && relRepo is not null ? await relRepo.GetByIdAsync(relId, ct) : null;
@@ -277,10 +318,22 @@ public static class CalculatedReferenceResolver
             var rowId = Convert.ToInt64(idValue);
             parentIdByRow[rowId] = null;
 
-            var context = new CrossTableRecordContext(new StructuredValueContext(new RowRecordContext(row, fidToColumn), fields), crossTable);
             string? keyText;
-            try { keyText = KeyText(FormulaRawValue.ToRaw(engine.Evaluate(compiled, context, options))); }
-            catch (FormulaEvaluationException) { continue; }
+            if (lookup is not null)
+            {
+                if (lookupRefField is null) continue;
+                var refValue = row.TryGetValue(PhysicalNaming.GetPhysicalColumnName(lookupRefField), out var rv) && rv is not DBNull ? rv : null;
+                var lookupValue = await LookupValueAsync(lookup, fields, new Dictionary<long, object?> { [lookupRefFid!.Value] = refValue },
+                    tableRepo, fieldRepo, recordRepo, lookupValues, ct);
+                if (!lookupValue.Known) continue;
+                keyText = KeyText(lookupValue.Value);
+            }
+            else
+            {
+                var context = new CrossTableRecordContext(new StructuredValueContext(new RowRecordContext(row, fidToColumn), fields), crossTable);
+                try { keyText = KeyText(FormulaRawValue.ToRaw(engine.Evaluate(compiled!, context, options))); }
+                catch (FormulaEvaluationException) { continue; }
+            }
             if (keyTextByRow is not null && !string.IsNullOrWhiteSpace(keyText)) keyTextByRow[rowId] = keyText;
             if (KeyFieldResolver.ConvertToColumnType(key, keyText) is { } typed) typedKeyByRow[rowId] = typed;
         }
@@ -353,7 +406,12 @@ public static class CalculatedReferenceResolver
         foreach (var (field, settings) in calculated)
         {
             var fid = (long)field.Fid!.Value;
-            if (writtenFids is not null && !writtenFids.Contains(fid))
+            if (writtenFids is not null && !writtenFids.Contains(fid) && settings.SourceLookupFid is not null)
+            {
+                if (SourceLookupOf(settings, fields) is not { } lookup
+                    || (!LookupInputWritten(lookup, writtenFids) && !ControllingFieldWritten(settings, fields, writtenFids))) continue;
+            }
+            else if (writtenFids is not null && !writtenFids.Contains(fid))
             {
                 var expected = FormulaTypeMap.ParseExpected(settings.FormulaResultType) ?? FormulaType.Text;
                 var compiled = engine.Compile(settings.FormulaExpression!, schema, expected, aliasSchema);

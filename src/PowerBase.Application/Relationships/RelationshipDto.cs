@@ -14,6 +14,10 @@ public sealed class RelationshipDto
     public string ChildSingularLabel { get; init; } = string.Empty;
     public int ReferenceFid { get; init; }
     public string ReferenceFieldName { get; init; } = string.Empty;
+    /// <summary>Fid of the child Lookup used as this relationship's reference field (Quickbase: a lookup as the reference), or null.
+    /// <see cref="ReferenceFid"/> is then the hidden calculated Reference that holds the parent's Record ID, and
+    /// <see cref="ReferenceFieldName"/> is the Lookup's name.</summary>
+    public int? SourceLookupFid { get; init; }
     /// <summary>Fid of the reference proxy (a lookup of this relationship or a formula field on the child table), or
     /// null when there is none. Mirrors <see cref="Relationship.ProxyFieldId"/>.</summary>
     public int? ProxyFid { get; init; }
