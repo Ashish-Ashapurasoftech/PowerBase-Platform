@@ -36,7 +36,7 @@ public sealed partial class Commands
         int tables = 0, matching = 0, differences = 0, broken = 0;
         foreach (var (tableMapId, ctx) in contexts)
         {
-            var r = await checker.CheckTableAsync(ctx, sample, ct);
+            var r = await checker.CheckTableAsync(ctx, sample, ct, showValues: c.Config.GetValue("Migration:Gate6ShowValues", false));
             if (r.Fields == 0 && r.NotComparableFields == 0) continue;
             tables++;
             if (r.Mismatches == 0 && r.MissingRecords == 0) matching++;

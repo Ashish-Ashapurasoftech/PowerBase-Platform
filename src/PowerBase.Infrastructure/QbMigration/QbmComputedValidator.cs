@@ -16,7 +16,9 @@ public sealed class QbmComputedValidator(IQuickBaseClient client, ITenantConnect
     public const string BrokenFormulaNote = "FORMULA_SAVED_BROKEN";
     private const int IdsPerQuickBaseQuery = 100;
 
-    public async Task<QbComputedCheck.Result> CheckTableAsync(QbmTableContext ctx, int sampleSize, CancellationToken ct = default)
+    /// <param name="showValues">Values go into qbm.Issue and the report only when asked for (Migration:Gate6ShowValues). A computed
+    /// field can carry data from an encrypted field elsewhere (a lookup's source, a formula's input), so by default no value is shown.</param>
+    public async Task<QbComputedCheck.Result> CheckTableAsync(QbmTableContext ctx, int sampleSize, CancellationToken ct = default, bool showValues = false)
     {
         var computed = ctx.Mappings.Where(m => m.Action == QbFieldAction.Computed && m.PbFid is not null
                                                && m.Qb.Mode is "formula" or "lookup" or "summary"
@@ -58,7 +60,7 @@ public sealed class QbmComputedValidator(IQuickBaseClient client, ITenantConnect
             var fid = m.PbFid!.Value;
             var pbField = pbFields.GetValueOrDefault(fid);
             return QbComputedCheck.Classify(fid, m.Qb.Label, m.Qb.FieldType, pbField?.TypeCode, settings.GetValueOrDefault(fid), broken.Contains(fid),
-                table.AppEncrypted || pbField?.IsEncrypted == true);
+                !showValues || table.AppEncrypted || pbField?.IsEncrypted == true);
         }).ToList();
         // QuickBase field id = PowerBase Fid (the QBL import keeps them), so one fid names the field on both sides.
         var select = new[] { QbSystemFids.RecordId }.Concat(fields.Where(f => f.Broken || f.Kind != QbComputedCheck.FieldKind.NotComparable).Select(f => f.Fid)).Distinct().ToList();

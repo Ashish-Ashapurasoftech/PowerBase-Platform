@@ -280,9 +280,9 @@ public static class QbComputedCheck
         var e = type == "checkbox" ? (Bool(qb) ? "1" : "0") : Canonical(type, qb);
         var a = type == "checkbox" ? (Bool(pb) ? "1" : "0") : Canonical(type, pb);
         if (f.Hide)
-            return e is null ? "QuickBase is empty, PowerBase has a value (encrypted data, values not shown)"
-                : a is null ? (present ? "QuickBase has a value, PowerBase is empty (encrypted data, values not shown)" : "QuickBase has a value, PowerBase returned none (encrypted data, values not shown)")
-                : "values differ (encrypted data, values not shown)";
+            return e is null ? "QuickBase is empty, PowerBase has a value (values not shown)"
+                : a is null ? (present ? "QuickBase has a value, PowerBase is empty (values not shown)" : "QuickBase has a value, PowerBase returned none (values not shown)")
+                : "values differ (values not shown)";
         return $"QuickBase {Show(e)}, PowerBase {(present ? Show(a) : "(not returned)")}";
     }
 
