@@ -68,8 +68,14 @@ public static class QbFieldMapper
         }
 
         if (qb.IsComputed)
+        {
+            // Computed in QuickBase but a stored field in PowerBase (the QBL import made e.g. a formula relationship key a
+            // Reference): PowerBase never calculates it, so QuickBase's calculated value is copied like any stored value.
+            if (StoresComputedValue(qb, pb))
+                return new(qb, pb!.Fid, pb.TypeCode, QbFieldAction.Load, $"Computed in QuickBase ({qb.Mode}), stored in PowerBase: QuickBase's value is copied.");
             return new(qb, pb?.Fid, pb?.TypeCode, QbFieldAction.Computed,
                 pb is null ? "Computed in QuickBase; no PowerBase field (not written either way)." : null);
+        }
 
         if (pb is null)
             return qb.FieldType.Equals("file", StringComparison.OrdinalIgnoreCase)
@@ -96,6 +102,21 @@ public static class QbFieldMapper
             ? null : $"Label differs: QuickBase '{qb.Label}', PowerBase '{pbLabel}'.";
         return new(qb, pb.Fid, pb.TypeCode, QbFieldAction.Load, reason);
     }
+
+    /// <summary>A QuickBase formula / lookup / summary whose PowerBase field is an ordinary stored field of a compatible type,
+    /// or plain Text for a date / time / number result (the QBL import made some date lookups Text; QuickBase's value is then
+    /// kept as its ISO text, e.g. 2026-06-30). Relationship (dblink) fields, system, hidden, placeholder, computed, range and
+    /// file fields never qualify.</summary>
+    public static bool StoresComputedValue(QbField qb, AppField? pb) =>
+        pb is not null && qb.Mode is "formula" or "lookup" or "summary" && !qb.FieldType.Equals("dblink", StringComparison.OrdinalIgnoreCase)
+        && !pb.IsSystem && !pb.IsHidden && pb.Description?.StartsWith(PlaceholderMarker, StringComparison.Ordinal) != true
+        && !PhysicalNaming.IsComputedTypeCode(pb.TypeCode) && !PhysicalNaming.IsRangeTypeCode(pb.TypeCode) && pb.TypeCode != "File"
+        && ((Compatible.TryGetValue(qb.FieldType, out var allowed) && allowed.Contains(pb.TypeCode))
+            || (pb.TypeCode == "Text" && ComputedAsText.Contains(qb.FieldType)));
+
+    /// <summary>QuickBase result types whose value reads the same as plain text (no user, list or link structure).</summary>
+    private static readonly HashSet<string> ComputedAsText = new(StringComparer.OrdinalIgnoreCase)
+        { "date", "timestamp", "timeofday", "numeric", "currency", "percent", "rating", "duration" };
 
     /// <summary>"Address: Street 1" gives street1. QuickBase names sub-fields after their composite field.</summary>
     public static string? AddressKeyOf(string label)

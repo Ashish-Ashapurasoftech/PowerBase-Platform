@@ -50,11 +50,25 @@ public sealed class QbmChunkLoader(ITenantConnectionFactory connections, IEncryp
         try
         {
             await EnsureNoPowerBaseRecordsAsync(conn, tx, table, "Id >= @from AND Id < @to", new { from = range.From, to = range.To }, ct);
+            // A reload must not lose the file attachments the files command copied (a record copy never carries them).
+            var fileColumns = FileColumns(fields);
+            if (fileColumns.Count > 0)
+                // No parameters on purpose, so the #table outlives this statement (the range bounds are numbers).
+                await conn.ExecuteAsync(new CommandDefinition(
+                    $"SELECT Id, {string.Join(", ", fileColumns)} INTO #qbm_files FROM {tableName} WHERE Id >= {range.From} AND Id < {range.To} " +
+                    $"AND ({string.Join(" OR ", fileColumns.Select(c => $"{c} IS NOT NULL"))})",
+                    transaction: tx, commandTimeout: 600, cancellationToken: ct));
             await conn.ExecuteAsync(new CommandDefinition(
                 // A replay clears the chunk's earlier rows first. On a wide table (Sessions: 163 columns, 39 indexes) 12,000 rows take longer
                 // than SQL's 30 s default when several chunks run at once and the database throttles log writes.
                 $"DELETE FROM {tableName} WHERE Id >= @from AND Id < @to", new { from = range.From, to = range.To }, tx, commandTimeout: 600, cancellationToken: ct));
             await BulkAsync(conn, tx, tableName, data, ct);
+            if (fileColumns.Count > 0)
+                await conn.ExecuteAsync(new CommandDefinition($"""
+                    UPDATE t SET {string.Join(", ", fileColumns.Select(c => $"t.{c} = k.{c}"))}
+                    FROM {tableName} t JOIN #qbm_files k ON k.Id = t.Id;
+                    DROP TABLE #qbm_files;
+                    """, transaction: tx, commandTimeout: 600, cancellationToken: ct));
 
             var marked = await conn.ExecuteAsync(new CommandDefinition("""
                 UPDATE qbm.Chunk SET Status = 'done', RowsRead = @count, RowsWritten = @count, Checksum = @checksum,

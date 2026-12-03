@@ -55,6 +55,35 @@ public class QbFieldMapperTests
     }
 
     [Fact]
+    public void Computed_in_quickbase_but_stored_in_powerbase_is_copied()
+    {
+        // e.g. a formula used as a relationship key that the QBL import made a Reference, or a lookup kept as a plain number
+        MapOne(new(46, "Settings Proxy", "numeric", "formula", []), Pb(46, "Reference", "Settings Proxy")).Action.Should().Be(QbFieldAction.Load);
+        MapOne(new(12, "Rate", "numeric", "lookup", []), Pb(12, "Number", "Rate")).Action.Should().Be(QbFieldAction.Load);
+        MapOne(new(13, "Hours", "numeric", "summary", []), Pb(13, "Number", "Hours")).Action.Should().Be(QbFieldAction.Load);
+    }
+
+    [Fact]
+    public void Computed_in_quickbase_with_an_incompatible_or_helper_powerbase_field_stays_computed()
+    {
+        MapOne(new(14, "Util", "percent", "formula", []), Pb(14, "Reference", "Util")).Action.Should().Be(QbFieldAction.Computed);
+        var hidden = Pb(15, "Number", "Helper");
+        hidden.IsHidden = true;
+        MapOne(new(15, "Helper", "numeric", "formula", []), hidden).Action.Should().Be(QbFieldAction.Computed);
+        MapOne(new(16, "Link", "dblink", "formula", []), Pb(16, "Text", "Link")).Action.Should().Be(QbFieldAction.Computed);
+        MapOne(new(17, "Assigned", "user", "lookup", []), Pb(17, "Text", "Assigned")).Action.Should().Be(QbFieldAction.Computed);
+    }
+
+    [Fact]
+    public void A_computed_date_or_number_kept_as_text_in_powerbase_is_copied_as_text()
+    {
+        // CARES Management: the QBL import made the date lookup "Client - Latest Summer Gap Task" a Text field.
+        MapOne(new(262, "Latest Gap Task", "date", "lookup", []), Pb(262, "Text", "Latest Gap Task")).Action.Should().Be(QbFieldAction.Load);
+        MapOne(new(24, "Age", "numeric", "lookup", []), Pb(24, "Text", "Age")).Action.Should().Be(QbFieldAction.Load);
+        MapOne(new(25, "Notes", "date", "lookup", []), Pb(25, "TextMultiLine", "Notes")).Action.Should().Be(QbFieldAction.Computed);
+    }
+
+    [Fact]
     public void Stored_in_quickbase_but_computed_in_powerbase_blocks()
     {
         MapOne(new(8, "Total", "numeric", null, []), Pb(8, "Formula_Number", "Total")).Action.Should().Be(QbFieldAction.Block);

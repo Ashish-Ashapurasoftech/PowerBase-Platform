@@ -59,11 +59,25 @@ public sealed class QbKeysetReader(IQuickBaseClient client)
             ? modified : null;
     }
 
-    /// <summary>Date Modified of the given Record IDs that QuickBase still has (null when unreadable), asked 100 at a time.</summary>
+    /// <summary>Above this many Record IDs, reading Record ID + Date Modified of the whole table page by page costs fewer
+    /// QuickBase requests than asking 100 ids at a time (e.g. 2.5M ids: ~25,000 requests by id, a few hundred pages by scan).</summary>
+    public const int ScanAboveIds = 20_000;
+
+    /// <summary>Date Modified of the given Record IDs that QuickBase still has (null when unreadable): asked 100 at a time, or,
+    /// for more than <see cref="ScanAboveIds"/> ids, read from one keyset scan of the table's Record ID and Date Modified.</summary>
     public async Task<Dictionary<long, DateTime?>> ModifiedOnAsync(string tableId, IEnumerable<long> recordIds, CancellationToken ct = default)
     {
         var found = new Dictionary<long, DateTime?>();
-        foreach (var part in recordIds.Distinct().Chunk(100))
+        var wanted = recordIds.Distinct().ToList();
+        if (wanted.Count > ScanAboveIds)
+        {
+            var set = wanted.ToHashSet();
+            await foreach (var page in ReadAsync(tableId, [QbSystemFids.RecordId, QbSystemFids.DateModified], null, ct))
+                foreach (var row in page)
+                    if (set.Contains(row.RecordId)) found[row.RecordId] = ModifiedOn(row);
+            return found;
+        }
+        foreach (var part in wanted.Chunk(100))
         {
             var where = string.Join("OR", part.Select(id => $"{{{QbSystemFids.RecordId}.EX.{id}}}"));
             var result = await client.QueryAsync(tableId, [QbSystemFids.RecordId, QbSystemFids.DateModified], where, 0, null, ct);

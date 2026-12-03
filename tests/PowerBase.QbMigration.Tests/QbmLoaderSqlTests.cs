@@ -274,6 +274,11 @@ public sealed class QbmLoaderSqlTests : IAsyncLifetime
         (await c.ExecuteScalarAsync<string>($"SELECT f_6 FROM {DataTable} WHERE Id = 3")).Should().Be("a2");
         (await c.ExecuteScalarAsync<string>($"SELECT f_10 FROM {DataTable} WHERE Id = 3")).Should().Be("{\"name\":\"x.pdf\"}");
         (await c.ExecuteScalarAsync<string?>($"SELECT f_10 FROM {DataTable} WHERE Id = 4")).Should().BeNull();
+
+        // A reload of the chunk keeps them too.
+        await _loader.LoadAsync(1, Table(PlainApp), fields, chunk, new QbRange(1, 100), [R(3, "a3"), R(4, "b3")]);
+        (await c.ExecuteScalarAsync<string>($"SELECT f_6 FROM {DataTable} WHERE Id = 3")).Should().Be("a3");
+        (await c.ExecuteScalarAsync<string>($"SELECT f_10 FROM {DataTable} WHERE Id = 3")).Should().Be("{\"name\":\"x.pdf\"}");
     }
 
     [SqlFact]

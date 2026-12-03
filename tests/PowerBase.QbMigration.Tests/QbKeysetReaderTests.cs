@@ -50,6 +50,19 @@ public class QbKeysetReaderTests
     }
 
     [Fact]
+    public async Task Many_ids_are_read_by_scanning_the_table_not_100_at_a_time()
+    {
+        // A final sync over a whole migrated table (e.g. 2.5M records) asked QuickBase 100 ids per request and timed out.
+        var client = new KeysetClient(Enumerable.Range(1, 30_000).Select(i => Row(i)).ToList(), pageSize: 5_000);
+        var wanted = Enumerable.Range(1, QbKeysetReader.ScanAboveIds + 5_000).Select(i => (long)i).ToList();
+
+        var found = await new QbKeysetReader(client).ModifiedOnAsync("t", wanted);
+
+        found.Keys.Should().BeEquivalentTo(wanted);
+        client.Wheres.Should().HaveCountLessThan(10).And.OnlyContain(w => w!.Contains("{3.GT."));
+    }
+
+    [Fact]
     public async Task An_empty_table_gives_no_pages()
     {
         (await ReadAll(new KeysetClient([], 10))).Should().BeEmpty();
