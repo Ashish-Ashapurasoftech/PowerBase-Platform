@@ -1,4 +1,6 @@
+using PowerBase.Application.Relationships;
 using PowerBase.Domain.Constants;
+using PowerBase.Domain.Entities;
 
 namespace PowerBase.Application.Reports.Validation;
 
@@ -124,6 +126,39 @@ public static class GroupByModeCategoryHelper
         GroupByFamily.NoGrouping => NoGroupingModes,
         _ => UnclassifiedModes,
     };
+
+    /// <summary>Summary and Chart reports evaluate computed fields (Lookup, Summary, Formula)
+    /// in memory (<see cref="InMemorySummarizer"/>), so their Combine modes follow the field's
+    /// resolved value type rather than collapsing to <c>NoGrouping</c>.</summary>
+    public static GroupByFamily GetFamilyForSummaryOrChart(AppField field)
+    {
+        if (field.TypeCode is "Lookup" or "Summary"
+            || string.Equals(field.TypeCode, "Formula", StringComparison.OrdinalIgnoreCase)
+            || PhysicalNaming.IsFormulaVariantTypeCode(field.TypeCode))
+        {
+            var valueType = FieldValueTypes.Of(field);
+            if (!string.IsNullOrWhiteSpace(valueType))
+                return GetFamily(valueType);
+        }
+
+        return GetFamily(field.TypeCode);
+    }
+
+    public static IReadOnlyList<string> GetAllowedGroupByModesForSummaryOrChart(AppField field) =>
+        GetFamilyForSummaryOrChart(field) switch
+        {
+            GroupByFamily.TextRich => TextRichModes,
+            GroupByFamily.TextSimple => TextSimpleModes,
+            GroupByFamily.Numeric => NumericModes,
+            GroupByFamily.DateFamily => DateModes,
+            GroupByFamily.TimeFamily => TimeModes,
+            GroupByFamily.DurationFamily => DurationModes,
+            GroupByFamily.Boolean => BooleanModes,
+            GroupByFamily.User => UserModes,
+            GroupByFamily.MultiUserFamily => MultiUserModes,
+            GroupByFamily.NoGrouping => NoGroupingModes,
+            _ => UnclassifiedModes,
+        };
 
     public static bool SupportsGrouping(string typeCode) => GetFamily(typeCode) != GroupByFamily.NoGrouping;
 }

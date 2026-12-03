@@ -116,6 +116,19 @@ public class GetParentOptionsQueryHandler
 
         var headers = labelFields.Select(f => f.Label ?? f.Name).ToList();
 
+        // Data Permissions › Field access = None: the column stays in the picker (its header, a blank value) but is never read, searched or
+        // shown — typing "1990" must not find a client by a date of birth the user may not see. Only the visible columns go to the query;
+        // the values are put back into their own slots at the end (shownSlots: where each visible column sat among the picker's columns).
+        var shownSlots = Enumerable.Range(0, labelFields.Count).ToList();
+        if (access is { Unrestricted: false })
+        {
+            var visibleFids = access.VisibleFields.Where(f => f.Fid.HasValue).Select(f => (long)f.Fid!.Value).ToHashSet();
+            bool CanSee(AppField f) => !f.Fid.HasValue || visibleFids.Contains(f.Fid.Value);
+            shownSlots = shownSlots.Where(i => CanSee(labelFields[i])).ToList();
+            labelFields = labelFields.Where(CanSee).ToList();
+            if (primaryLabelField is not null && !CanSee(primaryLabelField)) primaryLabelField = null;
+        }
+
         // The reference column always stores the parent row Id, so the picker always submits it
         // (option.Id). SearchForReferenceAsync already returns the row Id as text; a Set Key / Display Key only
         // supplies ReferenceOption.KeyValue (and the one column when no picker field is configured).
@@ -238,6 +251,19 @@ public class GetParentOptionsQueryHandler
             if (selectedOption != null)
             {
                 options = new List<ReferenceOption> { selectedOption }.Concat(options).ToList();
+            }
+        }
+
+        // Hidden columns come back blank, in their own slots (see shownSlots above).
+        if (shownSlots.Count < headers.Count)
+        {
+            foreach (var o in options)
+            {
+                var shown = new[] { o.Value1, o.Value2, o.Value3 };
+                var slots = new string?[3];
+                for (var i = 0; i < shownSlots.Count && i < 3; i++)
+                    if (shownSlots[i] < 3) slots[shownSlots[i]] = shown[i];
+                o.Value1 = slots[0]; o.Value2 = slots[1]; o.Value3 = slots[2];
             }
         }
 

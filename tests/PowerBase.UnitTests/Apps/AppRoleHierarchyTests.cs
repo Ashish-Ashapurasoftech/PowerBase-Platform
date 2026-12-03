@@ -251,4 +251,46 @@ public class AppRoleHierarchyTests
         await sut.Invoking(s => s.HandleAsync(command, CancellationToken.None))
             .Should().ThrowAsync<UnauthorizedActionException>();
     }
+
+    [Fact]
+    public async Task UpdateAppRole_DisableAccess_PreservesPermissionsAndSetsIsDisabled()
+    {
+        _queryContext.IsSuperAdmin.Returns(true);
+        var targetRolePublicId = Guid.NewGuid();
+        var targetRole = new AppRole { Id = 3, AppId = 10, PublicId = targetRolePublicId, Name = "Viewer", Rank = 3, IsDisabled = false };
+        _appRoleRepo.GetByPublicIdAsync(targetRolePublicId, Arg.Any<CancellationToken>()).Returns(targetRole);
+        _appRepo.GetByPublicIdAsync(Arg.Any<Guid>(), Arg.Any<CancellationToken>()).Returns(new App { Id = 10, OwnerId = 1 });
+
+        var sut = new UpdateAppRoleCommandHandler(_appRoleRepo, _appAccessService, _auditRepo, _queryContext, _appUserRepo, _appRepo);
+        var command = new UpdateAppRoleCommand(
+            Guid.NewGuid(),
+            targetRolePublicId,
+            Permissions: new List<string> { "tables:read", "reports:read" },
+            IsDisabled: true);
+
+        await sut.HandleAsync(command, CancellationToken.None);
+
+        await _appRoleRepo.Received(1).SetDisabledAsync(3, true, Arg.Any<CancellationToken>());
+        await _appRoleRepo.Received(1).SetPermissionsAsync(
+            3,
+            Arg.Is<IReadOnlyList<string>>(p => p.Contains("tables:read") && p.Contains("reports:read") && p.Contains("reports:run")),
+            null,
+            Arg.Any<CancellationToken>());
+    }
+
+    [Fact]
+    public async Task UpdateAppRole_DisableAdministratorRole_ThrowsUnauthorizedActionException()
+    {
+        _queryContext.IsSuperAdmin.Returns(true);
+        var adminRolePublicId = Guid.NewGuid();
+        var adminRole = new AppRole { Id = 1, AppId = 10, PublicId = adminRolePublicId, Name = "Administrator", Rank = 1, IsSystem = true };
+        _appRoleRepo.GetByPublicIdAsync(adminRolePublicId, Arg.Any<CancellationToken>()).Returns(adminRole);
+        _appRepo.GetByPublicIdAsync(Arg.Any<Guid>(), Arg.Any<CancellationToken>()).Returns(new App { Id = 10, OwnerId = 1 });
+
+        var sut = new UpdateAppRoleCommandHandler(_appRoleRepo, _appAccessService, _auditRepo, _queryContext, _appUserRepo, _appRepo);
+        var command = new UpdateAppRoleCommand(Guid.NewGuid(), adminRolePublicId, IsDisabled: true);
+
+        await sut.Invoking(s => s.HandleAsync(command, CancellationToken.None))
+            .Should().ThrowAsync<UnauthorizedActionException>();
+    }
 }

@@ -109,6 +109,7 @@ public class ImportAppFromPblCommandHandler
     private readonly IAuditRepository? _auditRepo;
     private readonly ImportFieldNoteRecorder? _fieldNoteRecorder;
     private readonly IQuickbaseCatalogRepository? _quickbaseCatalog;
+    private readonly PowerBase.Application.Relationships.Commands.UpdateProxyField.UpdateProxyFieldCommandHandler? _updateProxyHandler;
 
     public ImportAppFromPblCommandHandler(
         PblValidator validator,
@@ -145,9 +146,11 @@ public class ImportAppFromPblCommandHandler
         PendingConnectedTableResolver? pendingConnectedTableResolver = null,
         IAuditRepository? auditRepo = null,
         ImportFieldNoteRecorder? fieldNoteRecorder = null,
-        IQuickbaseCatalogRepository? quickbaseCatalog = null)
+        IQuickbaseCatalogRepository? quickbaseCatalog = null,
+        PowerBase.Application.Relationships.Commands.UpdateProxyField.UpdateProxyFieldCommandHandler? updateProxyHandler = null)
     {
         _quickbaseCatalog = quickbaseCatalog;
+        _updateProxyHandler = updateProxyHandler;
         _pipelineOnlyImport = pipelineOnlyImport;
         _fieldNoteRecorder = fieldNoteRecorder;
         _auditRepo = auditRepo;
@@ -1130,6 +1133,7 @@ public class ImportAppFromPblCommandHandler
             var tableNameByRef = (document.Tables ?? []).ToDictionary(t => t.LogicalRef, t => t.Name, StringComparer.Ordinal);
 
             var deferredLookups = new List<DeferredLookup>();
+            var createdRelationshipIds = new Dictionary<string, Guid>(StringComparer.Ordinal);
             var deferredSummaries = new List<DeferredSummary>();
 
             if (roles.Count > 0)
@@ -1138,7 +1142,7 @@ public class ImportAppFromPblCommandHandler
 
             if (relationships.Count > 0)
                 ImportProgress.Report("Creating relationships", 42);
-                relationshipsCreated = await CreateRelationshipsAsync(relationships, tableNameByRef, tableByName, appPublicId, deferredLookups, deferredSummaries, skipped, ct);
+                relationshipsCreated = await CreateRelationshipsAsync(relationships, tableNameByRef, tableByName, appPublicId, deferredLookups, deferredSummaries, skipped, ct, createdRelationshipIds);
 
             // Source report links that are not a relationship's own, once the reference fields they match on exist.
             // A link that opens (or matches on) a formula or lookup field cannot be made yet: those are created below, so it is retried afterwards.
@@ -1207,6 +1211,9 @@ public class ImportAppFromPblCommandHandler
             }
 
             fieldsCreated += await CreatePlaceholderFieldsAsync(document, relationships, tableNameByRef, tableByName, skipped, formulaTranslations, notes, ct);
+
+            // Every lookup and formula exists now: each relationship gets the source's own proxy field, not the first-lookup default.
+            await ApplyRelationshipProxiesAsync(relationships, tableNameByRef, tableByName, createdRelationshipIds, skipped, ct);
 
             // Every field now exists, so the table's default columns, dynamic filters and sort can name their real Fids.
             await ApplyDefaultReportSettingsAsync(document, tableByName, skipped, ct);
@@ -1341,6 +1348,44 @@ public class ImportAppFromPblCommandHandler
                     createdReports[report.LogicalRef] = new CreatedReport(createdReport.Id, report.Name, createdTable.PublicId);
                 }
 
+                // Apply Quickbase's TableHomePageSettings ("Everyone" default report and RoleBased overrides)
+                // once every report on this table exists.
+                if (table.HomePageSettings is { } homePage)
+                {
+                    if (homePage.EveryoneReportRef is { } everyoneRef && createdReports.TryGetValue(everyoneRef, out var everyoneCreated))
+                    {
+                        await _reportRepo.SetDefaultAsync(createdTable.PublicId, everyoneCreated.PublicId, ct);
+                        tableHasDefaultReport = true;
+                    }
+
+                    if (string.Equals(homePage.Mode, Reports.DefaultReportModes.RoleBased, StringComparison.OrdinalIgnoreCase))
+                    {
+                        var roleDefaults = new Dictionary<string, string>();
+                        foreach (var (roleRef, reportRef) in homePage.RoleReportRefs)
+                        {
+                            if (!roleIdsByRef.TryGetValue(roleRef, out var rolePublicId))
+                            {
+                                skipped.Add(new ImportSkippedItem { LogicalRef = table.LogicalRef, Name = table.Name, Reason = $"Home page view for role '{roleRef}' not applied: the role was not created." });
+                                continue;
+                            }
+                            if (!createdReports.TryGetValue(reportRef, out var roleReport))
+                            {
+                                skipped.Add(new ImportSkippedItem { LogicalRef = table.LogicalRef, Name = table.Name, Reason = $"Home page view for role '{roleRef}' not applied: report '{reportRef}' was not created." });
+                                continue;
+                            }
+                            roleDefaults[rolePublicId.ToString()] = roleReport.PublicId.ToString();
+                        }
+
+                        var settingsDoc = new Reports.DefaultReportSettingsDocument
+                        {
+                            Mode = Reports.DefaultReportModes.RoleBased,
+                            RoleDefaults = roleDefaults,
+                        };
+                        var json = JsonSerializer.Serialize(settingsDoc, new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase });
+                        await _tableRepo.UpdateDefaultReportSettingsAsync(createdTable.PublicId, json, ct);
+                    }
+                }
+
                 // Every table needs a default report everyone can open. When all of this table's reports are restricted to some roles,
                 // none may become the default (see above), so PowerBase's own "List All" is added instead of leaving the table without one.
                 if (!tableHasDefaultReport)
@@ -1356,15 +1401,18 @@ public class ImportAppFromPblCommandHandler
                         Name = name,
                         ReportType = "Table",
                         Visibility = "Shared",
-                        Definition = JsonSerializer.Serialize(new ReportDefinition()),
+                        Definition = JsonSerializer.Serialize(new ReportDefinition { ColumnsMode = "Default" }),
                         IsDefault = true,
                         DisplayOrder = 1,
                     }, ct);
                     tableHasDefaultReport = true;
                     skipped.Add(new ImportSkippedItem { LogicalRef = table.LogicalRef, Name = table.Name,
-                        Reason = $"Every report of '{table.Name}' is limited to some roles, so a default report '{name}' (all fields, everyone) was added." });
+                        Reason = $"Every report of '{table.Name}' is limited to some roles, so a default report '{name}' (default columns, everyone) was added." });
                 }
             }
+
+            // A drill-down report is another report of the same table, which may have been created after the one that uses it.
+            await ApplyDrilldownReportsAsync(document, createdReports, skipped, ct);
 
             if (forms.Count > 0)
             {
@@ -1505,6 +1553,8 @@ public class ImportAppFromPblCommandHandler
         foreach (var role in document.Roles!)
             if (byName.TryGetValue(role.Name, out var id))
                 result[role.LogicalRef] = id;
+        if (byName.TryGetValue("Administrator", out var adminId))
+            result.TryAdd("$Role_Administrator", adminId);
         return result;
     }
 
@@ -1526,6 +1576,14 @@ public class ImportAppFromPblCommandHandler
             fields = [.. fields, .. virtualFormulaFields];
 
         var byName = FieldFids.ByNameOrLabel(fields);
+
+        // Summary / Chart reports: summary variables and the summary formulas that read them (each formula gets a reserved id that the
+        // report's Summarize values / chart values refer to it by).
+        var summaryVariables = new List<SummaryVariableCommand>();
+        var summaryFormulas = new List<SummaryFormulaCommand>();
+        var summaryFormulaIdByKey = new Dictionary<string, long>(StringComparer.Ordinal);
+        if (report.ReportType is "Summary" or "Chart" && (report.SummaryVariables.Count > 0 || report.SummaryFormulas.Count > 0))
+            BuildSummaryFormulas(report, table, fields, byName, summaryVariables, summaryFormulas, summaryFormulaIdByKey, skipped);
 
         FilterGroup? filter = null;
         string? filterProblem = null;
@@ -1561,8 +1619,8 @@ public class ImportAppFromPblCommandHandler
             RowGroupLevelCommand? Level(PblSummaryGroup g)
             {
                 if (!byName.TryGetValue(g.FieldName, out var fid)) return null;
-                var type = fields.First(f => f.Fid == fid).TypeCode;
-                var mode = GroupByModeCategoryHelper.GetAllowedGroupByModes(type).Contains(g.GroupMode, StringComparer.OrdinalIgnoreCase) ? g.GroupMode : "EqualValues";
+                var field = fields.First(f => f.Fid == fid);
+                var mode = GroupByModeCategoryHelper.GetAllowedGroupByModesForSummaryOrChart(field).Contains(g.GroupMode, StringComparer.OrdinalIgnoreCase) ? g.GroupMode : "EqualValues";
                 return new RowGroupLevelCommand(fid, mode);
             }
 
@@ -1578,8 +1636,16 @@ public class ImportAppFromPblCommandHandler
             }
 
             foreach (var agg in report.Aggregations)
+            {
+                if (agg.SummaryFormulaKey is { } formulaKey)
+                {
+                    if (summaryFormulaIdByKey.TryGetValue(formulaKey, out var formulaId))
+                        aggregations.Add(new SummaryAggregationCommand(formulaId, SummaryFormulaFields.AggregationFunction, agg.DisplayAs));
+                    continue;
+                }
                 if (byName.TryGetValue(agg.FieldName, out var aggFid))
                     aggregations.Add(new SummaryAggregationCommand(aggFid, agg.Function, agg.DisplayAs));
+            }
 
             if (report.SummaryCrosstab is { } crosstabGroup && Level(crosstabGroup) is { } ctLevel)
                 crosstab = new ChartConfigCommand(
@@ -1595,8 +1661,8 @@ public class ImportAppFromPblCommandHandler
             (long Fid, string Mode)? Resolve(PblSummaryGroup? g)
             {
                 if (g is null || !byName.TryGetValue(g.FieldName, out var fid)) return null;
-                var type = fields.First(f => f.Fid == fid).TypeCode;
-                var mode = GroupByModeCategoryHelper.GetAllowedGroupByModes(type).Contains(g.GroupMode, StringComparer.OrdinalIgnoreCase) ? g.GroupMode : "EqualValues";
+                var field = fields.First(f => f.Fid == fid);
+                var mode = GroupByModeCategoryHelper.GetAllowedGroupByModesForSummaryOrChart(field).Contains(g.GroupMode, StringComparer.OrdinalIgnoreCase) ? g.GroupMode : "EqualValues";
                 return (fid, mode);
             }
 
@@ -1614,8 +1680,16 @@ public class ImportAppFromPblCommandHandler
 
             var series = pc.ChartType == "Pie" || pc.ChartType == "Gauge" ? null : Resolve(pc.Series);
             foreach (var agg in report.Aggregations)
+            {
+                if (agg.SummaryFormulaKey is { } formulaKey)
+                {
+                    if (summaryFormulaIdByKey.TryGetValue(formulaKey, out var formulaId))
+                        aggregations.Add(new SummaryAggregationCommand(formulaId, SummaryFormulaFields.AggregationFunction, agg.DisplayAs));
+                    continue;
+                }
                 if (byName.TryGetValue(agg.FieldName, out var aggFid))
                     aggregations.Add(new SummaryAggregationCommand(aggFid, agg.Function, agg.DisplayAs));
+            }
             // A chart with a series can only show one measured value.
             if (series is not null && aggregations.Count > 1)
                 aggregations = aggregations.Take(1).ToList();
@@ -1654,13 +1728,24 @@ public class ImportAppFromPblCommandHandler
             DisableGridEdit: report.DisableGridEdit ?? false,
             ShowDescriptionOnReportPage: report.ShowDescription);
 
-        CreateReportCommand Command(bool minimal) => new(
+        // withSummaryFormulas false: the same report without its summary variables / formulas (and the values that show them), for when only
+        // those are what PowerBase refuses.
+        List<SummaryAggregationCommand> AggregationsFor(bool withSummaryFormulas) => withSummaryFormulas
+            ? aggregations
+            : aggregations.Where(a => !SummaryFormulaFields.IsSummaryFormulaFid(a.FieldId)).ToList();
+
+        CreateReportCommand Command(bool minimal, bool withSummaryFormulas = true) => new(
             table.PublicId,
             report.Name,
             Description: report.Description,
             Visibility: minimal ? (visibility == "Personal" ? "Personal" : "Shared") : visibility,
             ReportType: report.ReportType,
             Columns: report.ReportType is "Summary" or "Chart" ? [] : columns,
+            // A report with no columns of its own follows the table's default columns (for a Quickbase report on "Default columns": the
+            // fields flagged "add to all new reports"). Only one the source marks Custom with none picked stays Custom: it then shows
+            // "Report not available", as in Quickbase.
+            ColumnsMode: report.ReportType == "Table" && columns.Count == 0 && reportFormulas.Count == 0
+                         && !string.Equals(report.ColumnsMode, "Custom", StringComparison.OrdinalIgnoreCase) ? "Default" : "Custom",
             SortFields: report.ReportType is "Summary" or "Chart" ? [] : sortFields,
             FilterTree: minimal ? null : filter,
             GroupByFieldId: report.ReportType == "Chart" ? chartGroupBy : null,
@@ -1668,7 +1753,7 @@ public class ImportAppFromPblCommandHandler
             HideTotals: !minimal && report.HideTotals == true,
             GroupDefaultCollapsed: minimal ? false : report.GroupDefaultCollapsed ?? false,
             GroupByDescending: false,
-            Aggregations: minimal && report.ReportType != "Chart" ? [] : aggregations,
+            Aggregations: minimal && report.ReportType != "Chart" ? [] : AggregationsFor(withSummaryFormulas && !minimal),
             DynamicFilterType: !minimal && report.DynamicFilterType == "Custom" && dynamicFields.Count > 0 ? "Custom" : !minimal && report.DynamicFilterType == "None" ? "None" : "Default",
             CustomDynamicFilterFields: minimal ? [] : dynamicFields,
             CustomDynamicFilterItems: null,
@@ -1678,26 +1763,121 @@ public class ImportAppFromPblCommandHandler
             Options: minimal || report.ReportType is "Summary" or "Chart" ? null : options,
             TableSortGroup: minimal ? null : tableSortGroup,
             RowGroupLevels: report.ReportType == "Summary" ? (minimal ? recordIdGroup ?? rowGroupLevels : rowGroupLevels) : null,
-            ReportFormulas: report.ReportType == "Table" && reportFormulas.Count > 0 ? reportFormulas : null);
+            // Summary / Chart reports can group, summarize or define variables on their own report formulas too.
+            ReportFormulas: reportFormulas.Count > 0 ? reportFormulas : null,
+            SummaryVariables: !minimal && withSummaryFormulas && summaryVariables.Count > 0 ? summaryVariables : null,
+            SummaryFormulas: !minimal && withSummaryFormulas && summaryFormulas.Count > 0 ? summaryFormulas : null);
 
+        DomainException firstError;
         try
         {
             return await _createReportHandler.HandleAsync(Command(minimal: false), ct);
         }
         catch (DomainException ex)
         {
+            firstError = ex;
+        }
+
+        // When the summary variables / formulas are what PowerBase refuses, keep everything else of the report.
+        if (summaryVariables.Count > 0 || summaryFormulas.Count > 0)
+        {
             try
             {
-                var created = await _createReportHandler.HandleAsync(Command(minimal: true), ct);
+                var created = await _createReportHandler.HandleAsync(Command(minimal: false, withSummaryFormulas: false), ct);
                 skipped.Add(new ImportSkippedItem { LogicalRef = report.LogicalRef, Name = report.Name,
-                    Reason = $"Report imported with columns and sort only; its filter, grouping and options were rejected: {Describe(ex)}" });
+                    Reason = $"Report imported without its summary variables and formulas, which were rejected: {Describe(firstError)}" });
                 return created;
             }
-            catch (DomainException retryEx)
+            catch (DomainException)
             {
-                skipped.Add(new ImportSkippedItem { LogicalRef = report.LogicalRef, Name = report.Name, Reason = $"Report not created: {Describe(retryEx)}" });
-                return null;
+                // Something else is refused too: the minimal report below.
             }
+        }
+
+        try
+        {
+            var created = await _createReportHandler.HandleAsync(Command(minimal: true), ct);
+            skipped.Add(new ImportSkippedItem { LogicalRef = report.LogicalRef, Name = report.Name,
+                Reason = $"Report imported with columns and sort only; its filter, grouping and options were rejected: {Describe(firstError)}" });
+            return created;
+        }
+        catch (DomainException retryEx)
+        {
+            skipped.Add(new ImportSkippedItem { LogicalRef = report.LogicalRef, Name = report.Name, Reason = $"Report not created: {Describe(retryEx)}" });
+            return null;
+        }
+    }
+
+    /// <summary>A Summary / Chart report's summary variables and formulas as PowerBase commands: up to
+    /// <see cref="SummaryFormulaFields.MaxVariables"/> variables (a known field, a function its type allows, a unique name) and up to
+    /// <see cref="SummaryFormulaFields.MaxFormulas"/> formulas, translated against the variables (they read variables, never table fields).
+    /// Whatever cannot be carried is reported, and a value that shows a formula left out is dropped with it.</summary>
+    private void BuildSummaryFormulas(
+        PblReport report, AppTable table, IReadOnlyList<AppField> fields, Dictionary<string, long> byName,
+        List<SummaryVariableCommand> variables, List<SummaryFormulaCommand> formulas, Dictionary<string, long> formulaIdByKey,
+        List<ImportSkippedItem> skipped)
+    {
+        void Skip(string name, string reason) =>
+            skipped.Add(new ImportSkippedItem { LogicalRef = report.LogicalRef, Name = name, Reason = $"Report '{report.Name}': {reason}" });
+
+        var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var v in report.SummaryVariables)
+        {
+            if (variables.Count >= SummaryFormulaFields.MaxVariables)
+            {
+                Skip(v.Name, $"summary variable '{v.Name}' left out: PowerBase allows at most {SummaryFormulaFields.MaxVariables} per report.");
+                continue;
+            }
+            if (!byName.TryGetValue(v.FieldName, out var fid) || fields.FirstOrDefault(f => f.Fid == fid) is not { } field)
+            {
+                Skip(v.Name, $"summary variable '{v.Name}' left out: its field '{v.FieldName}' was not created.");
+                continue;
+            }
+            if (!FieldTypeCategoryHelper.GetAllowedSummarizeByFunctions(field).Contains(v.Function, StringComparer.OrdinalIgnoreCase))
+            {
+                Skip(v.Name, $"summary variable '{v.Name}' left out: '{v.Function}' cannot summarize field '{v.FieldName}'.");
+                continue;
+            }
+            if (!names.Add(v.Name))
+            {
+                Skip(v.Name, $"summary variable '{v.Name}' left out: another variable has the same name.");
+                continue;
+            }
+            variables.Add(new SummaryVariableCommand(fid, v.Function, v.Name));
+        }
+
+        var variableFields = SummaryFormulaFields.BuildVariableFields(
+            variables.Select(v => new SummaryVariable { FieldId = v.FieldId, Function = v.Function, Name = v.Name }).ToList(), fields, table.Id);
+
+        foreach (var f in report.SummaryFormulas)
+        {
+            if (formulas.Count >= SummaryFormulaFields.MaxFormulas)
+            {
+                Skip(f.Name, $"summary formula '{f.Name}' left out: PowerBase allows at most {SummaryFormulaFields.MaxFormulas} per report.");
+                continue;
+            }
+
+            FormulaTranslationResult translation;
+            try
+            {
+                translation = _formulaTranslator.Translate(f.ResultType, f.Expression, variableFields);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                translation = new FormulaTranslationResult { Status = FormulaTranslationStatus.NeedsManualReview, Diagnostics = [$"The formula could not be analysed: {ex.Message}"] };
+            }
+
+            if (translation.Status == FormulaTranslationStatus.NeedsManualReview || !SummaryFormulaFields.IsAllowedTypeCode(translation.TypeCode, report.ReportType))
+            {
+                Skip(f.Name, $"summary formula '{f.Name}' left out: {(translation.Diagnostics.Count > 0 ? string.Join(" ", translation.Diagnostics) : "its result type has no PowerBase summary-formula equivalent")}.");
+                continue;
+            }
+
+            var id = SummaryFormulaFields.FirstId + formulas.Count;
+            var isNumber = translation.TypeCode == "Formula_Number";
+            formulas.Add(new SummaryFormulaCommand(id, f.Name, translation.TypeCode!, isNumber ? f.DisplayAs : null, isNumber ? f.DecimalPlaces : null,
+                TranslatedExpression(translation) ?? f.Expression));
+            formulaIdByKey[f.Key] = id;
         }
     }
 
@@ -2258,7 +2438,8 @@ public class ImportAppFromPblCommandHandler
         List<DeferredLookup> deferredLookups,
         List<DeferredSummary> deferredSummaries,
         List<ImportSkippedItem> skipped,
-        CancellationToken ct)
+        CancellationToken ct,
+        Dictionary<string, Guid>? createdRelationshipIds = null)
     {
         var created = 0;
 
@@ -2404,6 +2585,7 @@ public class ImportAppFromPblCommandHandler
                 }
 
                 created++;
+                if (createdRelationshipIds is not null) createdRelationshipIds[rel.LogicalRef] = createdRel.PublicId;
                 deferredLookups.AddRange(pendingLookups.Select(l => new DeferredLookup(createdRel.PublicId, parentTable, l)));
                 deferredSummaries.AddRange(pendingSummaries.Select(sm => new DeferredSummary(createdRel.PublicId, childTable, sm)));
             }
@@ -2503,6 +2685,64 @@ public class ImportAppFromPblCommandHandler
 
     private sealed record CreatedReport(Guid PublicId, string Name, Guid TablePublicId);
 
+    /// <summary>Why a "filter choices by" report cannot be this element's record picker report, or null when it can: PowerBase takes a
+    /// shared, non-embedded Table report on the parent table of the relationship the element's field belongs to (see RecordPickerRules).</summary>
+    private async Task<string?> RecordPickerReportProblemAsync(
+        PblFormElement element, PblForm form, string pickerReportRef, CreatedReport pickerReport, List<PblRelationship> relationships, CancellationToken ct)
+    {
+        var relationship = relationships.FirstOrDefault(r => r.ChildTableRef == form.TableRef
+            && (string.Equals(r.ReferenceFieldName, element.FieldName, StringComparison.OrdinalIgnoreCase)
+                || string.Equals(r.ReferenceFieldLabel, element.FieldName, StringComparison.OrdinalIgnoreCase)
+                || string.Equals(r.ProxyFieldName, element.FieldName, StringComparison.OrdinalIgnoreCase)
+                || r.Lookups.Any(l => string.Equals(l.Name, element.FieldName, StringComparison.OrdinalIgnoreCase))));
+        if (relationship is null)
+            return "the field is not a reference to another table";
+        if (!pickerReportRef.StartsWith(relationship.ParentTableRef + "::", StringComparison.Ordinal))
+            return "that report is not on the table the field picks from";
+
+        Report report;
+        try { report = await _reportRepo.GetByPublicIdAsync(pickerReport.PublicId, ct); }
+        catch (NotFoundException) { return "that report was not found"; }
+        return PowerBase.Application.Forms.RecordPickerRules.IsEligibleReport(report, report.AppTableId)
+            ? null
+            : "PowerBase bases a dropdown only on a shared Table report, and that one is a chart, summary or limited to some roles";
+    }
+
+    /// <summary>Sets each Summary / Chart report's drill-down report (Quickbase "DrilldownReport") once every report exists. PowerBase keeps it
+    /// on the report's chart settings for both types (a Summary report's crosstab lives there too, and is left as it is). A target that was
+    /// not created, or is on another table, leaves PowerBase's default (the matching records in the table's default report) and is reported.</summary>
+    private async Task ApplyDrilldownReportsAsync(
+        PblDocument document, Dictionary<string, CreatedReport> createdReports, List<ImportSkippedItem> skipped, CancellationToken ct)
+    {
+        foreach (var report in (document.Tables ?? []).SelectMany(t => t.Reports ?? []))
+        {
+            if (report.DrilldownReportRef is not { } targetRef || !createdReports.TryGetValue(report.LogicalRef, out var source))
+                continue;
+            if (!createdReports.TryGetValue(targetRef, out var target) || target.TablePublicId != source.TablePublicId)
+            {
+                skipped.Add(new ImportSkippedItem { LogicalRef = report.LogicalRef, Name = report.Name,
+                    Reason = $"Drill-down report '{targetRef.Split("::").Last()}' of report '{report.Name}' was not created, so a click drills down to the matching records instead." });
+                continue;
+            }
+
+            try
+            {
+                var record = await _reportRepo.GetByPublicIdAsync(source.PublicId, ct);
+                var definition = string.IsNullOrWhiteSpace(record.Definition)
+                    ? new ReportDefinition()
+                    : JsonSerializer.Deserialize<ReportDefinition>(record.Definition) ?? new ReportDefinition();
+                definition.Chart ??= new ChartConfig();
+                definition.Chart.DrilldownReportId = target.PublicId;
+                await _reportRepo.UpdateAsync(record.PublicId, record.Name, record.Description, record.Visibility, JsonSerializer.Serialize(definition), ct);
+                await _refIndexer.ReindexReportAsync(record.PublicId, ct);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                skipped.Add(new ImportSkippedItem { LogicalRef = report.LogicalRef, Name = report.Name, Reason = $"Drill-down report not applied: {ex.Message}" });
+            }
+        }
+    }
+
     private sealed record CreatedFormLayout(
         Guid FormPublicId,
         Dictionary<string, Guid> SectionGuidByRef,
@@ -2601,13 +2841,41 @@ public class ImportAppFromPblCommandHandler
                             groupId = g;
                         }
 
+                        // "Filter choices by" a report: the dropdown offers only that report's records (record picker "report" mode). SaveFormLayout
+                        // keeps it only for a Reference / its proxy and a shared Table report on the parent table.
+                        string? pickerMode = null;
+                        Guid? pickerReportId = null;
+                        if (element.RecordPickerReportRef is { } pickerReportRef)
+                        {
+                            if (createdReports.TryGetValue(pickerReportRef, out var pickerReport))
+                            {
+                                var why = await RecordPickerReportProblemAsync(element, form, pickerReportRef, pickerReport, relationships, ct);
+                                if (why is null)
+                                {
+                                    pickerMode = "report";
+                                    pickerReportId = pickerReport.PublicId;
+                                }
+                                else
+                                {
+                                    skipped.Add(new ImportSkippedItem { LogicalRef = element.LogicalRef, Name = element.FieldName ?? element.LogicalRef,
+                                        Reason = $"The dropdown of '{element.FieldName}' on form '{form.Name}' is not limited to report '{pickerReport.Name}': {why}, so it offers every record." });
+                                }
+                            }
+                            else
+                            {
+                                skipped.Add(new ImportSkippedItem { LogicalRef = element.LogicalRef, Name = element.FieldName ?? element.LogicalRef,
+                                    Reason = $"The dropdown of '{element.FieldName}' on form '{form.Name}' is not limited to report '{pickerReportRef.Split("::").Last()}': that report was not created here (it may belong to another app), so it offers every record." });
+                            }
+                        }
+
                         elementLayouts.Add(new FormElementLayout(
                             elementGuid, appFieldId, element.ElementType, elementContent,
                             element.LabelMode, Fit(element.CustomLabel, FormTextMaxLength), element.ShowOnAdd, element.ShowOnEdit, element.ShowOnView,
                             element.WidthMode, element.WidthValue, element.HelpTextOverride, element.IsReadOnly, element.IsRequired, element.DisplayAs,
                             GroupId: groupId,
                             ContentWidthMode: element.ContentWidthMode, ContentWidthValue: element.ContentWidthValue, ContentWidthUnit: element.ContentWidthUnit,
-                            Name: string.Equals(element.ElementType, "StaticText", StringComparison.OrdinalIgnoreCase) ? Fit(element.Name, FormTextMaxLength) : null));
+                            Name: string.Equals(element.ElementType, "StaticText", StringComparison.OrdinalIgnoreCase) ? Fit(element.Name, FormTextMaxLength) : null,
+                            RecordPickerMode: pickerMode, RecordPickerReportPublicId: pickerReportId));
                     }
 
                     var blockGuid = Guid.NewGuid();
@@ -2636,8 +2904,26 @@ public class ImportAppFromPblCommandHandler
             }
 
             var createdForm = await _createFormHandler.HandleAsync(new CreateFormCommand(table.PublicId, Fit(form.Name, FormTextMaxLength)!), ct);
-            await _saveFormLayoutHandler.HandleAsync(new SaveFormLayoutCommand(
-                createdForm.Id, sectionLayouts, pageLayouts, form.PageNavMode, form.AlwaysTabsOnView), ct);
+            try
+            {
+                await _saveFormLayoutHandler.HandleAsync(new SaveFormLayoutCommand(
+                    createdForm.Id, sectionLayouts, pageLayouts, form.PageNavMode, form.AlwaysTabsOnView), ct);
+            }
+            catch (ValidationException ex) when (sectionLayouts.Any(sl => sl.Blocks.Any(b => b.Elements.Any(e => e.RecordPickerMode is not null))))
+            {
+                // A "filter choices by" report PowerBase refuses must not cost the form: save it again with the default dropdowns.
+                sectionLayouts = sectionLayouts.Select(sl => sl with
+                {
+                    Blocks = sl.Blocks.Select(b => b with
+                    {
+                        Elements = b.Elements.Select(e => e with { RecordPickerMode = null, RecordPickerReportPublicId = null, RecordPickerFieldId = null }).ToList(),
+                    }).ToList(),
+                }).ToList();
+                await _saveFormLayoutHandler.HandleAsync(new SaveFormLayoutCommand(
+                    createdForm.Id, sectionLayouts, pageLayouts, form.PageNavMode, form.AlwaysTabsOnView), ct);
+                skipped.Add(new ImportSkippedItem { LogicalRef = form.LogicalRef, Name = form.Name,
+                    Reason = $"The dropdowns limited to a report (\"filter choices by\") on form '{form.Name}' were refused ({Describe(ex)}), so they offer every record." });
+            }
 
             // Form-level switches (auto-add fields, built-in fields footer, save buttons).
             if (form.AutoAddNewFields.HasValue || form.ShowBuiltInFields.HasValue || !string.IsNullOrEmpty(form.SaveOptions))
@@ -3015,6 +3301,48 @@ public class ImportAppFromPblCommandHandler
     }
 
     private static Dictionary<string, long> FidByNameOrLabel(IEnumerable<AppField> fields) => FieldFids.ByNameOrLabel(fields);
+
+    /// <summary>Sets each created relationship's proxy to the source's own (Quickbase's "Proxy field" on the Reference), replacing the
+    /// first-lookup default CreateRelationship picks. A proxy that did not become a field, or that PowerBase refuses as a proxy, keeps
+    /// the default and is reported.</summary>
+    private async Task ApplyRelationshipProxiesAsync(
+        List<PblRelationship> relationships,
+        Dictionary<string, string> tableNameByRef,
+        Dictionary<string, AppTable> tableByName,
+        Dictionary<string, Guid> createdRelationshipIds,
+        List<ImportSkippedItem> skipped,
+        CancellationToken ct)
+    {
+        if (_updateProxyHandler is null)
+            return;
+
+        foreach (var rel in relationships)
+        {
+            if (rel.ProxyFieldName is not { Length: > 0 } proxyName
+                || !createdRelationshipIds.TryGetValue(rel.LogicalRef, out var relPublicId)
+                || !tableNameByRef.TryGetValue(rel.ChildTableRef, out var childName)
+                || !tableByName.TryGetValue(childName, out var childTable))
+                continue;
+
+            var fidByName = FidByNameOrLabel(await _fieldRepo.ListByTableAsync(childTable.Id, ct));
+            if (!fidByName.TryGetValue(proxyName, out var proxyFid))
+            {
+                skipped.Add(new ImportSkippedItem { LogicalRef = rel.LogicalRef, Name = rel.ReferenceFieldName,
+                    Reason = $"Proxy field '{proxyName}' was not created, so the relationship's first lookup is its proxy instead." });
+                continue;
+            }
+
+            try
+            {
+                await _updateProxyHandler.HandleAsync(new PowerBase.Application.Relationships.Commands.UpdateProxyField.UpdateProxyFieldCommand(relPublicId, (int)proxyFid), ct);
+            }
+            catch (DomainException ex)
+            {
+                skipped.Add(new ImportSkippedItem { LogicalRef = rel.LogicalRef, Name = rel.ReferenceFieldName,
+                    Reason = $"Proxy field '{proxyName}' not applied ({Describe(ex)}); the relationship's first lookup is its proxy instead." });
+            }
+        }
+    }
 
     private static bool IsFormulaField(PblField field) =>
         string.Equals(field.TypeCode, PblValidator.FormulaTypeCode, StringComparison.OrdinalIgnoreCase);

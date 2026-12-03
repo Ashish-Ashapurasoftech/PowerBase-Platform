@@ -31,7 +31,7 @@ public sealed class FormulaCanonicalizer
 
     /// <summary>Settings properties that hold formula text, across every formula field type
     /// (Formula_* use Expression, Formula_Url uses Template).</summary>
-    private static readonly string[] FormulaProperties = ["expression", "template"];
+    private static readonly string[] FormulaProperties = ["expression", "template", "formulaExpression"];
 
     // Same visibility rules as AppFieldSchema: name resolution only sees fields a formula can read.
     private readonly Dictionary<string, AppField> _referenceableByName = new(StringComparer.OrdinalIgnoreCase);
@@ -121,7 +121,8 @@ public sealed class FormulaCanonicalizer
 
     private static string? Transform(string typeCode, string? settingsJson, Func<string, string> convert)
     {
-        if (string.IsNullOrWhiteSpace(settingsJson) || !FormulaTypeMap.IsFormulaComputed(typeCode, settingsJson))
+        // A calculated Reference keeps its formula in its settings (ReferenceSettings.FormulaExpression).
+        if (string.IsNullOrWhiteSpace(settingsJson) || !(FormulaTypeMap.IsFormulaComputed(typeCode, settingsJson) || typeCode == "Reference"))
             return settingsJson;
 
         JsonObject? root;

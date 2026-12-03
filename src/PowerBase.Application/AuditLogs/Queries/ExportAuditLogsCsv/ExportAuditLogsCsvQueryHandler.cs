@@ -10,8 +10,11 @@ public class ExportAuditLogsCsvQueryHandler
     private readonly IAppRepository _appRepo;
     private readonly IAppTableRepository _tableRepo;
 
-    public ExportAuditLogsCsvQueryHandler(IAuditRepository auditRepo, IAppRepository appRepo, IAppTableRepository tableRepo)
+    private readonly AuditLogAccess _access;
+
+    public ExportAuditLogsCsvQueryHandler(IAuditRepository auditRepo, IAppRepository appRepo, IAppTableRepository tableRepo, AuditLogAccess access)
     {
+        _access = access;
         _auditRepo = auditRepo;
         _appRepo = appRepo;
         _tableRepo = tableRepo;
@@ -19,6 +22,9 @@ public class ExportAuditLogsCsvQueryHandler
 
     public async Task<byte[]> HandleAsync(ExportAuditLogsCsvQuery query, CancellationToken ct = default)
     {
+        var scope = await _access.ResolveAsync(query.AppPublicId, query.TablePublicId, query.EntityType, query.EntityId, query.RecordNumber, ct);
+        if (scope.Empty) return BuildCsv([]);
+
         long? appId = null;
         if (query.AppPublicId.HasValue)
         {
@@ -43,7 +49,9 @@ public class ExportAuditLogsCsvQueryHandler
             Action: query.Action,
             TableId: tableId,
             TablePublicId: query.TablePublicId,
-            RecordNumber: query.RecordNumber);
+            RecordNumber: query.RecordNumber,
+            ExcludeRecordTableIds: scope.ExcludeRecordTableIds,
+            ExcludeUnattributedRecords: scope.ExcludeUnattributedRecords);
 
         var rows = await _auditRepo.ExportActivityLogsAsync(filter, ct);
         return BuildCsv(rows);

@@ -54,6 +54,8 @@ public class CreateRelationshipReferenceResultTypeTests
         new() { Id = 120, Fid = 12, AppTableId = EmpTableId, Name = "Dept No", TypeCode = "Number" },
         new() { Id = 130, Fid = 13, AppTableId = EmpTableId, Name = "Dept Budget", TypeCode = "Currency" },
         new() { Id = 140, Fid = 14, AppTableId = EmpTableId, Name = "Dept Text", TypeCode = "Text" },
+        new() { Id = 150, Fid = 16, AppTableId = EmpTableId, Name = "Dept Formula", TypeCode = "Formula_Text", Settings = "{\"expression\":\"[Dept Text]\"}" },
+        new() { Id = 160, Fid = 17, AppTableId = EmpTableId, Name = "Dept Calc", TypeCode = "Formula_Text", Settings = "{\"expression\":\"[Dept Formula]\"}" },
     ];
 
     public CreateRelationshipReferenceResultTypeTests()
@@ -162,5 +164,59 @@ public class CreateRelationshipReferenceResultTypeTests
         await _handler.HandleAsync(ExistingReference(14));   // Dept Text (Text)
 
         SavedReferenceSettings(140).ResultTypeCode.Should().Be("Text");
+        SavedReferenceSettings(140).FormulaExpression.Should().BeNull();   // a plain field is a plain Reference
+    }
+
+    [Fact]
+    public async Task ExistingFormulaField_KeepsItsFormulaAsACalculatedReference()
+    {
+        _dept.KeyFieldId = 60;   // Dept Name (Text)
+
+        await _handler.HandleAsync(ExistingReference(16));   // Dept Formula (Formula - text) = [Dept Text]
+
+        var saved = SavedReferenceSettings(150);
+        saved.FormulaExpression.Should().Be("[Dept Text]");
+        saved.FormulaResultType.Should().Be("Text");
+        saved.OriginalTypeCode.Should().Be("Formula_Text");   // deleting the relationship still puts the formula back
+    }
+
+    [Fact]
+    public async Task ExistingFormulaField_ThatReadsAnotherFormula_BecomesANormalReference_WithAWarning()
+    {
+        _dept.KeyFieldId = 60;
+
+        var dto = await _handler.HandleAsync(ExistingReference(17));   // Dept Calc = [Dept Formula], itself a formula
+
+        SavedReferenceSettings(160).FormulaExpression.Should().BeNull();
+        dto.Warnings.Should().ContainSingle(w => w.Contains("could not stay a formula"));
+    }
+
+    [Fact]
+    public async Task ExistingFormulaField_ConversionFails_TakesBackTheColumnItGave()
+    {
+        _dept.KeyFieldId = 60;
+        _schemaEngine.ConvertColumnToReferenceAsync(Arg.Any<AppTable>(), Arg.Any<AppField>(), Arg.Any<IReadOnlyDictionary<long, long>>(),
+                Arg.Any<CancellationToken>(), Arg.Any<PreservedOriginal?>())
+            .Returns<Task>(_ => throw new InvalidOperationException("boom"));
+
+        var act = () => _handler.HandleAsync(ExistingReference(16));
+
+        await act.Should().ThrowAsync<InvalidOperationException>();
+        await _schemaEngine.Received(1).DropColumnIfExistsAsync(Arg.Any<AppTable>(), Arg.Is<AppField>(f => f.Id == 150), Arg.Any<CancellationToken>());
+        await _fieldRepo.Received().UpdatePhysicalColumnNameAsync(150, null!, Arg.Any<CancellationToken>());
+        await _fieldRepo.DidNotReceive().UpdateFieldTypeAsync(150, Arg.Any<long>(), Arg.Any<string?>(), Arg.Any<bool>(), Arg.Any<CancellationToken>());
+    }
+
+    [Fact]
+    public async Task FieldThatIsAlreadyAReference_IsRefused()
+    {
+        _dept.KeyFieldId = 60;
+        _relRepo.ListByChildTableAsync(EmpTableId, Arg.Any<CancellationToken>())
+            .Returns(new List<Relationship> { new() { Id = 5, ChildTableId = EmpTableId, ReferenceFieldId = 150 } });
+
+        var act = () => _handler.HandleAsync(ExistingReference(16));
+
+        await act.Should().ThrowAsync<PowerBase.Domain.Exceptions.ValidationException>();
+        await _relRepo.DidNotReceive().CreateAsync(Arg.Any<Relationship>(), Arg.Any<CancellationToken>());
     }
 }

@@ -154,8 +154,6 @@ public static class QblUnmappedSettings
 
         if (report.Type.StartsWith("QB::Chart::", StringComparison.Ordinal) || report.Type == "QB::Report::Summary")
         {
-            if (Get(report, "DrilldownReport") is { } drill && NotBlank(drill) && !Is(drill, "Default"))
-                messages.Add("The drill-down report is not carried; PowerBase drills down to the records.");
             if (AnyKey(report.Properties, "LogScale", v => Is(v, "true")))
                 messages.Add("The logarithmic scale is not carried.");
             if (AnyKey(report.Properties, "LegendColors", NonEmptyCollection) || AnyKey(report.Properties, "LegendColor", NotBlank))

@@ -312,6 +312,19 @@ public class AuditRepository : IAuditRepository
         return (items, total);
     }
 
+    public async Task<(long? AppId, long? TableId)?> FindRecordLogScopeAsync(string entityId, CancellationToken ct = default)
+    {
+        await using var connection = await _tenantFactory.CreateAsync(ct);
+        var row = await connection.QueryFirstOrDefaultAsync<(long? AppId, long? TableId)?>(new CommandDefinition(
+            """
+            SELECT TOP 1 a.AppId, a.TableId
+            FROM audit.ActivityLog a
+            WHERE a.EntityType = @recordType AND a.EntityId = @entityId AND a.TableId IS NOT NULL
+            ORDER BY a.OccurredOn DESC
+            """, new { recordType = PowerBase.Domain.Constants.AuditEntityTypes.Record, entityId }, cancellationToken: ct));
+        return row;
+    }
+
     public async Task<IReadOnlyList<ActivityLog>> ExportActivityLogsAsync(
         ActivityLogFilter filter, CancellationToken ct = default)
     {
@@ -343,6 +356,11 @@ public class AuditRepository : IAuditRepository
         if (filter.TableId.HasValue)
             conditions.Add("(a.TableId = @tableId OR (a.TableId IS NULL AND a.EntityType = 'AppTable' AND a.EntityId = @tablePublicId))");
         if (filter.RecordNumber.HasValue) conditions.Add("a.RecordNumber = @recordNumber");
+        // A viewer who may not see every record of a table must not read the history of its records (old / new values).
+        if (filter.ExcludeRecordTableIds is { Count: > 0 })
+            conditions.Add("NOT (a.EntityType = @recordType AND a.TableId IN @excludeRecordTableIds)");
+        if (filter.ExcludeUnattributedRecords)
+            conditions.Add("NOT (a.EntityType = @recordType AND a.TableId IS NULL)");
 
         var clause = "WHERE " + string.Join(" AND ", conditions);
         var parameters = new
@@ -357,6 +375,8 @@ public class AuditRepository : IAuditRepository
             tableId = filter.TableId,
             tablePublicId = filter.TablePublicId?.ToString(),
             recordNumber = filter.RecordNumber,
+            recordType = PowerBase.Domain.Constants.AuditEntityTypes.Record,
+            excludeRecordTableIds = filter.ExcludeRecordTableIds ?? [],
         };
         return (clause, parameters);
     }

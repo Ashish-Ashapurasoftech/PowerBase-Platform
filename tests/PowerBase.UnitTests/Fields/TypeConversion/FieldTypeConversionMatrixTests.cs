@@ -6,7 +6,6 @@ namespace PowerBase.UnitTests.Fields.TypeConversion;
 public class FieldTypeConversionMatrixTests
 {
     [Theory]
-    [InlineData("MultiSelect")]
     [InlineData("Address")]
     [InlineData("MultiUser")]
     [InlineData("Formula_ListUser")]
@@ -18,7 +17,6 @@ public class FieldTypeConversionMatrixTests
     [InlineData("Reference")]
     [InlineData("Lookup")]
     [InlineData("Summary")]
-    [InlineData("ReportLink")]
     [InlineData("DateRange")]
     [InlineData("NumericRange")]
     public void Check_UnsupportedType_IsBlockedBothWays(string unsupported)
@@ -28,6 +26,37 @@ public class FieldTypeConversionMatrixTests
         FieldTypeConversionMatrix.GetAllowedTargets(unsupported).Should().BeEmpty();
         FieldTypeConversionMatrix.GetAllowedTargets("Text").Select(t => t.TargetTypeCode).Should().NotContain(unsupported);
     }
+
+    [Fact]
+    public void ReportLink_IsATargetButNotASource()
+    {
+        FieldTypeConversionMatrix.Check("ReportLink", "Text").IsAllowed.Should().BeFalse();
+        FieldTypeConversionMatrix.GetAllowedTargets("ReportLink").Should().BeEmpty();
+    }
+
+    [Theory]
+    [InlineData("Text")]
+    [InlineData("Number")]
+    [InlineData("File")]
+    [InlineData("User")]
+    [InlineData("Formula_Text")]
+    [InlineData("Formula_Number")]
+    public void AnyScalarOrFormula_ToReportLink_IsDestructive(string source)
+    {
+        var check = FieldTypeConversionMatrix.Check(source, "ReportLink");
+
+        check.IsAllowed.Should().BeTrue();
+        check.Kind.Should().Be(ConversionKind.ToReportLink);
+        check.Loss.Should().Be(DataLossLevel.Destructive);
+    }
+
+    [Fact]
+    public void Formula_ToReportLink_IsDestructive() =>
+        FieldTypeConversionMatrix.Check("Formula_Text", "ReportLink").Loss.Should().Be(DataLossLevel.Destructive);
+
+    [Fact]
+    public void RelationshipKey_CannotBecomeAReportLink() =>
+        FieldTypeConversionMatrix.Check("Text", "ReportLink", new FieldConversionConstraints(IsRelationshipKey: true)).IsAllowed.Should().BeFalse();
 
     [Fact]
     public void Check_SameType_IsBlocked() =>
@@ -91,12 +120,23 @@ public class FieldTypeConversionMatrixTests
     }
 
     [Fact]
-    public void GetAllowedTargets_File_OnlyTextAndFormulas()
+    public void File_CanBecomeEveryOtherSupportedType()
     {
         var targets = FieldTypeConversionMatrix.GetAllowedTargets("File").Select(t => t.TargetTypeCode).ToList();
 
-        targets.Should().Contain(["Text", "TextMultiLine"]);
-        targets.Where(t => !FieldTypeConversionMatrix.IsFormula(t)).Should().BeEquivalentTo(["Text", "TextMultiLine"]);
+        targets.Should().Contain(["Text", "Number", "Date", "Boolean", "SingleSelect", "MultiSelect", "Formula_Text"]);
+        targets.Should().NotContain("File");
+    }
+
+    [Fact]
+    public void MultiSelect_IsATargetButNotASource()
+    {
+        FieldTypeConversionMatrix.Check("Text", "MultiSelect").IsAllowed.Should().BeTrue();
+        FieldTypeConversionMatrix.Check("Text", "MultiSelect").Loss.Should().Be(DataLossLevel.None);
+        var back = FieldTypeConversionMatrix.Check("MultiSelect", "Text");
+        back.IsAllowed.Should().BeFalse();
+        back.BlockedReason.Should().Be("Changing the type of a MultiSelect field isn't supported.");
+        FieldTypeConversionMatrix.TargetOnlyTypes.Should().BeEquivalentTo(["MultiSelect"]);
     }
 
     [Fact]

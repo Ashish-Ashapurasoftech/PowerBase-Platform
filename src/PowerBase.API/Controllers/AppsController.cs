@@ -290,7 +290,7 @@ public class AppsController : ControllerBase
 
     /// <summary>Update an app's name, description, icon, or color.</summary>
     [HttpPatch("{publicId:guid}")]
-    [RequirePermission(PermissionCodes.AppsUpdate)]
+    [RequireAppPermission(PermissionCodes.AppsUpdate, AppAccessResolver.ByAppPublicId)]
     [ProducesResponseType(StatusCodes.Status204NoContent)]
     [ProducesResponseType(StatusCodes.Status400BadRequest)]
     [ProducesResponseType(StatusCodes.Status401Unauthorized)]

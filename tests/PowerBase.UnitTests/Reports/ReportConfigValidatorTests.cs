@@ -432,6 +432,57 @@ public class ReportConfigValidatorTests
         errors.Should().ContainKey("aggregations");
     }
 
+    [Fact]
+    public void Summary_SumOnNumericSummaryAndLookupFields_IsAccepted()
+    {
+        var sut = new SummaryReportConfigValidator();
+        var fields = new List<AppField>
+        {
+            MakeField(1, "Text"),
+            MakeField(2, "Summary", settings: """{"function":"Sum","targetTypeCode":"Number","resultTypeCode":"Number"}"""),
+            MakeField(3, "Lookup", settings: """{"sourceTypeCode":"Currency","resultTypeCode":"Currency"}"""),
+        };
+
+        var errors = sut.Validate(EmptyInput(
+            groupByFieldId: 1,
+            aggregations: [new SummaryAggregationCommand(2, "Sum"), new SummaryAggregationCommand(3, "Sum")]), fields);
+
+        errors.Should().BeEmpty();
+    }
+
+    [Fact]
+    public void Summary_SumOnTextLookupField_IsRejected()
+    {
+        var sut = new SummaryReportConfigValidator();
+        var fields = new List<AppField>
+        {
+            MakeField(1, "Text"),
+            MakeField(2, "Lookup", settings: """{"sourceTypeCode":"Text","resultTypeCode":"Text"}"""),
+        };
+
+        var errors = sut.Validate(EmptyInput(
+            groupByFieldId: 1,
+            aggregations: [new SummaryAggregationCommand(2, "Sum")]), fields);
+
+        errors.Should().ContainKey("aggregations");
+    }
+
+    [Fact]
+    public void Summary_GroupByLookupAndSummaryFields_UsesResolvedValueTypeModes()
+    {
+        var sut = new SummaryReportConfigValidator();
+        var fields = new List<AppField>
+        {
+            MakeField(1, "Lookup", settings: """{"sourceTypeCode":"Text","resultTypeCode":"Text"}"""),
+            MakeField(2, "Summary", settings: """{"function":"CombinedText","resultTypeCode":"Text"}"""),
+        };
+
+        var errors = sut.Validate(EmptyInput(
+            rowGroupLevels: [new RowGroupLevelCommand(1, "FirstWord"), new RowGroupLevelCommand(2, "EqualValues")]), fields);
+
+        errors.Should().BeEmpty();
+    }
+
     // ── Chart ────────────────────────────────────────────────────────────────
 
     [Fact]

@@ -53,6 +53,9 @@ public interface IAuditRepository
         ActivityLogFilter filter,
         CancellationToken ct = default);
 
+    /// <summary>The app and table a record's history (entity id = the record's public id) was written for; null when it has no entry with a table.</summary>
+    Task<(long? AppId, long? TableId)?> FindRecordLogScopeAsync(string entityId, CancellationToken ct = default);
+
     Task<IReadOnlyList<ActivityLog>> ExportActivityLogsAsync(
         ActivityLogFilter filter,
         CancellationToken ct = default);

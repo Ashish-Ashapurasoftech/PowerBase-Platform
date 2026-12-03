@@ -57,6 +57,12 @@ internal static class InMemorySummarizer
         if (groupByFields.Any(g => IsComputed(g.Field)) || (seriesField is not null && IsComputed(seriesField)))
             return true;
 
+        // A condition on an ENCRYPTED field (a report's own filter, or a role's Custom Rules) can't run in SQL — the column holds
+        // ciphertext, so it would match nothing — and is judged in memory over the decrypted rows (see SummarizeAsync). Grouping or
+        // aggregating an encrypted field stays in SQL: the SQL path decrypts those labels itself.
+        var encryptedFids = allFields.Where(f => f.Fid.HasValue && f.IsEncrypted).Select(f => (long)f.Fid!.Value).ToHashSet();
+        if (encryptedFids.Count > 0 && FormulaFilterSorter.TreeContainsFormulaField(filterTree, encryptedFids)) return true;
+
         var computedFids = allFields.Where(IsComputed).Select(f => (long)f.Fid!.Value).ToHashSet();
         if (computedFids.Count == 0) return false;
         return aggregations.Any(a => computedFids.Contains(a.FieldId))
@@ -430,7 +436,7 @@ internal static class InMemorySummarizer
         public Dimension(AppField field, string mode)
         {
             _read = ReaderFor(field);
-            _family = GroupByModeCategoryHelper.GetFamily(field.TypeCode);
+            _family = GroupByModeCategoryHelper.GetFamilyForSummaryOrChart(field);
             _mode = string.IsNullOrWhiteSpace(mode) ? "EqualValues" : mode;
         }
 
@@ -520,10 +526,9 @@ internal static class InMemorySummarizer
             _read = ReaderFor(field);
             _blankAsZero = TreatBlankAsZero(field);
 
-            var resultType = SummaryReportConfigValidator.GetFormulaResultType(field);
-            _category = FieldTypeCategoryHelper.GetSummarizableCategory(field.TypeCode, resultType);
-            _isBool = field.TypeCode is "Boolean" or "Formula_Bool"
-                || (field.TypeCode == "Formula" && string.Equals(resultType, "Bool", StringComparison.OrdinalIgnoreCase));
+            _category = FieldTypeCategoryHelper.GetSummarizableCategory(field);
+            var effectiveType = FieldValueTypes.Of(field);
+            _isBool = string.Equals(effectiveType, "Boolean", StringComparison.OrdinalIgnoreCase);
 
             Alias = $"{function}_{field.Name.Replace(" ", "_")}";
             IsSkipped = CreateAccumulator() is null;

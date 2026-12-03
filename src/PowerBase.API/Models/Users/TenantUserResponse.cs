@@ -10,4 +10,6 @@ public class TenantUserResponse
     public bool IsOwner { get; set; }
     public bool IsActive { get; set; }
     public DateTime JoinedOn { get; set; }
+    /// <summary>The account itself (core.User.IsActive), as opposed to <see cref="IsActive"/>, the membership of this tenant.</summary>
+    public bool AccountActive { get; set; }
 }
