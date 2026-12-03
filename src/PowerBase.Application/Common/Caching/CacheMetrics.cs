@@ -59,7 +59,8 @@ public static class CacheMetrics
     private static readonly Counter<long> ResultCacheCounter = Meter.CreateCounter<long>("pb.result_cache.lookups", description: "Report result cache: hit, miss, or why it was skipped");
     private static readonly Counter<long> ResultCacheBytesCounter = Meter.CreateCounter<long>("pb.result_cache.bytes_written", unit: "By", description: "Bytes of report answers written to Redis");
 
-    /// <summary>Report result cache outcome: hit, miss, skip-versions, skip-write-open, skip-down, error.</summary>
+    /// <summary>Report result cache outcome: hit, miss, skip-versions, skip-write-open, skip-down, error; and of the next-page prefetch:
+    /// prefetch-stored (a page was read ahead), prefetch-joined (a request waited for a page being read ahead), prefetch-skip-busy.</summary>
     public static void ResultCache(string outcome)
     {
         ResultCacheCounter.Add(1, new KeyValuePair<string, object?>("outcome", outcome));

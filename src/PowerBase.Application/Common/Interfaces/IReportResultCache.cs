@@ -18,6 +18,9 @@ public interface IReportResultCache
 
     /// <summary>This report's answers are not cacheable (a Table report, an encrypted app): skip the lookups for a while.</summary>
     void MarkNotCacheable(Guid reportPublicId);
+
+    /// <summary>Answers larger than this many bytes are not stored (see <see cref="Store"/>).</summary>
+    int MaxBodyBytes { get; }
 }
 
 /// <summary>A lookup: the key to store under (null = do not store), and the cached body on a hit.</summary>

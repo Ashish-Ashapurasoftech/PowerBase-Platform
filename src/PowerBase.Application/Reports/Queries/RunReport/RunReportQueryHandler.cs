@@ -75,6 +75,9 @@ public class PagedReportRunResult
     /// <summary>Doc 23 §5: this answer may be shared through the report result cache — a Summary / Chart report of an unencrypted app,
     /// or any Table report; never a masked preview. Never sent to the client (the response DTO does not carry it).</summary>
     public bool MayCacheResult { get; set; }
+    /// <summary>True when this is a page of a Table report (not a Summary / Chart answer): the only answers whose next page can be read ahead
+    /// (<c>ResultCache:Prefetch</c>). Never sent to the client.</summary>
+    public bool IsTableAnswer { get; set; }
 }
 
 /// <summary>See <see cref="PagedReportRunResult.CrosstabSummary"/>. Values are the same (already resolved) values the
@@ -390,6 +393,7 @@ public class RunReportQueryHandler
         // Every Table answer may be shared through the report result cache (Redis, ≤ 60 s) — product decision, no encryption guard.
         // The key (tenant, user, every permission/metadata version, the question) is built by the cache itself.
         tableResult.MayCacheResult = !isMaskedPreview && !tableResult.IsDataMasked && tableResult.PreparingPercent is null;
+        tableResult.IsTableAnswer = true;
         return tableResult;
     }
 

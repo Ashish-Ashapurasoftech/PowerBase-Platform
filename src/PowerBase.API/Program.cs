@@ -239,6 +239,10 @@ PowerBase.Infrastructure.Services.MetadataRedisSetup.AddMetadataRedis(builder.Se
 builder.Services.AddSingleton(builder.Configuration.GetSection(PowerBase.Infrastructure.Services.ResultCacheOptions.SectionName)
     .Get<PowerBase.Infrastructure.Services.ResultCacheOptions>() ?? new PowerBase.Infrastructure.Services.ResultCacheOptions());
 builder.Services.AddScoped<PowerBase.Application.Common.Interfaces.IReportResultCache, PowerBase.Infrastructure.Services.ReportResultCache>();
+// Next-page prefetch of Table reports (ResultCache:Prefetch:Enabled / PagesAhead, off by default): reads the pages after the one just shown into
+// the report result cache in the background, as the same user, with the page size the user asked for. Does nothing without the result cache.
+builder.Services.AddSingleton(sp => sp.GetRequiredService<PowerBase.Infrastructure.Services.ResultCacheOptions>().Prefetch);
+builder.Services.AddScoped<PowerBase.Application.Common.Interfaces.IReportPagePrefetcher, PowerBase.API.Services.ReportPagePrefetcher>();
 // ARC-01: the shared versions (meta.CacheVersion) that carry every cache invalidation to every API instance.
 builder.Services.AddSingleton<PowerBase.Application.Common.Interfaces.ICacheVersionStore, PowerBase.Infrastructure.Services.SqlCacheVersionStore>();
 builder.Services.AddSingleton<PowerBase.Application.Common.Interfaces.IMetadataCache, PowerBase.Infrastructure.Services.MetadataCache>();

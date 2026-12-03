@@ -1,5 +1,6 @@
 using Microsoft.AspNetCore.Mvc;
 using PowerBase.API.Attributes;
+using PowerBase.Application.Common.Caching;
 using PowerBase.Application.Common.Interfaces;
 using PowerBase.API.Models;
 using PowerBase.API.Models.Records;
@@ -528,8 +529,27 @@ public class ReportsController : ControllerBase
     private async Task<IActionResult> RunWithResultCacheAsync(RunReportQuery query, CancellationToken ct)
     {
         var cache = HttpContext?.RequestServices.GetService(typeof(IReportResultCache)) as IReportResultCache;
+        // Next-page prefetch (ResultCache:Prefetch, off by default): resolved like the cache, so it costs nothing when it is off.
+        var prefetcher = cache is null ? null : HttpContext?.RequestServices.GetService(typeof(IReportPagePrefetcher)) as IReportPagePrefetcher;
         var lookup = cache is null ? ReportResultLookup.None : await cache.LookupAsync(query.ReportPublicId, ResultQuestion(query), ct);
-        if (lookup.Body is not null) return new FileContentResult(lookup.Body, "application/json; charset=utf-8");
+        if (lookup.Body is not null)
+        {
+            // Answering a page that was read ahead keeps the pages after it ready.
+            prefetcher?.QueueAfterHit(query, lookup.Body);
+            return new FileContentResult(lookup.Body, "application/json; charset=utf-8");
+        }
+
+        // This very page is being read ahead right now (same key = same data version): wait for it instead of reading it a second time.
+        if (prefetcher is not null && lookup.Key is not null && prefetcher.InFlight(lookup.Key) is { } reading)
+        {
+            var answer = await WaitForAsync(reading, ct);
+            if (answer is not null)
+            {
+                CacheMetrics.ResultCache("prefetch-joined");
+                prefetcher.QueueAfterHit(query, answer);
+                return new FileContentResult(answer, "application/json; charset=utf-8");
+            }
+        }
 
         var result = await _runHandler.HandleAsync(query, ct);
         // Runtime field cache (P7): the report's cached fields are still being built — "please wait", ask again (never cached).
@@ -543,11 +563,26 @@ public class ReportsController : ControllerBase
                 // The same serializer settings MVC writes the response with, so a cached answer is byte-for-byte what it sent.
                 var json = (HttpContext!.RequestServices.GetService(typeof(Microsoft.Extensions.Options.IOptions<Microsoft.AspNetCore.Mvc.JsonOptions>))
                     as Microsoft.Extensions.Options.IOptions<Microsoft.AspNetCore.Mvc.JsonOptions>)?.Value.JsonSerializerOptions;
-                if (json is not null) cache.Store(lookup, System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(response, json));
+                if (json is not null)
+                {
+                    var body = System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(response, json);
+                    cache.Store(lookup, body);
+                    if (result.IsTableAnswer && !query.PageSummary)
+                        prefetcher?.QueueAfterRun(query, result.Items.Count, result.TotalCount, result.TotalCountIsCapped, body.Length);
+                }
             }
             else cache.MarkNotCacheable(query.ReportPublicId);
         }
         return Ok(response);
+    }
+
+    /// <summary>The answer of a read-ahead this request joined; null when it failed, had none, or took longer than the wait allows
+    /// (the caller then reads the page itself).</summary>
+    private static async Task<byte[]?> WaitForAsync(Task<byte[]?> reading, CancellationToken ct)
+    {
+        try { return await reading.WaitAsync(TimeSpan.FromSeconds(30), ct); }
+        catch (TimeoutException) { return null; }
+        catch (Exception ex) when (ex is not OperationCanceledException) { return null; }
     }
 
     /// <summary>Every run parameter of the question, written out (JSON skips the runtime-filter tuples' fields).</summary>
@@ -662,7 +697,7 @@ public class ReportsController : ControllerBase
         CompletedOn = r.CompletedOn,
     };
 
-    private static ReportRunResponse ToRunResponse(PagedReportRunResult result) => new()
+    internal static ReportRunResponse ToRunResponse(PagedReportRunResult result) => new()
     {
         Columns = result.Columns.Select(c => new ReportColumnDto
         {

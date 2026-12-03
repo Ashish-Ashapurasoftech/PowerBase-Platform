@@ -6,6 +6,7 @@ using Microsoft.Extensions.Caching.Distributed;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging;
 using PowerBase.Application.Common.Caching;
+using PowerBase.Application.Common.Configurations;
 using PowerBase.Application.Common.Interfaces;
 using PowerBase.Infrastructure.Persistence;
 using PowerBase.Infrastructure.Repositories;
@@ -21,6 +22,8 @@ public sealed class ResultCacheOptions
     public int TtlSeconds { get; set; } = 60;
     /// <summary>Larger answers are not stored (a summary with thousands of groups is cheap to send again, costly to keep).</summary>
     public int MaxBodyBytes { get; set; } = 1_000_000;
+    /// <summary>Next-page prefetch of Table reports ("ResultCache:Prefetch"), off by default. See <see cref="ReportPrefetchOptions"/>.</summary>
+    public ReportPrefetchOptions Prefetch { get; set; } = new();
 }
 
 /// <summary>
@@ -61,6 +64,8 @@ public sealed class ReportResultCache : TenantRepositoryBase, IReportResultCache
     }
 
     private bool On => _options.Enabled && _l2 is not null && !_replicasOn;
+
+    public int MaxBodyBytes => _options.MaxBodyBytes;
 
     public async Task<ReportResultLookup> LookupAsync(Guid reportPublicId, string question, CancellationToken ct = default)
     {

@@ -17,6 +17,8 @@ App Service uses `__` for `:`. Set these on **every** API instance and on the Co
 | `MetadataCache__L2ConnectBudgetMs` | `10000` (default) | Longest the start-up warm-up waits for the Redis connection before the instance takes traffic anyway. |
 | `MetadataCache__WarmAppPermissions` | `true` (default) | Opening an app loads that user's permission entries for it in the background (see "Permission warm-up when an app is opened"). `…__WarmAppPermissionsBudgetSeconds` (30) and `…__WarmAppPermissionsParallelism` (4) tune it. |
 | `ResultCache__Enabled` | `true` | Report result cache (Summary/Chart of unencrypted apps; every Table report; ≤ 60 s). Only works with Redis configured. |
+| `ResultCache__Prefetch__Enabled` | `false` (default) | Next-page prefetch of Table reports: after page N is shown, the next pages are read in the background (same user, same page size as that request) into the result cache, so "next page" is a cache hit. Needs `ResultCache__Enabled`. Answering a prefetched page prefetches further ahead. See "Next-page prefetch of Table reports". |
+| `ResultCache__Prefetch__PagesAhead` | `1` (default) | Pages kept ready after the one shown (0 = off, at most 10). |
 | `ReadReplica__Enabled` | unchanged | Independent of Redis. Cache versions are always read from the primary. |
 | `ServerTiming__Enabled` | `true` (default) | Needed for the measurements in §4. |
 
@@ -118,6 +120,19 @@ Permission entries are keyed by app / role / table / user and shared by everyone
 | ConnectedTables (security) | `tables` | connected-table write filter | create / soft-delete (replaces the 30 s per-instance static cache) |
 
 `GetAppPermissionsQueryHandler` now runs its independent reads and the per-role lists in parallel.
+
+### Next-page prefetch of Table reports
+Paging a Table report is one database read per click. With **`ResultCache__Prefetch__Enabled=true`** (and the result cache on), the API reads the next pages ahead of the click:
+
+- Trigger: `GET/POST /reports/{id}/run` for a **Table** report (not Summary / Chart, not a paged Summary). After a page was read from the database (miss) or answered from the cache (hit), `IReportPagePrefetcher` queues the next **`ResultCache__Prefetch__PagesAhead`** pages (default 1, at most 10) on a background thread in a scope of its own that carries the request's tenant and user (`ReportPagePrefetcher`, same pattern as the permission warm-up). The request never waits for it and never sees its failure.
+- Page size: the one the user asked for on that request (the page size is part of the question, so a prefetched page is only ever a hit for a request that asks the same).
+- Key: exactly the key of the browser's request for that page. The web app asks for a later page of the same list "paging only" (`skipCount` + `skipTotals` = true), so the prefetch asks the same question with the page changed and those two flags set (`served with { Page, SkipCount = true, SkipTotals = true }`). Filters, sort, quick search and everything else are copied from the page just shown.
+- Rolling: answering a prefetched page (a hit) queues the pages after it again; a page already in the cache is skipped. The last page is known from the total (first page) or from a page with fewer rows than the page size; a full last page costs one extra empty read.
+- Freshness is the result cache's: entries live ≤ 60 s and the key holds the tenant database's rowversion counter, so **any** data write in the tenant drops every prefetched page and the next click reads fresh data. Per user (the key holds the user); never shared. A page is not stored while a write is open, masked, "preparing", or larger than `ResultCache:MaxBodyBytes` (and a too-big page ends the job).
+- Joining: a click on a page that is being read ahead right now waits for that read (same key = same data version) instead of reading the page again (`pb.result_cache.lookups{outcome=prefetch-joined}`).
+- Limits (best effort, extra jobs are dropped, `prefetch-skip-busy`): `…__MaxConcurrent` jobs per API instance (4), `…__MaxConcurrentPerTenant` (2), `…__BudgetSeconds` per job (30); pages of a job are read one after the other. Not started for user tokens, PowerFlow runs, or without Redis / with read replicas (the cache is off then).
+- Cost: each page read ahead is a full Table report page read, whether or not the user clicks next. Keep `PagesAhead` small; watch `prefetch-stored` against hits on the pages after it.
+- Metrics: `pb.result_cache.lookups` outcomes `prefetch-stored`, `prefetch-joined`, `prefetch-skip-busy`.
 
 ### Process-local caches
 - `ConnectedTableCache`: moved onto the shared cache (see above). No more 30 s window on other instances.
