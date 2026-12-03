@@ -202,6 +202,20 @@ public class ExportReportQueryHandler
         var hasFormulaSorts = sortFields.Any(s => formulaFids.Contains(s.FieldId));
         IReadOnlyList<SortSpec> sqlSorts = hasFormulaSorts ? [] : sortFields;
 
+        // The file holds the selected columns only, so every record read needs just those, what the filter and sort read, and what their
+        // formulas read in turn — not every column, lookup, summary and formula of the table (the queries of 250 lookups per page the
+        // file never shows are then not run at all). A report with no columns set shows every reportable field and narrows nothing.
+        // Null when a formula's reads can't be listed up front: every field is read and worked out, as before.
+        var sortIds = sortFields.Select(s => s.FieldId).ToHashSet();
+        var exportUsed = ReportFieldPruning.UsedFids(allFields,
+            selectedFields.Concat(allFields.Where(f => f.Fid.HasValue && (sortIds.Contains(f.Fid.Value) || sortIds.Contains(f.Id)))),
+            null, [], filterTree, _formulaProjector);
+        var readFields = exportUsed is null
+            ? sqlFields
+            : SqlFormulaFields.Substitute(Compute.MaterializedReadFields.Substitute(ReportFieldPruning.FieldsToRead(allFields, exportUsed), ready), sqlFormulas);
+        var projectFields = ReportFieldPruning.FieldsToProject(allFields, exportUsed);
+        var formulaFields = ReportFieldPruning.FieldsForFormulas(allFields, exportUsed);
+
         List<(IReadOnlyDictionary<string, object?> Row, IReadOnlyDictionary<long, object?> Computed)> pairs;
         if (formulaConditions == null && !hasFormulaSorts)
         {
@@ -209,15 +223,15 @@ public class ExportReportQueryHandler
             // page boundary never repeats or skips a row; each page is projected on its own.
             pairs = [];
             var pagedSorts = WithIdTiebreak(sqlSorts);
-            var pagedFields = WithRecordIdField(sqlFields);
+            var pagedFields = WithRecordIdField(readFields);
             for (var page = 1; ; page++)
             {
                 var rows = await _recordRepo.ListAsync(table, pagedFields, page, SqlExportPageSize, physicalFilterTree, pagedSorts,
                     restrictToCreatedBy: access.RestrictToCreatedBy, ct: ct);
                 if (rows.Count == 0) break;
                 var relational = Relationships.ReferenceOriginalFallback.Apply(allFields, rows,
-                    await _relationalProjector.ProjectAsync(table, allFields, rows, ct));
-                var computedPage = _formulaProjector.Project(allFields, rows, relational, table);
+                    await _relationalProjector.ProjectAsync(table, projectFields, rows, ct));
+                var computedPage = _formulaProjector.Project(formulaFields, rows, relational, table);
                 pairs.AddRange(rows.Zip(computedPage, (r, c) => (Row: r, Computed: c)));
                 if (rows.Count < SqlExportPageSize) break;
             }
@@ -230,7 +244,7 @@ public class ExportReportQueryHandler
             // About to stream every match of the table: the guard says whether it is too big for an interactive request.
             if (_queryGuard is not null) await _queryGuard.EnsureMayStreamAsync(table, QueryGuardEntry.Export, ct: ct);
             await foreach (var matches in MatchStream.MatchesAsync(_recordRepo, _relationalProjector, _formulaProjector, table, allFields,
-                               sqlFields, allFields, allFields, physicalFilterTree, formulaConditions, access.RestrictToCreatedBy, ct))
+                               readFields, projectFields, formulaFields, physicalFilterTree, formulaConditions, access.RestrictToCreatedBy, ct))
                 pairs.AddRange(matches);
             if (sortFields.Count > 0)
                 pairs = FormulaFilterSorter.ApplySort(pairs, sortFields, allFields);

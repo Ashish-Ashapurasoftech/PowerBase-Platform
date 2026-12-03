@@ -22,6 +22,10 @@ public sealed class FormulaProjector : IFormulaProjector
 {
     private static readonly IReadOnlyDictionary<long, object?> EmptyMap = new Dictionary<long, object?>();
 
+    /// <summary>Most passes over a batch for its cross-table calls: one to note them, one more for each call that feeds another
+    /// (<c>GetFieldValues(GetRecords(…))</c> needs the ids first), then a last one for anything still unanswered.</summary>
+    private const int MaxCrossTableRounds = 4;
+
     private readonly FormulaEngine _engine;
     private readonly IQueryContext _queryContext;
     private readonly IFormulaRuntimeContext _runtime;
@@ -150,7 +154,7 @@ public sealed class FormulaProjector : IFormulaProjector
         using (StageProfile.Begin("formula.a build options"))
             options = BuildOptions(table, fields);
         // Shared across rows so cross-table (GetRecords/…) metadata is resolved once and budgeted.
-        var crossTable = new CrossTableQueryContext(_tableRepo, _fieldRepo, _recordRepo, table, logger: _logger);
+        var crossTable = new CrossTableQueryContext(_tableRepo, _fieldRepo, _recordRepo, table, logger: _logger, batched: true);
         var fidToColMap = FidToColumn(fields);
 
         // UserToName/UserToEmail need the user directory, not just the id a record stores. Load every user the
@@ -189,63 +193,101 @@ public sealed class FormulaProjector : IFormulaProjector
                 compiledButtonSlots.Add((labelFid, labelComp, colorComp));
         }
 
-        var output = new List<IReadOnlyDictionary<long, object?>>(rows.Count);
+        // Worked out once per batch: a context per row that re-derived it walked every field of the table (and parsed each Lookup's
+        // settings) for every row, which cost about 9x the formula evaluation itself.
+        var structuredKinds = StructuredValueContext.KindsOf(fields);
 
-        for (var i = 0; i < rows.Count; i++)
+        // A formula error fails soft to null. In a recording pass a call answered with a placeholder can make a formula fail in ways the
+        // real answer would not, so any error after one is tolerated there (that pass's values are discarded); every other error is as before.
+        bool Tolerated(Exception ex) =>
+            ex is FormulaEvaluationException || (crossTable.PlaceholderServed && ex is not OperationCanceledException);
+
+        List<IReadOnlyDictionary<long, object?>> RunRows()
         {
-            var row = rows[i];
-            var ctx = new StructuredValueContext(new RowRecordContext(row, fidToColMap), fields);
-            // Seed with relational (Lookup/Summary) values so the final map carries them through
-            // AND formulas can reference a lookup's value.
-            var map = seed != null && i < seed.Count
-                ? new Dictionary<long, object?>(seed[i])
-                : new Dictionary<long, object?>(sorted.Count);
-            var projCtx = new ProjectorRecordContext(ctx, map);
-            var evalCtx = new CrossTableRecordContext(projCtx, crossTable);
+            var output = new List<IReadOnlyDictionary<long, object?>>(rows.Count);
 
-            foreach (var (fid, formula) in sorted)
+            for (var i = 0; i < rows.Count; i++)
             {
-                // A formula the seed already holds is its stored value (c_, seeded by RelationalProjector): kept, not worked out again.
-                if (seed != null && i < seed.Count && seed[i].ContainsKey(fid)) continue;
-                object? value = null;
-                if (formula is not null)
-                {
-                    try { value = FormulaRawValue.ToRaw(_engine.Evaluate(formula, evalCtx, options)); }
-                    catch (FormulaEvaluationException) { value = null; }
-                }
-                map[fid] = value;
-            }
+                var row = rows[i];
+                var ctx = new StructuredValueContext(new RowRecordContext(row, fidToColMap), structuredKinds);
+                // Seed with relational (Lookup/Summary) values so the final map carries them through
+                // AND formulas can reference a lookup's value.
+                var map = seed != null && i < seed.Count
+                    ? new Dictionary<long, object?>(seed[i])
+                    : new Dictionary<long, object?>(sorted.Count);
+                var projCtx = new ProjectorRecordContext(ctx, map);
+                var evalCtx = new CrossTableRecordContext(projCtx, crossTable);
 
-            // ── ActionButton formula label/color ─────────────────────────────────────
-            // Evaluate ButtonLabel.Formula and ButtonColor.Formula for each ActionButton
-            // field so the frontend can render the correct label and colour without knowing
-            // how to run the formula engine itself.  Results land in synthetic keys
-            // "{fid}__label" / "{fid}__color" which RecordResult.FromRow forwards through
-            // to the API response.  Failures fail-soft to null (identical behaviour to
-            // every other formula evaluation in this projector).
-            foreach (var (buttonFid, labelFormula, colorFormula) in compiledButtonSlots)
-            {
-                if (labelFormula is not null)
+                foreach (var (fid, formula) in sorted)
                 {
-                    object? lv = null;
-                    try { lv = FormulaRawValue.ToRaw(_engine.Evaluate(labelFormula, evalCtx, options)); }
-                    catch (FormulaEvaluationException) { lv = null; }
-                    map[buttonFid] = lv;                          // overwrite with computed value
-                    map[-(buttonFid * 2 + 1)] = lv;              // synthetic label slot
+                    // A formula the seed already holds is its stored value (c_, seeded by RelationalProjector): kept, not worked out again.
+                    if (seed != null && i < seed.Count && seed[i].ContainsKey(fid)) continue;
+                    object? value = null;
+                    if (formula is not null)
+                    {
+                        crossTable.ResetPlaceholderFlag();
+                        try { value = FormulaRawValue.ToRaw(_engine.Evaluate(formula, evalCtx, options)); }
+                        catch (Exception ex) when (Tolerated(ex)) { value = null; }
+                    }
+                    map[fid] = value;
                 }
-                if (colorFormula is not null)
-                {
-                    object? cv = null;
-                    try { cv = FormulaRawValue.ToRaw(_engine.Evaluate(colorFormula, evalCtx, options)); }
-                    catch (FormulaEvaluationException) { cv = null; }
-                    map[-(buttonFid * 2 + 2)] = cv;              // synthetic color slot
-                }
-            }
 
-            output.Add(map);
+                // ── ActionButton formula label/color ─────────────────────────────────────
+                // Evaluate ButtonLabel.Formula and ButtonColor.Formula for each ActionButton
+                // field so the frontend can render the correct label and colour without knowing
+                // how to run the formula engine itself.  Results land in synthetic keys
+                // "{fid}__label" / "{fid}__color" which RecordResult.FromRow forwards through
+                // to the API response.  Failures fail-soft to null (identical behaviour to
+                // every other formula evaluation in this projector).
+                foreach (var (buttonFid, labelFormula, colorFormula) in compiledButtonSlots)
+                {
+                    if (labelFormula is not null)
+                    {
+                        object? lv = null;
+                        crossTable.ResetPlaceholderFlag();
+                        try { lv = FormulaRawValue.ToRaw(_engine.Evaluate(labelFormula, evalCtx, options)); }
+                        catch (Exception ex) when (Tolerated(ex)) { lv = null; }
+                        map[buttonFid] = lv;                          // overwrite with computed value
+                        map[-(buttonFid * 2 + 1)] = lv;              // synthetic label slot
+                    }
+                    if (colorFormula is not null)
+                    {
+                        object? cv = null;
+                        crossTable.ResetPlaceholderFlag();
+                        try { cv = FormulaRawValue.ToRaw(_engine.Evaluate(colorFormula, evalCtx, options)); }
+                        catch (Exception ex) when (Tolerated(ex)) { cv = null; }
+                        map[-(buttonFid * 2 + 2)] = cv;              // synthetic color slot
+                    }
+                }
+
+                output.Add(map);
+            }
+            return output;
         }
+
+        // Cross-table calls (GetRecords, GetRecordByUniqueField, GetRecord, GetFieldValues, SumValues) used to be one blocking query per
+        // row per call under a 500-query budget, so a batch past 500 such rows got empty values for the rest. Now the batch is evaluated
+        // in a recording pass first: each call is answered with an empty placeholder and noted; every noted request is then run at once
+        // (identical ones once, lookups by id as one query per table, the rest side by side, each reading only the columns it needs) and
+        // the batch is evaluated again with the answers in hand. A formula that feeds one call's result into another takes one more
+        // round. A batch with no cross-table call has nothing noted, so its first pass is the real one and nothing is evaluated twice.
+        List<IReadOnlyDictionary<long, object?>> result;
+        for (var round = 1; ; round++)
+        {
+            crossTable.BeginRecording();
+            result = RunRows();
+            if (!crossTable.HasPending) break;                    // every call was answered: this pass holds the real values
+            if (round >= MaxCrossTableRounds || !crossTable.ExecutePending())
+            {
+                // Nothing more can be prefetched: one last pass where a call still unanswered is made on its own, as before.
+                crossTable.EndRecording();
+                result = RunRows();
+                break;
+            }
+        }
+        crossTable.EndRecording();
         NoteCrossTableLimits(crossTable);
-        return output;
+        return result;
     }
 
     /// <summary>True once any <see cref="Project"/> of this projector (one request or job scope) had a cross-table call refused because
