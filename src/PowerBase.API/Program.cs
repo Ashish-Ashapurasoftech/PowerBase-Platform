@@ -239,6 +239,10 @@ PowerBase.Infrastructure.Services.MetadataRedisSetup.AddMetadataRedis(builder.Se
 builder.Services.AddSingleton(builder.Configuration.GetSection(PowerBase.Infrastructure.Services.ResultCacheOptions.SectionName)
     .Get<PowerBase.Infrastructure.Services.ResultCacheOptions>() ?? new PowerBase.Infrastructure.Services.ResultCacheOptions());
 builder.Services.AddScoped<PowerBase.Application.Common.Interfaces.IReportResultCache, PowerBase.Infrastructure.Services.ReportResultCache>();
+// ResultCache:Scope = Table: an answer depends only on the tables its SQL named, learned by listening to the SQL commands of a report run.
+if (builder.Configuration.GetSection(PowerBase.Infrastructure.Services.ResultCacheOptions.SectionName)
+        .Get<PowerBase.Infrastructure.Services.ResultCacheOptions>() is { Enabled: true } tableScopeOptions && tableScopeOptions.IsTableScope)
+    PowerBase.Infrastructure.Diagnostics.SqlReadTracker.Start();
 // Next-page prefetch of Table reports (ResultCache:Prefetch:Enabled / PagesAhead, off by default): reads the pages after the one just shown into
 // the report result cache in the background, as the same user, with the page size the user asked for. Does nothing without the result cache.
 builder.Services.AddSingleton(sp => sp.GetRequiredService<PowerBase.Infrastructure.Services.ResultCacheOptions>().Prefetch);

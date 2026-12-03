@@ -151,8 +151,8 @@ public sealed class ReportPagePrefetcher(
             ct.ThrowIfCancellationRequested();
             // What the web app asks for a later page of the same list: only the page changes, and the counts / totals it already has are skipped.
             var next = served with { Page = page, SkipCount = true, SkipTotals = true };
-            var lookup = await cache.LookupAsync(next.ReportPublicId, ReportsController.ResultQuestion(next), ct);
-            if (lookup.Key is null) return;        // cache off or down, a write is open, versions unknown: nothing can be stored now
+            var lookup = await cache.LookupAsync(next.ReportPublicId, ReportsController.ResultQuestion(next), ReportsController.ResultShape(next), ct);
+            if (lookup.Key is null) return;        // cache off or down, a write is open or just made, tables not learned: nothing can be stored now
             if (lookup.Body is not null) continue; // already ready
 
             var reading = new TaskCompletionSource<byte[]?>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -160,6 +160,8 @@ public sealed class ReportPagePrefetcher(
 
             byte[]? body = null;
             var lastPage = false;
+            // The tables this read touches are checked against the ones the key was built from (ResultCache:Scope = Table).
+            using var reads = ReportReadScope.Begin();
             try
             {
                 var result = await handler.HandleAsync(next, ct);

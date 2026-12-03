@@ -70,7 +70,7 @@ public class ReportPagePrefetchTests
         };
 
         // The cache: key = the question, so a test can tell which page a key was for; a body only for what a test put in _alreadyCached.
-        _cache.LookupAsync(Arg.Any<Guid>(), Arg.Any<string>(), Arg.Any<CancellationToken>()).Returns(async ci =>
+        _cache.LookupAsync(Arg.Any<Guid>(), Arg.Any<string>(), Arg.Any<string?>(), Arg.Any<CancellationToken>()).Returns(async ci =>
         {
             var question = ci.ArgAt<string>(1);
             lock (_gate) _lookedUp.Add(question);
@@ -252,7 +252,7 @@ public class ReportPagePrefetchTests
     [Fact]
     public async Task Nothing_is_stored_while_the_cache_cannot_store()
     {
-        _cache.LookupAsync(Arg.Any<Guid>(), Arg.Any<string>(), Arg.Any<CancellationToken>()).Returns(ReportResultLookup.None);   // off, down or a write open
+        _cache.LookupAsync(Arg.Any<Guid>(), Arg.Any<string>(), Arg.Any<string?>(), Arg.Any<CancellationToken>()).Returns(ReportResultLookup.None);   // off, down or a write open
         var sut = Prefetcher(On(ahead: 2));
 
         sut.QueueAfterRun(Page1, PageSize, totalCount: 100, totalIsCapped: false, bodyBytes: 100);
