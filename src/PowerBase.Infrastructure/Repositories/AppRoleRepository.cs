@@ -89,6 +89,16 @@ public class AppRoleRepository : TenantRepositoryBase, IAppRoleRepository
 
     public async Task<IReadOnlyList<AppRoleDetail>> ListDetailsByAppIdAsync(long appId, CancellationToken ct = default)
     {
+        // Read on every app entry (home page resolution), by formulas that call UserRoles() and by every Roles / role-assignment screen.
+        // Every write that changes a role, its permissions, hierarchy, default flag, home page or the page it points at drops Access.
+        // The records are immutable; each caller gets its own list.
+        var cached = await _cache.GetOrAddAsync<IReadOnlyList<AppRoleDetail>>(QueryContext.TenantId, MetadataCacheGroups.Access, $"roledetails:{appId}",
+            () => LoadDetailsByAppIdAsync(appId, ct));
+        return cached.ToList();
+    }
+
+    private async Task<IReadOnlyList<AppRoleDetail>> LoadDetailsByAppIdAsync(long appId, CancellationToken ct)
+    {
         await using var connection = await ConnectionFactory.CreateAsync(ct);
         var results = await connection.QueryAsync(
             new CommandDefinition(ListDetailsByAppIdSql, new { appId }, cancellationToken: ct));
@@ -130,9 +140,15 @@ public class AppRoleRepository : TenantRepositoryBase, IAppRoleRepository
 
     public async Task<AppRole?> GetByPublicIdAsync(Guid publicId, CancellationToken ct = default)
     {
-        await using var connection = await ConnectionFactory.CreateAsync(ct);
-        return await connection.QuerySingleOrDefaultAsync<AppRole>(
-            new CommandDefinition(GetByPublicIdSql, new { publicId }, cancellationToken: ct));
+        // Resolved by the permission check of every role endpoint and by every role / user-management handler. A role that does not
+        // exist (or was deleted) is not cached (the cache stores no null); every write to meta.AppRole drops Access first.
+        var cached = await _cache.GetOrAddAsync<AppRole?>(QueryContext.TenantId, MetadataCacheGroups.Access, $"role:{publicId}", async () =>
+        {
+            await using var connection = await ConnectionFactory.CreateAsync(ct);
+            return await connection.QuerySingleOrDefaultAsync<AppRole>(
+                new CommandDefinition(GetByPublicIdSql, new { publicId }, cancellationToken: ct));
+        });
+        return cached?.Clone();
     }
 
     public async Task<bool> NameExistsInAppAsync(long appId, string name, long? excludeRoleId = null, CancellationToken ct = default)
@@ -189,16 +205,26 @@ public class AppRoleRepository : TenantRepositoryBase, IAppRoleRepository
             new { roleId, pageId }, cancellationToken: ct));
     }
 
-    public async Task<string?> GetUiSettingsJsonAsync(long roleId, CancellationToken ct = default)
+    /// <summary>One role's "User interface" settings JSON, cached per role. Most roles have none, and the cache stores nothing for a
+    /// null answer, so the value is wrapped. Read on every app entry (GET /apps/{id}/permissions).</summary>
+    private async Task<string?> UiSettingsOfRoleAsync(long roleId, CancellationToken ct)
     {
-        await using var connection = await ConnectionFactory.CreateAsync(ct);
-        return await connection.ExecuteScalarAsync<string?>(new CommandDefinition(
-            "SELECT UiSettingsJson FROM meta.AppRole WHERE Id = @roleId AND IsDeleted = 0",
-            new { roleId }, cancellationToken: ct));
+        var cached = await _cache.GetOrAddAsync(QueryContext.TenantId, MetadataCacheGroups.Access, $"uisettings:{roleId}", async () =>
+        {
+            await using var connection = await ConnectionFactory.CreateAsync(ct);
+            return new CachedValue<string?>(await connection.ExecuteScalarAsync<string?>(new CommandDefinition(
+                "SELECT UiSettingsJson FROM meta.AppRole WHERE Id = @roleId AND IsDeleted = 0",
+                new { roleId }, cancellationToken: ct)));
+        });
+        return cached.Value;
     }
+
+    public async Task<string?> GetUiSettingsJsonAsync(long roleId, CancellationToken ct = default) =>
+        await UiSettingsOfRoleAsync(roleId, ct);
 
     public async Task SetUiSettingsJsonAsync(long roleId, string? json, CancellationToken ct = default)
     {
+        AccessChanging(); // the settings are cached per role (UiSettingsOfRoleAsync) and served with every app entry
         await using var connection = await ConnectionFactory.CreateAsync(ct);
         await connection.ExecuteAsync(new CommandDefinition(
             "UPDATE meta.AppRole SET UiSettingsJson = @json WHERE Id = @roleId AND IsDeleted = 0",
@@ -208,11 +234,9 @@ public class AppRoleRepository : TenantRepositoryBase, IAppRoleRepository
     public async Task<IReadOnlyDictionary<long, string>> GetUiSettingsJsonsAsync(IReadOnlyCollection<long> roleIds, CancellationToken ct = default)
     {
         if (roleIds.Count == 0) return new Dictionary<long, string>();
-        await using var connection = await ConnectionFactory.CreateAsync(ct);
-        var rows = await connection.QueryAsync<(long Id, string Json)>(new CommandDefinition(
-            "SELECT Id, UiSettingsJson FROM meta.AppRole WHERE Id IN @roleIds AND IsDeleted = 0 AND UiSettingsJson IS NOT NULL",
-            new { roleIds }, cancellationToken: ct));
-        return rows.ToDictionary(r => r.Id, r => r.Json);
+        var distinct = roleIds.Distinct().ToList();
+        var perRole = await Task.WhenAll(distinct.Select(async id => (RoleId: id, Json: await UiSettingsOfRoleAsync(id, ct))));
+        return perRole.Where(r => r.Json is not null).ToDictionary(r => r.RoleId, r => r.Json!);
     }
 
     public async Task<(long Id, Guid PublicId)> CreateAsync(AppRole role, IDbTransaction? transaction = null, CancellationToken ct = default)
@@ -271,9 +295,15 @@ public class AppRoleRepository : TenantRepositoryBase, IAppRoleRepository
             JOIN meta.AppRole r ON r.Id = mp.ManageableRoleId
             WHERE mp.AppRoleId = @roleId AND r.IsDeleted = 0
             """;
-        await using var connection = await ConnectionFactory.CreateAsync(ct);
-        var results = await connection.QueryAsync<Guid>(new CommandDefinition(sql, new { roleId }, cancellationToken: ct));
-        return results.ToList();
+        // Read by every user-management handler to decide which roles the caller may hand out. UpdateRoleHierarchyAsync (the only
+        // writer of meta.AppRoleManageableRole) and role deletes drop Access first. Each caller gets its own list.
+        var cached = await _cache.GetOrAddAsync<IReadOnlyList<Guid>>(QueryContext.TenantId, MetadataCacheGroups.Access, $"manageable:{roleId}", async () =>
+        {
+            await using var connection = await ConnectionFactory.CreateAsync(ct);
+            var results = await connection.QueryAsync<Guid>(new CommandDefinition(sql, new { roleId }, cancellationToken: ct));
+            return results.ToList();
+        });
+        return cached.ToList();
     }
 
     public async Task UpdateRoleHierarchyAsync(Guid publicId, string manageableRolesType, int? rank, IReadOnlyList<Guid> manageableRolePublicIds, CancellationToken ct = default)

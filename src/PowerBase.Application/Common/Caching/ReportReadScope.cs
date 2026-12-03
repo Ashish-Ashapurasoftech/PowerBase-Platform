@@ -1,0 +1,54 @@
+using System.Collections.Concurrent;
+
+namespace PowerBase.Application.Common.Caching;
+
+/// <summary>
+/// The data tables one report run read, as seen by the SQL layer: <c>data.t_12</c>, <c>rt.runtimefieldvalue</c>… (lower case). Filled by
+/// the SqlClient command listener while a <see cref="ReportReadScope"/> is open and read by the report result cache
+/// (<c>ResultCache:Scope = Table</c>) to learn which tables an answer depends on.
+/// </summary>
+public sealed class ReportReadSet
+{
+    private readonly ConcurrentDictionary<string, byte> _tables = new(StringComparer.Ordinal);
+
+    private volatile bool _incomplete;
+
+    public void Add(string table) => _tables.TryAdd(table, 0);
+
+    /// <summary>True when a statement could not be read: the set may miss a table and must not be used to cache an answer.</summary>
+    public bool Incomplete => _incomplete;
+
+    public void MarkIncomplete() => _incomplete = true;
+
+    /// <summary>A snapshot, sorted, so the same reads always give the same list.</summary>
+    public IReadOnlyList<string> Tables => [.. _tables.Keys.Order(StringComparer.Ordinal)];
+}
+
+/// <summary>
+/// Ambient (async-flow) record of the tables a report run reads. <see cref="Begin"/> opens it around the run; every SQL command issued
+/// anywhere below it (handlers, repositories, parallel tasks started from them) adds the tables its text names. Nothing is recorded
+/// outside a scope, so the listener costs one ambient-value read per command for everything else.
+/// </summary>
+public static class ReportReadScope
+{
+    private static readonly AsyncLocal<ReportReadSet?> CurrentSet = new();
+
+    /// <summary>The open scope's set, or null.</summary>
+    public static ReportReadSet? Current => CurrentSet.Value;
+
+    /// <summary>Opens a scope. Dispose it (a <c>using</c>) to return to the enclosing one.</summary>
+    public static IDisposable Begin()
+    {
+        var previous = CurrentSet.Value;
+        CurrentSet.Value = new ReportReadSet();
+        return new Scope(previous);
+    }
+
+    /// <summary>Records one table for the open scope, if any.</summary>
+    public static void Note(string table) => CurrentSet.Value?.Add(table);
+
+    private sealed class Scope(ReportReadSet? previous) : IDisposable
+    {
+        public void Dispose() => CurrentSet.Value = previous;
+    }
+}

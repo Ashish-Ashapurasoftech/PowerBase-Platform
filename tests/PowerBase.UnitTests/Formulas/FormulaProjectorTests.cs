@@ -227,6 +227,42 @@ public class FormulaProjectorTests
     }
 
     [Fact]
+    public void Every_row_of_a_batch_reads_its_Phone_MultiSelect_and_lookup_of_a_Phone_as_text()
+    {
+        // The structured kinds are worked out once per batch and shared by the rows' contexts (they used to be rebuilt per row, which
+        // cost far more than the formulas): a row must still get its own value converted, whichever field kind it is.
+        var fields = new List<AppField>
+        {
+            Field(1, "Mobile", "Phone"),
+            Field(2, "Tags", "MultiSelect"),
+            Field(3, "Boss Phone", "Lookup", "{\"sourceTypeCode\":\"Phone\",\"resultTypeCode\":\"Phone\"}"),
+            Field(4, "Plain", "Text"),
+            Field(10, "Mobile Out", "Formula", "{\"resultType\":\"Text\",\"expression\":\"[Mobile]\"}"),
+            Field(11, "Tags Out", "Formula", "{\"resultType\":\"Text\",\"expression\":\"[Tags]\"}"),
+            Field(12, "Boss Out", "Formula", "{\"resultType\":\"Text\",\"expression\":\"[Boss Phone]\"}"),
+            Field(13, "Plain Out", "Formula", "{\"resultType\":\"Text\",\"expression\":\"[Plain]\"}"),
+        };
+        var rows = Rows(
+            Enumerable.Range(1, 4).Select(i => new Dictionary<string, object?>
+            {
+                [PhysicalNaming.ColumnName(1)] = $"{{\"number\":\"+9198250000{i}\",\"ext\":\"1\"}}",
+                [PhysicalNaming.ColumnName(2)] = $"[\"Red{i}\",\"Blue{i}\"]",
+                [PhysicalNaming.ColumnName(3)] = $"{{\"number\":\"+9197110000{i}\"}}",
+                [PhysicalNaming.ColumnName(4)] = $"{{\"number\":\"kept-as-is-{i}\"}}",          // a plain Text field must NOT be reformatted
+            }).ToArray());
+
+        var result = NewProjector().Project(fields, rows);
+
+        for (var i = 1; i <= 4; i++)
+        {
+            result[i - 1][10].Should().Be($"+9198250000{i}");
+            result[i - 1][11].Should().Be($"Red{i}, Blue{i}");
+            result[i - 1][12].Should().Be($"+9197110000{i}");
+            result[i - 1][13].Should().Be($"{{\"number\":\"kept-as-is-{i}\"}}");
+        }
+    }
+
+    [Fact]
     public void MultiUser_field_stored_as_a_json_id_array_reads_as_those_users()
     {
         var fields = new List<AppField>

@@ -76,6 +76,8 @@ public sealed class StoredFormulaEvaluator
         var options = new EvaluationOptions { UtcNow = DateTime.UtcNow, FieldTypes = FormulaTypeMap.FieldTypesByFid(tableFields) };
 
         var result = new List<(long, object?)>(rows.Count);
+        // Once per batch, not per row: see StructuredValueContext.KindsOf.
+        var structuredKinds = compiled is not null && rows.Count > 0 ? StructuredValueContext.KindsOf(tableFields) : null;
         foreach (var row in rows)
         {
             var id = Convert.ToInt64(row["Id"], CultureInfo.InvariantCulture);
@@ -85,7 +87,7 @@ public sealed class StoredFormulaEvaluator
                 var seed = new Dictionary<long, object?>();
                 foreach (var fid in plan.StoredReads)
                     seed[fid] = row.TryGetValue(PhysicalNaming.MaterializedColumnName(fid), out var v) && v is not DBNull ? v : null;
-                var context = new SeededContext(new StructuredValueContext(new RowRecordContext(row, fidToColumn), tableFields), seed);
+                var context = new SeededContext(new StructuredValueContext(new RowRecordContext(row, fidToColumn), structuredKinds!), seed);
                 try { value = FormulaRawValue.ToRaw(Engine.Evaluate(compiled, context, options)); }
                 catch (FormulaEvaluationException) { value = null; }
             }

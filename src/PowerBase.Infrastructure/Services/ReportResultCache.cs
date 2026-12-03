@@ -6,7 +6,9 @@ using Microsoft.Extensions.Caching.Distributed;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging;
 using PowerBase.Application.Common.Caching;
+using PowerBase.Application.Common.Configurations;
 using PowerBase.Application.Common.Interfaces;
+using PowerBase.Infrastructure.Diagnostics;
 using PowerBase.Infrastructure.Persistence;
 using PowerBase.Infrastructure.Repositories;
 
@@ -16,19 +18,49 @@ namespace PowerBase.Infrastructure.Services;
 public sealed class ResultCacheOptions
 {
     public const string SectionName = "ResultCache";
+    public const string TenantScope = "Tenant";
+    public const string TableScope = "Table";
+
     public bool Enabled { get; set; }
     /// <summary>How long an answer is kept; never more than 60 s (doc 23 §5). Bounds what no version can see: Today(), user renames.</summary>
     public int TtlSeconds { get; set; } = 60;
     /// <summary>Larger answers are not stored (a summary with thousands of groups is cheap to send again, costly to keep).</summary>
     public int MaxBodyBytes { get; set; } = 1_000_000;
+    /// <summary>
+    /// What makes a stored answer out of date. <c>Tenant</c> (default): any data write in the tenant database (its rowversion counter), which
+    /// on a busy tenant is every few milliseconds. <c>Table</c>: only a write to a table the report actually reads — the report's table and
+    /// the tables behind its references, lookups, summaries and formulas, learned from the SQL a run issues. Falls back to <c>Tenant</c>
+    /// when the database will not tell per-table write times.
+    /// </summary>
+    public string Scope { get; set; } = TenantScope;
+    /// <summary>Table scope: an answer is stored only when none of its tables was written in the last this many milliseconds, so a write that
+    /// is still being committed cannot leave an old answer under the new version.</summary>
+    public int WriteQuarantineMs { get; set; } = 1500;
+    /// <summary>Table scope: how long the learned table list of a report question is remembered (minutes).</summary>
+    public int DependencyTtlMinutes { get; set; } = 10;
+    /// <summary>Next-page prefetch of Table reports ("ResultCache:Prefetch"), off by default. See <see cref="ReportPrefetchOptions"/>.</summary>
+    public ReportPrefetchOptions Prefetch { get; set; } = new();
+
+    public bool IsTableScope => string.Equals(Scope, TableScope, StringComparison.OrdinalIgnoreCase);
 }
 
+/// <summary>What the database says about the tables of one answer: a stamp that changes when any of them is written, and how long ago the
+/// newest write was (<see cref="long.MaxValue"/> = none seen since the database process started).</summary>
+internal readonly record struct TableVersions(string Stamp, long NewestWriteAgeMs);
+
 /// <summary>
-/// See <see cref="IReportResultCache"/>. The data version is the tenant database's rowversion counter (<c>@@DBTS</c>): every data table
-/// and most meta tables carry a ROWVERSION, so ANY insert, update or soft delete there — from the API, imports, delete jobs, pipelines
-/// or the compute worker — moves it, with no bump to remember in each write path. Commit does not move it, so an answer is stored only
-/// when <c>MIN_ACTIVE_ROWVERSION() = @@DBTS + 1</c> (no write open as the question was read). The rest — field definitions,
-/// relationships, role rules, user permissions — is covered by the metadata versions. Keys hold ids and hashes only.
+/// See <see cref="IReportResultCache"/>. Two ways to know the data of an answer has not changed:
+/// <para><b>Tenant scope</b> — the tenant database's rowversion counter (<c>@@DBTS</c>): every data table and most meta tables carry a
+/// ROWVERSION, so ANY insert, update or soft delete there — from the API, imports, delete jobs, pipelines or the compute worker — moves
+/// it, with no bump to remember in each write path. Commit does not move it, so an answer is stored only when
+/// <c>MIN_ACTIVE_ROWVERSION() = @@DBTS + 1</c> (no write open as the question was read).</para>
+/// <para><b>Table scope</b> — the same idea per table, for tenants where something writes all the time: the answer depends on the tables
+/// its SQL named (<see cref="ReportReadScope"/>, learned on the first run of a question and remembered), and the key holds those tables'
+/// last-write stamps (<c>sys.dm_db_index_usage_stats</c>, which every writer moves, with no bump in any write path). Such a write moves
+/// the stamp when the statement runs, not when it commits, so an answer is stored only when no table was written for
+/// <see cref="ResultCacheOptions.WriteQuarantineMs"/>; and the run's own reads must stay inside the remembered tables.</para>
+/// The rest — field definitions, relationships, role rules, user permissions — is covered by the metadata versions. Keys hold ids and
+/// hashes only.
 /// </summary>
 public sealed class ReportResultCache : TenantRepositoryBase, IReportResultCache
 {
@@ -37,16 +69,37 @@ public sealed class ReportResultCache : TenantRepositoryBase, IReportResultCache
                CASE WHEN CONVERT(BIGINT, MIN_ACTIVE_ROWVERSION()) = CONVERT(BIGINT, @@DBTS) + 1 THEN CAST(1 AS BIT) ELSE CAST(0 AS BIT) END AS Quiet
         """;
 
+    // Per table: the newest user write (any index) since the database process started, on the database clock. The process start is part
+    // of the stamp, so a restart or failover (which empties the view) cannot make an old stamp come back.
+    private const string TableVersionSql = """
+        SELECT sc.name + N'.' + o.name AS Name,
+               CONVERT(varchar(30), MAX(s.last_user_update), 121) AS LastWrite,
+               DATEDIFF_BIG(MILLISECOND, MAX(s.last_user_update), GETDATE()) AS AgeMs,
+               CONVERT(varchar(30), (SELECT sqlserver_start_time FROM sys.dm_os_sys_info), 121) AS StartedAt
+        FROM sys.objects o
+        JOIN sys.schemas sc ON sc.schema_id = o.schema_id
+        LEFT JOIN sys.dm_db_index_usage_stats s ON s.object_id = o.object_id AND s.database_id = DB_ID()
+        WHERE o.name IN @names AND sc.name IN (N'data', N'rt')
+        GROUP BY sc.name, o.name
+        """;
+
     private static readonly ConcurrentDictionary<Guid, long> NotCacheableUntil = new();
+    private static readonly ConcurrentDictionary<string, (string[] Tables, long UntilTicks)> Dependencies = new(StringComparer.Ordinal);
     private static long _downUntilTicks;
+    private static long _tableVersionsDownUntilTicks;
     private static readonly TimeSpan NotCacheableFor = TimeSpan.FromMinutes(5);
+    private static readonly TimeSpan TableVersionsRetryAfter = TimeSpan.FromMinutes(5);
     private static readonly TimeSpan ReadTimeout = TimeSpan.FromMilliseconds(100);
+    private const int MaxDependencies = 50_000;
 
     private readonly IDistributedCache? _l2;
     private readonly IMetadataCache _metadata;
     private readonly ResultCacheOptions _options;
     private readonly bool _replicasOn;
     private readonly ILogger<ReportResultCache> _logger;
+
+    /// <summary>Tests: answers the table versions without a database. Null = ask the tenant database.</summary>
+    internal Func<IReadOnlyList<string>, CancellationToken, Task<TableVersions?>>? TableVersionProbe { get; set; }
 
     public ReportResultCache(ITenantConnectionFactory connectionFactory, IQueryContext queryContext, IMetadataCache metadata,
         ResultCacheOptions options, IConfiguration configuration, ILogger<ReportResultCache> logger, IDistributedCache? l2 = null)
@@ -62,7 +115,13 @@ public sealed class ReportResultCache : TenantRepositoryBase, IReportResultCache
 
     private bool On => _options.Enabled && _l2 is not null && !_replicasOn;
 
-    public async Task<ReportResultLookup> LookupAsync(Guid reportPublicId, string question, CancellationToken ct = default)
+    /// <summary>Table scope is asked for, the SQL listener that learns the tables is running, and the database has not just refused to
+    /// tell per-table write times.</summary>
+    private bool TableScopeActive => _options.IsTableScope && SqlReadTracker.Started && DateTime.UtcNow.Ticks >= Interlocked.Read(ref _tableVersionsDownUntilTicks);
+
+    public int MaxBodyBytes => _options.MaxBodyBytes;
+
+    public async Task<ReportResultLookup> LookupAsync(Guid reportPublicId, string question, string? shape = null, CancellationToken ct = default)
     {
         // No tenant or user yet (an unauthenticated call the authorization filters will refuse): nothing to look up.
         if (!On || QueryContext.TenantId <= 0 || QueryContext.UserId <= 0) return ReportResultLookup.None;
@@ -73,19 +132,77 @@ public sealed class ReportResultCache : TenantRepositoryBase, IReportResultCache
         var stamp = await _metadata.VersionStampAsync(QueryContext.TenantId);
         if (stamp is null) { CacheMetrics.ResultCache("skip-versions"); return ReportResultLookup.None; }
 
+        if (shape is not null && TableScopeActive)
+        {
+            var scoped = await LookupByTablesAsync(reportPublicId, question, shape, stamp, ct);
+            if (scoped is not null) return scoped;
+            // null: the database would not tell per-table write times — this question is answered by the tenant-wide version instead.
+        }
+
         (long Dbts, bool Quiet) version;
         await using (var connection = await OpenConnectionAsync(ct))
             version = await connection.QuerySingleAsync<(long, bool)>(new CommandDefinition(DataVersionSql, cancellationToken: ct));
         if (!version.Quiet) { CacheMetrics.ResultCache("skip-write-open"); return ReportResultLookup.None; }
 
         var key = KeyFor(QueryContext.TenantId, QueryContext.UserId, stamp, version.Dbts, reportPublicId, question);
+        return await ReadBodyAsync(key, null, null, ct);
+    }
+
+    /// <summary>Table scope. Null = per-table versions are not available (use the tenant-wide key).</summary>
+    private async Task<ReportResultLookup?> LookupByTablesAsync(Guid reportPublicId, string question, string shape, string stamp, CancellationToken ct)
+    {
+        var dependencyKey = DependencyKeyFor(QueryContext.TenantId, QueryContext.UserId, stamp, reportPublicId, shape);
+        string[]? tables;
+        try
+        {
+            tables = await ReadDependenciesAsync(dependencyKey, ct);
+        }
+        catch (Exception ex) when (!ct.IsCancellationRequested)
+        {
+            Down(ex);
+            return ReportResultLookup.None;
+        }
+
+        // First time this question is asked (or the list expired): nothing can be keyed yet. The run reports the tables it reads,
+        // and from the next run on the question has a key.
+        if (tables is null)
+        {
+            CacheMetrics.ResultCache("table-learn");
+            return new ReportResultLookup(null, null, dependencyKey, null);
+        }
+
+        TableVersions? versions;
+        try
+        {
+            versions = await ReadTableVersionsAsync(tables, ct);
+        }
+        catch (Exception ex) when (!ct.IsCancellationRequested)
+        {
+            TableVersionsUnavailable(ex);
+            return null;
+        }
+        if (versions is null) return null;
+
+        // A table was written a moment ago: that write may not be committed yet, and an answer read now could miss it.
+        if (versions.Value.NewestWriteAgeMs < Math.Max(0, _options.WriteQuarantineMs))
+        {
+            CacheMetrics.ResultCache("skip-recent-write");
+            return new ReportResultLookup(null, null, dependencyKey, tables);
+        }
+
+        var key = KeyForTables(QueryContext.TenantId, QueryContext.UserId, stamp, versions.Value.Stamp, reportPublicId, question);
+        return await ReadBodyAsync(key, dependencyKey, tables, ct);
+    }
+
+    private async Task<ReportResultLookup> ReadBodyAsync(string key, string? dependencyKey, string[]? tables, CancellationToken ct)
+    {
         try
         {
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
             timeout.CancelAfter(ReadTimeout);
             var body = await _l2!.GetAsync(key, timeout.Token);
             CacheMetrics.ResultCache(body is { Length: > 0 } ? "hit" : "miss");
-            return new ReportResultLookup(key, body is { Length: > 0 } ? body : null);
+            return new ReportResultLookup(key, body is { Length: > 0 } ? body : null, dependencyKey, tables);
         }
         catch (Exception ex) when (!ct.IsCancellationRequested)
         {
@@ -96,7 +213,26 @@ public sealed class ReportResultCache : TenantRepositoryBase, IReportResultCache
 
     public void Store(ReportResultLookup lookup, byte[] body)
     {
-        if (lookup.Key is null || !On || body.Length > _options.MaxBodyBytes) return;
+        if (!On) return;
+
+        // Table scope: the run that just finished tells which tables it read.
+        if (lookup.DependencyKey is not null)
+        {
+            var read = ReportReadScope.Current;
+            // Nothing observed, or a statement could not be read: the answer cannot be tied to tables, so it is neither kept nor learned from.
+            if (read is null || read.Incomplete || read.Tables.Count == 0) { CacheMetrics.ResultCache("skip-read-set"); return; }
+            var seen = read.Tables;
+            var known = lookup.Tables;
+            if (known is null || !seen.All(t => known.Contains(t)))
+            {
+                // The list was missing or too short: remember the union. This answer was keyed on fewer tables than it read, so it is not kept.
+                RememberDependencies(lookup.DependencyKey, known is null ? [.. seen] : [.. known.Union(seen, StringComparer.Ordinal).Order(StringComparer.Ordinal)]);
+                CacheMetrics.ResultCache(known is null ? "table-learned" : "table-grown");
+                return;
+            }
+        }
+
+        if (lookup.Key is null || body.Length > _options.MaxBodyBytes) return;
         var key = lookup.Key;
         var ttl = TimeSpan.FromSeconds(Math.Clamp(_options.TtlSeconds, 1, 60));
         _ = Task.Run(async () =>
@@ -118,11 +254,106 @@ public sealed class ReportResultCache : TenantRepositoryBase, IReportResultCache
         NotCacheableUntil[reportPublicId] = (DateTime.UtcNow + NotCacheableFor).Ticks;
     }
 
+    // ---- table scope: what a question depends on ---------------------------------------------------------------------------------
+
+    private TimeSpan DependencyTtl => TimeSpan.FromMinutes(Math.Clamp(_options.DependencyTtlMinutes, 1, 60));
+
+    /// <summary>The tables a question was last seen to read: this process's copy, else Redis. Null = not learned (yet).</summary>
+    private async Task<string[]?> ReadDependenciesAsync(string dependencyKey, CancellationToken ct)
+    {
+        if (Dependencies.TryGetValue(dependencyKey, out var known) && DateTime.UtcNow.Ticks < known.UntilTicks) return known.Tables;
+
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeout.CancelAfter(ReadTimeout);
+        var raw = await _l2!.GetAsync(dependencyKey, timeout.Token);
+        if (raw is not { Length: > 0 }) return null;
+        var tables = Encoding.UTF8.GetString(raw).Split('\n', StringSplitOptions.RemoveEmptyEntries);
+        if (tables.Length == 0) return null;
+        RememberLocally(dependencyKey, tables);
+        return tables;
+    }
+
+    private void RememberDependencies(string dependencyKey, string[] tables)
+    {
+        RememberLocally(dependencyKey, tables);
+        var raw = Encoding.UTF8.GetBytes(string.Join('\n', tables));
+        var ttl = DependencyTtl;
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+                await _l2!.SetAsync(dependencyKey, raw, new DistributedCacheEntryOptions { AbsoluteExpirationRelativeToNow = ttl }, timeout.Token);
+            }
+            catch (Exception ex) { Down(ex); }
+        });
+    }
+
+    private void RememberLocally(string dependencyKey, string[] tables)
+    {
+        if (Dependencies.Count >= MaxDependencies) Dependencies.Clear();
+        Dependencies[dependencyKey] = (tables, (DateTime.UtcNow + DependencyTtl).Ticks);
+    }
+
+    private async Task<TableVersions?> ReadTableVersionsAsync(IReadOnlyList<string> tables, CancellationToken ct)
+    {
+        if (TableVersionProbe is { } probe) return await probe(tables, ct);
+
+        var names = tables.Select(t => t[(t.IndexOf('.') + 1)..]).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+        IReadOnlyList<(string Name, string? LastWrite, long? AgeMs, string? StartedAt)> rows;
+        await using (var connection = await OpenConnectionAsync(ct))
+            rows = (await connection.QueryAsync<(string, string?, long?, string?)>(new CommandDefinition(TableVersionSql, new { names }, cancellationToken: ct))).ToList();
+        return Combine(tables, rows);
+    }
+
+    /// <summary>The stamp and newest-write age of a list of tables from the rows the database returned. A table the database does not know
+    /// is part of the stamp as <c>?</c> (a dropped table is a change).</summary>
+    internal static TableVersions Combine(IReadOnlyList<string> tables, IEnumerable<(string Name, string? LastWrite, long? AgeMs, string? StartedAt)> rows)
+    {
+        var byName = rows.GroupBy(r => r.Name, StringComparer.OrdinalIgnoreCase).ToDictionary(g => g.Key, g => g.First(), StringComparer.OrdinalIgnoreCase);
+        var newest = long.MaxValue;
+        var started = byName.Values.Select(r => r.StartedAt).FirstOrDefault(s => s is not null) ?? "?";
+        var sb = new StringBuilder();
+        foreach (var table in tables.Order(StringComparer.Ordinal))
+        {
+            if (!byName.TryGetValue(table, out var row)) { sb.Append(table).Append("=?|"); continue; }
+            sb.Append(table).Append('=').Append(row.LastWrite ?? "-").Append('|');
+            if (row.AgeMs is { } age) newest = Math.Min(newest, Math.Max(0, age));
+        }
+        sb.Append("start=").Append(started);
+        return new TableVersions(sb.ToString(), newest);
+    }
+
+    private void TableVersionsUnavailable(Exception ex)
+    {
+        Interlocked.Exchange(ref _tableVersionsDownUntilTicks, (DateTime.UtcNow + TableVersionsRetryAfter).Ticks);
+        CacheMetrics.ResultCache("skip-table-versions");
+        _logger.LogWarning(ex, "Report result cache: the database would not tell per-table write times (sys.dm_db_index_usage_stats / VIEW DATABASE STATE); using the tenant-wide data version for the next 5 minutes");
+    }
+
+    // ---- keys --------------------------------------------------------------------------------------------------------------------
+
     /// <summary>The only place a result key is built: tenant first, then user, the hashed versions and question (doc 23 §4).</summary>
     internal static string KeyFor(long tenantId, long userId, string stamp, long dbts, Guid reportPublicId, string question)
     {
         var hash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(string.Concat(stamp, "\u0001", question))));
         return $"rr:t{tenantId}:u{userId}:d{dbts}:r{reportPublicId:N}:{hash}";
+    }
+
+    /// <summary>Table scope key: the same parts, with the hashed last-write stamps of the answer's tables in place of the tenant-wide counter.</summary>
+    internal static string KeyForTables(long tenantId, long userId, string stamp, string tableVersions, Guid reportPublicId, string question)
+    {
+        var hash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(string.Concat(stamp, "\u0001", question))));
+        var versions = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(tableVersions)))[..16];
+        return $"rr:t{tenantId}:u{userId}:s{versions}:r{reportPublicId:N}:{hash}";
+    }
+
+    /// <summary>Where the table list of a question lives: the same user, report and metadata versions as the answer, and the question
+    /// with its page and "paging only" flags removed (every page of one list reads the same tables).</summary>
+    internal static string DependencyKeyFor(long tenantId, long userId, string stamp, Guid reportPublicId, string shape)
+    {
+        var hash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(string.Concat(stamp, "\u0001", shape))));
+        return $"rrd:t{tenantId}:u{userId}:r{reportPublicId:N}:{hash}";
     }
 
     private void Down(Exception ex)
@@ -135,6 +366,8 @@ public sealed class ReportResultCache : TenantRepositoryBase, IReportResultCache
     internal static void ResetForTests()
     {
         NotCacheableUntil.Clear();
+        Dependencies.Clear();
         Interlocked.Exchange(ref _downUntilTicks, 0);
+        Interlocked.Exchange(ref _tableVersionsDownUntilTicks, 0);
     }
 }

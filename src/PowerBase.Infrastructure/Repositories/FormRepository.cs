@@ -42,10 +42,24 @@ public class FormRepository : TenantRepositoryBase, IFormRepository
 
     public async Task<long?> GetTableIdByFormIdAsync(long formId, CancellationToken ct = default)
     {
-        const string sql = "SELECT AppTableId FROM meta.Form WHERE Id = @formId AND IsDeleted = 0";
-        await using var connection = await ConnectionFactory.CreateAsync(ct);
-        return await connection.ExecuteScalarAsync<long?>(
-            new CommandDefinition(sql, new { formId }, cancellationToken: ct));
+        // The table of a form, asked by the table-scoped permission check for form rules (AppAccessService). A form never moves to
+        // another table; every form write drops Ids (FormsChanging). A missing form answers null and is never cached.
+        try
+        {
+            var cached = await _cache.GetOrAddAsync(QueryContext.TenantId, MetadataCacheGroups.Ids, $"formtable:{formId}", async () =>
+            {
+                const string sql = "SELECT AppTableId FROM meta.Form WHERE Id = @formId AND IsDeleted = 0";
+                await using var connection = await ConnectionFactory.CreateAsync(ct);
+                var tableId = await connection.ExecuteScalarAsync<long?>(
+                    new CommandDefinition(sql, new { formId }, cancellationToken: ct));
+                return new CachedId(tableId ?? throw new NotFoundException("Form", formId));
+            });
+            return cached.Value;
+        }
+        catch (NotFoundException)
+        {
+            return null;
+        }
     }
 
     private const string SelectColumns = """

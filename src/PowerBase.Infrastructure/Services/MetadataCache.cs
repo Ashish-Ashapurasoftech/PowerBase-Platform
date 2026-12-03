@@ -66,6 +66,11 @@ public sealed class MetadataCache : IMetadataCache
     /// stale entry is never read). Never trusted for permissions: those stay L1 + SQL.</summary>
     private readonly IDistributedCache? _l2;
     private long _l2DownUntilTicks;
+    /// <summary>How the start-up connect to Redis ended, for the failure log (see <see cref="ConnectL2Async"/>).</summary>
+    private volatile string _l2Connect = "not run";
+    private static readonly DateTime Created = DateTime.UtcNow;
+    /// <summary>The wait for an L2 write (which no request waits for).</summary>
+    private const int L2WriteBudgetMs = 2000;
     /// <summary>Groups whose version bump failed here: their L2 entries (keyed by the unmoved version) may hold the old value, so this
     /// instance does not use L2 for them for a whole TTL. Other instances behave as without L2 (they too see the change only at TTL).</summary>
     private readonly ConcurrentDictionary<(long Tenant, string Group), long> _l2BlockedUntilTicks = new();
@@ -100,6 +105,8 @@ public sealed class MetadataCache : IMetadataCache
         _provider = _options.ResolveProvider();
         _distributedConn = _options.ResolveDistributedConnectionString();
     }
+
+    public bool StoresEntries => _options.Enabled && (_options.UseInMemoryCache || _l2 is not null);
 
     public CacheProviderKind ActiveProvider =>
         _provider != CacheProviderKind.InMemory && !string.IsNullOrWhiteSpace(_distributedConn) ? _provider : CacheProviderKind.InMemory;
@@ -194,10 +201,11 @@ public sealed class MetadataCache : IMetadataCache
         var (l2Key, mayShare) = L2Key(tenantId, group, key);
         if (l2Key is not null)
         {
+            var l2Start = System.Diagnostics.Stopwatch.GetTimestamp();   // also read by the failure log below
+            var l2BudgetMs = Math.Max(10, _options.L2TimeoutMs);
             try
             {
-                using var timeout = new CancellationTokenSource(TimeSpan.FromMilliseconds(Math.Max(10, _options.L2TimeoutMs)));
-                var l2Start = System.Diagnostics.Stopwatch.GetTimestamp();
+                using var timeout = new CancellationTokenSource(TimeSpan.FromMilliseconds(l2BudgetMs));
                 using var l2Scope = StageProfile.Begin("cache.L2 Redis read + decode");
                 byte[]? bytes;
                 try { bytes = await _l2!.GetAsync(l2Key, timeout.Token); }
@@ -217,7 +225,7 @@ public sealed class MetadataCache : IMetadataCache
             }
             catch (Exception ex)
             {
-                L2Down(ex);
+                L2Down(ex, "Read", group, l2Start, l2BudgetMs);
                 l2Key = null;
             }
         }
@@ -232,14 +240,15 @@ public sealed class MetadataCache : IMetadataCache
             // Not awaited by the request: L2 is a shared speed-up, never on the critical path.
             _ = Task.Run(async () =>
             {
+                var writeStart = System.Diagnostics.Stopwatch.GetTimestamp();
                 try
                 {
-                    using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+                    using var timeout = new CancellationTokenSource(TimeSpan.FromMilliseconds(L2WriteBudgetMs));
                     await _l2!.SetAsync(l2Key, bytes, new DistributedCacheEntryOptions
                         { AbsoluteExpirationRelativeToNow = TimeSpan.FromHours(Math.Max(1, _options.TtlHours)) }, timeout.Token);
                     CacheMetrics.L2BytesWritten(group, bytes.Length);
                 }
-                catch (Exception ex) { L2Down(ex); }
+                catch (Exception ex) { L2Down(ex, "Write", group, writeStart, L2WriteBudgetMs); }
             });
         }
         return value;
@@ -281,11 +290,67 @@ public sealed class MetadataCache : IMetadataCache
     internal static string L2KeyFor(string prefix, long tenantId, string group, long version, string key) =>
         $"{prefix}:t{tenantId}:{group}:v{version}:{key}";
 
-    private void L2Down(Exception ex)
+    /// <summary>
+    /// Opens the Redis connection before the first request. The Redis client connects inside its first command and waits for the
+    /// connection without looking at that command's cancellation token, so the bound is put on the wait here; a connect that outlives it
+    /// carries on in the background and is used by whatever comes after. A failure here does not open the 30 s circuit: nothing was
+    /// asked of Redis on behalf of a request.
+    /// </summary>
+    public async Task<bool> ConnectL2Async(CancellationToken ct = default)
+    {
+        if (_l2 is null || !_options.Enabled) return true;
+        var budgetMs = Math.Max(100, _options.L2ConnectBudgetMs);
+        var start = System.Diagnostics.Stopwatch.GetTimestamp();
+        Task<byte[]?>? probe = null;
+        try
+        {
+            // A read of a key that is never written: one round trip, nothing stored.
+            probe = _l2.GetAsync($"{_options.L2KeyPrefix}:connect-probe", CancellationToken.None);
+            // If the wait below gives up and the probe fails later, nobody is left to observe it.
+            _ = probe.ContinueWith(static t => { _ = t.Exception; }, TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously);
+            await probe.WaitAsync(TimeSpan.FromMilliseconds(budgetMs), ct);
+            var ms = (long)System.Diagnostics.Stopwatch.GetElapsedTime(start).TotalMilliseconds;
+            _l2Connect = $"ok in {ms} ms";
+            _logger.LogInformation("Metadata L2 cache (Redis) connected in {Ms} ms before the first request", ms);
+            return true;
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            _l2Connect = "cancelled";
+            return false;
+        }
+        // Only our own wait running out: the Redis client's own timeout (a TimeoutException too) comes from a probe that has completed.
+        catch (TimeoutException) when (probe is { IsCompleted: false })
+        {
+            _l2Connect = $"not done after {budgetMs} ms";
+            _logger.LogWarning("Metadata L2 cache (Redis) did not connect within {BudgetMs} ms; the instance takes traffic anyway and the connect carries on in the background", budgetMs);
+            return false;
+        }
+        catch (Exception ex)
+        {
+            _l2Connect = $"failed ({ex.GetType().Name})";
+            _logger.LogWarning(ex, "Metadata L2 cache (Redis) could not connect after {Ms} ms; reads go to SQL until it can",
+                (long)System.Diagnostics.Stopwatch.GetElapsedTime(start).TotalMilliseconds);
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// A Redis call failed or ran out of its budget: skip L2 for 30 s. The warning says which call, how long it had waited against which
+    /// budget, whether the start-up connect had finished, how old this process is and what the thread pool and the GC were doing, so a
+    /// stall of Redis itself can be told from one of this process. The text starts as it always did (alerts and queries look for it).
+    /// </summary>
+    private void L2Down(Exception ex, string operation, string group, long startTimestamp, int budgetMs)
     {
         Interlocked.Exchange(ref _l2DownUntilTicks, (DateTime.UtcNow + TimeSpan.FromSeconds(30)).Ticks);
         CacheMetrics.L2Error();
-        _logger.LogWarning(ex, "Metadata L2 cache (Redis) unavailable; using SQL for 30 s");
+        var elapsedMs = (long)System.Diagnostics.Stopwatch.GetElapsedTime(startTimestamp).TotalMilliseconds;
+        var outcome = ex is OperationCanceledException ? "ran out of its budget" : $"failed ({ex.GetType().Name})";
+        _logger.LogWarning(ex,
+            "Metadata L2 cache (Redis) unavailable; using SQL for 30 s. {Operation} of group {Group} {Outcome} after {ElapsedMs} ms (budget {BudgetMs} ms); " +
+            "start-up connect: {StartupConnect}; cache created {UptimeSec} s ago; thread pool {PoolThreads} threads, {PoolQueued} queued; gen2 GCs {Gen2Collections}",
+            operation, group, outcome, elapsedMs, budgetMs, _l2Connect, (long)(DateTime.UtcNow - Created).TotalSeconds,
+            ThreadPool.ThreadCount, ThreadPool.PendingWorkItemCount, GC.CollectionCount(2));
     }
 
     public void Invalidate(long tenantId, string group, bool inTransaction = false)

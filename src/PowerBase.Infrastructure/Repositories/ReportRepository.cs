@@ -307,24 +307,31 @@ public class ReportRepository : TenantRepositoryBase, IReportRepository
 
     public async Task<Report?> GetVisibleReportAsync(Guid publicId, CancellationToken ct = default)
     {
-        // Visibility depends on the user, so the entry is per user; a report the user may not see (null) is never cached.
+        // Visibility depends on the user, so the entry is per user. "The user may not see it" (null) is an answer too and is held in a
+        // wrapper — the cache stores nothing for a bare null, so a hidden report would go to SQL on every request. The key changed with
+        // the shape (was report:{id}:u{user}): an entry of the previous build read as the wrapper would be empty = "not visible".
+        // Every write that can change who sees a report (report, report roles, role assignments, groups, tables) drops Access first.
         var userId = QueryContext.UserId;
-        var cached = await _cache.GetOrAddAsync<Report?>(QueryContext.TenantId, MetadataCacheGroups.Access, $"report:{publicId}:u{userId}", async () =>
+        var cached = await _cache.GetOrAddAsync(QueryContext.TenantId, MetadataCacheGroups.Access, $"visiblereport2:{publicId}:u{userId}", async () =>
         {
             await using var connection = await ConnectionFactory.CreateAsync(ct);
-            return await connection.QuerySingleOrDefaultAsync<Report>(
-                new CommandDefinition(GetVisibleReportSql, new { publicId, userId }, cancellationToken: ct));
+            return new CachedValue<Report?>(await connection.QuerySingleOrDefaultAsync<Report>(
+                new CommandDefinition(GetVisibleReportSql, new { publicId, userId }, cancellationToken: ct)));
         });
-        return cached?.Clone();
+        return cached.Value?.Clone();
     }
 
     public async Task<Report?> GetFirstVisibleReportByTableAsync(Guid tablePublicId, CancellationToken ct = default)
     {
-        await using var connection = await ConnectionFactory.CreateAsync(ct);
-        return await connection.QuerySingleOrDefaultAsync<Report>(
-            new CommandDefinition(GetFirstVisibleReportByTableSql,
-                new { tablePublicId, userId = QueryContext.UserId },
-                cancellationToken: ct));
+        // The report a user lands on when a table is opened and their default is not visible to them: per user, "none" cached too.
+        var userId = QueryContext.UserId;
+        var cached = await _cache.GetOrAddAsync(QueryContext.TenantId, MetadataCacheGroups.Access, $"firstvisiblereport:{tablePublicId}:u{userId}", async () =>
+        {
+            await using var connection = await ConnectionFactory.CreateAsync(ct);
+            return new CachedValue<Report?>(await connection.QuerySingleOrDefaultAsync<Report>(
+                new CommandDefinition(GetFirstVisibleReportByTableSql, new { tablePublicId, userId }, cancellationToken: ct)));
+        });
+        return cached.Value?.Clone();
     }
 
     public async Task<long> GetAppIdByPublicIdAsync(Guid reportPublicId, CancellationToken ct = default)
@@ -787,9 +794,23 @@ public class ReportRepository : TenantRepositoryBase, IReportRepository
 
     public async Task<long?> GetAppTableIdByPublicIdAsync(Guid reportPublicId, CancellationToken ct = default)
     {
-        await using var connection = await ConnectionFactory.CreateAsync(ct);
-        return await connection.QuerySingleOrDefaultAsync<long?>(
-            new CommandDefinition(GetAppTableIdByPublicIdSql, new { reportPublicId }, cancellationToken: ct));
+        // The table of a report, asked by the table-scoped permission check (AppAccessService). A report never moves to another table;
+        // a delete drops Ids (DeleteAsync). A missing report answers null and is never cached, as in GetAppIdByPublicIdAsync.
+        try
+        {
+            var cached = await _cache.GetOrAddAsync(QueryContext.TenantId, MetadataCacheGroups.Ids, $"reporttable:{reportPublicId}", async () =>
+            {
+                await using var connection = await ConnectionFactory.CreateAsync(ct);
+                var tableId = await connection.QuerySingleOrDefaultAsync<long?>(
+                    new CommandDefinition(GetAppTableIdByPublicIdSql, new { reportPublicId }, cancellationToken: ct));
+                return new CachedId(tableId ?? throw new NotFoundException("Report", reportPublicId));
+            });
+            return cached.Value;
+        }
+        catch (NotFoundException)
+        {
+            return null;
+        }
     }
 
     // Same @rules resolution as GetGridEditRuntimeSql (selected forms' applicable active rules,

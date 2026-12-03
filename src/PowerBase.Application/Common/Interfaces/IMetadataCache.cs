@@ -25,4 +25,18 @@ public interface IMetadataCache
     /// the transaction quarantine ago (a write may still be open): a shared result must not be cached or read under it then.
     /// </summary>
     Task<string?> VersionStampAsync(long tenantId) => Task.FromResult<string?>(null);
+
+    /// <summary>
+    /// False when nothing is stored anywhere (the cache is switched off, or neither the in-memory copy nor Redis is in use), so loading
+    /// entries ahead of use would only add work.
+    /// </summary>
+    bool StoresEntries => true;
+
+    /// <summary>
+    /// Opens the Redis L2 connection ahead of the first request (TLS, managed-identity token), bounded by
+    /// <c>MetadataCache:L2ConnectBudgetMs</c>. The Redis client does this inside its first command and does not honour that command's
+    /// 100 ms read budget while it does, so without it the first requests of a new instance skip Redis for 30 s. Never throws: true when
+    /// connected or when there is no Redis to connect to, false when it did not connect in time (the cache then behaves as before).
+    /// </summary>
+    Task<bool> ConnectL2Async(CancellationToken ct = default) => Task.FromResult(true);
 }

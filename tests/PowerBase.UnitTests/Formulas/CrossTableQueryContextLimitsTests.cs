@@ -220,18 +220,21 @@ public class CrossTableQueryContextLimitsTests
     }
 
     [Fact]
-    public void The_projector_reports_an_exhausted_budget_after_the_501st_cross_table_call_of_a_batch()
+    public void The_501st_row_of_a_batch_is_answered_like_the_first_and_the_question_is_asked_once()
     {
+        // One GetRecords call per row, all the same question. The budget used to refuse the 501st row's call (an empty value, silently);
+        // a batch now asks each distinct question once, so the budget is not what decides a row's value.
         ListReturns(0);
         var projector = Projector();
 
-        // One GetRecords call per row, and the budget is 500 per Project call: the 501st row is answered empty.
         var result = projector.Project([SumFormula()], EmptyRows(CrossTableQueryContext.DefaultQueryBudget + 1), null, _table);
 
         result.Should().HaveCount(CrossTableQueryContext.DefaultQueryBudget + 1);
-        projector.CrossTableBudgetExhausted.Should().BeTrue();
-        projector.CrossTableIncomplete.Should().BeTrue();
-        _logger.Warnings.Should().ContainSingle();
+        projector.CrossTableBudgetExhausted.Should().BeFalse();
+        projector.CrossTableIncomplete.Should().BeFalse();
+        _logger.Warnings.Should().BeEmpty();
+        _recordRepo.Received(1).ListAsync(Arg.Any<AppTable>(), Arg.Any<IReadOnlyList<AppField>>(), 1, Arg.Any<int>(), Arg.Any<FilterGroup?>(),
+            Arg.Any<IReadOnlyList<SortSpec>?>(), Arg.Any<long?>(), Arg.Any<CancellationToken>());
     }
 
     private sealed class CapturingLogger : ILogger

@@ -1,4 +1,5 @@
 using Dapper;
+using PowerBase.Application.Common.Interfaces;
 using PowerBase.Application.Formulas;
 using PowerBase.Formula;
 using PowerBase.Infrastructure.Persistence;
@@ -7,7 +8,8 @@ namespace PowerBase.API.Services;
 
 /// <summary>
 /// Warms a new instance before the load balancer sends it traffic (doc 13 §3, platform level): opens the control-database connection
-/// pool, builds the request-path services once (DI graph, JIT of their constructors) and compiles a formula (formula engine JIT).
+/// pool, builds the request-path services once (DI graph, JIT of their constructors), compiles a formula (formula engine JIT) and
+/// opens the Redis connection of the metadata cache.
 /// <see cref="ReadinessHealthCheck"/> answers Healthy only after this finished — or gave up after <see cref="Limit"/>, so a slow warm-up
 /// never keeps an instance out of rotation for good. No tenant data is read.
 /// </summary>
@@ -26,6 +28,12 @@ public sealed class StartupWarmup(IServiceProvider services, ILogger<StartupWarm
         {
             using var limit = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
             limit.CancelAfter(Limit);
+
+            // Redis first and alongside the rest: opening its connection (TLS, managed-identity token) takes longer than the 100 ms read
+            // budget, so without this a new instance's first requests skip Redis for 30 s. Bounded by MetadataCache:L2ConnectBudgetMs and
+            // never throws; no Redis configured = nothing to do.
+            var redis = services.GetService<IMetadataCache>()?.ConnectL2Async(limit.Token) ?? Task.FromResult(true);
+
             await using (var connection = services.GetRequiredService<IControlConnectionFactory>().Create())
             {
                 await connection.OpenAsync(limit.Token);
@@ -49,7 +57,8 @@ public sealed class StartupWarmup(IServiceProvider services, ILogger<StartupWarm
 
             var engine = services.GetService<FormulaEngine>() ?? new FormulaEngine();
             CompiledFormulaCache.GetOrCompile(engine, "If(1 > 0, \"warm\", \"cold\")", new AppFieldSchema([]), PowerBase.Formula.Types.FormulaType.Text);
-            logger.LogInformation("Startup warm-up done in {Ms} ms", clock.ElapsedMilliseconds);
+            var redisConnected = await redis;
+            logger.LogInformation("Startup warm-up done in {Ms} ms (Redis {Redis})", clock.ElapsedMilliseconds, redisConnected ? "ready" : "not connected");
         }
         catch (Exception ex) when (!stoppingToken.IsCancellationRequested)
         {

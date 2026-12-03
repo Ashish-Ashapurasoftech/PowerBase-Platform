@@ -99,11 +99,23 @@ public class ListRecordsQueryHandler
             // (Observe, the default, only records it; Enforce refuses).
             if (_queryGuard is not null) await _queryGuard.EnsureMayStreamAsync(table, QueryGuardEntry.ListRecords, ct: ct);
 
+            // Every record streams past here, so a batch reads and works out only what the filter needs: the fields its conditions name,
+            // what the formulas among them read in turn, and the reference column each lookup among them goes through. Not every column,
+            // lookup, summary and formula of the table: on a 667-field table that is a handful of columns instead of all of them, and
+            // the queries of 250 lookups per batch are not run at all. The requested page's rows alone are then read and worked out in
+            // full (WidenPageAsync). Null when a formula's reads can't be listed up front: every record then gets everything, as before.
+            var used = ReportFieldPruning.UsedFids(fields, [], null, [], effectiveFilter, _formulaProjector);
+            var narrowRead = used is null ? sqlAllFields : SqlFields(ReportFieldPruning.FieldsToRead(fields, used));
+            var narrow = used is not null && narrowRead.Count < sqlAllFields.Count;
+            var matchReadFields = narrow ? narrowRead : sqlAllFields;
+            var matchProjectFields = narrow ? ReportFieldPruning.FieldsToProject(fields, used) : fields;
+            var matchFormulaFields = narrow ? ReportFieldPruning.FieldsForFormulas(fields, used) : fields;
+
             var skipCount = (page - 1) * pageSize;
             var matchCount = 0;
             var pagePairs = new List<(IReadOnlyDictionary<string, object?> Row, IReadOnlyDictionary<long, object?> Computed)>();
             await foreach (var matches in MatchStream.MatchesAsync(_recordRepo, _relationalProjector, _formulaProjector, table, fields,
-                               sqlAllFields, fields, fields, physicalFilter, formulaFilter, access.RestrictToCreatedBy, ct))
+                               matchReadFields, matchProjectFields, matchFormulaFields, physicalFilter, formulaFilter, access.RestrictToCreatedBy, ct))
             {
                 foreach (var pair in matches)
                 {
@@ -111,6 +123,7 @@ public class ListRecordsQueryHandler
                     matchCount++;
                 }
             }
+            if (narrow) pagePairs = await WidenPageAsync(table, fields, sqlAllFields, pagePairs, ct);
 
             var pageUserNames = await RunReportQueryHandler.ResolveUserNamesAsync(
                 pagePairs.Select(p => p.Row), visibleFields, _userRepo, ct, pagePairs.Select(p => p.Computed));
@@ -149,6 +162,24 @@ public class ListRecordsQueryHandler
             Page = page,
             PageSize = pageSize,
         };
+    }
+
+    /// <summary>The page of a list answered by streaming every record with only the fields the filter needs: the page's rows are read again
+    /// with every column, and their References / Lookups / Summaries and formulas are worked out for these rows alone — exactly as the
+    /// whole stream did before it was narrowed (every field, hidden ones included: a rule's formula may depend on them), in the page's order.</summary>
+    private async Task<List<(IReadOnlyDictionary<string, object?> Row, IReadOnlyDictionary<long, object?> Computed)>> WidenPageAsync(
+        PowerBase.Domain.Entities.AppTable table, IReadOnlyList<PowerBase.Domain.Entities.AppField> fields,
+        IReadOnlyList<PowerBase.Domain.Entities.AppField> readFields,
+        List<(IReadOnlyDictionary<string, object?> Row, IReadOnlyDictionary<long, object?> Computed)> pagePairs, CancellationToken ct)
+    {
+        if (pagePairs.Count == 0) return pagePairs;
+
+        var publicIds = pagePairs.Select(p => p.Row["PublicId"]).OfType<Guid>().ToList();
+        var wideRows = await _recordRepo.ListByPublicIdsAsync(table, readFields, publicIds, ct);
+        var relational = Relationships.ReferenceOriginalFallback.Apply(fields, wideRows,
+            await _relationalProjector.ProjectAsync(table, fields, wideRows, ct));
+        var computed = _formulaProjector.Project(fields, wideRows, relational, table);
+        return wideRows.Select((row, i) => (row, computed[i])).ToList();
     }
 
     private static FilterGroup? BuildEffectiveFilter(FilterGroup? viewFilter, int? filterFid, string? filterValue, PowerBase.Domain.Entities.AppTable table, IReadOnlyList<PowerBase.Domain.Entities.AppField> fields)
