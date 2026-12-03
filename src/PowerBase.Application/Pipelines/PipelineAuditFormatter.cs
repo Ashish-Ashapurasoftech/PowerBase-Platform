@@ -415,6 +415,17 @@ public class PipelineAuditFormatter : IPipelineAuditFormatter
         {
             var inputDict = DeserializeJsonToDict(rawInputJson);
             var outputDict = DeserializeJsonToDict(rawOutputJson);
+            if (OutlookActivity(step.Subtype, OutlookItemCount(outputDict)) is { } activity)
+            {
+                // What Quickbase's activity log shows for the step (live, 2026-12-02), added to our header.
+                header["Channel"] = "microsoft-outlook";
+                header["Action"] = activity.Action;
+                header["Kind"] = activity.Kind;
+                header["Operation"] = activity.Operation;
+                if (string.Equals(status, "Skipped", StringComparison.OrdinalIgnoreCase)
+                    && string.Equals(step.Subtype, PowerBase.Application.Pipelines.Outlook.OutlookStepTypes.NEW_EMAIL, StringComparison.OrdinalIgnoreCase))
+                    header["Notes"] = PipelineEngine.OUTLOOK_DISCARDED;
+            }
             RegisterStoredMetadata(inputDict);
 
             if (status == "Failed" && subtype is ("create-record" or "update-record"))
@@ -1083,11 +1094,22 @@ public class PipelineAuditFormatter : IPipelineAuditFormatter
                 var subject = inputDict.TryGetValue("Subject", out var sVal) ? sVal?.ToString() : string.Empty;
                 var body = inputDict.TryGetValue("Body", out var bVal) ? bVal?.ToString() : string.Empty;
 
-                friendlyInput["To"] = to;
-                friendlyInput["Subject"] = subject;
-                friendlyInput["Body"] = body.Length > 200 ? body.Substring(0, 200) + "... [TRUNCATED]" : body;
-
-                friendlyOutput["Status"] = "Sent";
+                if (inputDict.TryGetValue("QuickbaseInput", out var qbInput) && qbInput is IDictionary<string, object?> qbValues)
+                {
+                    // Outlook account: Quickbase's Input (every mapped value, the whole body) and its account as the Output.
+                    foreach (var (key, value) in qbValues) friendlyInput[key] = value;
+                    friendlyInput["To"] = to;
+                    friendlyInput["Subject"] = subject;
+                    friendlyOutput["Status"] = string.Equals(status, "Failed", StringComparison.OrdinalIgnoreCase) ? "Failed" : "Sent";
+                    AddOutlookAccount(friendlyOutput, step);
+                }
+                else
+                {
+                    friendlyInput["To"] = to;
+                    friendlyInput["Subject"] = subject;
+                    friendlyInput["Body"] = body.Length > 200 ? body.Substring(0, 200) + "... [TRUNCATED]" : body;
+                    friendlyOutput["Status"] = "Sent";
+                }
                 
                 logMessage = $"Sent email to {to} with subject \"{subject}\".";
             }
@@ -1421,6 +1443,30 @@ public class PipelineAuditFormatter : IPipelineAuditFormatter
                     logMessage = $"Copied records from {source.Name} to {destination.Name}: {insertedCount} inserted, {updatedCount} updated, {errorCount} errors.";
                 }
             }
+            else if (subtype is PowerBase.Application.Pipelines.Outlook.OutlookStepTypes.REPLY_EMAIL
+                         or PowerBase.Application.Pipelines.Outlook.OutlookStepTypes.SEND_EMAIL_ATTACHMENTS
+                     && !outputDict.ContainsKey("_metadata"))
+            {
+                // A reply / send that failed: Quickbase still shows what it was going to send (its Input) and its account.
+                friendlyInput["Raw Input"] = OutlookQuickbaseInput(inputDict, subtype);
+                AddOutlookAccount(friendlyOutput, step);
+                logMessage = $"Step executed: Type: {step.Type}, Subtype: {step.Subtype}";
+            }
+            else if (PowerBase.Application.Pipelines.Outlook.OutlookStepTypes.IsOutlookStep(subtype) && outputDict.ContainsKey("_metadata"))
+            {
+                // Quickbase keeps a step's Metadata apart from its output: a search's output is its list of items, a send's / reply's
+                // output the values it sent; Metadata (Batch / Loop, or Stats) is shown on its own.
+                var isAction = subtype is PowerBase.Application.Pipelines.Outlook.OutlookStepTypes.REPLY_EMAIL
+                    or PowerBase.Application.Pipelines.Outlook.OutlookStepTypes.SEND_EMAIL_ATTACHMENTS;
+                friendlyInput["Raw Input"] = isAction ? OutlookQuickbaseInput(inputDict, subtype) : inputDict;
+                if (isAction) AddOutlookAccount(friendlyOutput, step);
+                var isList = outputDict.ContainsKey("records") && outputDict.ContainsKey("count");
+                friendlyOutput["Raw Output"] = isList
+                    ? outputDict["records"]
+                    : outputDict.Where(kv => kv.Key != "_metadata").ToDictionary(kv => kv.Key, kv => kv.Value);
+                friendlyOutput["Metadata"] = OutlookRunMetadata(outputDict["_metadata"]);
+                logMessage = $"Step executed: Type: {step.Type}, Subtype: {step.Subtype}";
+            }
             else
             {
                 friendlyInput["Raw Input"] = inputDict;
@@ -1441,6 +1487,10 @@ public class PipelineAuditFormatter : IPipelineAuditFormatter
                 friendlyOutput["Error"] = failedReason;
                 if (outputDict.TryGetValue("ExceptionType", out var failedType) && failedType != null)
                     friendlyOutput["ExceptionType"] = failedType;
+                if (subtype is PowerBase.Application.Pipelines.Outlook.OutlookStepTypes.REPLY_EMAIL
+                    or PowerBase.Application.Pipelines.Outlook.OutlookStepTypes.SEND_EMAIL_ATTACHMENTS
+                    or PowerBase.Application.Pipelines.Outlook.OutlookStepTypes.SEND_EMAIL)
+                    AddOutlookAccount(friendlyOutput, step);
                 var failedLabel = !string.IsNullOrWhiteSpace(step.Label) ? step.Label : (step.Subtype ?? step.Type);
                 logMessage = $"{failedLabel} failed: {failedReason}";
             }
@@ -1693,6 +1743,110 @@ public class PipelineAuditFormatter : IPipelineAuditFormatter
         Dictionary<string, object?> fieldValues, 
         string recordPublicId)
         => PipelineRecordDisplayName.Resolve(table, fields, fieldValues, recordPublicId);
+
+    /// <summary>
+    /// Quickbase's activity-log line for an Outlook step (live, 2026-12-02): the action ("Email Received", "Found no Emails",
+    /// "Found an Email", "Found 3 Emails", "Found 2 Attachments" …), its kind (Trigger / Action / Query) and the channel
+    /// operation shown as "Step". Null for other steps.
+    /// </summary>
+    public static (string Action, string Kind, string Operation)? OutlookActivity(string? subtype, int? itemCount)
+    {
+        // Quickbase words it from the item count: 0 → "Found no Emails", 1 → "Found an Email", and a search that failed (no count)
+        // also reads "Found an Email" (live, 2026-12-02: shared mailbox the account cannot open).
+        static string Found(int? count, string singular) => count switch
+        {
+            0 => $"Found no {singular}s",
+            null => $"Found an {singular}",
+            1 => $"Found an {singular}",
+            _ => $"Found {count} {singular}s"
+        };
+        return subtype?.ToLowerInvariant() switch
+        {
+            PowerBase.Application.Pipelines.Outlook.OutlookStepTypes.NEW_EMAIL => ("Email Received", "Trigger", "on_create"),
+            "outlook-lookup-email" => ("Look Up an Email", "Action", "look_up"),
+            "outlook-reply-email" => ("Reply to an email", "Action", "reply_to_email"),
+            "outlook-send-email-attachments" => ("Send an Email with Attachments", "Action", "send_email_attachment"),
+            "send-email-outlook" => ("Send an Email", "Action", "send_email"),
+            "outlook-search-emails" => (Found(itemCount, "Email"), "Query", "search"),
+            "outlook-search-attachments" => (Found(itemCount, "Attachment"), "Query", "search"),
+            _ => null
+        };
+    }
+
+    /// <summary>
+    /// Quickbase's Input of an Outlook reply / send (live, 2026-12-02): conversation_history (reply) followed by the mapped values
+    /// it sends, flat; our recorded attachments and target email follow.
+    /// </summary>
+    public static Dictionary<string, object?> OutlookQuickbaseInput(IDictionary<string, object?> recorded, string? subtype)
+    {
+        var input = new Dictionary<string, object?>();
+        var history = recorded.TryGetValue("ConversationHistory", out var h) ? h?.ToString() : null;
+        if (subtype == PowerBase.Application.Pipelines.Outlook.OutlookStepTypes.REPLY_EMAIL && history != null)
+            input["conversation_history"] = history;
+        if (recorded.TryGetValue("Output", out var sent))
+        {
+            if (sent is IDictionary<string, object?> map)
+                foreach (var (key, value) in map) input[key] = value;
+            else if (sent is System.Collections.IEnumerable pairs and not string)
+                foreach (var pair in pairs)
+                    if (pair is IDictionary<string, object?> kv && kv.TryGetValue("Key", out var k) && k != null)
+                        input[k.ToString()!] = kv.TryGetValue("Value", out var v) ? v : null;
+        }
+        // Quickbase lists no content type for a reply that keeps the history.
+        if (history == "keep") input.Remove("content_type");
+        // Our own details after Quickbase's values; an empty attachment list is not shown.
+        foreach (var extra in new[] { "Attachments", "EmailId", "SharedMailbox" })
+        {
+            input.Remove(extra);
+            if (recorded.TryGetValue(extra, out var value) && value != null
+                && !(value is System.Collections.ICollection { Count: 0 })) input[extra] = value;
+        }
+        return input;
+    }
+
+    /// <summary>Quickbase's Output of an Outlook action: the account it used (channel, account, user, options).</summary>
+    private static void AddOutlookAccount(Dictionary<string, object?> output, PipelineStep step)
+    {
+        string? account = null, history = null;
+        try
+        {
+            using var config = JsonDocument.Parse(string.IsNullOrWhiteSpace(step.ConfigJson) ? "{}" : step.ConfigJson);
+            if (config.RootElement.TryGetProperty("outlookConnectionId", out var id) && id.ValueKind == JsonValueKind.String) account = id.GetString();
+            if (step.Subtype == PowerBase.Application.Pipelines.Outlook.OutlookStepTypes.REPLY_EMAIL
+                && config.RootElement.TryGetProperty("conversationHistory", out var ch) && ch.ValueKind == JsonValueKind.String)
+                history = string.Equals(ch.GetString(), "keep", StringComparison.OrdinalIgnoreCase) ? "keep" : "truncate";
+        }
+        catch (JsonException) { }
+        output["channel_id"] = "microsoft-outlook";
+        output["account_id"] = account;
+        output["user_id"] = null;
+        output["options"] = history == null ? null : new Dictionary<string, object?> { ["conversation_history"] = history };
+    }
+
+    private static int? OutlookItemCount(Dictionary<string, object?> output)
+    {
+        if (output.TryGetValue("count", out var count) && count != null
+            && int.TryParse(Convert.ToString(count, System.Globalization.CultureInfo.InvariantCulture), out var n)) return n;
+        return output.TryGetValue("records", out var records) && records is System.Collections.ICollection items ? items.Count : null;
+    }
+
+    /// <summary>
+    /// The Metadata of an Outlook step as Quickbase's activity shows it: a search shows only {"batch": {"size": n}} (live,
+    /// 2026-12-02); the loop index (null outside a loop) stays readable by templates but is not listed.
+    /// </summary>
+    public static object? OutlookRunMetadata(object? metadata)
+    {
+        if (metadata is not IDictionary<string, object?> values) return metadata;
+        var shown = new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase);
+        foreach (var (key, value) in values)
+        {
+            if (string.Equals(key, "loop", StringComparison.OrdinalIgnoreCase)
+                && value is IDictionary<string, object?> loop && loop.TryGetValue("index", out var index) && index == null)
+                continue;
+            shown[key] = value;
+        }
+        return shown;
+    }
 
     private Dictionary<string, object?> DeserializeJsonToDict(string? json)
     {

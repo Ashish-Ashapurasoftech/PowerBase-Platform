@@ -7,7 +7,7 @@ public static class PipelineStepUsage
 {
     public static bool IsBillable(PipelineStep step)
     {
-        if (step.Subtype is "send-email" or "send-email-outlook") return true;
+        if (step.Subtype is "send-email" or "send-email-outlook" or "outlook-send-email-attachments" or "outlook-reply-email") return true;
         if (step.Subtype != "make-request") return false;
         try
         {

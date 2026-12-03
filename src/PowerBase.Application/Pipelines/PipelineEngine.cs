@@ -31,6 +31,9 @@ using Scriban.Runtime;
 namespace PowerBase.Application.Pipelines;
 public partial class PipelineEngine : IPipelineEngine
 {
+    /// <summary>Quickbase's note on a New Email its trigger filters reject (live, 2026-12-02).</summary>
+    public const string OUTLOOK_DISCARDED = "Discarded due to filter conditions";
+
     /// <summary>Shared empty Computed dict for FormulaFilterSorter pairs built from rows that
     /// have no compute-on-read (formula) fields — only encrypted-field in-memory filtering.</summary>
     private static readonly Dictionary<long, object?> EmptyComputedValues = new();
@@ -585,6 +588,61 @@ public partial class PipelineEngine : IPipelineEngine
                     isSkipped = true;
                     skipReason = "PowerFlow Called trigger conditions did not match. " +
                         CallablePipelineFilter.DescribeMismatch(rootStep.ConfigJson, callPayload.RootElement, rootStep.RefId);
+                }
+            }
+
+            if (!isSkipped && eventName == PowerBase.Application.Pipelines.Outlook.OutlookStepTypes.NEW_EMAIL
+                && rootStep?.Subtype == PowerBase.Application.Pipelines.Outlook.OutlookStepTypes.NEW_EMAIL
+                && PowerBase.Application.Pipelines.Outlook.OutlookFilters.Read(rootStep.ConfigJson) is { } emailFilter)
+            {
+                // Quickbase logs every new email of the folder and marks the ones its filters reject (live, 2026-12-02).
+                using var emailPayload = JsonDocument.Parse(task.TriggerPayloadJson ?? "{}");
+                var emailRoot = emailPayload.RootElement;
+                // A value with a formula / reference ({{…}}) reads this email, as Quickbase's trigger filter does.
+                emailFilter.ResolveValues(value => IncomingWebhookConfig.RenderValue(value, emailRoot, rootStep.RefId));
+                if (!emailFilter.Matches(emailRoot, rootStep.RefId))
+                {
+                    isSkipped = true;
+                    skipReason = OUTLOOK_DISCARDED;
+                    // Quickbase still lists the trigger ("Email Received", Ref ID) with the email and this note.
+                    var email = System.Text.Json.Nodes.JsonNode.Parse(task.TriggerPayloadJson ?? "{}") as System.Text.Json.Nodes.JsonObject ?? new System.Text.Json.Nodes.JsonObject();
+                    email.Remove("TriggerStepId");
+                    email.Remove("TriggerStepRefId");
+                    var emailJson = email.ToJsonString();
+                    var now = DateTime.UtcNow;
+                    // Finished runs are shown as stored, so the row is stored formatted (Header with "Notes", the email as output).
+                    string discardInput = emailJson, discardOutput = emailJson;
+                    try
+                    {
+                        (discardInput, discardOutput, _) = _auditFormatter.FormatStepRun(rootStep, emailJson, emailJson, "Skipped",
+                            task.CorrelationId ?? string.Empty, now, now);
+                    }
+                    catch (Exception formatError)
+                    {
+                        _logger.LogWarning(formatError, "Discarded Outlook email of pipeline {PipelineId} kept unformatted.", task.PipelineId);
+                    }
+                    using var discardScope = new TransactionScope(TransactionScopeOption.Suppress, TransactionScopeAsyncFlowOption.Enabled);
+                    await _pipelineRepo.CreateStepRunAsync(new PipelineStepRun
+                    {
+                        PipelineRunId = run.Id,
+                        StepId = rootStep.Id,
+                        Status = "Skipped",
+                        StartedOn = now,
+                        CompletedOn = now,
+                        InputContext = discardInput,
+                        OutputContext = discardOutput,
+                        LogMessage = OUTLOOK_DISCARDED,
+                        PipelineRunAttemptId = attemptId,
+                        ExecutionPath = "root/" + rootStep.RefId,
+                        SequenceNumber = 1,
+                        TransactionOutcome = "NotApplicable",
+                        StepPublicIdSnapshot = rootStep.PublicId,
+                        StepRefIdSnapshot = rootStep.RefId,
+                        StepLabelSnapshot = !string.IsNullOrWhiteSpace(rootStep.Label) ? rootStep.Label : rootStep.RefId,
+                        StepTypeSnapshot = rootStep.Type,
+                        StepSubtypeSnapshot = rootStep.Subtype
+                    }, ct);
+                    discardScope.Complete();
                 }
             }
 
@@ -1887,6 +1945,10 @@ public partial class PipelineEngine : IPipelineEngine
             return JsonSerializer.Serialize(norm);
         }
 
+        // Microsoft Outlook channel steps (Reply / Look Up / Search Emails / Send with Attachments / Search Attachments).
+        if (PowerBase.Application.Pipelines.Outlook.OutlookStepTypes.IsOutlookStep(subtype) && step.Type != "trigger")
+            return await ExecuteOutlookStepAsync(step, subtype!, payloadJson, executionPath, allSteps, contextDict, stepRun, fileStorageService, ct);
+
         if (subtype == "search-records")
         {
             var config = JsonSerializer.Deserialize<SearchRecordsStepConfig>(step.ConfigJson ?? "{}", new JsonSerializerOptions { PropertyNameCaseInsensitive = true });
@@ -3098,9 +3160,12 @@ public partial class PipelineEngine : IPipelineEngine
                 Exception? firstIterationError = null;
 
                 stepsDict.TryGetValue(step.RefId, out var previousLoopScope);
+                var outlookLoopSource = OutlookLoopSource(step, allSteps);
 
                 foreach (var item in itemsList)
                 {
+                    if (outlookLoopSource != null)
+                        await RecordLoopTargetItemAsync(step, new LoopItem(item, index, $"{executionPath}/loop_index_{index}"), count, runId, contextDict, ct);
                     _logger.LogInformation("Loop step {StepId} iteration {Index} started.", step.Id, index);
                     var loopScope = new Dictionary<string, object>
                     {
@@ -3210,7 +3275,14 @@ public partial class PipelineEngine : IPipelineEngine
                 Body = resolvedBody,
                 Attachments = resolvedAttachments,
                 UrlAttachmentCount = urlAttachments.Count,
-                StoredAttachmentCount = contentAttachments.Count
+                StoredAttachmentCount = contentAttachments.Count,
+                // What Quickbase's activity shows as the Input of Send an Email (live, 2026-12-02): the mapped values, the body
+                // with a line break between blocks, Save to Sent Items as a boolean; empty fields are not listed.
+                QuickbaseInput = sendsViaOutlook ? OutlookSendEmailInput(resolvedTo, resolvedCc, resolvedBcc, resolvedFrom, resolvedSubject, resolvedBody,
+                    EvaluateTokens(config.ContentType ?? "HTML", payloadJson, executionPath, allSteps),
+                    EvaluateTokens(config.Importance ?? "Normal", payloadJson, executionPath, allSteps),
+                    EvaluateTokens(config.SaveToSentItems ?? "Yes", payloadJson, executionPath, allSteps)) : null,
+                ConnectionId = sendsViaOutlook ? config.OutlookConnectionGuid?.ToString() : null
             });
 
             var emailMessage = new PipelineEmailMessage(
@@ -4309,7 +4381,7 @@ public partial class PipelineEngine : IPipelineEngine
                 throw;
             }
         }
-        else if (step.Type == "trigger" && (subtype == "new-event" || subtype == "new-bulk-event" || subtype == "record-added" || subtype == "record-updated" || subtype == "record-deleted" || subtype == "schedule" || subtype == "webhook"))
+        else if (step.Type == "trigger" && (subtype == "new-event" || subtype == "new-bulk-event" || subtype == "record-added" || subtype == "record-updated" || subtype == "record-deleted" || subtype == "schedule" || subtype == "webhook" || subtype == PowerBase.Application.Pipelines.Outlook.OutlookStepTypes.NEW_EMAIL))
         {
             var triggerInfo = new Dictionary<string, object?>();
             triggerInfo["Status"] = "Fired";
@@ -4321,6 +4393,7 @@ public partial class PipelineEngine : IPipelineEngine
                 "record-deleted" => "On Record Deleted",
                 "schedule" => "On Schedule",
                 "webhook" => "Incoming Request",
+                PowerBase.Application.Pipelines.Outlook.OutlookStepTypes.NEW_EMAIL => "New Email",
                 _ => "On New Event"
             };
 
@@ -4346,6 +4419,11 @@ public partial class PipelineEngine : IPipelineEngine
             {
                 triggerInfo["CorrelationId"] = corrId;
             }
+
+            // Quickbase's New Email output is the email alone (its activity log shows exactly those 24 keys).
+            if (subtype == PowerBase.Application.Pipelines.Outlook.OutlookStepTypes.NEW_EMAIL)
+                foreach (var key in new[] { "Status", "TriggerType", "TriggerStepId", "TriggerStepRefId", "CorrelationId" })
+                    triggerInfo.Remove(key);
 
             var outputJson = JsonSerializer.Serialize(triggerInfo);
             stepRun.InputContext = outputJson;
@@ -5183,6 +5261,43 @@ public partial class PipelineEngine : IPipelineEngine
         };
     }
 
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<long, PowerBase.Domain.ValueObjects.AppFormattingSettings> _appFormatting = new();
+
+    /// <summary>
+    /// Outlook dates in templates print by the PowerFlow's app settings (Settings › Formatting: date format, separator, time zone),
+    /// as every other date of the app does, e.g. "12-02-2026 7:16 AM" for MM-DD-YYYY in UTC.
+    /// </summary>
+    private PowerBase.Application.Pipelines.Outlook.OutlookTemplateValues.DatePrinter? OutlookDatePrinter(List<PipelineStep> allSteps)
+    {
+        var pipelineId = allSteps.FirstOrDefault(s => s.PipelineId > 0)?.PipelineId ?? 0;
+        if (pipelineId <= 0 || !allSteps.Any(s => PowerBase.Application.Pipelines.Outlook.OutlookStepTypes.IsOutlookStep(s.Subtype)
+                                                  || s.Subtype == PowerBase.Application.Pipelines.Outlook.OutlookStepTypes.NEW_EMAIL)) return null;
+        var settings = _appFormatting.GetOrAdd(pipelineId, id =>
+        {
+            try
+            {
+                var pipeline = _pipelineRepo.GetByIdAsync(id).GetAwaiter().GetResult();
+                var apps = CurrentStepServices.GetService<IAppRepository>();
+                return pipeline is null || apps is null ? new PowerBase.Domain.ValueObjects.AppFormattingSettings()
+                    : PowerBase.Application.Common.Formatting.DisplayValueFormatter.ParseAppFormatting(apps.GetByIdAsync(pipeline.AppId).GetAwaiter().GetResult().Formatting);
+            }
+            catch (Exception) { return new PowerBase.Domain.ValueObjects.AppFormattingSettings(); }
+        });
+        return value => FormatAppDateTime(value, settings);
+    }
+
+    public static string FormatAppDateTime(DateTimeOffset value, PowerBase.Domain.ValueObjects.AppFormattingSettings settings)
+    {
+        var local = value.UtcDateTime;
+        var zone = settings.Date?.TimeZone;
+        if (!string.IsNullOrWhiteSpace(zone) && !string.Equals(zone, "UTC", StringComparison.OrdinalIgnoreCase))
+        {
+            try { local = TimeZoneInfo.ConvertTimeFromUtc(value.UtcDateTime, TimeZoneInfo.FindSystemTimeZoneById(zone)); }
+            catch (Exception ex) when (ex is TimeZoneNotFoundException or InvalidTimeZoneException) { }
+        }
+        return PowerBase.Application.Common.Formatting.DisplayValueFormatter.FormatDate(local, true, null, settings, DateTime.UtcNow);
+    }
+
     /// <summary>The PowerFlow's app public id (what AppID() returns), looked up once per PowerFlow. The evaluator is synchronous, so the
     /// lookup blocks, as FormulaProjector's does.</summary>
     private string FormulaAppId(List<PipelineStep>? allSteps, IServiceProvider services)
@@ -5413,6 +5528,17 @@ public partial class PipelineEngine : IPipelineEngine
                 return match.Value.Replace(".fid_" + property, "." + property, StringComparison.Ordinal);
             });
 
+            if (allSteps != null) PowerBase.Application.Pipelines.Outlook.OutlookTemplateValues.WrapOutlookOutputs(stepsDict, allSteps, OutlookDatePrinter(allSteps));
+
+            // Quickbase (Jinja) prints nothing for a step of the PowerFlow that has not run yet, e.g. a later step
+            // (live, 2026-12-02: "Quotation{{ao.subject}}" → "Quotation"). Only a token that is just such a reference is blanked;
+            // a reference to a step that does not exist keeps failing (fail closed).
+            input = Regex.Replace(input, @"\{\{\s*(steps\.)?([A-Za-z_][A-Za-z0-9_]*)((?:\.[A-Za-z0-9_#]+|\[\d+\])*)\s*\}\}", match =>
+            {
+                var stepRef = match.Groups[2].Value;
+                if (stepsDict.ContainsKey(stepRef) || stepRef is "trigger" or "ERROR" or "error" or "variables") return match.Value;
+                return allSteps?.Any(step => step.RefId == stepRef) == true ? string.Empty : match.Value;
+            });
             var context = new CustomTemplateContext(contextDict);
             context.MemberRenamer = member => member.Name;
 
@@ -5666,6 +5792,13 @@ public partial class PipelineEngine : IPipelineEngine
             }
             return base.GetMemberAccessorImpl(target);
         }
+
+        // Outlook channel values render as Quickbase's Jinja prints them (None / no-id / True / False).
+        public override string ObjectToString(object value, bool nested = false) =>
+            PowerBase.Application.Pipelines.Outlook.OutlookTemplateValues.ToText(value) ?? base.ObjectToString(value, nested);
+
+        public override bool ToBool(Scriban.Parsing.SourceSpan span, object value) =>
+            value is PowerBase.Application.Pipelines.Outlook.OutlookTemplateValues.QbBool flag ? flag.Value : base.ToBool(span, value);
     }
 
     private class StepsDictionaryAccessor : Scriban.Runtime.IObjectAccessor

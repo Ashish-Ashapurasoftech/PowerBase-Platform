@@ -111,7 +111,9 @@ public partial class PipelineEngine
             BatchSize = _options.LoopBatchSize, IsBulkEvent = bulk, ChunkedSearch = workset
         });
         var hadPrevious = steps.TryGetValue(step.RefId, out var previous);
-        var bulkCreate = await GetLoopBulkCreateStepAsync(step, config, allSteps, ct);
+        // A loop over an Outlook search runs item by item, as Quickbase does, so each item's "Loop Target Item" line precedes its
+        // steps; the bulk write (one write for the whole page) would skip those lines. Outlook searches return few items.
+        var bulkCreate = OutlookLoopSource(step, allSteps) != null ? null : await GetLoopBulkCreateStepAsync(step, config, allSteps, ct);
         var bulkState = bulkCreate != null ? new LoopBulkCreateState() : null;
         var offset = 0;
         long worksetCursor = 0;
@@ -260,6 +262,8 @@ public partial class PipelineEngine
             : _options.LoopConcurrency;
         var requested = Math.Min(config.MaxConcurrency ?? capacity, capacity);
         if (requested <= 1 || items.Count <= 1) return 1;
+        // Quickbase runs a loop over an Outlook search one item at a time and logs each "Loop Target Item" before it.
+        if (OutlookLoopSource(loop, allSteps) != null) return 1;
         var children = allSteps.Where(s => s.ParentStepId == loop.Id).OrderBy(s => s.DisplayOrder).ToList();
         // Only independent, flat record actions are automatic. Bulk-upsert sessions,
         // pauses, external requests and nested containers retain their ordering semantics.
@@ -304,6 +308,67 @@ public partial class PipelineEngine
         return Math.Min(requested, items.Count);
     }
 
+    /// <summary>The Outlook Search Emails / Search Attachments step a loop goes over, or null for any other loop.</summary>
+    public static PipelineStep? OutlookLoopSource(PipelineStep loop, IReadOnlyList<PipelineStep> allSteps)
+    {
+        if (!string.Equals(loop.Type, "loop", StringComparison.OrdinalIgnoreCase)) return null;
+        string? source;
+        try
+        {
+            using var config = JsonDocument.Parse(string.IsNullOrWhiteSpace(loop.ConfigJson) ? "{}" : loop.ConfigJson);
+            source = config.RootElement.TryGetProperty("loopOverStepId", out var value) && value.ValueKind == JsonValueKind.String ? value.GetString() : null;
+        }
+        catch (JsonException) { return null; }
+        var target = allSteps.FirstOrDefault(s => s.RefId == source || s.Id.ToString() == source);
+        return target != null && PowerBase.Application.Pipelines.Outlook.OutlookStepTypes.IsSearch(target.Subtype) ? target : null;
+    }
+
+    public const string LOOP_TARGET_ITEM = "Loop Target Item";
+
+    /// <summary>
+    /// Quickbase's "Loop Target Item" activity line (live, 2026-12-02): before each iteration of a loop over an Outlook search, the
+    /// item it works on and the Metadata {batch: {size}, loop: {index}}. History only; stored already formatted.
+    /// </summary>
+    private async Task RecordLoopTargetItemAsync(PipelineStep loop, LoopItem item, int total, long runId,
+        Dictionary<string, object> context, CancellationToken ct)
+    {
+        var now = DateTime.UtcNow;
+        var (input, output) = LoopTargetItemContexts(loop, item.Value, item.Index, total, now);
+        using var scope = new System.Transactions.TransactionScope(System.Transactions.TransactionScopeOption.Suppress,
+            System.Transactions.TransactionScopeAsyncFlowOption.Enabled);
+        await _pipelineRepo.CreateStepRunAsync(new PipelineStepRun
+        {
+            PipelineRunId = runId, StepId = loop.Id, Status = "Success", StartedOn = now, CompletedOn = now,
+            InputContext = input, OutputContext = output, LogMessage = LOOP_TARGET_ITEM,
+            PipelineRunAttemptId = context.TryGetValue("_RunAttemptId", out var attempt) && attempt is long attemptId ? attemptId : null,
+            ExecutionPath = item.Path + "/target", SequenceNumber = NextStepSequence(context), TransactionOutcome = "NotApplicable",
+            StepPublicIdSnapshot = loop.PublicId, StepRefIdSnapshot = loop.RefId, StepLabelSnapshot = LOOP_TARGET_ITEM,
+            StepTypeSnapshot = "loop", StepSubtypeSnapshot = "loop-target-item"
+        }, ct);
+        scope.Complete();
+    }
+
+    public static (string Input, string Output) LoopTargetItemContexts(PipelineStep loop, object? item, int index, int total, DateTime at)
+    {
+        var metadata = new Dictionary<string, object?>
+        {
+            ["batch"] = new Dictionary<string, object?> { ["size"] = total },
+            ["loop"] = new Dictionary<string, object?> { ["index"] = index }
+        };
+        var header = new Dictionary<string, object?>
+        {
+            ["Type"] = "loop-target-item", ["Channel"] = "powerbase", ["StepName"] = LOOP_TARGET_ITEM, ["ReferenceId"] = loop.RefId,
+            ["RunTimestamp"] = at.ToString("yyyy-MM-ddTHH:mm:ssZ"), ["Status"] = "Success",
+            ["Action"] = LOOP_TARGET_ITEM, ["Kind"] = "Loop"
+        };
+        var input = JsonSerializer.Serialize(new Dictionary<string, object?> { ["Header"] = header, ["Input"] = new Dictionary<string, object?>(), ["Metadata"] = metadata });
+        var output = JsonSerializer.Serialize(new Dictionary<string, object?>
+        {
+            ["Output"] = new Dictionary<string, object?> { ["Raw Output"] = item, ["Metadata"] = metadata }
+        });
+        return (input, output);
+    }
+
     private static Dictionary<string, object> LoopScope(LoopItem item, int total) => new() {
         ["item"] = item.Value, ["index"] = item.Index,
         ["is_first"] = item.Index == 0, ["is_last"] = item.Index == total - 1
@@ -316,12 +381,14 @@ public partial class PipelineEngine
     {
         if (concurrency == 1)
         {
+            var outlookSource = OutlookLoopSource(loop, allSteps);
             for (var i = 0; i < items.Count; i++)
             {
                 ct.ThrowIfCancellationRequested();
                 steps[loop.RefId] = LoopScope(items[i], total);
                 try
                 {
+                    if (outlookSource != null) await RecordLoopTargetItemAsync(loop, items[i], total, runId, context, ct);
                     await ExecuteSiblingStepsAsync(runId, allSteps, loop.Id, "children", context, steps,
                         snapshots, items[i].Path, ct);
                     completed[i] = true;

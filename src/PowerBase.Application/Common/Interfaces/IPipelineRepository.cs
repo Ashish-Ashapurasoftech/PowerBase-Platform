@@ -33,6 +33,7 @@ public interface IPipelineRepository
     Task<PipelineStatistics> GetStatisticsAsync(long pipelineId, DateTime asOfUtc, CancellationToken ct = default);
     Task<IReadOnlyList<AppField>> GetTableFieldsAsync(long tableId, CancellationToken ct = default);
     Task<SchedulerMetadataDto> GetSchedulerMetadataAsync(CancellationToken ct = default);
+    Task<IReadOnlyList<PipelineStep>> GetActiveRootTriggerStepsAsync(string subtype, CancellationToken ct = default);
     Task<IReadOnlyList<long>> GetDeletedPipelineIdsAsync(CancellationToken ct = default);
     Task<IReadOnlyList<Pipeline>> GetPipelineStatesAsync(IEnumerable<long> ids, CancellationToken ct = default);
     Task<Pipeline> GetByPublicIdAsync(Guid publicId, CancellationToken ct = default);

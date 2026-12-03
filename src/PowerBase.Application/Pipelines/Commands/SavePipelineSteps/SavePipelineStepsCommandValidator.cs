@@ -28,7 +28,8 @@ public class SavePipelineStepsCommandValidator : AbstractValidator<SavePipelineS
         // Rule 1: valid roots include trigger/query flows, Make Request, error handling, and bulk upsert flows.
         var firstStep = steps[0];
         bool isValidFirstStep = firstStep.Type == "trigger" ||
-            (firstStep.Type == "query" && (firstStep.Subtype == "search-records" || firstStep.Subtype == "look-up-record")) ||
+            (firstStep.Type == "query" && (firstStep.Subtype == "search-records" || firstStep.Subtype == "look-up-record" || firstStep.Subtype == "outlook-search-emails" || firstStep.Subtype == "outlook-lookup-email" || firstStep.Subtype == "outlook-search-attachments")) ||
+            (firstStep.Type == "email" && (firstStep.Subtype == "outlook-send-email-attachments")) ||
             firstStep.Subtype == "handle-errors" ||
             (firstStep.Type == "action" && (firstStep.Subtype == "prepare-bulk-upsert" || firstStep.Subtype == "copy-records" || firstStep.Subtype == "make-request" || firstStep.Subtype == "pause" || firstStep.Subtype == "import-with-csv" || firstStep.Subtype == "csv-import")) ||
             (firstStep.Type == "email" && (firstStep.Subtype == "send-email" || firstStep.Subtype == "send-email-outlook")) ||
@@ -361,9 +362,13 @@ public class SavePipelineStepsCommandValidator : AbstractValidator<SavePipelineS
                         continue;
                     }
 
+                    // Quickbase saves a reference to a later step of the PowerFlow (live, 2026-12-02) and prints nothing for it when
+                    // the step runs. A reference to a step that does not exist still fails here (fail closed).
                     if (!traversedRefIds.Contains(refId))
                     {
-                        context.AddFailure("Steps", $"Step '{step.RefId}' refers to a step '{refId}' in placeholder '{match.Value}' that does not exist or is not preceding.");
+                        if (!stepById.ContainsKey(refId))
+                            context.AddFailure("Steps", $"Step '{step.RefId}' refers to a step '{refId}' in placeholder '{match.Value}' that does not exist or is not preceding.");
+                        continue;
                     }
                     else if (stepById.TryGetValue(refId, out var refStep))
                     {

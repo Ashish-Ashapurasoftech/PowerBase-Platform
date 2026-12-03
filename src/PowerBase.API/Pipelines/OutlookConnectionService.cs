@@ -13,7 +13,7 @@ namespace PowerBase.API.Pipelines;
 /// the same app registration and flow as the legacy QuickbaseSharePoint token page, but the code exchange
 /// happens here, server-side, and tokens are encrypted at rest).
 /// </summary>
-public sealed class OutlookConnectionService : IOutlookConnectionService
+public sealed class OutlookConnectionService : IOutlookConnectionService, IOutlookAccountTokens
 {
     public const string HTTP_CLIENT_NAME = "MicrosoftIdentity";
     private static readonly ConcurrentDictionary<Guid, SemaphoreSlim> Locks = new();
@@ -108,12 +108,12 @@ public sealed class OutlookConnectionService : IOutlookConnectionService
             if (row.EncryptedAccessToken != null && row.AccessTokenExpiresAt > DateTimeOffset.UtcNow.AddMinutes(2))
             {
                 row.LastUsedAt = DateTime.UtcNow;
-                return Unprotect(row.EncryptedAccessToken);
+                return ReadToken(row, row.EncryptedAccessToken);
             }
             TokenResult token;
             try
             {
-                token = await TokenAsync(new() { ["grant_type"] = "refresh_token", ["refresh_token"] = Unprotect(row.EncryptedRefreshToken) }, ct);
+                token = await TokenAsync(new() { ["grant_type"] = "refresh_token", ["refresh_token"] = ReadToken(row, row.EncryptedRefreshToken) }, ct);
             }
             catch (MicrosoftAuthorizationException ex)
             {
@@ -133,6 +133,16 @@ public sealed class OutlookConnectionService : IOutlookConnectionService
             return token.AccessToken;
         }
         finally { gate.Release(); }
+    }
+
+    /// <summary>Tokens are encrypted with this server's data protection keys; tokens saved by a server with other keys cannot be read here.</summary>
+    private string ReadToken(MicrosoftConnection row, string value)
+    {
+        try { return Unprotect(value); }
+        catch (System.Security.Cryptography.CryptographicException)
+        {
+            throw new InvalidOperationException($"The Microsoft Outlook account {row.AccountEmail} must be reconnected: its sign-in was saved by another server and cannot be read here.");
+        }
     }
 
     private async Task<TokenResult> TokenAsync(Dictionary<string, string> form, CancellationToken ct)

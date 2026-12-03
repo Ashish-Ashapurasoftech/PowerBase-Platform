@@ -99,6 +99,23 @@ public sealed class PipelineOutlookConnectionsController : ControllerBase
         }
     }
 
+    /// <summary>Mail folders of a connected account (or of a shared mailbox it can open) for the Folder pickers of the Outlook steps.</summary>
+    [HttpGet("{id:guid}/folders")] [RequireAuth]
+    public async Task<IActionResult> Folders(Guid id, [FromQuery] string? mailbox, [FromServices] IOutlookMailClient mail, CancellationToken ct)
+    {
+        try
+        {
+            var token = await _outlook.GetAccessTokenAsync(id, _identity.UserId, ct);
+            var folders = await mail.ListFoldersAsync(token, string.IsNullOrWhiteSpace(mailbox) ? null : mailbox.Trim(), ct);
+            return Ok(new { data = folders.Select(f => new { id = f.Id, name = f.Name, parentFolderId = f.ParentFolderId,
+                childFolderCount = f.ChildFolderCount, unreadItemCount = f.UnreadItemCount, totalItemCount = f.TotalItemCount }) });
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or UnauthorizedAccessException or HttpRequestException)
+        {
+            return BadRequest(new { error = new { code = "OUTLOOK_FOLDERS_FAILED", message = ex.Message } });
+        }
+    }
+
     /// <summary>Disconnects (soft-deletes) an account and erases its tokens.</summary>
     [HttpDelete("{id:guid}")] [RequireAuth]
     public async Task<IActionResult> Delete(Guid id, CancellationToken ct)

@@ -46,7 +46,100 @@ public class PipelineAuditFormatterTests
     [Theory]
     [InlineData("http")]
     [InlineData("quickbase")]
-    public void MakeRequestHistoryPreservesLargeStructuredResponseAndRedactsSecrets(string mode)
+    public void MakeRequestHistoryPreservesLargeStructuredResponseAndRedactsSecrets(string mode) =>
+        MakeRequestHistory(mode);
+
+    [Fact]
+    public void OutlookNewEmail_Discarded_ShowsQuickbasesActivityLineAndTheEmail()
+    {
+        var email = """{"id":"AQ1","subject":"Acknowledgement: Order Inquiry #9306","importance":"normal"}""";
+
+        var result = _formatter.FormatStepRun(new PipelineStep { Type = "trigger", Subtype = "outlook-new-email", RefId = "ref_1", Label = "New Email" },
+            email, email, "Skipped", "test", DateTime.UtcNow, DateTime.UtcNow);
+
+        using var input = JsonDocument.Parse(result.InputContextJson);
+        var header = input.RootElement.GetProperty("Header");
+        Assert.Equal("microsoft-outlook", header.GetProperty("Channel").GetString());
+        Assert.Equal("Email Received", header.GetProperty("Action").GetString());
+        Assert.Equal("Trigger", header.GetProperty("Kind").GetString());
+        Assert.Equal("on_create", header.GetProperty("Operation").GetString());
+        Assert.Equal("Discarded due to filter conditions", header.GetProperty("Notes").GetString());
+        using var output = JsonDocument.Parse(result.OutputContextJson);
+        Assert.Contains("Acknowledgement: Order Inquiry #9306", output.RootElement.GetRawText());
+    }
+
+    [Fact]
+    public void OutlookNewEmail_Success_HasNoDiscardNote()
+    {
+        var email = """{"id":"AQ1","subject":"Order Inquiry #9306"}""";
+        var result = _formatter.FormatStepRun(new PipelineStep { Type = "trigger", Subtype = "outlook-new-email", RefId = "ref_1" },
+            email, email, "Success", "test", null, null);
+        using var input = JsonDocument.Parse(result.InputContextJson);
+        Assert.False(input.RootElement.GetProperty("Header").TryGetProperty("Notes", out _));
+    }
+
+    private const string OUTLOOK_CONFIG = """{"outlookConnectionId":"1896579e-3110-4ae2-848b-d800f75b2c3f","conversationHistory":"keep"}""";
+
+    [Fact]
+    public void OutlookSendEmail_ShowsQuickbasesInputAndAccount()
+    {
+        var qbInput = PipelineEngine.OutlookSendEmailInput("a@x.com", "", null, null, "Re-confirmation: Q", "<p>A</p><p>B</p>", "HTML", "Normal", "Yes");
+        var raw = JsonSerializer.Serialize(new { To = "a@x.com", Subject = "Re-confirmation: Q", Body = "<p>A</p><p>B</p>", QuickbaseInput = qbInput });
+
+        var result = _formatter.FormatStepRun(new PipelineStep { Type = "email", Subtype = "send-email-outlook", RefId = "ap", ConfigJson = OUTLOOK_CONFIG },
+            raw, "{}", "Success", "test", null, null);
+
+        using var input = JsonDocument.Parse(result.InputContextJson);
+        var i = input.RootElement.GetProperty("Input");
+        Assert.Equal(new[] { "content_type", "to_addresses", "importance", "subject", "body", "save_to_sent_items", "To", "Subject" },
+            i.EnumerateObject().Select(p => p.Name).ToArray());
+        Assert.Equal("<p>A</p>\n<p>B</p>", i.GetProperty("body").GetString());
+        Assert.True(i.GetProperty("save_to_sent_items").GetBoolean());
+        using var output = JsonDocument.Parse(result.OutputContextJson);
+        var o = output.RootElement.GetProperty("Output");
+        Assert.Equal("microsoft-outlook", o.GetProperty("channel_id").GetString());
+        Assert.Equal("1896579e-3110-4ae2-848b-d800f75b2c3f", o.GetProperty("account_id").GetString());
+        Assert.Equal(JsonValueKind.Null, o.GetProperty("user_id").ValueKind);
+    }
+
+    [Fact]
+    public void OutlookReply_FailedWithoutTarget_ShowsWhatItWouldSendNotTheRunContext()
+    {
+        // As the engine records it: the sent values serialized as a Key/Value list.
+        var raw = """{"Output":[{"Key":"content_type","Value":"HTML"},{"Key":"save_to_sent_items","Value":true},{"Key":"body","Value":"<p>Thank you.</p>"}],"ConversationHistory":"keep","Attachments":[]}""";
+
+        var result = _formatter.FormatStepRun(new PipelineStep { Type = "email", Subtype = "outlook-reply-email", RefId = "aq", ConfigJson = OUTLOOK_CONFIG },
+            raw, """{"ErrorMessage":"Validation error: Missing target resource","ExceptionType":"PipelineNonRetryableException"}""", "Failed", "test", null, null);
+
+        using var input = JsonDocument.Parse(result.InputContextJson);
+        var i = input.RootElement.GetProperty("Input").GetProperty("Raw Input");
+        Assert.Equal(new[] { "conversation_history", "save_to_sent_items", "body" }, i.EnumerateObject().Select(p => p.Name).ToArray());
+        Assert.Equal("keep", i.GetProperty("conversation_history").GetString());
+        Assert.False(i.TryGetProperty("content_type", out _));
+        Assert.Equal("<p>Thank you.</p>", i.GetProperty("body").GetString());
+        Assert.False(i.TryGetProperty("_CorrelationId", out _));
+        using var output = JsonDocument.Parse(result.OutputContextJson);
+        var o = output.RootElement.GetProperty("Output");
+        Assert.Equal("Validation error: Missing target resource", o.GetProperty("Error").GetString());
+        Assert.Equal("microsoft-outlook", o.GetProperty("channel_id").GetString());
+        Assert.Equal("keep", o.GetProperty("options").GetProperty("conversation_history").GetString());
+    }
+
+    [Theory]
+    [InlineData("Plain Text", "No", "text", false)]
+    [InlineData("HTML", "Yes", "HTML", true)]
+    [InlineData(null, null, "HTML", true)]
+    public void OutlookSendEmailInput_ContentTypeAndSaveToSent(string? contentType, string? save, string expectedType, bool expectedSave)
+    {
+        var input = PipelineEngine.OutlookSendEmailInput("a@x.com", "c@x.com", null, null, "S", "B", contentType, null, save);
+        Assert.Equal(expectedType, input["content_type"]);
+        Assert.Equal(expectedSave, input["save_to_sent_items"]);
+        Assert.Equal("c@x.com", input["cc_addresses"]);
+        Assert.False(input.ContainsKey("bcc_addresses"));
+        Assert.Equal("Normal", input["importance"]);
+    }
+
+    private void MakeRequestHistory(string mode)
     {
         var body = new { items = Enumerable.Range(0, 100).Select(i => new { id = i, text = new string('x', 500) }), access_token = "private-token" };
         var input = JsonSerializer.Serialize(new { RequestMode = mode, Method = "POST", Url = "https://example.com/api", HTTPStatus = 201,

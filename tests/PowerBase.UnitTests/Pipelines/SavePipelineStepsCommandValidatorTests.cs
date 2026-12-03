@@ -458,7 +458,7 @@ public class SavePipelineStepsCommandValidatorTests
     }
 
     [Fact]
-    public async Task Validate_ForwardVariableReference_ReturnsError()
+    public async Task Validate_ForwardVariableReference_SavesLikeQuickbase()
     {
         // Arrange
         var trigger = CreateTriggerStep("ref_1");
@@ -475,9 +475,8 @@ public class SavePipelineStepsCommandValidatorTests
         // Act
         var result = await _validator.ValidateAsync(command);
 
-        // Assert
-        result.IsValid.Should().BeFalse();
-        result.Errors.Should().Contain(e => e.ErrorMessage.Contains("does not exist or is not preceding"));
+        // Assert: Quickbase saves a reference to a later step (it prints nothing when the step runs).
+        result.Errors.Should().NotContain(e => e.ErrorMessage.Contains("not preceding"));
     }
 
     [Fact]

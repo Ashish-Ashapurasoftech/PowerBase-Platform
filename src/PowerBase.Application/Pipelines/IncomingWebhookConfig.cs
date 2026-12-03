@@ -21,6 +21,10 @@ public sealed class IncomingWebhookConfig
     public static readonly string[] Algorithms = { "RS256", "RS384", "RS512", "ES256", "ES384", "ES512" };
     public static readonly string[] Operators = { "is", "is-not", "contains", "not-contains", "starts-with", "not-starts-with", "ends-with", "not-ends-with", "matches-regex", "not-matches-regex", "is-empty", "is-not-empty" };
     public bool? IsSimpleFilter { get; set; }
+    /// <summary>Outlook filters (Quickbase evaluates them in Python): an empty list such as cc_recipients [] has no value.
+    /// Not set for the Incoming Request trigger, which keeps reading a list as its JSON text.</summary>
+    [System.Text.Json.Serialization.JsonIgnore]
+    public bool EmptyListHasNoValue { get; set; }
     public string? AdvancedQuery { get; set; }
     public List<IncomingWebhookEditorGroup>? FilterGroups { get; set; }
     public static IncomingWebhookConfig Read(string? json)
@@ -115,13 +119,37 @@ public sealed class IncomingWebhookConfig
         }
     }
 
+    /// <summary>
+    /// Fills in the rule values that hold a reference or formula ({{…}}), e.g. an earlier step's field, before the filter runs.
+    /// The expression rule (advanced filter) is left as it is: it is a formula over the item itself.
+    /// </summary>
+    public IncomingWebhookConfig ResolveValues(Func<string, string> resolve)
+    {
+        foreach (var rule in Conditions.SelectMany(g => g.Rules))
+            if (rule.Field != "expression" && rule.Value?.Contains("{{", StringComparison.Ordinal) == true)
+                rule.Value = resolve(rule.Value) ?? "";
+        return this;
+    }
+
+    /// <summary>A filter value template rendered over one item (the New Email trigger's own email), as the expression rule reads it:
+    /// {{a.subject}}, {{trigger.subject}}, {{&lt;refId&gt;.subject}}.</summary>
+    public static string RenderValue(string template, JsonElement data, string refId)
+    {
+        var script = ToScript(data);
+        var globals = new ScriptObject { ["a"] = script, ["trigger"] = script, ["steps"] = new ScriptObject { [refId] = script } };
+        globals[refId] = script;
+        var context = new TemplateContext { StrictVariables = false, LoopLimit = 1000, RecursiveLimit = 32 };
+        context.PushGlobal(globals);
+        return Template.Parse(template).Render(context);
+    }
+
     public bool Matches(JsonElement request, string refId)
     {
         var groups = Conditions.Where(g => g.Rules.Any(r => !r.IsBlank)).ToList();
-        return groups.Count == 0 || groups.Any(g => g.Rules.Where(r => !r.IsBlank).All(r => Match(r, request, refId)));
+        return groups.Count == 0 || groups.Any(g => g.Rules.Where(r => !r.IsBlank).All(r => Match(r, request, refId, EmptyListHasNoValue)));
     }
 
-    private static bool Match(IncomingWebhookRule rule, JsonElement request, string refId)
+    private static bool Match(IncomingWebhookRule rule, JsonElement request, string refId, bool emptyListHasNoValue)
     {
         if (rule.Field == "expression")
         {
@@ -149,7 +177,8 @@ public sealed class IncomingWebhookConfig
                 else if (value.ValueKind == JsonValueKind.Array && int.TryParse(segment, out var index) && index >= 0 && index < value.GetArrayLength()) value = value[index];
                 else { value = default; break; }
             }
-            values.Add(value.ValueKind is JsonValueKind.Null or JsonValueKind.Undefined ? "" : value.ToString());
+            values.Add(value.ValueKind is JsonValueKind.Null or JsonValueKind.Undefined
+                || (emptyListHasNoValue && value.ValueKind == JsonValueKind.Array && value.GetArrayLength() == 0) ? "" : value.ToString());
         }
         if (values.Count == 0) values.Add("");
         bool Test(string value) => rule.Operator switch

@@ -232,6 +232,11 @@ builder.Services.AddScoped<PowerBase.Application.Common.Interfaces.IMicrosoftCon
 builder.Services.AddScoped<PowerBase.Application.Pipelines.Outlook.IOutlookGraphMailSender, PowerBase.Infrastructure.Services.OutlookGraphMailSender>();
 builder.Services.AddScoped<PowerBase.API.Pipelines.OutlookConnectionService>();
 builder.Services.AddScoped<PowerBase.Application.Pipelines.Outlook.IOutlookConnectionService>(services => services.GetRequiredService<PowerBase.API.Pipelines.OutlookConnectionService>());
+// Outlook channel steps (New Email trigger, Reply, Look Up, Search Emails, Send with Attachments, Search Attachments).
+builder.Services.AddScoped<PowerBase.Application.Pipelines.Outlook.IOutlookAccountTokens>(services => services.GetRequiredService<PowerBase.API.Pipelines.OutlookConnectionService>());
+builder.Services.AddScoped<PowerBase.Application.Pipelines.Outlook.IOutlookMailClient, PowerBase.Infrastructure.Services.OutlookGraphMailClient>();
+builder.Services.AddSingleton<PowerBase.API.Pipelines.OutlookNewEmailTriggerWorker>();
+builder.Services.AddHostedService(services => services.GetRequiredService<PowerBase.API.Pipelines.OutlookNewEmailTriggerWorker>());
 var executionSection = builder.Configuration.GetSection("PipelineExecution");
 builder.Services.Configure<PowerBase.Application.Common.Configurations.PipelineExecutionOptions>(executionSection);
 

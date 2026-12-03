@@ -70,7 +70,7 @@ public class DatabasePipelineExecutionQueue : IPipelineExecutionQueue
             {
                 queueSource = "Callable";
             }
-            else if (task.TriggerEvent == "webhook")
+            else if (task.TriggerEvent == "webhook" || task.TriggerEvent == "outlook-new-email")
             {
                 queueSource = "Webhook";
             }

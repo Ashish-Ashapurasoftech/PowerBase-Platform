@@ -478,6 +478,20 @@ public class PipelineRepository : TenantRepositoryBase, IPipelineRepository
         };
     }
 
+    /// <summary>Root trigger steps of the given subtype in active PowerFlows (used by polling triggers such as Outlook New Email).</summary>
+    public async Task<IReadOnlyList<PipelineStep>> GetActiveRootTriggerStepsAsync(string subtype, CancellationToken ct = default)
+    {
+        const string sql = """
+            SELECT s.*
+            FROM meta.PipelineStep s
+            INNER JOIN meta.Pipeline p ON p.Id = s.PipelineId
+            WHERE p.IsActive = 1 AND p.IsDeleted = 0
+              AND s.IsDeleted = 0 AND s.ParentStepId IS NULL AND s.Type = 'trigger' AND s.Subtype = @subtype;
+            """;
+        await using var connection = await ConnectionFactory.CreateAsync(ct);
+        return (await connection.QueryAsync<PipelineStep>(new CommandDefinition(sql, new { subtype }, cancellationToken: ct))).AsList();
+    }
+
     public async Task<IReadOnlyList<long>> GetDeletedPipelineIdsAsync(CancellationToken ct = default)
     {
         await using var connection = await ConnectionFactory.CreateAsync(ct);
@@ -1233,7 +1247,7 @@ public class PipelineRepository : TenantRepositoryBase, IPipelineRepository
             SELECT (SELECT MAX(StartedOn) FROM audit.PipelineRun WHERE PipelineId = @pipelineId AND StartedOn <= @asOfUtc) AS LastTriggeredOn,
                    COUNT_BIG(*) AS TotalStepRuns,
                    COALESCE(SUM(CONVERT(bigint, CASE WHEN sr.Status = 'Success'
-                     AND {{subtype}} IN ('send-email', 'send-email-outlook')
+                     AND {{subtype}} IN ('send-email', 'send-email-outlook', 'outlook-send-email-attachments', 'outlook-reply-email')
                      THEN 1 ELSE 0 END)), 0) AS BillableStepRuns,
                    @asOfUtc AS UpdatedOn
             FROM audit.PipelineStepRun sr
