@@ -1,12 +1,12 @@
 namespace PowerBase.Application.Common.Interfaces;
 
 /// <summary>
-/// Doc 23 §5 / doc 34: shared cache (Redis) of finished Summary / Chart report answers of unencrypted apps, and of every Table report
+/// Doc 23 §5 / doc 34: shared cache (Redis) of finished Summary, Chart, and Table report
 /// answer (the handler decides: <c>MayCacheResult</c>), TTL ≤ 60 s. The key holds
 /// the tenant, the user, every metadata / permission version (<see cref="IMetadataCache.VersionStampAsync"/>), the tenant database's
 /// rowversion counter (any data write in that database moves it) and a hash of the whole question. An answer is stored only when no
 /// write was open as it was read. Off unless ResultCache:Enabled and Redis is configured, and always off with read replicas on.
-/// <para>With <c>ResultCache:Scope = Table</c> the tenant-wide counter is replaced by the last-write stamps of the tables the question
+/// <para>For Table reports with <c>ResultCache:Scope = Table</c> the tenant-wide counter is replaced by the last-write stamps of the tables the question
 /// reads (learned from the SQL of a run, see <see cref="PowerBase.Application.Common.Caching.ReportReadScope"/>), so a write to an unrelated
 /// table of a busy tenant does not drop the answer.</para>
 /// </summary>
@@ -23,7 +23,7 @@ public interface IReportResultCache
     /// the tables the run read against the lookup's, and learns them when the lookup had none.</summary>
     void Store(ReportResultLookup lookup, byte[] body);
 
-    /// <summary>This report's answers are not cacheable (a Table report, an encrypted app): skip the lookups for a while.</summary>
+    /// <summary>This report's answers are ineligible for caching: skip the lookups for a while.</summary>
     void MarkNotCacheable(Guid reportPublicId);
 
     /// <summary>Answers larger than this many bytes are not stored (see <see cref="Store"/>).</summary>

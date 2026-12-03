@@ -286,21 +286,33 @@ public class ReportPagePrefetchTests
         _lookedUp.Should().BeEmpty();
     }
 
-    [Fact]
-    public void A_paged_summary_is_never_read_ahead()
-    {
-        var sut = Prefetcher();
-
-        sut.QueueAfterRun(Page1 with { PageSummary = true }, PageSize, 100, false, 100);
-        sut.QueueAfterHit(BrowserAsksFor(2) with { PageSummary = true }, AnswerOf(PageSize, -1));
-
-        sut.LastJob.Should().BeNull();
-    }
-
-    [Fact]
-    public async Task A_cache_hit_on_a_Summary_report_reads_nothing_ahead()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Paged_summary_prefetch_matches_browser_request_and_stops_at_group_count(bool cacheHit)
     {
         _report.ReportType = "Summary";
+        var first = Page1 with { PageSummary = true, SummarySortKey = "name" };
+        var next = first with { Page = 2 };
+        _alreadyCached[ReportsController.ResultQuestion(next)] = AnswerOf(9, 6);
+        var sut = Prefetcher(On(ahead: 3));
+
+        if (cacheHit)
+            sut.QueueAfterHit(first, AnswerOf(9, 6));
+        else
+            sut.QueueAfterRun(first, 9, 6, false, 100);
+
+        await Finished(sut);
+
+        _lookedUp.Should().Equal(ReportsController.ResultQuestion(next));
+    }
+
+    [Theory]
+    [InlineData("Summary")]
+    [InlineData("Chart")]
+    public async Task A_cache_hit_on_an_unpaged_report_reads_nothing_ahead(string reportType)
+    {
+        _report.ReportType = reportType;
         var sut = Prefetcher();
 
         sut.QueueAfterHit(BrowserAsksFor(2), AnswerOf(PageSize, -1));

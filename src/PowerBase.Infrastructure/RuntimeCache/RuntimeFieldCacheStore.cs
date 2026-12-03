@@ -28,14 +28,16 @@ public sealed class RuntimeFieldCacheStore : TenantRepositoryBase, IRuntimeField
     }
 
     // Ready, its read tables known, and no change waiting on any table it reads (D1: a report never reads a value that may be old).
+    // One row per ready field and table it reads (the join is the "read tables known" test): the report result cache needs those tables.
     private const string ReadySql = """
-        SELECT s.Fid, s.CacheKey FROM rt.RuntimeFieldCacheState s
+        SELECT s.Fid, s.CacheKey, r.ReadTableId
+        FROM rt.RuntimeFieldCacheState s
+        JOIN rt.RuntimeFieldCacheRead r ON r.CacheKey = s.CacheKey AND r.TableId = s.TableId AND r.Fid = s.Fid
         WHERE s.TableId = @tableId AND s.Status = @ready AND s.CacheKey IN (0, @userId)
-          AND EXISTS (SELECT 1 FROM rt.RuntimeFieldCacheRead r WHERE r.CacheKey = s.CacheKey AND r.TableId = s.TableId AND r.Fid = s.Fid)
           AND NOT EXISTS (
-              SELECT 1 FROM rt.RuntimeFieldCacheRead r
-              JOIN rt.RuntimeCacheOutbox o ON o.TableId = r.ReadTableId OR r.ReadTableId = 0
-              WHERE r.CacheKey = s.CacheKey AND r.TableId = s.TableId AND r.Fid = s.Fid)
+              SELECT 1 FROM rt.RuntimeFieldCacheRead r2
+              JOIN rt.RuntimeCacheOutbox o ON o.TableId = r2.ReadTableId OR r2.ReadTableId = 0
+              WHERE r2.CacheKey = s.CacheKey AND r2.TableId = s.TableId AND r2.Fid = s.Fid)
         """;
 
     private const string StatesSql = """
@@ -86,9 +88,17 @@ public sealed class RuntimeFieldCacheStore : TenantRepositoryBase, IRuntimeField
         try
         {
             await using var connection = await OpenConnectionAsync(ct);
-            foreach (var (fid, cacheKey) in await connection.QueryAsync<(int Fid, long CacheKey)>(new CommandDefinition(ReadySql,
+            var reads = new Dictionary<(int Fid, long CacheKey), List<long>>();
+            foreach (var (fid, cacheKey, readTableId) in await connection.QueryAsync<(int Fid, long CacheKey, long ReadTableId)>(new CommandDefinition(ReadySql,
                          new { tableId, userId, ready = (byte)RuntimeCacheStatus.Ready }, cancellationToken: ct)))
+            {
                 if (!result.TryGetValue(fid, out var existing) || existing == 0) result[fid] = cacheKey;   // the user's own entry wins
+                if (!reads.TryGetValue((fid, cacheKey), out var tables)) reads[(fid, cacheKey)] = tables = [];
+                tables.Add(readTableId);
+            }
+            // An answer built from these cached values depends on the tables they were worked out from, not on the cache's own
+            // bookkeeping tables (see SqlReadTracker): tell the report result cache (ResultCache:Scope = Table).
+            NoteReadTables(result.SelectMany(r => reads.GetValueOrDefault((r.Key, r.Value)) ?? []));
         }
         catch (SqlException ex) when (ex.Number == InvalidObjectName) { }   // migration 105 not applied: nothing cached
         catch (Exception ex) when (ex is not OperationCanceledException)
@@ -98,6 +108,17 @@ public sealed class RuntimeFieldCacheStore : TenantRepositoryBase, IRuntimeField
             result.Clear();
         }
         return result;
+    }
+
+    /// <summary>Adds the physical tables the ready fields read to the open report read scope. 0 means "any table": the answer cannot be tied
+    /// to tables, so the scope is marked incomplete and the answer is not cached per table.</summary>
+    internal static void NoteReadTables(IEnumerable<long> readTableIds)
+    {
+        foreach (var id in readTableIds.Distinct())
+        {
+            if (id == 0) PowerBase.Application.Common.Caching.ReportReadScope.Current?.MarkIncomplete();
+            else PowerBase.Application.Common.Caching.ReportReadScope.Note(PowerBase.Domain.Constants.PhysicalNaming.FullTableName(id));
+        }
     }
 
     public async Task<IReadOnlyDictionary<(long CacheKey, int Fid), RuntimeCacheStatus>> StatesAsync(long tableId, IReadOnlyCollection<long> cacheKeys,

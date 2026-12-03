@@ -10,8 +10,11 @@ namespace PowerBase.Infrastructure.Diagnostics;
 /// <summary>
 /// Tells <see cref="ReportReadScope"/> which data tables a report run touches. It listens to SqlClient's command events (the same source
 /// <see cref="SqlProfiler"/> uses, so no repository, Dapper call or background task has to cooperate) and, only while a scope is open on
-/// the calling async flow, adds every <c>data.*</c> / <c>rt.*</c> table the command text names. Started only when the report result cache
-/// works per table (<c>ResultCache:Scope = Table</c>); otherwise nothing is subscribed.
+/// the calling async flow, adds every <c>data.*</c> table the command text names. The <c>rt.*</c> runtime field cache tables are NOT
+/// tracked: they are bookkeeping every report run reads and every record write touches (an outbox row per change), so as dependencies
+/// they would tie each report to every write in the tenant. The runtime cache names the real source tables instead
+/// (<c>RuntimeFieldCacheStore.ReadyFieldsAsync</c>). Started only when the report result cache works per table
+/// (<c>ResultCache:Scope = Table</c>); otherwise nothing is subscribed.
 /// </summary>
 public static class SqlReadTracker
 {
@@ -19,9 +22,9 @@ public static class SqlReadTracker
     private const string CommandBefore = "Microsoft.Data.SqlClient.WriteCommandBefore";
     private const int MaxCachedStatements = 5_000;
 
-    // data.t_12 / [data].[t_12] / rt.RuntimeFieldValue. The data schema holds the record tables, rt the runtime field cache. meta and
-    // core are covered by the metadata versions, not by table versions.
-    private static readonly Regex TableRef = new(@"(?<![\w.\]])\[?(data|rt)\]?\.\[?([A-Za-z_][A-Za-z0-9_]*)\]?", RegexOptions.Compiled | RegexOptions.IgnoreCase);
+    // data.t_12 / [data].[t_12]. The data schema holds the record tables. meta and core are covered by the metadata versions, not by
+    // table versions; rt (runtime field cache bookkeeping) is deliberately left out, see the class comment.
+    private static readonly Regex TableRef = new(@"(?<![\w.\]])\[?(data)\]?\.\[?([A-Za-z_][A-Za-z0-9_]*)\]?", RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
     private static readonly ConcurrentDictionary<Type, PropertyInfo?> CommandProps = new();
     private static readonly ConcurrentDictionary<string, string[]> Parsed = new(StringComparer.Ordinal);

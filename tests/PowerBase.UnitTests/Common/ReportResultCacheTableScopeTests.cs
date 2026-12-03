@@ -13,6 +13,7 @@ using PowerBase.Application.Common.Interfaces;
 using PowerBase.Application.Reports.Queries.RunReport;
 using PowerBase.Infrastructure.Diagnostics;
 using PowerBase.Infrastructure.Persistence;
+using PowerBase.Infrastructure.RuntimeCache;
 using PowerBase.Infrastructure.Services;
 using Xunit;
 
@@ -45,7 +46,7 @@ public class ReportResultCacheTableScopeTests
         SqlReadTracker.Start();
     }
 
-    private ReportResultCache Cache(int quarantineMs = 1500, string scope = ResultCacheOptions.TableScope, long tenant = 45, long user = 7, string stamp = "fields=1")
+    private ReportResultCache Cache(int quarantineMs = 1500, string scope = ResultCacheOptions.TableScope, long tenant = 45, long user = 7, string stamp = "fields=1", string reportType = "Table")
     {
         var qc = Substitute.For<IQueryContext>();
         qc.TenantId.Returns(tenant);
@@ -54,11 +55,30 @@ public class ReportResultCacheTableScopeTests
         metadata.VersionStampAsync(Arg.Any<long>()).Returns(stamp);
         var config = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?> { ["ReadReplica:Enabled"] = "false" }).Build();
         return new ReportResultCache(new Tenant(), qc, metadata, new ResultCacheOptions { Enabled = true, Scope = scope, WriteQuarantineMs = quarantineMs },
-            config, NullLogger<ReportResultCache>.Instance, _redis)
+            config, NullLogger<ReportResultCache>.Instance, Reports(reportType), _redis)
         {
             TableVersionProbe = (tables, _) => Task.FromResult<TableVersions?>(ReportResultCache.Combine(tables,
                 tables.Select(t => (t, _lastWrite.TryGetValue(t, out var w) ? w : null, (long?)_ageMs, (string?)"2026-12-01 00:00:00.000")))),
         };
+    }
+
+    private static IReportRepository Reports(string reportType)
+    {
+        var reports = Substitute.For<IReportRepository>();
+        reports.GetVisibleReportAsync(Report, Arg.Any<CancellationToken>())
+            .Returns(new PowerBase.Domain.Entities.Report { ReportType = reportType });
+        return reports;
+    }
+
+    [Theory]
+    [InlineData("Summary")]
+    [InlineData("Chart")]
+    public async Task Aggregate_reports_use_tenant_versions_when_table_scope_is_enabled(string reportType)
+    {
+        var cache = Cache(reportType: reportType);
+        // The fake connection fails if the tenant SQL path is used. Table scope would return a dependency key here.
+        Func<Task> lookup = () => cache.LookupAsync(Report, "q", Shape);
+        await lookup.Should().ThrowAsync<InvalidOperationException>().WithMessage("no database in this test");
     }
 
     /// <summary>One run of the question that reads <paramref name="tables"/>, as the controller does it: lookup, run inside a read scope, store.</summary>
@@ -83,7 +103,8 @@ public class ReportResultCacheTableScopeTests
     [Theory]
     [InlineData("SELECT f_1 FROM data.t_12 WHERE Id = @id", "data.t_12")]
     [InlineData("SELECT * FROM [data].[t_5] a JOIN [data].[t_6] b ON a.Id = b.Id", "data.t_5,data.t_6")]
-    [InlineData("SELECT v.Value FROM rt.RuntimeFieldValue v JOIN data.t_9 t ON t.Id = v.RecordId", "rt.runtimefieldvalue,data.t_9")]
+    [InlineData("SELECT v.Value FROM rt.RuntimeFieldValue v JOIN data.t_9 t ON t.Id = v.RecordId", "data.t_9")]   // rt = runtime cache bookkeeping: not a dependency
+    [InlineData("SELECT 1 FROM rt.RuntimeFieldCacheState s JOIN rt.RuntimeCacheOutbox o ON o.TableId = s.TableId", "")]
     [InlineData("SELECT 1 FROM data.t_3 UNION ALL SELECT 1 FROM DATA.T_3", "data.t_3")]
     [InlineData("SELECT Name FROM meta.AppField WHERE TenantId = @t", "")]
     [InlineData("SELECT x.data.y, mydata.t_1 FROM core.User", "")]
@@ -106,6 +127,43 @@ public class ReportResultCacheTableScopeTests
         }
 
         ReportReadScope.Current.Should().BeNull();
+    }
+
+    [Fact]
+    public void The_source_tables_of_ready_runtime_fields_become_dependencies_and_any_table_makes_the_answer_uncacheable()
+    {
+        // Runtime cache on: a record write anywhere inserts an rt.RuntimeCacheOutbox row, so those tables must not be dependencies; the
+        // tables the cached values were worked out from (data.t_<id>) are.
+        using (ReportReadScope.Begin())
+        {
+            RuntimeFieldCacheStore.NoteReadTables([5L, 7L, 5L]);
+            ReportReadScope.Current!.Tables.Should().Equal("data.t_5", "data.t_7");
+            ReportReadScope.Current.Incomplete.Should().BeFalse();
+        }
+
+        using (ReportReadScope.Begin())
+        {
+            RuntimeFieldCacheStore.NoteReadTables([5L, 0L]);   // 0 = "reads any table"
+            ReportReadScope.Current!.Incomplete.Should().BeTrue("the answer cannot be tied to tables");
+        }
+
+        RuntimeFieldCacheStore.NoteReadTables([5L, 0L]);   // no scope open (a request that is not a report run): nothing happens
+    }
+
+    [Fact]
+    public async Task A_write_to_a_table_that_is_not_a_dependency_leaves_a_runtime_cache_report_alone()
+    {
+        var cache = Cache();
+        // The report reads its own table, and (through ready runtime fields) the tables 2 and 3 - never the outbox of the cache.
+        await RunAsync(cache, "q", "data.t_1");                       // learn
+        var stored = await RunAsync(cache, "q", "data.t_1");          // stored
+        stored.Key.Should().NotBeNull();
+
+        _lastWrite["data.t_9"] = "2026-12-03 11:59:59.000";           // any other table of the tenant (here: what a record write touches besides)
+        (await cache.LookupAsync(Report, "q", Shape)).Body.Should().NotBeNull("an unrelated table was written");
+
+        _lastWrite["data.t_1"] = "2026-12-03 12:00:00.000";
+        (await cache.LookupAsync(Report, "q", Shape)).Body.Should().BeNull("its own table was written");
     }
 
     [Fact]
@@ -355,7 +413,7 @@ public class ReportResultCacheTableScopeTests
                 var metadata = Substitute.For<IMetadataCache>();
                 metadata.VersionStampAsync(Arg.Any<long>()).Returns("fields=1");
                 var cache = new ReportResultCache(new RealTenant(cs), qc, metadata, new ResultCacheOptions { Enabled = true, Scope = ResultCacheOptions.TableScope },
-                    new ConfigurationBuilder().Build(), NullLogger<ReportResultCache>.Instance, _redis);
+                    new ConfigurationBuilder().Build(), NullLogger<ReportResultCache>.Instance, Reports("Table"), _redis);
                 var lookup = await cache.LookupAsync(Report, "q", Shape);
                 lookup.DependencyKey.Should().NotBeNull();
                 using (ReportReadScope.Begin())

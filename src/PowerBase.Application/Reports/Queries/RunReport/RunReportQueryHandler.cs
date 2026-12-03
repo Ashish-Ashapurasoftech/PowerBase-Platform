@@ -72,12 +72,12 @@ public class PagedReportRunResult
     /// every group, plus each pivot row's totals on this page. SummaryTotals then holds the bottom-right grand totals.
     /// Null otherwise.</summary>
     public CrosstabSummaryResult? CrosstabSummary { get; init; }
-    /// <summary>Doc 23 §5: this answer may be shared through the report result cache — a Summary / Chart report of an unencrypted app,
+    /// <summary>Doc 23 §5: this answer may be shared through the report result cache — a Summary / Chart report,
     /// or any Table report; never a masked preview. Never sent to the client (the response DTO does not carry it).</summary>
     public bool MayCacheResult { get; set; }
-    /// <summary>True when this is a page of a Table report (not a Summary / Chart answer): the only answers whose next page can be read ahead
+    /// <summary>True when this is a page of a Table or paged Summary report whose next page can be read ahead
     /// (<c>ResultCache:Prefetch</c>). Never sent to the client.</summary>
-    public bool IsTableAnswer { get; set; }
+    public bool CanPrefetchPages { get; set; }
 }
 
 /// <summary>See <see cref="PagedReportRunResult.CrosstabSummary"/>. Values are the same (already resolved) values the
@@ -380,8 +380,9 @@ public class RunReportQueryHandler
             var summary = await RunSummaryAsync(table, allFields, access, definition, page, pageSize, query.QuickSearch, effectiveRuntimeFilters, filterTree, isMaskedPreview, ct,
                 pageGroups: query.PageSummary && report.ReportType == "Summary",
                 sortKey: query.SummarySortKey, sortDesc: query.SummarySortDesc);
-            // Encrypted app values are never cached anywhere (doc 23 §5), nor is a masked builder preview.
-            summary.MayCacheResult = !isAppEncrypted && !isMaskedPreview;
+            // Apply the same result cache eligibility as for Table reports.
+            summary.MayCacheResult = !isMaskedPreview && !summary.IsDataMasked && summary.PreparingPercent is null;
+            summary.CanPrefetchPages = query.PageSummary && report.ReportType == "Summary";
             return summary;
         }
 
@@ -393,7 +394,7 @@ public class RunReportQueryHandler
         // Every Table answer may be shared through the report result cache (Redis, ≤ 60 s) — product decision, no encryption guard.
         // The key (tenant, user, every permission/metadata version, the question) is built by the cache itself.
         tableResult.MayCacheResult = !isMaskedPreview && !tableResult.IsDataMasked && tableResult.PreparingPercent is null;
-        tableResult.IsTableAnswer = true;
+        tableResult.CanPrefetchPages = true;
         return tableResult;
     }
 

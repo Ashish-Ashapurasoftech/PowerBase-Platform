@@ -3,8 +3,9 @@ using System.Collections.Concurrent;
 namespace PowerBase.Application.Common.Caching;
 
 /// <summary>
-/// The data tables one report run read, as seen by the SQL layer: <c>data.t_12</c>, <c>rt.runtimefieldvalue</c>… (lower case). Filled by
-/// the SqlClient command listener while a <see cref="ReportReadScope"/> is open and read by the report result cache
+/// The data tables one report run read, as seen by the SQL layer: <c>data.t_12</c>… (lower case; the runtime field cache adds the source
+/// tables its ready fields read, see <c>RuntimeFieldCacheStore.ReadyFieldsAsync</c>). Filled by the SqlClient command listener while a
+/// <see cref="ReportReadScope"/> is open and read by the report result cache
 /// (<c>ResultCache:Scope = Table</c>) to learn which tables an answer depends on.
 /// </summary>
 public sealed class ReportReadSet

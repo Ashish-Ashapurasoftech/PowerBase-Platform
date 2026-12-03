@@ -27,7 +27,8 @@ public sealed class ResultCacheOptions
     /// <summary>Larger answers are not stored (a summary with thousands of groups is cheap to send again, costly to keep).</summary>
     public int MaxBodyBytes { get; set; } = 1_000_000;
     /// <summary>
-    /// What makes a stored answer out of date. <c>Tenant</c> (default): any data write in the tenant database (its rowversion counter), which
+    /// What makes a Table report answer out of date. Summary and Chart always use tenant scope.
+    /// <c>Tenant</c>: any data write in the tenant database (its rowversion counter), which
     /// on a busy tenant is every few milliseconds. <c>Table</c>: only a write to a table the report actually reads — the report's table and
     /// the tables behind its references, lookups, summaries and formulas, learned from the SQL a run issues. Falls back to <c>Tenant</c>
     /// when the database will not tell per-table write times.
@@ -38,7 +39,7 @@ public sealed class ResultCacheOptions
     public int WriteQuarantineMs { get; set; } = 1500;
     /// <summary>Table scope: how long the learned table list of a report question is remembered (minutes).</summary>
     public int DependencyTtlMinutes { get; set; } = 10;
-    /// <summary>Next-page prefetch of Table reports ("ResultCache:Prefetch"), off by default. See <see cref="ReportPrefetchOptions"/>.</summary>
+    /// <summary>Next-page prefetch of Table and paged Summary reports ("ResultCache:Prefetch"), off by default. See <see cref="ReportPrefetchOptions"/>.</summary>
     public ReportPrefetchOptions Prefetch { get; set; } = new();
 
     public bool IsTableScope => string.Equals(Scope, TableScope, StringComparison.OrdinalIgnoreCase);
@@ -79,7 +80,7 @@ public sealed class ReportResultCache : TenantRepositoryBase, IReportResultCache
         FROM sys.objects o
         JOIN sys.schemas sc ON sc.schema_id = o.schema_id
         LEFT JOIN sys.dm_db_index_usage_stats s ON s.object_id = o.object_id AND s.database_id = DB_ID()
-        WHERE o.name IN @names AND sc.name IN (N'data', N'rt')
+        WHERE o.name IN @names AND sc.name = N'data'
         GROUP BY sc.name, o.name
         """;
 
@@ -94,6 +95,7 @@ public sealed class ReportResultCache : TenantRepositoryBase, IReportResultCache
 
     private readonly IDistributedCache? _l2;
     private readonly IMetadataCache _metadata;
+    private readonly IReportRepository _reports;
     private readonly ResultCacheOptions _options;
     private readonly bool _replicasOn;
     private readonly ILogger<ReportResultCache> _logger;
@@ -102,10 +104,12 @@ public sealed class ReportResultCache : TenantRepositoryBase, IReportResultCache
     internal Func<IReadOnlyList<string>, CancellationToken, Task<TableVersions?>>? TableVersionProbe { get; set; }
 
     public ReportResultCache(ITenantConnectionFactory connectionFactory, IQueryContext queryContext, IMetadataCache metadata,
-        ResultCacheOptions options, IConfiguration configuration, ILogger<ReportResultCache> logger, IDistributedCache? l2 = null)
+        ResultCacheOptions options, IConfiguration configuration, ILogger<ReportResultCache> logger,
+        IReportRepository reports, IDistributedCache? l2 = null)
         : base(connectionFactory, queryContext)
     {
         _metadata = metadata;
+        _reports = reports;
         _options = options;
         _l2 = l2;
         _logger = logger;
@@ -134,9 +138,14 @@ public sealed class ReportResultCache : TenantRepositoryBase, IReportResultCache
 
         if (shape is not null && TableScopeActive)
         {
-            var scoped = await LookupByTablesAsync(reportPublicId, question, shape, stamp, ct);
-            if (scoped is not null) return scoped;
-            // null: the database would not tell per-table write times — this question is answered by the tenant-wide version instead.
+            var report = await _reports.GetVisibleReportAsync(reportPublicId, ct);
+            if (report is null) return ReportResultLookup.None;
+            if (report.ReportType == "Table")
+            {
+                var scoped = await LookupByTablesAsync(reportPublicId, question, shape, stamp, ct);
+                if (scoped is not null) return scoped;
+                // Fall back to tenant scope if the database cannot report per-table write times.
+            }
         }
 
         (long Dbts, bool Quiet) version;
