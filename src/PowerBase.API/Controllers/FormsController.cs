@@ -167,9 +167,9 @@ public class FormsController : ControllerBase
     [HttpGet("tables/{tableId:guid}/forms/resolve")]
     [RequireAppMember(AppAccessResolver.ByTableId)]
     [ProducesResponseType(typeof(ApiResponse<FormDetailResponse>), StatusCodes.Status200OK)]
-    public async Task<IActionResult> ResolveForm(Guid tableId, [FromQuery] string mode, [FromQuery] Guid? reportId, CancellationToken ct)
+    public async Task<IActionResult> ResolveForm(Guid tableId, [FromQuery] string mode, [FromQuery] Guid? reportId, [FromQuery] Guid? formId, CancellationToken ct)
     {
-        var form = await _resolveFormHandler.HandleAsync(new ResolveFormQuery(tableId, mode, reportId), ct);
+        var form = await _resolveFormHandler.HandleAsync(new ResolveFormQuery(tableId, mode, reportId, formId), ct);
         if (form == null) return NotFound();
         return Ok(new ApiResponse<FormDetailResponse>(MapToDetail(form)));
     }

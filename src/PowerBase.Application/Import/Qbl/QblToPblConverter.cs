@@ -407,7 +407,8 @@ public static class QblToPblConverter
                 if (reportNode.Type.StartsWith("QB::Report::Formula::", StringComparison.Ordinal))
                     continue;
 
-                var report = ConvertReport(table.LogicalRef, reportRef, reportNode, reportFieldNameByRef, fieldNameBySourceId.GetValueOrDefault(table.LogicalRef) ?? [], tableReportsAndCharts, issues);
+                var report = ConvertReport(table.LogicalRef, reportRef, reportNode, reportFieldNameByRef, fieldNameBySourceId.GetValueOrDefault(table.LogicalRef) ?? [], tableReportsAndCharts, issues,
+                    TableDefaultColorCoding(tableNode));
                 if (report is null)
                     continue;
 
@@ -566,6 +567,12 @@ public static class QblToPblConverter
         return new QblConversionResult { AppRef = appRef, Document = document, Issues = issues };
     }
 
+    /// <summary>Whether Quickbase's automatic ("Default") record picker can show a field of this type.</summary>
+    private static bool IsDefaultRecordPickerCandidate(string type) =>
+        type is not ("QB::Field::RecordID" or "QB::Field::DateCreated" or "QB::Field::DateModified" or "QB::Field::RecordOwner"
+            or "QB::Field::LastModifiedBy" or "QB::Field::ReportLink" or "QB::Field::URL::Formula")
+        && !QblFieldTypeMap.AddressSubComponentTypes.Contains(type);
+
     /// <summary>Table settings that name fields — key field, record title, record picker, custom data rule. Resolved once every
     /// field name is known. A reference that does not resolve is reported and left at the PowerBase default.</summary>
     private static void ApplyTableFieldSettings(PblTable table, QblResourceNode tableNode, Dictionary<string, string> fieldNameByRef, List<PblIssue> issues)
@@ -592,6 +599,20 @@ public static class QblToPblConverter
             {
                 var pickerName = NameOf(item as QblRef);
                 if (pickerName is not null && table.RecordPickerFieldNames.Count < 3 && !table.RecordPickerFieldNames.Contains(pickerName))
+                    table.RecordPickerFieldNames.Add(pickerName);
+            }
+        }
+        else if (string.Equals(tableNode.PropertyString("DefaultRecordPicker")?.Trim(), "Default", StringComparison.OrdinalIgnoreCase))
+        {
+            // Quickbase's "Default" picker is not written out: Quickbase shows the table's first three ordinary fields by field id (built-in
+            // fields, report links and URL buttons are passed over; a reference field counts). Set the same three explicitly, so the picker
+            // does not depend on the order PowerBase happens to create fields in (references are created last).
+            foreach (var (fieldRef, _) in tableNode.ChildMap("Fields")
+                         .Where(f => f.Value.SourceId is not null && IsDefaultRecordPickerCandidate(f.Value.Type))
+                         .OrderBy(f => f.Value.SourceId))
+            {
+                if (table.RecordPickerFieldNames.Count == 3) break;
+                if (fieldNameByRef.TryGetValue(fieldRef, out var pickerName) && !table.RecordPickerFieldNames.Contains(pickerName))
                     table.RecordPickerFieldNames.Add(pickerName);
             }
         }
@@ -2102,7 +2123,8 @@ public static class QblToPblConverter
         Dictionary<string, string> fieldNameByRef,
         Dictionary<int, string> fieldNameBySourceId,
         IReadOnlyDictionary<string, QblResourceNode> tableReportsAndCharts,
-        List<PblIssue> issues)
+        List<PblIssue> issues,
+        IReadOnlyDictionary<string, object?>? tableDefaultColorCoding = null)
     {
         var reportType = reportNode.Type switch
         {
@@ -2193,9 +2215,80 @@ public static class QblToPblConverter
         }
 
         ApplyReportOptions(report, reportNode, fieldNameByRef, fieldNameBySourceId, tableReportsAndCharts, issues, reportRef);
+        if (reportType == "Table")
+            report.RowColor = ReadRowColor(reportNode, tableDefaultColorCoding);
         foreach (var message in QblUnmappedSettings.ForReport(reportNode))
             issues.Add(Warning("QBL_REPORT_SETTING_NOT_CARRIED", $"Report '{name}': {message}", report.LogicalRef));
         return report;
+    }
+
+    /// <summary>The table's default colour coding (<c>DefaultReportSettings.DefaultColorCoding</c>), which a report on "ColorBy: Default" uses.</summary>
+    private static IReadOnlyDictionary<string, object?>? TableDefaultColorCoding(QblResourceNode tableNode) =>
+        tableNode.Properties.TryGetValue("DefaultReportSettings", out var raw) && raw is IReadOnlyDictionary<string, object?> defaults
+            ? defaults.GetValueOrDefault("DefaultColorCoding") as IReadOnlyDictionary<string, object?>
+            : null;
+
+    /// <summary>A table report's row colours (Quickbase <c>ColorCoding</c>): "RowValue" and "Formula" both colour a row by the colour a formula
+    /// returns; "Default" takes the table's default colour coding; "None" colours nothing.</summary>
+    private static PblRowColor? ReadRowColor(QblResourceNode reportNode, IReadOnlyDictionary<string, object?>? tableDefault)
+    {
+        var coding = reportNode.Properties.TryGetValue("ColorCoding", out var raw) ? raw as IReadOnlyDictionary<string, object?> : null;
+        if (coding is null) return null;
+        if (string.Equals(coding.GetValueOrDefault("ColorBy")?.ToString(), "Default", StringComparison.OrdinalIgnoreCase))
+            coding = tableDefault;
+        var by = coding?.GetValueOrDefault("ColorBy")?.ToString();
+        if (!string.Equals(by, "RowValue", StringComparison.OrdinalIgnoreCase) && !string.Equals(by, "Formula", StringComparison.OrdinalIgnoreCase))
+            return null;
+        var expression = NullIfBlank(coding!.GetValueOrDefault("ColorFormula")?.ToString())?.Trim();
+        if (expression is null) return null;
+
+        var rowColor = new PblRowColor { Expression = expression };
+        if (ParseChoiceColorCase(expression) is { } choice)
+        {
+            rowColor.ChoiceFieldName = choice.FieldName;
+            rowColor.ChoiceColors = choice.Colors;
+        }
+        return rowColor;
+    }
+
+    private static readonly System.Text.RegularExpressions.Regex ChoiceCaseHead = new(
+        @"^Case\(\s*\[(?<field>[^\]]+)\]\s*,(?<rest>.*)\)$",
+        System.Text.RegularExpressions.RegexOptions.Singleline | System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.CultureInvariant);
+
+    private static readonly System.Text.RegularExpressions.Regex HexColor = new("^#[0-9a-fA-F]{6}$", System.Text.RegularExpressions.RegexOptions.CultureInvariant);
+
+    /// <summary><c>Case([Field], "Value", "#rrggbb", …)</c> with only text values and #rrggbb colours (no default colour) — a colour per
+    /// choice; anything else (a ToText(), a checkbox, a colour name, a default) is null and stays a formula.</summary>
+    internal static (string FieldName, Dictionary<string, string> Colors)? ParseChoiceColorCase(string expression)
+    {
+        var match = ChoiceCaseHead.Match(expression.Trim());
+        if (!match.Success) return null;
+
+        var args = new List<string>();
+        var rest = match.Groups["rest"].Value;
+        var i = 0;
+        while (true)
+        {
+            while (i < rest.Length && char.IsWhiteSpace(rest[i])) i++;
+            if (i >= rest.Length || rest[i] != '"') return null;
+            var end = rest.IndexOf('"', i + 1);
+            if (end < 0) return null;
+            args.Add(rest[(i + 1)..end]);
+            i = end + 1;
+            while (i < rest.Length && char.IsWhiteSpace(rest[i])) i++;
+            if (i >= rest.Length) break;
+            if (rest[i] != ',') return null;
+            i++;
+        }
+        if (args.Count == 0 || args.Count % 2 != 0) return null;
+
+        var colors = new Dictionary<string, string>(StringComparer.Ordinal);
+        for (var k = 0; k < args.Count; k += 2)
+        {
+            if (!HexColor.IsMatch(args[k + 1])) return null;
+            colors.TryAdd(args[k], args[k + 1].ToLowerInvariant());
+        }
+        return (match.Groups["field"].Value.Trim(), colors);
     }
 
     /// <summary>Quickbase "group by" value → PowerBase combine mode; anything else groups by equal values.</summary>
