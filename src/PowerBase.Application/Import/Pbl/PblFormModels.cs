@@ -203,6 +203,10 @@ public sealed class PblFormElement
     public string? EmbeddedReportRef { get; set; }
     public string? EmbeddedReportTableRef { get; set; }
 
+    /// <summary>Field elements of a Reference (or its proxy): the parent-table report whose records the dropdown offers (Quickbase
+    /// "Filter choices by" a report), as a report <c>LogicalRef</c>. Null = every parent record.</summary>
+    public string? RecordPickerReportRef { get; set; }
+
     /// <summary>For a Field element that shows a Quickbase report-link field ("File records"): the child table it lists and that table's reference
     /// field. PowerBase makes its own link per relationship under another name, so the element is found through these.</summary>
     public string? ReportLinkChildTableRef { get; set; }

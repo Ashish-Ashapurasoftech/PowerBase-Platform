@@ -41,10 +41,16 @@ public static class FieldSettingsReferenceExtractor
             case "Summary": await ExtractSummaryAsync(field, table, otherTables, collector, ct); break;
             case "ReportLink": await ExtractReportLinkAsync(field, table, otherTables, collector, ct); break;
             case "Reference":
+            {
+                var referenceSettings = FormulaTypeMap.ParseReferenceSettings(field.Settings);
                 // The fields on this table whose value narrows the dropdown (dependent dropdown filter).
-                foreach (var fid in ReferenceFilterResolver.ControllingFids(FormulaTypeMap.ParseReferenceSettings(field.Settings)))
+                foreach (var fid in ReferenceFilterResolver.ControllingFids(referenceSettings))
                     collector.Add(table.IdOfFid(fid), FieldReferenceUsages.ReferenceFilter);
+                // A calculated Reference: the fields its formula reads to work out the parent.
+                if (!string.IsNullOrWhiteSpace(referenceSettings?.FormulaExpression))
+                    collector.AddAll(table.FieldsReadBy(engine, referenceSettings.FormulaExpression).Where(id => id != field.Id), FieldReferenceUsages.Formula);
                 break;
+            }
             default:
                 if (PhysicalNaming.IsActionButtonTypeCode(field.TypeCode))
                     ExtractActionButton(field, table, engine, collector);

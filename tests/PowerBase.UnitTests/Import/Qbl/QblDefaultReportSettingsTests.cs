@@ -167,4 +167,189 @@ public class QblDefaultReportSettingsTests
 
         Convert(yaml).Document.Tables[0].DefaultReportSettings.Should().BeNull();
     }
+
+    [Fact]
+    public void Convert_TableHomePageSettings_RoleBased_MapsEveryoneAndRoleReportRefs()
+    {
+        var yaml = """
+            Version: '0.12'
+            Resources:
+              $App_Test:
+                Type: QB::Application
+                Properties:
+                  Name: Test App
+                Roles:
+                  $Role_Viewer:
+                    Type: QB::Application::Role
+                    Properties:
+                      Name: Viewer
+                  $Role_DSS:
+                    Type: QB::Application::Role
+                    Properties:
+                      Name: DSS
+                Tables:
+                  $Table_Sessions:
+                    Type: QB::Table
+                    Properties:
+                      Name: Sessions
+                      TableHomePageSettings:
+                        HomepageView: BasedOnRole
+                        RoleViews:
+                          Everyone:
+                            View: !Ref
+                              Report: $Report_List_All_Open
+                          $Role_Viewer:
+                            View: None
+                          $Role_DSS:
+                            View: !Ref
+                              Report: $Report_DSS_View
+                    Fields:
+                      $Field_Record_ID:
+                        Type: QB::Field::RecordID
+                        Id: 3
+                        Properties:
+                          Label: Record ID#
+                    Reports:
+                      $Report_DSS_View:
+                        Type: QB::Report::Table
+                        Properties:
+                          Name: DSS View
+                          Columns: Default
+                      $Report_List_All_Open:
+                        Type: QB::Report::Table
+                        Properties:
+                          Name: List All Open
+                          Columns: Default
+            """;
+
+        var result = Convert(yaml);
+        var home = result.Document.Tables[0].HomePageSettings;
+
+        home.Should().NotBeNull();
+        home!.Mode.Should().Be("RoleBased");
+        home.EveryoneReportRef.Should().Be("$Table_Sessions::$Report_List_All_Open");
+        home.RoleReportRefs.Should().ContainKey("$Role_DSS").WhoseValue.Should().Be("$Table_Sessions::$Report_DSS_View");
+        home.RoleReportRefs.Should().NotContainKey("$Role_Viewer");
+        result.Issues.Should().NotContain(i => i.Code == "QBL_HOMEPAGE_REPORT_UNAVAILABLE");
+    }
+
+    [Fact]
+    public void Convert_TableHomePageSettings_SameForEveryone_MapsEveryoneReportRefOnly()
+    {
+        var yaml = """
+            Version: '0.12'
+            Resources:
+              $App_Test:
+                Type: QB::Application
+                Properties:
+                  Name: Test App
+                Tables:
+                  $Table_Tasks:
+                    Type: QB::Table
+                    Properties:
+                      Name: Tasks
+                      TableHomePageSettings:
+                        HomepageView: SameForEveryone
+                        RoleViews:
+                          Everyone:
+                            View: !Ref
+                              Report: $Report_Open_Tasks
+                          $Role_DSS:
+                            View: !Ref
+                              Report: $Report_DSS_View
+                    Fields:
+                      $Field_Record_ID:
+                        Type: QB::Field::RecordID
+                        Id: 3
+                        Properties:
+                          Label: Record ID#
+                    Reports:
+                      $Report_Open_Tasks:
+                        Type: QB::Report::Table
+                        Properties:
+                          Name: Open Tasks
+                          Columns: Default
+                      $Report_DSS_View:
+                        Type: QB::Report::Table
+                        Properties:
+                          Name: DSS View
+                          Columns: Default
+            """;
+
+        var home = Convert(yaml).Document.Tables[0].HomePageSettings;
+
+        home.Should().NotBeNull();
+        home!.Mode.Should().Be("Everyone");
+        home.EveryoneReportRef.Should().Be("$Table_Tasks::$Report_Open_Tasks");
+        home.RoleReportRefs.Should().BeEmpty();
+    }
+
+    [Fact]
+    public void Convert_TableReportOnDefaultColumns_IsMarkedDefault_AndOneWithItsOwnList_IsMarkedCustom()
+    {
+        var yaml = """
+            Version: '0.12'
+            Resources:
+              $App_Test:
+                Type: QB::Application
+                Properties:
+                  Name: Test App
+                Tables:
+                  $Table_Tasks:
+                    Type: QB::Table
+                    Properties:
+                      Name: Tasks
+                    Fields:
+                      $Field_Record_ID:
+                        Type: QB::Field::RecordID
+                        Id: 3
+                        Properties:
+                          Label: Record ID#
+                          AddToAllNewReports: true
+                      $Field_Task_Name:
+                        Type: QB::Field::Text
+                        Id: 6
+                        Properties:
+                          Label: Task Name
+                          AddToAllNewReports: false
+                    Reports:
+                      $Report_List_All:
+                        Type: QB::Report::Table
+                        Id: 1
+                        Properties:
+                          Name: List All
+                          Columns: Default
+                      $Report_Embedded:
+                        Type: QB::Report::Table
+                        Id: 3
+                        Properties:
+                          Name: Embedded
+                          Columns: []
+                      $Report_Names:
+                        Type: QB::Report::Table
+                        Id: 2
+                        Properties:
+                          Name: Names
+                          Columns:
+                            - !Ref
+                              Field: $Field_Task_Name
+            """;
+
+        var result = Convert(yaml);
+        var reports = result.Document.Tables[0].Reports;
+
+        // Quickbase "Custom columns" with none picked stays Custom (as its settings page shows) and is reported.
+        var embedded = reports.Single(r => r.Name == "Embedded");
+        embedded.ColumnsMode.Should().Be("Custom");
+        embedded.Columns.Should().BeEmpty();
+        result.Issues.Should().Contain(i => i.Code == "QBL_REPORT_CUSTOM_COLUMNS_EMPTY");
+
+        var listAll = reports.Single(r => r.Name == "List All");
+        listAll.ColumnsMode.Should().Be("Default");
+        listAll.Columns.Should().BeEmpty();
+
+        var names = reports.Single(r => r.Name == "Names");
+        names.ColumnsMode.Should().Be("Custom");
+        names.Columns.Should().Equal("Task Name");
+    }
 }

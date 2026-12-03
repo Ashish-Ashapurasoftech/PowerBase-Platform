@@ -9,6 +9,7 @@ using PowerBase.Application.Apps.Commands.RemoveAppUser;
 using PowerBase.Application.Apps.Commands.UpdateUserPickerVisibility;
 using PowerBase.Application.Apps.Queries.ListAppUsers;
 using PowerBase.Application.Common.Interfaces;
+using PowerBase.Domain.Constants;
 
 namespace PowerBase.API.Controllers;
 
@@ -48,6 +49,7 @@ public class AppUsersController : ControllerBase
 
     /// <summary>List all users with access to this app (paginated).</summary>
     [HttpGet]
+    [RequireAppUsersAccess] // any member: reports show user names from this list
     [ProducesResponseType(typeof(ApiListResponse<AppUserResponse>), StatusCodes.Status200OK)]
     public async Task<IActionResult> List(
         Guid appId,
@@ -104,6 +106,7 @@ public class AppUsersController : ControllerBase
 
     /// <summary>List users configured to be visible in user pickers for this app.</summary>
     [HttpGet("picker")]
+    [RequireAppUsersAccess]
     [ProducesResponseType(typeof(IReadOnlyList<AppUserPickerResponse>), StatusCodes.Status200OK)]
     public async Task<IActionResult> ListForPicker([FromRoute] Guid appId, CancellationToken ct)
     {
@@ -114,6 +117,7 @@ public class AppUsersController : ControllerBase
 
     /// <summary>Export all users of this app to CSV.</summary>
     [HttpGet("export")]
+    [RequireAppUsersAccess(PermissionCodes.UsersManage)]
     [ProducesResponseType(typeof(FileResult), StatusCodes.Status200OK)]
     public async Task<IActionResult> Export(
         [FromRoute] Guid appId,
@@ -181,6 +185,7 @@ public class AppUsersController : ControllerBase
 
     /// <summary>Add a user to this app by email (must already be a tenant member).</summary>
     [HttpPost]
+    [RequireAppUsersAccess(PermissionCodes.UsersInvite)]
     [ProducesResponseType(StatusCodes.Status204NoContent)]
     [ProducesResponseType(StatusCodes.Status404NotFound)]
     [ProducesResponseType(StatusCodes.Status409Conflict)]
@@ -196,6 +201,7 @@ public class AppUsersController : ControllerBase
     /// and receive an informational email. Otherwise a setup email is sent.
     /// </summary>
     [HttpPost("invite")]
+    [RequireAppUsersAccess(PermissionCodes.UsersInvite)]
     [ProducesResponseType(StatusCodes.Status204NoContent)]
     [ProducesResponseType(StatusCodes.Status409Conflict)]
     public async Task<IActionResult> Invite([FromRoute] Guid appId, [FromBody] InviteAppUserRequest request, CancellationToken ct)
@@ -207,6 +213,7 @@ public class AppUsersController : ControllerBase
 
     /// <summary>Change the role of an existing app user.</summary>
     [HttpPatch("{userPublicId:guid}")]
+    [RequireAppUsersAccess(PermissionCodes.UsersManage)]
     [ProducesResponseType(StatusCodes.Status204NoContent)]
     [ProducesResponseType(StatusCodes.Status404NotFound)]
     public async Task<IActionResult> ChangeRole(
@@ -221,6 +228,7 @@ public class AppUsersController : ControllerBase
 
     /// <summary>Toggle 'Show in User Pickers' for an app user.</summary>
     [HttpPatch("{userPublicId:guid}/user-picker-visibility")]
+    [RequireAppUsersAccess(PermissionCodes.UsersManage)]
     [ProducesResponseType(StatusCodes.Status204NoContent)]
     [ProducesResponseType(StatusCodes.Status404NotFound)]
     public async Task<IActionResult> UpdateUserPickerVisibility(
@@ -236,6 +244,7 @@ public class AppUsersController : ControllerBase
 
     /// <summary>Remove a user from this app.</summary>
     [HttpDelete("{userPublicId:guid}")]
+    [RequireAppUsersAccess(PermissionCodes.UsersManage)]
     [ProducesResponseType(StatusCodes.Status204NoContent)]
     [ProducesResponseType(StatusCodes.Status404NotFound)]
     public async Task<IActionResult> Remove([FromRoute] Guid appId, [FromRoute] Guid userPublicId, CancellationToken ct)

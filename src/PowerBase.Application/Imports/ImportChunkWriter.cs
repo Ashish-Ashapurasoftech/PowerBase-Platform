@@ -88,11 +88,15 @@ public sealed class ImportChunkWriter
     private readonly List<AppField> _unique;
     private readonly Dictionary<int, ImportFieldFormat> _formats;
     private readonly PowerBase.Application.Records.ISnapshotCaptureService? _snapshots;
+    /// <summary>Works calculated References (a Reference decided by a formula) out again for the rows just written.</summary>
+    private readonly PowerBase.Application.Relationships.CalculatedReferenceRecalculator? _calculatedReferences;
 
     public ImportChunkWriter(ImportPlan plan, IImportDataStore store, IRecordRepository records, ImportDataRuleGate? gate,
         FormulaEngine engine, long userId, ImportPassMode mode, ImportDuplicateTracker tracker, string? tableLabel = null, IReferenceOriginalFields? originals = null,
-        PowerBase.Application.Records.ISnapshotCaptureService? snapshots = null)
+        PowerBase.Application.Records.ISnapshotCaptureService? snapshots = null,
+        PowerBase.Application.Relationships.CalculatedReferenceRecalculator? calculatedReferences = null)
     {
+        _calculatedReferences = calculatedReferences;
         _originals = originals;
         _snapshots = snapshots;
         _tableLabel = tableLabel;
@@ -253,6 +257,17 @@ public sealed class ImportChunkWriter
                 for (var i = 0; i < batch.Count && i < ids.Count; i++) batch[i].InsertedId = ids[i];
                 return ids;
             }, feedback);
+
+            // The store writes each batch in its own committed transaction and runs no formula, so a calculated Reference is worked
+            // out now from what was stored: every new record, and the updated ones whose written fields its formula reads.
+            if (_calculatedReferences is not null)
+            {
+                var insertedIds = insertedRows.Where(r => r.InsertedId.HasValue).Select(r => r.InsertedId!.Value).ToList();
+                await _calculatedReferences.RecalculateAsync(_plan.Destination, _plan.DestinationFields, insertedIds, null, ct);
+                var updatedIds = updatedRows.Where(r => r.MatchedId.HasValue).Select(r => r.MatchedId!.Value).ToList();
+                var writtenFids = WriteFields.Where(f => f.Fid.HasValue).Select(f => (long)f.Fid!.Value).ToList();
+                await _calculatedReferences.RecalculateAsync(_plan.Destination, _plan.DestinationFields, updatedIds, writtenFids, ct);
+            }
         }
         else
         {

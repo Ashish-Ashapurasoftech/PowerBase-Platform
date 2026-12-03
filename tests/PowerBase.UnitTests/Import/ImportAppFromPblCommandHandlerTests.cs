@@ -789,4 +789,128 @@ public class ImportAppFromPblCommandHandlerTests
         report.FieldsCreated.Should().Be(4);
         report.Skipped.Should().Contain(s => s.Code == "FIELD_NOTES_NOT_STORED" && s.Reason.Contains("no table"));
     }
+
+    [Fact]
+    public async Task CreateReport_SummaryReportWithNumericSummaryAndLookupFields_PreservesAggregationsAndRowGroups()
+    {
+        var tablePublicId = Guid.NewGuid();
+        var table = new AppTable { Id = 42L, PublicId = tablePublicId, AppId = 10L, Name = "Clients" };
+        _tableRepo.GetByPublicIdAsync(tablePublicId, Arg.Any<CancellationToken>()).Returns(table);
+        _fieldRepo.ListByTableAsync(42L, Arg.Any<CancellationToken>()).Returns([
+            new AppField { Id = 1, AppTableId = 42L, Fid = 68, Name = "Coordinator Name", TypeCode = "Lookup", Settings = "{\"resultTypeCode\":\"Text\"}" },
+            new AppField { Id = 2, AppTableId = 42L, Fid = 56, Name = "CPST Hours Billed", TypeCode = "Summary", Settings = "{\"resultTypeCode\":\"Number\"}" }
+        ]);
+        Report? capturedReport = null;
+        _reportRepo.CreateAsync(Arg.Any<Report>(), Arg.Any<CancellationToken>())
+            .Returns(ci =>
+            {
+                capturedReport = ci.Arg<Report>();
+                return (1L, Guid.NewGuid());
+            });
+
+        var handler = new CreateReportCommandHandler(
+            _tableRepo, _fieldRepo, _reportRepo, _appUserRepo, _appRoleRepo, _queryContext, _auditRepo,
+            new ReportConfigValidatorRegistry([new TableReportConfigValidator(), new SummaryReportConfigValidator(), new ChartReportConfigValidator()]));
+
+        var created = await handler.HandleAsync(new CreateReportCommand(
+            TablePublicId: tablePublicId,
+            Name: "Current Week Utilization",
+            Description: null,
+            Visibility: "Shared",
+            ReportType: "Summary",
+            Columns: [],
+            SortFields: [],
+            FilterTree: null,
+            GroupByFieldId: 68,
+            GroupByMode: "EqualValues",
+            HideTotals: false,
+            GroupDefaultCollapsed: null,
+            GroupByDescending: false,
+            Aggregations: [new SummaryAggregationCommand(56, "Sum", "Normal")],
+            DynamicFilterType: "Default",
+            CustomDynamicFilterFields: [],
+            CustomDynamicFilterItems: null,
+            AllowQuickSearch: true,
+            VisibleToRoleIds: null,
+            RowGroupLevels: [new RowGroupLevelCommand(68, "EqualValues")]));
+
+        created.Name.Should().Be("Current Week Utilization");
+        capturedReport.Should().NotBeNull();
+        var def = JsonSerializer.Deserialize<ReportDefinition>(
+            capturedReport!.Definition,
+            new JsonSerializerOptions { PropertyNameCaseInsensitive = true })!;
+        def.RowGroupLevels.Should().ContainSingle(r => r.FieldId == 68 && r.GroupByMode == "EqualValues");
+        def.Aggregations.Should().ContainSingle(a => a.FieldId == 56 && a.Function == "Sum");
+    }
+
+    [Fact]
+    public async Task HandleAsync_TableHomePageSettingsRoleBased_SetsDefaultReportAndPerRoleSettings()
+    {
+        var sut = CreateSut();
+        _appRepo.GetByPublicIdAsync(Arg.Any<Guid>(), Arg.Any<CancellationToken>())
+            .Returns(ci => new App { Id = 10L, PublicId = ci.Arg<Guid>(), Name = "Imported App" });
+        var rolePublicId = Guid.NewGuid();
+        _appRoleRepo.CreateAsync(Arg.Any<AppRole>(), Arg.Any<System.Data.IDbTransaction?>(), Arg.Any<CancellationToken>())
+            .Returns((11L, rolePublicId));
+        _appRoleRepo.ListDetailsByAppIdAsync(Arg.Any<long>(), Arg.Any<CancellationToken>())
+            .Returns([new AppRoleDetail(11L, rolePublicId, 10L, "DSS", false, false, [], "All", null, [])]);
+        var createdReports = new Dictionary<string, Guid>();
+        var reportIdSeq = 1L;
+        _reportRepo.CreateAsync(Arg.Any<Report>(), Arg.Any<CancellationToken>())
+            .Returns(ci =>
+            {
+                var r = ci.Arg<Report>();
+                var pub = Guid.NewGuid();
+                createdReports[r.Name] = pub;
+                return (reportIdSeq++, pub);
+            });
+        string? savedHomeSettingsJson = null;
+        _tableRepo.UpdateDefaultReportSettingsAsync(Arg.Any<Guid>(), Arg.Do<string>(s => savedHomeSettingsJson = s), Arg.Any<CancellationToken>())
+            .Returns(Task.CompletedTask);
+
+        const string pbl = """
+        {
+          "version": "1.0",
+          "app": { "logicalRef": "$App_Test", "name": "Imported App" },
+          "roles": [
+            { "logicalRef": "$Role_DSS", "name": "DSS" }
+          ],
+          "tables": [
+            {
+              "logicalRef": "$Table_Sessions",
+              "name": "Sessions",
+              "fields": [
+                { "logicalRef": "$Field_Title", "name": "Title", "typeCode": "Text" }
+              ],
+              "reports": [
+                { "logicalRef": "$Report_Mismatch", "name": "Activity Mismatch", "columns": ["Title"] },
+                { "logicalRef": "$Report_ListAll", "name": "List All (Open and 90 day)", "columns": ["Title"] },
+                { "logicalRef": "$Report_DSS", "name": "DSS View", "columns": ["Title"] }
+              ],
+              "homePageSettings": {
+                "mode": "RoleBased",
+                "everyoneReportRef": "$Report_ListAll",
+                "roleReportRefs": {
+                  "$Role_DSS": "$Report_DSS"
+                }
+              }
+            }
+          ]
+        }
+        """;
+
+        await sut.HandleAsync(new ImportAppFromPblCommand(pbl));
+
+        var tablePublicId = _capturedTables.Single(t => t.Name == "Sessions").PublicId;
+        var listAllId = createdReports["List All (Open and 90 day)"];
+        var dssViewId = createdReports["DSS View"];
+        await _reportRepo.Received(1).SetDefaultAsync(tablePublicId, listAllId, Arg.Any<CancellationToken>());
+        savedHomeSettingsJson.Should().NotBeNull();
+        var doc = JsonSerializer.Deserialize<DefaultReportSettingsDocument>(
+            savedHomeSettingsJson!,
+            new JsonSerializerOptions { PropertyNameCaseInsensitive = true })!;
+        doc.Mode.Should().Be("RoleBased");
+        doc.RoleDefaults.Should().ContainKey(rolePublicId.ToString())
+            .WhoseValue.Should().Be(dssViewId.ToString());
+    }
 }

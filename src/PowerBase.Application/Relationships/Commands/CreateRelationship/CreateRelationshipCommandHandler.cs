@@ -28,6 +28,7 @@ public class CreateRelationshipCommandHandler
     private readonly ISearchFieldJobs? _fieldJobs;
     private readonly IQueryContext? _queryContext;
     private readonly IFieldReferenceIndexer _refIndexer;
+    private readonly PowerBase.Formula.FormulaEngine _engine;
 
     public CreateRelationshipCommandHandler(
         IAppTableRepository tableRepo,
@@ -44,8 +45,10 @@ public class CreateRelationshipCommandHandler
         IMessagePublisher? publisher = null,
         IQueryContext? queryContext = null,
         ISearchFieldJobs? fieldJobs = null,
-        IFieldReferenceIndexer? refIndexer = null)
+        IFieldReferenceIndexer? refIndexer = null,
+        PowerBase.Formula.FormulaEngine? engine = null)
     {
+        _engine = engine ?? new PowerBase.Formula.FormulaEngine();
         _refIndexer = refIndexer ?? NullFieldReferenceIndexer.Instance;
         _publisher = publisher;
         _fieldJobs = fieldJobs;
@@ -129,6 +132,9 @@ public class CreateRelationshipCommandHandler
         string? conversionWarning = null;
         int? originalFid = null;
         string? originalTypeCode = null, originalSettings = null;
+        // A Formula field made the reference stays calculated: its expression moves into the Reference's settings and
+        // decides the parent on every save, instead of being evaluated once and thrown away.
+        string? calculatedExpression = null, calculatedResultType = null, calculatedProblem = null;
         // The type the Reference is shown as (ReferenceSettings.ResultTypeCode): a new field takes the parent key's
         // type, an existing child field keeps its own.
         string referenceResultTypeCode;
@@ -161,8 +167,33 @@ public class CreateRelationshipCommandHandler
                     ["referenceFieldFid"] = [$"The reference field must be an existing, non-system field on the child table whose type matches the parent's key field ({keyTypeCode})."],
                 });
 
+            // One field is the reference of one relationship. A second request for the same field (a double click, or a retry
+            // of a slow save) must not build another relationship on it.
+            if ((await _relRepo.ListByChildTableAsync(child.Id, ct)).Any(r => r.ReferenceFieldId == existing.Id))
+                throw new ValidationException(new Dictionary<string, string[]>
+                {
+                    ["referenceFieldFid"] = ["That field is already the reference of a relationship."],
+                });
+
             // Read before the field is turned into a Reference below.
             referenceResultTypeCode = FieldValueTypes.ForConvertedReference(existing);
+            if (PowerBase.Application.Formulas.FormulaTypeMap.ExpressionAndType(existing.TypeCode, existing.Settings) is { } formula
+                && !string.IsNullOrWhiteSpace(formula.Expression))
+            {
+                // The formula runs while a record is saved, so it can only read the record's own stored fields. One that reads
+                // another calculated field can't stay a formula: it becomes a normal Reference with the parents it has today.
+                var alias = await PowerBase.Application.Formulas.AppTableAliasSchema.BuildAsync(_tableRepo, child.AppId, ct);
+                var problem = CalculatedReferenceResolver.FindProblem(_engine, childFields, existing, formula.Expression, formula.Type, alias);
+                if (problem is null)
+                {
+                    calculatedExpression = formula.Expression;
+                    calculatedResultType = formula.Type.ToString();
+                }
+                else
+                {
+                    calculatedProblem = $"The formula could not stay a formula, so the field is a normal reference now. {problem}";
+                }
+            }
 
             var refType = await _fieldTypeRepo.GetByCodeAsync(FieldTypeCodeNames.Reference, ct)
                 ?? throw new NotFoundException("FieldType", "Reference");
@@ -187,7 +218,11 @@ public class CreateRelationshipCommandHandler
 
             await _fieldRepo.UpdateFieldTypeAsync(
                 existing.Id, refType.Id,
-                Serialize(new ReferenceSettings { ParentTableId = parent.Id }),
+                Serialize(new ReferenceSettings
+                {
+                    ParentTableId = parent.Id,
+                    FormulaExpression = calculatedExpression, FormulaResultType = calculatedResultType,
+                }),
                 command.IsReferenceRequired, ct);
             existing.FieldTypeId = refType.Id;
             existing.TypeCode = refType.Code;
@@ -215,7 +250,15 @@ public class CreateRelationshipCommandHandler
                 RelationshipId = relId, ParentTableId = parent.Id, OriginalFid = originalFid,
                 OriginalTypeCode = originalTypeCode, OriginalSettings = originalSettings,
                 ResultTypeCode = referenceResultTypeCode,
+                FormulaExpression = calculatedExpression, FormulaResultType = calculatedResultType,
             }), ct);
+
+        // The conversion rewrote the column's values with a set-based UPDATE, which no record write saw: push the field to the
+        // search index again. Done now — after the field is a Reference and the relationship exists — not inside the
+        // conversion: sending that message goes through the message bus, which can be slow or retry, and until then the
+        // column was already converted while the field still looked like its old type.
+        if (originalTypeCode is not null)
+            await PowerBase.Application.Search.SearchFieldReindex.RequestAsync(_publisher, _queryContext, child, refField, ct, _fieldJobs);
 
         // 3. Lookup fields on the child (first one becomes the proxy).
         var createdFields = new List<RelationshipFieldDto>
@@ -357,7 +400,7 @@ public class CreateRelationshipCommandHandler
             ProxyFid = firstLookup?.Fid,
             DisplayKeyFid = displayKeyFid,
             Fields = createdFields,
-            Warnings = conversionWarning is null ? [] : [conversionWarning],
+            Warnings = new[] { conversionWarning, calculatedProblem }.Where(w => w is not null).Select(w => w!).ToList(),
         };
     }
 
@@ -449,28 +492,40 @@ public class CreateRelationshipCommandHandler
         if (isFormula)
         {
             var physical = PhysicalNaming.ColumnName(existing.Fid!.Value);
-            await _fieldRepo.UpdatePhysicalColumnNameAsync(existing.Id, physical, ct);
-            existing.PhysicalColumnName = physical;
             target = new AppField
             {
                 Id = existing.Id, Fid = existing.Fid, AppTableId = existing.AppTableId, Name = existing.Name,
                 FieldTypeId = refType.Id, TypeCode = refType.Code, PhysicalColumnName = physical,
             };
-            await _schemaEngine.AddColumnAsync(child, target, ct);
         }
         try
         {
+            if (isFormula)
+            {
+                await _fieldRepo.UpdatePhysicalColumnNameAsync(existing.Id, target.PhysicalColumnName!, ct);
+                existing.PhysicalColumnName = target.PhysicalColumnName;
+                await _schemaEngine.AddColumnAsync(child, target, ct);
+            }
             await _schemaEngine.ConvertColumnToReferenceAsync(child, target, parentIdByRow, ct, preserve);
         }
         catch
         {
             // The conversion is one transaction, so the data is untouched — just don't leave the empty hidden field behind.
             if (originalField is not null) await _fieldRepo.DeleteAsync(originalField.PublicId, child.Id, CancellationToken.None);
+            // A Formula was given a column just above; take it back so the field is the Formula it was, with no stray column.
+            if (isFormula)
+            {
+                try
+                {
+                    await _schemaEngine.DropColumnIfExistsAsync(child, target, CancellationToken.None);
+                    await _fieldRepo.UpdatePhysicalColumnNameAsync(existing.Id, null!, CancellationToken.None);
+                    existing.PhysicalColumnName = null;
+                }
+                catch (Exception) { /* the original failure is the one to report */ }
+            }
             throw;
         }
 
-        // The conversion rewrote the column's values with a set-based UPDATE, which no record write saw: push the field to the index again.
-        await PowerBase.Application.Search.SearchFieldReindex.RequestAsync(_publisher, _queryContext, child, existing, ct, _fieldJobs);
         return (warning, originalField?.Fid);
     }
 

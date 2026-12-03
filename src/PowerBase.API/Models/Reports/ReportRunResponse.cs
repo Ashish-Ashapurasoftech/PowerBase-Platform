@@ -10,6 +10,9 @@ public class ReportRunResponse
     public int Page { get; init; }
     public int PageSize { get; init; }
     public bool IsDataMasked { get; init; }
+    /// <summary>Table reports: true when the report is on Custom columns and none of them can be shown (none picked, or every picked
+    /// field is gone or hidden from the viewer). No rows are returned; the viewer shows "Report not available", as Quickbase does.</summary>
+    public bool NoColumnsAvailable { get; init; }
     /// <summary>Gauge charts only, and only when Chart.GaugeGoalType is "DataValue" — the live
     /// aggregate (GaugeGoalFieldId summarized by GaugeGoalFunction) computed from this run's
     /// rows, resolving what the goal actually is right now. Null for every other chart type,

@@ -9,6 +9,7 @@ public class AppRole
     public string Name { get; set; } = string.Empty;
     public bool IsDefault { get; set; }
     public bool IsSystem { get; set; }
+    public bool IsDisabled { get; set; }
     /// <summary>The Page (if any) this role lands on instead of the app's built-in dashboard.</summary>
     public long? HomePageId { get; set; }
     public string ManageableRolesType { get; set; } = "None";

@@ -260,6 +260,22 @@ public sealed class PblTable
 
     /// <summary>Table default-report settings (sort, header text, grid edit, group display, row numbers, quick search, dynamic filters).</summary>
     public PblDefaultReportSettings? DefaultReportSettings { get; set; }
+
+    /// <summary>Table home page settings: "Everyone" vs "RoleBased" mode, the Everyone default report, and per-role report overrides.</summary>
+    public PblTableHomePageSettings? HomePageSettings { get; set; }
+}
+
+/// <summary>Which report users see by default when opening a table (overall or per role).</summary>
+public sealed class PblTableHomePageSettings
+{
+    /// <summary>"Everyone" or "RoleBased".</summary>
+    public string Mode { get; set; } = "Everyone";
+
+    /// <summary>LogicalRef of the table report shown to Everyone (and roles without an override). Null = keep default fallback.</summary>
+    public string? EveryoneReportRef { get; set; }
+
+    /// <summary>Role LogicalRef → Report LogicalRef for per-role home page views when Mode is "RoleBased".</summary>
+    public Dictionary<string, string> RoleReportRefs { get; set; } = [];
 }
 
 /// <summary>The table's "Default report" page: default columns, default dynamic filters and default sort. Applied to the table's hidden
@@ -382,6 +398,11 @@ public sealed class PblReport
     /// <summary>Field Names (matching a <see cref="PblField.Name"/> in the same table) to
     /// show as columns, in order.</summary>
     public List<string> Columns { get; set; } = [];
+
+    /// <summary>Table reports: "Default" when the source report shows the table's default columns (Quickbase's <c>Columns: Default</c>,
+    /// i.e. the fields flagged "add to all new reports"), so the report keeps following the table's Default Report Settings instead of
+    /// listing every field; "Custom" (or null, for older documents) when <see cref="Columns"/> is the report's own list.</summary>
+    public string? ColumnsMode { get; set; }
     public List<PblSortSpec> SortFields { get; set; } = [];
 
     public string? Description { get; set; }
@@ -426,6 +447,47 @@ public sealed class PblReport
     /// at the position it occupied in the source — resolved against the real table's fields and translated to PowerBase formula
     /// syntax at report-creation time (needs real Fids, the same as a Formula field — see ImportAppFromPblCommandHandler.CreateReportAsync).</summary>
     public List<PblReportFormula> ReportFormulas { get; set; } = [];
+
+    /// <summary>Summary and Chart reports: the report (a <see cref="LogicalRef"/> of the same table) a click on a value drills down to.
+    /// Null = PowerBase's default (the matching records).</summary>
+    public string? DrilldownReportRef { get; set; }
+
+    /// <summary>Summary and Chart reports: the named aggregates summary formulas read (Quickbase's <c>SummaryVariables</c>).</summary>
+    public List<PblSummaryVariable> SummaryVariables { get; set; } = [];
+
+    /// <summary>Summary and Chart reports: per-group formulas over <see cref="SummaryVariables"/> (Quickbase's <c>SummaryFormulas</c>).
+    /// One is shown by an aggregation whose <see cref="PblSummaryAggregation.SummaryFormulaKey"/> names it.</summary>
+    public List<PblSummaryFormula> SummaryFormulas { get; set; } = [];
+}
+
+/// <summary>A summary variable: an aggregate of a field, under the name summary formulas use for it ("CPST Hours Approved (tot)").</summary>
+public sealed class PblSummaryVariable
+{
+    public string Name { get; set; } = string.Empty;
+
+    /// <summary>The summarized field (a <see cref="PblField.Name"/> or a relationship field's name).</summary>
+    public string FieldName { get; set; } = string.Empty;
+
+    /// <summary>Sum, Avg, Min, Max, StdDev, Median or DistinctCount.</summary>
+    public string Function { get; set; } = "Sum";
+}
+
+/// <summary>A summary formula: a calculated column of a Summary / Chart report, computed per group from the report's summary variables.</summary>
+public sealed class PblSummaryFormula
+{
+    /// <summary>The source's own key ("SummaryFormula_1"), which the report's columns and chart values refer to.</summary>
+    public string Key { get; set; } = string.Empty;
+    public string Name { get; set; } = string.Empty;
+
+    /// <summary>In the FormulaTranslator's vocabulary: "Text", "Number", "Date", "DateTime", "Time", "Bool" or "Duration".</summary>
+    public string ResultType { get; set; } = "Number";
+
+    /// <summary>Numeric only: "Percent" when the source was NumericPercent; otherwise null.</summary>
+    public string? DisplayAs { get; set; }
+    public int? DecimalPlaces { get; set; }
+
+    /// <summary>Quickbase-syntax formula text, translated at report-creation time against the variables.</summary>
+    public string Expression { get; set; } = string.Empty;
 }
 
 /// <summary>One report-level calculated column from the source, not yet translated (see <see cref="PblReport.ReportFormulas"/>).</summary>
@@ -488,8 +550,13 @@ public sealed class PblSummaryAggregation
 {
     public string FieldName { get; set; } = string.Empty;
 
-    /// <summary>Sum, Avg, Min or Max.</summary>
+    /// <summary>Sum, Avg, Min, Max, StdDev, Median or DistinctCount; "Formula" when the value is a summary formula
+    /// (<see cref="SummaryFormulaKey"/>), not an aggregate of a field.</summary>
     public string Function { get; set; } = "Sum";
+
+    /// <summary>Set (with Function "Formula") when this value shows one of the report's <see cref="PblReport.SummaryFormulas"/>: its
+    /// <see cref="PblSummaryFormula.Key"/>. <see cref="FieldName"/> is then empty.</summary>
+    public string? SummaryFormulaKey { get; set; }
 
     /// <summary>"Normal" or "PercentOfColumnTotal".</summary>
     public string DisplayAs { get; set; } = "Normal";

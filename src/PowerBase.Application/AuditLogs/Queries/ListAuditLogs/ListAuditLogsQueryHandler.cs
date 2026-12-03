@@ -17,8 +17,11 @@ public class ListAuditLogsQueryHandler
     private readonly IAppRepository _appRepo;
     private readonly IAppTableRepository _tableRepo;
 
-    public ListAuditLogsQueryHandler(IAuditRepository auditRepo, IAppRepository appRepo, IAppTableRepository tableRepo)
+    private readonly AuditLogAccess _access;
+
+    public ListAuditLogsQueryHandler(IAuditRepository auditRepo, IAppRepository appRepo, IAppTableRepository tableRepo, AuditLogAccess access)
     {
+        _access = access;
         _auditRepo = auditRepo;
         _appRepo = appRepo;
         _tableRepo = tableRepo;
@@ -26,6 +29,10 @@ public class ListAuditLogsQueryHandler
 
     public async Task<AuditLogListResult> HandleAsync(ListAuditLogsQuery query, CancellationToken ct = default)
     {
+        var scope = await _access.ResolveAsync(query.AppPublicId, query.TablePublicId, query.EntityType, query.EntityId, query.RecordNumber, ct);
+        if (scope.Empty)
+            return new AuditLogListResult { Items = [], Total = 0, Page = query.Page, PageSize = Math.Clamp(query.PageSize, 1, 200) };
+
         long? appId = null;
         if (query.AppPublicId.HasValue)
         {
@@ -52,7 +59,9 @@ public class ListAuditLogsQueryHandler
             PageSize: Math.Clamp(query.PageSize, 1, 200),
             TableId: tableId,
             TablePublicId: query.TablePublicId,
-            RecordNumber: query.RecordNumber);
+            RecordNumber: query.RecordNumber,
+            ExcludeRecordTableIds: scope.ExcludeRecordTableIds,
+            ExcludeUnattributedRecords: scope.ExcludeUnattributedRecords);
 
         var (items, total) = await _auditRepo.QueryActivityLogsAsync(filter, ct);
 

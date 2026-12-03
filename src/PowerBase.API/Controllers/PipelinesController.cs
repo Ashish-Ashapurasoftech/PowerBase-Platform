@@ -144,7 +144,7 @@ public class PipelinesController : ControllerBase
 
     /// <summary>Update a pipeline's basic metadata (name, description, isActive).</summary>
     [HttpPut("pipelines/{publicId:guid}")]
-    [RequireAppPermission(PermissionCodes.PowerFlowsUpdate, AppAccessResolver.ByPipelinePublicId)]
+    [RequireAppPermission(PermissionCodes.PowerFlowsUpdate, AppAccessResolver.ByPipelineEdit)]
     [ProducesResponseType(StatusCodes.Status200OK)]
     [ProducesResponseType(StatusCodes.Status400BadRequest)]
     [ProducesResponseType(StatusCodes.Status401Unauthorized)]
@@ -162,7 +162,7 @@ public class PipelinesController : ControllerBase
 
     /// <summary>Save or overwrite the hierarchical steps layout for a pipeline.</summary>
     [HttpPut("pipelines/{publicId:guid}/steps")]
-    [RequireAppPermission(PermissionCodes.PowerFlowsUpdate, AppAccessResolver.ByPipelinePublicId)]
+    [RequireAppPermission(PermissionCodes.PowerFlowsUpdate, AppAccessResolver.ByPipelineEdit)]
     [ProducesResponseType(StatusCodes.Status200OK)]
     [ProducesResponseType(StatusCodes.Status400BadRequest)]
     [ProducesResponseType(StatusCodes.Status401Unauthorized)]

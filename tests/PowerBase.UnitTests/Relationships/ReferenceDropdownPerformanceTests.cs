@@ -259,8 +259,8 @@ public class ReferenceDropdownPerformanceTests
             fields,
             Arg.Any<FilterGroup?>(),
             restrictToCreatedBy: 99L,
-            maxRows: 10000,
-            timeoutSeconds: 30,
+            maxRows: int.MaxValue,
+            timeoutSeconds: 120,
             ct: Arg.Any<CancellationToken>())
             .Returns([101L, 102L, 103L]);
 
@@ -269,14 +269,14 @@ public class ReferenceDropdownPerformanceTests
 
         rowIds.Should().Equal(101L, 102L, 103L);
 
-        // Verify ListMatchingRowIdsAsync was called with 30s timeout and 10k max rows
+        // Verify ListMatchingRowIdsAsync was called with no row cap
         await _recordRepo.Received(1).ListMatchingRowIdsAsync(
             table,
             fields,
             Arg.Is<FilterGroup?>(f => f != null && f.Nodes.Count > 0),
             99L,
-            10000,
-            30,
+            int.MaxValue,
+            120,
             Arg.Any<CancellationToken>());
 
         // Verify ListAllMatchingAsync was NOT called

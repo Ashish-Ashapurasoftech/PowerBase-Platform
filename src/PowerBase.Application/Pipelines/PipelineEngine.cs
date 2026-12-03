@@ -2414,6 +2414,11 @@ public partial class PipelineEngine : IPipelineEngine
                 LoopBatchProfile.Phase("receipt-check", ref phaseMark);
                 await PipelineCreateRecordRules.ApplyDefaultsAsync(table, fields, values, StepActingUserId, CurrentStepServices, ct);
                 LoopBatchProfile.Phase("defaults", ref phaseMark);
+                // A calculated Reference (decided by a formula) gets the parent its formula returns, as when a record is added by hand;
+                // a value the step mapped onto it is replaced.
+                foreach (var (calcFid, calcParent) in await PowerBase.Application.Relationships.CalculatedReferenceResolver.ResolveAsync(
+                             table, fields, values, null, tableRepo, fieldRepo, recordRepo, _relRepo, StepFormulaEngine, ct))
+                    values[calcFid] = calcParent;
                 await PipelineCreateRecordRules.ValidateAsync(table, fields, values, recordRepo, tableRepo, fieldRepo, CurrentStepServices, uow.Transaction, ct);
 
                 LoopBatchProfile.Phase("validate", ref phaseMark);
@@ -3950,6 +3955,10 @@ public partial class PipelineEngine : IPipelineEngine
                                 fields, row, tableRepo, fieldRepo, recordRepo, _relRepo, ct);
                             foreach (var kvp in insertRefOverrides1)
                                 row[kvp.Key] = kvp.Value;
+                            // A calculated Reference (decided by a formula) gets the parent its formula returns; a mapped value is replaced.
+                            foreach (var (calcFid, calcParent) in await PowerBase.Application.Relationships.CalculatedReferenceResolver.ResolveAsync(
+                                         table, fields, row, null, tableRepo, fieldRepo, recordRepo, _relRepo, StepFormulaEngine, ct))
+                                row[calcFid] = calcParent;
 
                             await ValidateNewBulkUpsertRowAsync(table, fields, row, recordRepo, tableRepo, fieldRepo, uow.Transaction, i + 1, ct);
                             var createdPublicId = await recordRepo.CreateAsync(table, fields, row, uow.Transaction, ct, searchPub != null ? msg => bulkSearchIndexMessages.Add(msg) : null);
@@ -3974,6 +3983,10 @@ public partial class PipelineEngine : IPipelineEngine
                             fields, row, tableRepo, fieldRepo, recordRepo, _relRepo, ct);
                         foreach (var kvp in insertRefOverrides2)
                             row[kvp.Key] = kvp.Value;
+                        // A calculated Reference (decided by a formula) gets the parent its formula returns; a mapped value is replaced.
+                        foreach (var (calcFid, calcParent) in await PowerBase.Application.Relationships.CalculatedReferenceResolver.ResolveAsync(
+                                     table, fields, row, null, tableRepo, fieldRepo, recordRepo, _relRepo, StepFormulaEngine, ct))
+                            row[calcFid] = calcParent;
 
                         await ValidateNewBulkUpsertRowAsync(table, fields, row, recordRepo, tableRepo, fieldRepo, uow.Transaction, i + 1, ct);
                         var createdPublicId = await recordRepo.CreateAsync(table, fields, row, uow.Transaction, ct, searchPub != null ? msg => bulkSearchIndexMessages.Add(msg) : null);

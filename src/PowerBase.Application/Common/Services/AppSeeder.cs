@@ -146,7 +146,8 @@ public class AppSeeder : IAppSeeder
                 Name = "List All",
                 ReportType = "Table",
                 Visibility = "Shared",
-                Definition = JsonSerializer.Serialize(new ReportDefinition()),
+                // Default columns: the table's Default Report Settings columns (a Custom report with no columns shows nothing).
+                Definition = JsonSerializer.Serialize(new ReportDefinition { ColumnsMode = "Default" }),
                 IsDefault = true,
                 DisplayOrder = 1,
             }, ct);
@@ -160,6 +161,7 @@ public class AppSeeder : IAppSeeder
                 Visibility = "Shared",
                 Definition = JsonSerializer.Serialize(new ReportDefinition
                 {
+                    ColumnsMode = "Default",
                     SortFields = [new SortSpec { FieldId = dateModifiedFid, Desc = true }],
                 }),
                 IsDefault = false,

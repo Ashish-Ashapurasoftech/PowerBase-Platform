@@ -327,6 +327,7 @@ public class SummaryReportFormulaTests
         var result = await RunAsync(
             new ReportDefinition
             {
+                ColumnsMode = "Default",
                 FilterTree = new FilterGroup
                 {
                     Logic = "and",

@@ -8,4 +8,5 @@ public record TenantUserDetail(
     string? RoleName,
     bool IsOwner,
     bool IsActive,
-    DateTime JoinedOn);
+    DateTime JoinedOn,
+    bool AccountActive = true);

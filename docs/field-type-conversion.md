@@ -17,13 +17,17 @@ by Phase 1), and the tests that pin them are in `tests/PowerBase.UnitTests/Field
 | | Codes |
 |---|---|
 | Scalar | Text, TextMultiLine, RichText, SingleSelect, Number, Currency, Percent, Rating, Date, DateTime, Time, Duration, Boolean, Email, Phone, Url, File, User |
+| Target only | MultiSelect: a field can become one, but a Multi-select field can't change type |
 | Formula | Formula_Text, Formula_Number, Formula_Date, Formula_DateTime, Formula_Duration, Formula_Bool, Formula_User, Formula_Url, Formula_Time, Formula_Phone, Formula_Email, Formula_RichText |
-| **Not supported** (Change Type hidden) | ActionButton_* (File, Signature, Prompt, Data), MultiSelect, Address, MultiUser, Formula_ListUser, Formula_MultiSelect, Reference, Lookup, Summary, ReportLink, DateRange, NumericRange, system fields (Record ID#, Date Created/Modified, Record Owner, Last Modified By) |
+| Relationship (Dec 2026, see below) | Lookup, Summary, ReportLink (→ any supported type); Reference (→ its key's formula only); ReportLink also as a target |
+| **Not supported** (Change Type hidden or refused) | ActionButton_* (File, Signature, Prompt, Data), MultiSelect as a source, Address, MultiUser, Formula_ListUser, Formula_MultiSelect, DateRange, NumericRange, system fields (Record ID#, Date Created/Modified, Record Owner, Last Modified By); lookups/summaries/report links whose values are multi-value or compound (MultiSelect, MultiUser, Address, ranges), Combined Text summaries, lookups whose source is encrypted or whose value type is unknown |
 
 Restrictions:
 - Same type → not offered.
-- **File** as a source can only become Text / Multi-line text (file names) or a formula. As a target every value
-  becomes blank (destructive warning).
+- **File** as a source can become any other supported type: its file names (comma-separated) are read as Text and
+  converted by that type's Text rules (`invoice 42.pdf` → Number 42). As a target every value becomes blank
+  (destructive warning).
+- **MultiSelect** is a target only (never a source). Every value converts without loss.
 - **Relationship parent key** fields may only become a key-eligible type: Text, Number, Currency, Percent, Rating, Date.
 - A change that would make a Summary field invalid is blocked (Phase 3, `SummaryDependencyGuard`).
 
@@ -35,6 +39,19 @@ Restrictions:
 | Formula → Scalar | Each record's evaluated formula value is converted with the value rules (the formula type is treated as its scalar twin, e.g. Formula_Text = Text) and stored. The expression is discarded and the field becomes editable. |
 | Scalar → Formula | Stored data is discarded (destructive warning). Settings are reset to defaults: an old expression is **never** restored. |
 | Formula → Formula | Expression kept, recompiled against the new result type. Compile errors are shown as a warning, not a blocker. |
+| Computed → Scalar (Lookup, Summary, Report Link) | Every live record's **current** value, exactly as the record read shows it, is stored in a new column and converted from the field's value type (`ResultTypeCode`; a lookup uses its root source field's settings) by the value rules. The field leaves the relationship and no longer updates. A Report Link stores the value it matched on: the `SourceFid` field's value, or the record's Record ID#. Soft-deleted records are not converted. Same all-or-nothing path as Formula → Scalar. |
+| Computed → Formula | No values kept (destructive); the formula starts empty. |
+| → Report Link | Any field except a Reference or a Report Link. Values discarded (destructive). The request carries the target (`reportLinkTarget`: table in the same app, matching field, optional field in this table); the settings get `targetAppPublicId` and `linkText` = the field's label. Refused while lookups or summaries read the field. |
+| Reference → Formula | Only the formula type that fits the parent key (relationship display key, else table key; Record ID# = Number): Text-like → Formula_Text; Number/Currency → Formula_Number; Date/DateTime → Formula_Date, Formula_DateTime. Change Type hands over to the field page ("Parent record: Calculated by a formula", `?referenceFormula=1`, used once); the calculated-reference feature applies it. |
+
+## Relationship fields (Quickbase parity, Dec 2026)
+Design: `docs/field-type-conversion-quickbase-parity-design.md`. Quickbase behaviour was verified live in YSL Dev Docs
+(`C:\PB-Frontend\QB_Change_Type_Findings.md`). Blocked with a reason: Lookup/Summary/Report Link → File; computed
+fields whose value type is unsupported or target-only; a Reference with a missing relationship; a Reference → any
+regular type (it stores the parent's row id, its type follows the key). The proxy lookup hands its role to the next
+lookup when converted. Live-checked 2 Dec 2026 in "ZZ Change Type Test" (lookup → Text frozen, Sum → Currency,
+Count → Number incl. 0, Report Link → Text = Record ID#, Text → Multi-select, Text → Report Link with target,
+Reference hand-off, blocked cases).
 
 ## Value rules (Scalar → Scalar, and Formula → Scalar via the scalar twin)
 
@@ -51,7 +68,7 @@ Restrictions:
 | Duration | Smart text (`3 days`, `90 mins`). |
 | Boolean | `Yes` / `No`. |
 | Phone | The number, plus ` x{ext}` when there is an extension. |
-| File | File name(s), comma-separated. |
+| File | File name(s), comma-separated (this is also the text every other target reads for a File source). |
 | User | The user's **email** (lossless round-trip; user id text if the user no longer exists). |
 
 ### To RichText
@@ -62,6 +79,12 @@ from QB, which renders HTML typed into text.
 ### To SingleSelect
 The text form of the value, on one line. The distinct values become the field's choices (first-seen order, capped at
 500; values beyond the cap are still stored and flagged in the preview).
+
+### To MultiSelect
+The text form of the value, on one line, split on `;`, each item trimmed, empty items dropped and repeats dropped
+(case-insensitive, first spelling kept). `,` is not a separator (`a, b` is one item). Stored as a JSON array of strings
+(`["Red","Green"]`); NULL when no item is left. The distinct items become the field's choices (first-seen order,
+same 500 cap as SingleSelect).
 
 ### To Number / Currency / Percent / Rating
 | From | Result |
@@ -136,7 +159,7 @@ Text-like: first `h:mm[:ss] [am/pm]` or `h am/pm` found. DateTime → its time p
 | 16 | Name field (used in a formula) Text → Number → Text | formula works again without re-save |
 
 ## Open points to confirm with business
-- SingleSelect choice cap (500).
+- SingleSelect / MultiSelect choice cap (500).
 - Url: QB stores `http://` in the value; we only add it on display.
 - RichText → Text keeps HTML (QB parity) rather than stripping it.
 - Text → RichText encodes HTML (security) instead of rendering it like QB. Rendering it would need a server-side HTML

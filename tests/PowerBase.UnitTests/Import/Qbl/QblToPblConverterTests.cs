@@ -1039,6 +1039,45 @@ public class QblToPblConverterTests
     }
 
     [Fact]
+    public void Convert_FormFieldElement_CarriesFilterChoicesByReport()
+    {
+        var result = Convert(TableWithForm("""
+              $FormV2_Main_Form:
+                Type: QB::FormV2
+                Properties:
+                  Name: Main Form
+                Pages:
+                  $FormV2Page_1:
+                    Type: QB::FormV2::Page
+                    Sections:
+                      $FormV2Section_1:
+                        Type: QB::FormV2::Section
+                        Properties:
+                          Title: Section 1
+                        Columns:
+                          $FormV2Column_1:
+                            Type: QB::FormV2::Column
+                            Elements:
+                              $FormV2Element_1:
+                                Type: QB::FormV2::Element::Field
+                                Properties:
+                                  Field: !Ref
+                                    Field: $Field_Name
+                                  FilterChoicesBy: !Ref
+                                    App: $App_Test
+                                    Table: $Table_Employees
+                                    Report: $Report_Supervisors
+                                  ModesToShowIn:
+                                    - Create
+                                    - Edit
+                                    - View
+            """));
+
+        var element = result.Document.Forms.Should().ContainSingle().Subject.Sections[0].Blocks[0].Elements.Should().ContainSingle().Subject;
+        element.RecordPickerReportRef.Should().Be("$Table_Employees::$Report_Supervisors");
+    }
+
+    [Fact]
     public void Convert_FormElementGroup_FlattensChildrenWithWarning()
     {
         var result = Convert(TableWithForm("""

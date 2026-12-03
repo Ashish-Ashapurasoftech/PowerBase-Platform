@@ -28,6 +28,10 @@ public sealed class PblRelationship
     public int? ReferenceFieldSourceId { get; set; }
 
     public List<PblLookupField> Lookups { get; set; } = [];
+
+    /// <summary>The child field that stands in for the Reference on forms and reports (Quickbase's "Proxy field"): a lookup of
+    /// this relationship or a formula field, by name. Null = PowerBase's default (the relationship's first lookup).</summary>
+    public string? ProxyFieldName { get; set; }
     public List<PblSummaryField> Summaries { get; set; } = [];
 
     public string? AliasHint { get; set; }

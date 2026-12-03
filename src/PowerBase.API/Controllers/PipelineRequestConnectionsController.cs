@@ -29,7 +29,7 @@ public sealed class PipelineRequestConnectionsController : ControllerBase
     public async Task<IActionResult> Connect(ConnectRequest input,CancellationToken ct)
     {
         // The pipeline ID is in the body; resolve its app permission just as pipeline editing does.
-        await _appAccess.RequirePermissionByPipelinePublicIdAsync(input.PipelineId, PermissionCodes.PowerFlowsUpdate, ct);
+        await _appAccess.RequirePipelineEditAsync(input.PipelineId, ct);
         var pipeline=await _repository.GetByPublicIdAsync(input.PipelineId,ct);
         if(pipeline==null || pipeline.IsDeleted || pipeline.CreatedBy!=_identity.UserId) return StatusCode(403);
         input.Config.RequestMode="http";
@@ -97,7 +97,7 @@ public sealed class PipelineRequestConnectionsController : ControllerBase
     [HttpPost("{id:guid}/use")] [RequireAuth]
     public async Task<IActionResult> Use(Guid id, UseRequest input, CancellationToken ct)
     {
-        await _appAccess.RequirePermissionByPipelinePublicIdAsync(input.PipelineId, PermissionCodes.PowerFlowsUpdate, ct);
+        await _appAccess.RequirePipelineEditAsync(input.PipelineId, ct);
         var pipeline = await _repository.GetByPublicIdAsync(input.PipelineId, ct);
         if (pipeline == null || pipeline.IsDeleted || pipeline.CreatedBy != _identity.UserId) return StatusCode(403);
         var source = await _repository.GetConnectionByPublicIdAsync(id, ct);

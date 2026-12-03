@@ -46,6 +46,11 @@ public class FieldTypeChangeSettingsTests
             .Should().Be("{\"options\":[\"a\",\"b\"]}");
 
     [Fact]
+    public void Build_MultiSelect_StoresChoices() =>
+        FieldTypeChangeSettings.Build(Field("Text"), "MultiSelect", ConversionKind.ScalarToScalar, ["Red", "Green"])
+            .Should().Be("{\"options\":[\"Red\",\"Green\"]}");
+
+    [Fact]
     public void Build_OtherScalar_DefaultSettings() =>
         FieldTypeChangeSettings.Build(Field("Text", "{\"displayBold\":true}"), "Date", ConversionKind.ScalarToScalar).Should().BeNull();
 
@@ -57,4 +62,53 @@ public class FieldTypeChangeSettingsTests
     [InlineData("Text", "abc", "Formula_Text", null)]
     public void BuildDefaultValue_ConvertsTextAndNumericOnly(string from, string dflt, string to, string? expected) =>
         FieldTypeChangeSettings.BuildDefaultValue(Field(from, defaultValue: dflt), to, FieldValueConversionContext.Default).Should().Be(expected);
+
+    [Fact]
+    public void Build_ComputedToScalar_DropsRelationshipSettings()
+    {
+        const string lookup = "{\"relationshipId\":9,\"referenceFid\":6,\"sourceTableId\":2,\"sourceFid\":10,\"resultTypeCode\":\"Text\"}";
+        FieldTypeChangeSettings.Build(Field("Lookup", lookup), "Text", ConversionKind.ComputedToScalar).Should().BeNull();
+        FieldTypeChangeSettings.Build(Field("Summary", "{\"relationshipId\":9,\"function\":\"Count\"}"), "Number", ConversionKind.ComputedToScalar).Should().BeNull();
+        FieldTypeChangeSettings.Build(Field("ReportLink", "{\"relationshipId\":9,\"sourceFid\":8}"), "Text", ConversionKind.ComputedToScalar).Should().BeNull();
+
+        var select = JsonNode.Parse(FieldTypeChangeSettings.Build(Field("Lookup", lookup), "SingleSelect", ConversionKind.ComputedToScalar, ["A"])!)!.AsObject();
+        select.Select(p => p.Key).Should().Equal("options");
+    }
+
+    [Fact]
+    public void Build_ComputedToFormula_StartsEmpty() =>
+        FieldTypeChangeSettings.Build(Field("Lookup", "{\"relationshipId\":9,\"sourceFid\":10}"), "Formula_Text", ConversionKind.ComputedToFormula).Should().BeNull();
+
+    [Fact]
+    public void BuildDefaultValue_ComputedSource_HasNoDefaultToCarry() =>
+        FieldTypeChangeSettings.BuildDefaultValue(Field("Lookup", defaultValue: "x"), "Text", FieldValueConversionContext.Default).Should().BeNull();
+
+    [Fact]
+    public void Build_ToReportLink_WritesTheAppTableFieldsAndLinkText_AsReportLinkSettings()
+    {
+        var app = Guid.NewGuid();
+        var table = Guid.NewGuid();
+        var json = FieldTypeChangeSettings.Build(Field("Text"), "ReportLink", ConversionKind.ToReportLink,
+            reportLinkTarget: new ReportLinkTargetDto(table, 6, 8), targetAppPublicId: app)!;
+
+        // Same camelCase shape the relationship-created Report Link is serialized in (RelationshipFieldFactory.Serialize).
+        var s = System.Text.Json.JsonSerializer.Deserialize<PowerBase.Domain.FieldSettings.ReportLinkSettings>(json,
+            new System.Text.Json.JsonSerializerOptions { PropertyNamingPolicy = System.Text.Json.JsonNamingPolicy.CamelCase })!;
+        s.TargetAppPublicId.Should().Be(app.ToString());
+        s.TargetTablePublicId.Should().Be(table.ToString());
+        s.TargetFid.Should().Be(6);
+        s.SourceFid.Should().Be(8);
+        s.LinkText.Should().Be("Field");
+        JsonNode.Parse(json)!.AsObject().Select(p => p.Key)
+            .Should().Equal("targetAppPublicId", "targetTablePublicId", "targetFid", "sourceFid", "linkText");
+    }
+
+    [Fact]
+    public void ReportLinkLinkText_FallsBackToTheFieldName()
+    {
+        var unlabeled = new AppField { Id = 1, Fid = 6, Name = "orders_link", Label = null, TypeCode = "Text" };
+        var json = FieldTypeChangeSettings.Build(unlabeled, "ReportLink", ConversionKind.ToReportLink,
+            reportLinkTarget: new ReportLinkTargetDto(Guid.NewGuid(), 6, null), targetAppPublicId: Guid.NewGuid())!;
+        JsonNode.Parse(json)!["linkText"]!.GetValue<string>().Should().Be("orders_link");
+    }
 }

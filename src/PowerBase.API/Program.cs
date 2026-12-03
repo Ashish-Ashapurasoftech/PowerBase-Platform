@@ -381,8 +381,16 @@ builder.Services.AddScoped<ReportConfigValidatorRegistry>();
 builder.Services.AddHttpContextAccessor();
 builder.Services.AddSingleton<PowerBase.Formula.FormulaEngine>();
 builder.Services.AddSingleton<PowerBase.Application.Common.Interfaces.IFormulaRuntimeContext, PowerBase.API.Services.FormulaRuntimeContext>();
-builder.Services.AddScoped<PowerBase.Application.Formulas.IFormulaProjector, PowerBase.Application.Formulas.FormulaProjector>();
-builder.Services.AddScoped<PowerBase.Application.Relationships.IRelationalProjector, PowerBase.Application.Relationships.RelationalProjector>();
+builder.Services.AddScoped<PowerBase.Application.Formulas.FormulaProjector>();
+// Formulas built on a field the user may not see are blank for them.
+builder.Services.AddScoped<PowerBase.Application.Formulas.IFormulaProjector>(sp =>
+    Microsoft.Extensions.DependencyInjection.ActivatorUtilities.CreateInstance<PowerBase.Application.Formulas.PermissionAwareFormulaProjector>(
+        sp, sp.GetRequiredService<PowerBase.Application.Formulas.FormulaProjector>()));
+builder.Services.AddScoped<PowerBase.Application.Relationships.RelationalProjector>();
+// Reads go through the user-aware wrapper: lookups / references pull nothing from records or fields the user may not see.
+builder.Services.AddScoped<PowerBase.Application.Relationships.IRelationalProjector>(sp =>
+    Microsoft.Extensions.DependencyInjection.ActivatorUtilities.CreateInstance<PowerBase.Application.Relationships.PermissionAwareRelationalProjector>(
+        sp, sp.GetRequiredService<PowerBase.Application.Relationships.RelationalProjector>()));
 builder.Services.AddScoped<PowerBase.Application.Formulas.Queries.ValidateFormulaQueryHandler>();
 builder.Services.AddScoped<PowerBase.Application.Formulas.Queries.EvaluateFormulaQueryHandler>();
 builder.Services.AddScoped<PowerBase.Application.Formulas.IFormulaExpressionValidator, PowerBase.Application.Formulas.FormulaExpressionValidator>();
@@ -676,6 +684,8 @@ builder.Services.AddScoped<PowerBase.Application.Records.RecordModifyGuard>();
 builder.Services.AddScoped<PowerBase.Application.Records.Queries.GetModifiableRecordIds.GetModifiableRecordIdsQueryHandler>();
 builder.Services.AddScoped<ListRecordsQueryHandler>();
 builder.Services.AddScoped<GetRecordQueryHandler>();
+builder.Services.AddScoped<PowerBase.Application.Records.IRecordVisibility, PowerBase.Application.Records.RecordVisibility>();
+builder.Services.AddScoped<PowerBase.Application.AuditLogs.AuditLogAccess>();
 builder.Services.AddScoped<PowerBase.Application.Records.Queries.SearchGlobalRecords.SearchGlobalRecordsQueryHandler>();
 builder.Services.AddScoped<PowerBase.Application.Search.Commands.BackfillSearchIndex.BackfillSearchIndexCommandHandler>();
 builder.Services.AddScoped<PowerBase.Application.Search.Commands.SanitizeEncryptedData.SanitizeEncryptedDataCommandHandler>();
@@ -694,6 +704,8 @@ builder.Services.AddScoped<PowerBase.Application.Relationships.Commands.UpdatePr
 builder.Services.AddScoped<PowerBase.Application.Relationships.Commands.UpdateParentLink.UpdateParentLinkCommandHandler>();
 builder.Services.AddScoped<PowerBase.Application.Relationships.Commands.AddFormSection.AddRelationshipFormSectionCommandHandler>();
 builder.Services.AddScoped<PowerBase.Application.Relationships.Commands.UpdateLookupSource.UpdateLookupSourceCommandHandler>();
+builder.Services.AddScoped<PowerBase.Application.Relationships.Commands.UpdateReferenceFormula.UpdateReferenceFormulaCommandHandler>();
+builder.Services.AddScoped<PowerBase.Application.Relationships.CalculatedReferenceRecalculator>();
 builder.Services.AddScoped<PowerBase.Application.Relationships.Queries.GetLookupSourceOptionsQueryHandler>();
 builder.Services.AddScoped<PowerBase.Application.Relationships.RelationshipFieldFactory>();
 builder.Services.AddScoped<PowerBase.Application.Relationships.RelationshipKeyCarryOverService>();

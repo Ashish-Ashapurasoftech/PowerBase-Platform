@@ -71,7 +71,7 @@ public interface IRecordRepository
         AppTable table, IReadOnlyList<AppField> fields,
         FilterGroup? filterTree = null,
         long? restrictToCreatedBy = null,
-        int maxRows = 10000,
+        int maxRows = int.MaxValue,
         int timeoutSeconds = 30,
         CancellationToken ct = default);
 
@@ -165,6 +165,12 @@ public interface IRecordRepository
     /// number of such rows, not the size of the table.</summary>
     Task<IReadOnlyList<(long Id, string Text)>> ListUnlinkedOriginalsAsync(
         AppTable child, AppField reference, AppField original, System.Data.IDbTransaction? transaction = null, CancellationToken ct = default);
+
+    /// <summary>Sets the reference column of each listed row (row Id → parent Record ID, or null for none), whatever it held
+    /// before. Only live rows whose value actually changes are written. Used when a Reference becomes calculated by a formula,
+    /// to give every existing record the parent its formula points at. Returns the number of rows changed.</summary>
+    Task<int> SetReferenceColumnAsync(
+        AppTable child, AppField reference, IReadOnlyDictionary<long, long?> parentIdByRowId, CancellationToken ct = default);
 
     /// <summary>Points each row of <paramref name="parentIdByRowId"/> (row Id → parent Record ID) at its parent and clears its
     /// <paramref name="original"/> text — only while its reference is still blank, so a link made in the meantime is never

@@ -260,6 +260,10 @@ public partial class PipelineEngine
                 LoopBatchProfile.Phase("bulk-unique-lookup", ref phase);
                 foreach (var record in records)
                 {
+                    // A calculated Reference (decided by a formula) gets the parent its formula returns; a mapped value is replaced.
+                    foreach (var (calcFid, calcParent) in await PowerBase.Application.Relationships.CalculatedReferenceResolver.ResolveAsync(
+                                 table, fields, record.Values, null, _tableRepo, _fieldRepo, _recordRepo, _relRepo, StepFormulaEngine, ct))
+                        record.Values[calcFid] = calcParent;
                     // A rejected record throws here: the batch is rolled back and written record by record, where it fails on its own.
                     await PipelineCreateRecordRules.ValidateAsync(table, fields, record.Values, _recordRepo, _tableRepo, _fieldRepo,
                         CurrentStepServices, _uow.Transaction, dateFormat, uniqueFields.Count > 0 ? IsValueTaken : null, ct);

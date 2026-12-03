@@ -38,6 +38,8 @@ public class PagedReportRunResult
     public int Page { get; init; }
     public int PageSize { get; init; }
     public bool IsDataMasked { get; init; }
+    /// <summary>See ReportRunResponse.NoColumnsAvailable.</summary>
+    public bool NoColumnsAvailable { get; init; }
     /// <summary>Gauge charts only, and only when Chart.GaugeGoalType is "DataValue" — see
     /// ReportRunResponse.ResolvedGaugeGoalValue for the full contract.</summary>
     public decimal? ResolvedGaugeGoalValue { get; init; }
@@ -427,6 +429,15 @@ public class RunReportQueryHandler
         // Intersect report columns with fields the role can see (drop None-access fields)
         var visibleFieldIds = access.VisibleFields.Where(f => f.Fid.HasValue).Select(f => (long)f.Fid!.Value).ToHashSet();
         var selectedFields = await Timed("columns", ReportColumnResolver.ResolveAsync(definition, allFields, visibleFieldIds, _reportRepo, table.PublicId, ct));
+        // A field hidden by Data Permissions (Field access = None) is hidden from the DATA, not removed from the report: its column is
+        // still listed (below), but only selectedFields are ever read, so it has no value in any row.
+        var displayFields = access.Unrestricted ? selectedFields
+            : await ReportColumnResolver.ResolveAsync(definition, allFields,
+                allFields.Where(f => f.Fid.HasValue).Select(f => (long)f.Fid!.Value).ToHashSet(), _reportRepo, table.PublicId, ct);
+
+        // Custom columns with nothing that can be shown: Quickbase's "Report not available" — no columns, no rows.
+        if (selectedFields.Count == 0 && displayFields.Count == 0)
+            return new PagedReportRunResult { Page = page, PageSize = pageSize, NoColumnsAvailable = true };
 
         // Merge role record filter into the report's filter tree.
         // NOTE: ViewFilter is intentionally merged BEFORE runtime filters but we must track it
@@ -452,7 +463,7 @@ public class RunReportQueryHandler
             }
         }
 
-        var columns = selectedFields.Select(f => new ReportColumnInfo
+        var columns = displayFields.Select(f => new ReportColumnInfo
         {
             FieldId = f.Fid.HasValue ? (long)f.Fid.Value : f.Id,
             Key = (f.Fid.HasValue ? (long)f.Fid.Value : f.Id).ToString(),
@@ -1059,6 +1070,7 @@ public class RunReportQueryHandler
 
         var sources = await SummaryLookupSources.LoadAsync(lookups, _fieldRepo, ct);
         var appEncryptedByTable = new Dictionary<long, bool?>();   // null: the parent table is gone
+        var parentAccessByTable = new Dictionary<long, TableAccessContext?>();
         var result = new HashSet<long>();
         foreach (var lookup in lookups)
         {
@@ -1093,9 +1105,35 @@ public class RunReportQueryHandler
                 || (!source.IsSystem && (source.IsEncrypted || (appEncrypted && !PhysicalNaming.IsEncryptionExemptTypeCode(source.TypeCode)))))
                 continue;
 
+            // SQL reads the parent column straight through this row's reference, so the parent's permissions would never apply: a filter or sort on
+            // the lookup could tell which parent records exist and what a hidden field holds. The shortcut is only for a user who sees every record of the
+            // parent and that field; for anyone else the lookup stays on the projected values, where a restricted parent's value is already blank.
+            if (!await SeesWholeParentFieldAsync(sourceTableId, source, parentAccessByTable, ct)) continue;
+
             result.Add(lookup.Fid!.Value);
         }
         return result.Count > 0 ? result : null;
+    }
+
+    /// <summary>The user may see every record of the parent table and the field the lookup pulls from it.</summary>
+    private async Task<bool> SeesWholeParentFieldAsync(
+        long parentTableId, AppField source, Dictionary<long, TableAccessContext?> cache, CancellationToken ct)
+    {
+        if (!cache.TryGetValue(parentTableId, out var access))
+        {
+            try
+            {
+                var parent = await _tableRepo.GetByIdAsync(parentTableId, ct);
+                var parentFields = await _fieldRepo.ListByTableAsync(parentTableId, ct);
+                access = await _enforcer.GetTableAccessAsync(parent, parentFields, ct);
+            }
+            catch (NotFoundException) { access = null; }
+            cache[parentTableId] = access;
+        }
+        if (access is null) return false;
+        if (access.Unrestricted) return true;
+        return access.CanView && access.ViewFilter is null && access.RestrictToCreatedBy is null
+            && (!source.Fid.HasValue || access.VisibleFields.Any(f => f.Fid == source.Fid));
     }
 
     /// <summary>True when this column opted into a Total/Average row (numeric family, Duration and

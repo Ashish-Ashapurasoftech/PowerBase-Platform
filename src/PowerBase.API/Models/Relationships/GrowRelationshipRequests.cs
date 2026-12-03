@@ -71,6 +71,15 @@ public class UpdateLookupSourceRequest
     public string? CommitMessage { get; set; }
 }
 
+/// <summary>Switch a Reference between chosen-by-the-user and calculated-by-a-formula.</summary>
+public class UpdateReferenceFormulaRequest
+{
+    /// <summary>The formula that returns the parent's key, as typed (fields by name). Blank = a normal Reference.</summary>
+    public string? Expression { get; set; }
+    /// <summary>Reason recorded on the field's Version History. Optional.</summary>
+    public string? CommitMessage { get; set; }
+}
+
 /// <summary>Replace the dependent-dropdown conditions of a relationship's Reference field.</summary>
 public class UpdateReferenceFilterRequest
 {

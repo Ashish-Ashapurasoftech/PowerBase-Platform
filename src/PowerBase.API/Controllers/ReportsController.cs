@@ -645,6 +645,7 @@ public class ReportsController : ControllerBase
         Page = result.Page,
         PageSize = result.PageSize,
         IsDataMasked = result.IsDataMasked,
+        NoColumnsAvailable = result.NoColumnsAvailable,
         ResolvedGaugeGoalValue = result.ResolvedGaugeGoalValue,
         Totals = result.Totals.ToDictionary(
             kv => kv.Key,

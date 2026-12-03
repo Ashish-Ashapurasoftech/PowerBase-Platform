@@ -4,10 +4,9 @@ public class ReportDefinition
 {
     public List<long> Columns { get; set; } = [];
 
-    /// <summary>Table-only: 'Default' (Columns is empty — show all reportable fields) or
-    /// 'Custom' (Columns holds the explicit picked set). Purely a UI-reconstruction hint —
-    /// RunTableAsync's "empty Columns = all reportable fields" behavior is unchanged and doesn't
-    /// read this; it exists so the wizard can round-trip which mode the user explicitly chose.</summary>
+    /// <summary>Table-only: 'Default' (show the table's Default Report Settings columns) or 'Custom' (exactly the
+    /// fields in Columns; when none of them can be shown the report has no columns and the viewer shows
+    /// "Report not available", as Quickbase does). See ReportColumnResolver.</summary>
     public string ColumnsMode { get; set; } = "Custom";
 
     // Legacy field — SortFields/SortFieldId/SortDesc were never actually wired up for Summary/
