@@ -14,6 +14,7 @@ App Service uses `__` for `:`. Set these on **every** API instance and on the Co
 | `MetadataCache__Redis__InstanceName` | leave empty | Default `powerbase:{environment}:`, so UAT and prod can share one Redis. |
 | `MetadataCache__UseInMemoryCache` | see §2 | |
 | `MetadataCache__L2TimeoutMs` | `100` (default) | One slow read past this turns L2 off for 30 s on that instance (the log says "Metadata L2 cache (Redis) unavailable"). Raise to 200–300 if the logs show it. |
+| `MetadataCache__WarmAppPermissions` | `true` (default) | Opening an app loads that user's permission entries for it in the background (see "Permission warm-up when an app is opened"). `…__WarmAppPermissionsBudgetSeconds` (30) and `…__WarmAppPermissionsParallelism` (4) tune it. |
 | `ResultCache__Enabled` | `true` | Report result cache (Summary/Chart of unencrypted apps; every Table report; ≤ 60 s). Only works with Redis configured. |
 | `ReadReplica__Enabled` | unchanged | Independent of Redis. Cache versions are always read from the primary. |
 | `ServerTiming__Enabled` | `true` (default) | Needed for the measurements in §4. |
@@ -61,6 +62,47 @@ Keep the versions in SQL (`SqlCacheVersionStore`), not Redis. They are the fail-
 | Access | `rolename:{app}:{user}`, `rolenames:{app}:{user}` | /permissions, /my-roles | AppUser/AppRole/Group writes (role rename now too) |
 | Access | `tableperms:{role}`, `fieldperms:{role}`, `recordfilters:{role}` | /permissions | AppRolePermission writes, field writes, **table writes** (TablesChanging now drops Access) |
 | Access | `navpages:{app}:u{user}` | page nav | every page write, role assignments, role home page |
+| Access | `rolecodes:{role}`, `roleexcl:{role}` | table-scoped builder checks (`HasTablePermissionAsync`), /permissions (table-scope denials), Roles screens | role permission writes (AppRole, Capability), table-selection writes, table writes |
+| Access | `apptables:{app}` | role save (Table selection checks) | table writes |
+| Access | `fieldpermrows:{role}:{table}` | Roles > Field permissions screen | field-permission writes, field and table writes |
+| Access | `uisettings:{role}` | /permissions (User interface settings, every app entry) | role UI settings save (**`SetUiSettingsJsonAsync` now drops Access — it did not before**), role delete |
+| Access | `role:{publicId}`, `roledetails:{app}`, `manageable:{role}` | permission check of every role endpoint, role / user-management handlers, home page resolution, `UserRoles()` | every AppRole write, role permission and hierarchy writes, page writes (home page) |
+| Access | `rolepublicid:{app}:{user}` | form and default-report resolution, user-management handlers | role assignments, group and role writes |
+| Ids | `reporttable:{report}`, `formtable:{formId}` | table-scoped permission check (report and form rules) | report delete, every form write |
+| Access | `warmed:{app}:u{user}` | marker of the app-open warm-up (below): "this user's entries for this app were loaded" | every Access write (so the next app entry loads again) |
+| Access | `visiblereport2:{report}:u{user}`, `firstvisiblereport:{table}:u{user}` | report open / run, default report of a table (every table open) — role-scoped report visibility, per user; "not visible" / "no report" is cached too | report writes (create, update, default, delete, form overrides, report roles), role assignments, group and table writes |
+
+### Permission reads that answer "none" (key change)
+The cache stores **nothing for a `null` answer** (neither L1 nor Redis). Most roles have no Custom Rules, so `GetRecordFilterAsync` / `GetModifyRecordFilterAsync` answered `null` and went to SQL on every record read (two queries per role); the same held for `GetTablePermissionAsync` (no row) and `GetByAppAndUserAsync` (a user who is in the app only through a group has no AppUser row). These answers are now wrapped (`CachedValue<T>`), so "none" is cached too. Keys changed with the shape so an entry written by the previous build is never read as the new one (an empty wrapper would mean "no rules" = wider access):
+
+| Was | Now |
+|---|---|
+| `recordfilter:{View\|Modify}:{role}:{table}` | `recordfilter2:{View\|Modify}:{role}:{table}` |
+| `tableperm:{role}:{table}` | `tableperm2:{role}:{table}` |
+| `appuser:{app}:{user}` | `appuser2:{app}:{user}` |
+| `report:{report}:u{user}` (a report the user may not see was never cached) | `visiblereport2:{report}:u{user}` |
+
+The old entries are not deleted; they expire with the 24 h TTL (or the next Access write drops the group).
+
+### Permission reads deliberately left uncached
+- `CountRolesWithNoneAccessForFieldAsync`, `NameExistsInAppAsync`: write-time invariants and uniqueness checks; a stale answer there would corrupt data, and they are not hot.
+- `GetUserEffectivePermissionsAsync` (Groups screen): joins app and group names, which other writes change without dropping Access.
+- App user listings, pickers and counts (`ListByApp*`, `CountByApp`): paged and filtered, high key cardinality, not permission checks.
+- `AppUser.GetByPublicIdAsync` / `GetByAppUserAndRoleAsync`: assignment lookups made by write handlers right before they write.
+- `RequirePipelineEditAsync` / `RequirePermissionByPipelinePublicIdAsync` read the pipeline itself, whose `IsActive` flips with every switch.
+- `AuditLogAccess` (Audit Logs screen, admin only, one request per screen load): its table list is `AppTableRepository.ListByAppAsync` (tables joined with their fields, shared with the imports); the per-table field lists and access checks inside the loop are cached. `AuditRepository.FindRecordLogScopeAsync` reads `audit.ActivityLog` by record id (high cardinality, audit data).
+- `FormRuleRepository.GetByPublicIdAsync` (form-rule builder endpoints only) and the default-report lookups that are not about who may see what (`GetDefaultByTableAsync`, `BelongsToTableAsync`, report `GetByPublicIdAsync`).
+
+### Permission warm-up when an app is opened
+Permission entries are keyed by app / role / table / user and shared by everyone with the same role, so after the first read they are answered from Redis. To make that first read happen before the user needs it, **opening an app loads, for that user and that app only, everything their permission checks there will read**:
+
+- Trigger: `GET /apps/{id}/permissions` (made on every app entry). After the answer is built, `IAppPermissionWarmer.QueueWarmUp(appPublicId)` starts the load on a background thread, in a scope of its own that carries the request's tenant and user identity (`BackgroundAppPermissionWarmer`). The request never waits for it and never sees its failure. Nothing is loaded at sign-in or `select-tenant`: no app is chosen yet, and the request there has no tenant.
+- What it loads (`AppPermissionWarmUp`): **app level** — the whole `/permissions` answer (role, permission codes, every role's table / field / record-rule lists, table-scope denials, interface settings), the user's role names and role id, the page navigation (`navpages`) and the table navigation (`nav`); **table level, for every table of the app** — the table, its fields, the user's access to it (view / modify scope, Custom Rules, field access per role: `tableperm2`, `recordfilter2`, `fieldperm…` entries) and the report they land on (`firstvisiblereport`). A Super Admin gets the app level only.
+- Marker: the load is itself one entry, `warmed:{app}:u{user}` (Access group). While it stands the next app entry loads nothing; any permission write drops the Access group and with it the marker, so the next app entry loads again. A failed, cancelled or timed-out load leaves no marker (and what was loaded stays loaded).
+- Limits: one start per user and app per 10 s (page reloads, several tabs); at most `WarmAppPermissionsParallelism` tables at a time (default 4); stops after `WarmAppPermissionsBudgetSeconds` (default 30) — what is not loaded by then is loaded by its first read, as before. Not started for user tokens, PowerFlow runs, a request without tenant or user, or when nothing is stored (`MetadataCache__Enabled=false`, or neither Redis nor `UseInMemoryCache`).
+- Settings: `MetadataCache__WarmAppPermissions` (default `true`, the switch), `MetadataCache__WarmAppPermissionsBudgetSeconds`, `MetadataCache__WarmAppPermissionsParallelism`.
+- Cost: for a role nobody has loaded since the last permission write, a few queries per table (its fields, the role's access and rule rows, report visibility) plus the app-level reads, in the background; for every later user of that role it is Redis reads only. Records themselves are not cached: only permission, role and navigation data.
+- Not covered by it: the sign-in entries every request needs (session, sign-in identity, tenant role) — they are cached by the first request after sign-in, as before.
 | UserPermissions (global) | `tenantrole:{user}:{tenant}` | JwtMiddleware (API tokens) | TenantUser/TenantRole writes (unchanged) |
 | Users (global, security) | `signin:{user}` (no password hash) | JwtMiddleware, current user public id | UserRepository writes, Admin activate/system role |
 | Tenants (global, security) | `id:{tenant}` | /permissions (Code Pages) | Admin status / Code Pages, provisioning |

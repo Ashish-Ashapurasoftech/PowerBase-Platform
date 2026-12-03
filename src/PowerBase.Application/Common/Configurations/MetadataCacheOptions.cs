@@ -66,6 +66,17 @@ public class MetadataCacheOptions
     /// <summary>Prefix of every L2 key (one Redis can serve several environments).</summary>
     public string L2KeyPrefix { get; set; } = "pb";
 
+    /// <summary>When a user opens an app (its /permissions call), load in the background, for that app only, everything their permission checks
+    /// there read (role, permission lists, per-table field access and record rules, report visibility, navigation), so the next pages are
+    /// answered from Redis from the first click. Does nothing while nothing is stored (see IMetadataCache.StoresEntries).</summary>
+    public bool WarmAppPermissions { get; set; } = true;
+
+    /// <summary>Longest a single app warm-up may run; what is not loaded by then is simply loaded by the first read, as before.</summary>
+    public int WarmAppPermissionsBudgetSeconds { get; set; } = 30;
+
+    /// <summary>Tables of the app loaded at the same time by a warm-up (each is a few cache reads, a few SQL queries when cold).</summary>
+    public int WarmAppPermissionsParallelism { get; set; } = 4;
+
     public sealed class RedisOptions
     {
         /// <summary>StackExchange.Redis connection string (local development: "localhost:6379"; Azure: host:10000, key from Key Vault, ssl=True). Empty = no L2.</summary>

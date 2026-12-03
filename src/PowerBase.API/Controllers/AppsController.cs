@@ -270,9 +270,13 @@ public class AppsController : ControllerBase
     [RequirePermission(PermissionCodes.AppsRead)]
     [ProducesResponseType(typeof(ApiResponse<PowerBase.Application.Apps.Queries.GetAppPermissions.AppPermissionsResult>), StatusCodes.Status200OK)]
     [ProducesResponseType(StatusCodes.Status401Unauthorized)]
-    public async Task<IActionResult> GetPermissions(Guid publicId, CancellationToken ct)
+    public async Task<IActionResult> GetPermissions(Guid publicId,
+        [FromServices] PowerBase.Application.Common.Interfaces.IAppPermissionWarmer permissionWarmer, CancellationToken ct)
     {
         var result = await _getPermissionsHandler.HandleAsync(new PowerBase.Application.Apps.Queries.GetAppPermissions.GetAppPermissionsQuery(publicId), ct);
+        // Every app entry makes this call: this app only, in the background, load the rest of what the user's permission checks here will
+        // read (every table's access, report visibility, navigation) so the next pages are answered from Redis.
+        permissionWarmer.QueueWarmUp(publicId);
         return Ok(new ApiResponse<PowerBase.Application.Apps.Queries.GetAppPermissions.AppPermissionsResult>(result));
     }
 

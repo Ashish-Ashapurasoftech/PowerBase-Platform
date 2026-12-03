@@ -709,6 +709,8 @@ builder.Services.AddScoped<GetAppQueryHandler>();
 builder.Services.AddScoped<PowerBase.Application.Apps.Queries.GetAppStorageUsage.GetAppStorageUsageQueryHandler>();
 builder.Services.AddScoped<ListAppsQueryHandler>();
 builder.Services.AddScoped<PowerBase.Application.Apps.Queries.GetAppPermissions.GetAppPermissionsQueryHandler>();
+builder.Services.AddScoped<PowerBase.Application.Apps.Permissions.AppPermissionWarmUp>();
+builder.Services.AddScoped<PowerBase.Application.Common.Interfaces.IAppPermissionWarmer, PowerBase.Infrastructure.Services.BackgroundAppPermissionWarmer>();
 builder.Services.AddScoped<PowerBase.Application.Apps.Queries.GetMyAppRoles.GetMyAppRolesQueryHandler>();
 builder.Services.AddScoped<ListAppVariablesQueryHandler>();
 builder.Services.AddScoped<CreateAppVariableCommandHandler>();

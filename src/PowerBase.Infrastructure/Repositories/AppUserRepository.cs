@@ -498,13 +498,16 @@ public class AppUserRepository : TenantRepositoryBase, IAppUserRepository
 
     public async Task<AppUser?> GetByAppAndUserAsync(long appId, long userId, CancellationToken ct = default)
     {
-        var cached = await _cache.GetOrAddAsync<AppUser?>(QueryContext.TenantId, MetadataCacheGroups.Access, $"appuser:{appId}:{userId}", async () =>
+        // Read by the record-level enforcer on every record read. A user who is in the app only through a group has no AppUser row,
+        // and the cache stores nothing for a null answer: the answer is wrapped, so "no row" is cached too. Key "appuser2": the old
+        // "appuser" entries hold the bare row and must never be read as a wrapper.
+        var cached = await _cache.GetOrAddAsync(QueryContext.TenantId, MetadataCacheGroups.Access, $"appuser2:{appId}:{userId}", async () =>
         {
             await using var connection = await ConnectionFactory.CreateAsync(ct);
-            return await connection.QuerySingleOrDefaultAsync<AppUser>(
-                new CommandDefinition(GetByAppAndUserSql, new { appId, userId }, cancellationToken: ct));
+            return new CachedValue<AppUser?>(await connection.QuerySingleOrDefaultAsync<AppUser>(
+                new CommandDefinition(GetByAppAndUserSql, new { appId, userId }, cancellationToken: ct)));
         });
-        return cached?.Clone();
+        return cached.Value?.Clone();
     }
 
     public async Task<AppUser?> GetByPublicIdAsync(Guid publicId, CancellationToken ct = default)
@@ -596,9 +599,15 @@ public class AppUserRepository : TenantRepositoryBase, IAppUserRepository
 
     public async Task<Guid?> GetUserRolePublicIdAsync(long appId, long userId, CancellationToken ct = default)
     {
-        await using var connection = await ConnectionFactory.CreateAsync(ct);
-        return await connection.ExecuteScalarAsync<Guid?>(
-            new CommandDefinition(GetUserRolePublicIdSql, new { appId, userId }, cancellationToken: ct));
+        // The user's highest-ranked role: asked when a form or a default report is resolved, and by every user / role management
+        // handler. "No role" is cached too; assignments, group and role writes drop Access first (same as GetUserRoleNameAsync).
+        var cached = await _cache.GetOrAddAsync(QueryContext.TenantId, MetadataCacheGroups.Access, $"rolepublicid:{appId}:{userId}", async () =>
+        {
+            await using var connection = await ConnectionFactory.CreateAsync(ct);
+            return new CachedValue<Guid?>(await connection.ExecuteScalarAsync<Guid?>(
+                new CommandDefinition(GetUserRolePublicIdSql, new { appId, userId }, cancellationToken: ct)));
+        });
+        return cached.Value;
     }
 
     public async Task<IReadOnlySet<string>> GetUserAppPermissionsAsync(long appId, long userId, CancellationToken ct = default)

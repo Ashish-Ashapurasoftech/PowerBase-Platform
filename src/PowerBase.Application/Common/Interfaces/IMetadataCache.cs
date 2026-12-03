@@ -25,4 +25,10 @@ public interface IMetadataCache
     /// the transaction quarantine ago (a write may still be open): a shared result must not be cached or read under it then.
     /// </summary>
     Task<string?> VersionStampAsync(long tenantId) => Task.FromResult<string?>(null);
+
+    /// <summary>
+    /// False when nothing is stored anywhere (the cache is switched off, or neither the in-memory copy nor Redis is in use), so loading
+    /// entries ahead of use would only add work.
+    /// </summary>
+    bool StoresEntries => true;
 }

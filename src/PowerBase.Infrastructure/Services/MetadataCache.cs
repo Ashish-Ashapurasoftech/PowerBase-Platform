@@ -101,6 +101,8 @@ public sealed class MetadataCache : IMetadataCache
         _distributedConn = _options.ResolveDistributedConnectionString();
     }
 
+    public bool StoresEntries => _options.Enabled && (_options.UseInMemoryCache || _l2 is not null);
+
     public CacheProviderKind ActiveProvider =>
         _provider != CacheProviderKind.InMemory && !string.IsNullOrWhiteSpace(_distributedConn) ? _provider : CacheProviderKind.InMemory;
 
