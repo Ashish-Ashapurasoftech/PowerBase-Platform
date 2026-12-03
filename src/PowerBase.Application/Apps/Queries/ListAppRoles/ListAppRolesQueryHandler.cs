@@ -11,7 +11,8 @@ public record AppRoleResult(
     string ManageableRolesType,
     int? Rank,
     IReadOnlyList<Guid> ManageableRolePublicIds,
-    Guid? HomePagePublicId = null);
+    Guid? HomePagePublicId = null,
+    bool IsDisabled = false);
 
 public class ListAppRolesQueryHandler
 {
@@ -29,6 +30,6 @@ public class ListAppRolesQueryHandler
         var appId = await _appRepo.GetIdByPublicIdAsync(query.AppPublicId, ct);
         var roles = await _appRoleRepo.ListDetailsByAppIdAsync(appId, ct);
         return roles.Select(r => new AppRoleResult(
-            r.PublicId, r.Name, r.IsDefault, r.IsSystem, r.Permissions, r.ManageableRolesType, r.Rank, r.ManageableRolePublicIds, r.HomePagePublicId)).ToList();
+            r.PublicId, r.Name, r.IsDefault, r.IsSystem, r.Permissions, r.ManageableRolesType, r.Rank, r.ManageableRolePublicIds, r.HomePagePublicId, r.IsDisabled)).ToList();
     }
 }

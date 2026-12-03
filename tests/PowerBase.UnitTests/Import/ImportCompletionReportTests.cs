@@ -100,13 +100,13 @@ public class ImportCompletionReportTests
         report.Columns.Should().BeEmpty();
         report.SummaryRows.Select(r => (r.FieldName, r.GroupMode)).Should().Equal(("User", "EqualValues"), ("Date", "Month"));
         report.SummaryCrosstab!.FieldName.Should().Be("User");
-        report.Aggregations.Should().ContainSingle().Which.Should().Match<PowerBase.Application.Import.Pbl.PblSummaryAggregation>(a => a.FieldName == "Hours" && a.Function == "Sum");
+        report.Aggregations.Select(a => (a.FieldName, a.Function)).Should().Equal(("Hours", "Sum"), ("Hours", "DistinctCount"));
     }
 
     [Fact]
     public void SummaryReport_UnsupportedSummarizeFunction_IsReportedAndSkipped()
     {
-        var result = QblToPblConverter.Convert(QblSerializer.Deserialize(SummaryApp));
+        var result = QblToPblConverter.Convert(QblSerializer.Deserialize(SummaryApp.Replace("SummarizeBy: DistinctCount", "SummarizeBy: SomethingNew")));
 
         result.Issues.Should().Contain(i => i.Code == "QBL_UNSUPPORTED_SUMMARY_REPORT_FUNCTION");
     }

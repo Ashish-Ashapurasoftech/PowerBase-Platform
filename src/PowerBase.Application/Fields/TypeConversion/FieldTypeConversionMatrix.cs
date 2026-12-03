@@ -13,7 +13,12 @@ public static class FieldTypeConversionMatrix
         "Number", "Currency", "Percent", "Rating",
         "Date", "DateTime", "Time", "Duration",
         "Boolean", "Email", "Phone", "Url", "File", "User",
+        "MultiSelect",
     ];
+
+    /// <summary>Types a field can become but never be changed from (their values are lists, not scalars).</summary>
+    public static readonly IReadOnlySet<string> TargetOnlyTypes =
+        new HashSet<string>(StringComparer.Ordinal) { "MultiSelect" };
 
     /// <summary>Each supported formula type and the scalar type its evaluated value behaves like.</summary>
     private static readonly IReadOnlyDictionary<string, string> FormulaScalarTwins = new Dictionary<string, string>(StringComparer.Ordinal)
@@ -65,8 +70,11 @@ public static class FieldTypeConversionMatrix
     public static string ValueTypeOf(string typeCode) =>
         FormulaScalarTwins.TryGetValue(typeCode, out var twin) ? twin : typeCode;
 
+    /// <summary>Report Link is only ever a target: it needs a table and field to match, supplied with the request.</summary>
+    public const string ReportLinkTypeCode = "ReportLink";
+
     public static IReadOnlyList<string> AllSupportedTypes { get; } =
-        [.. SupportedScalarTypes, .. FormulaScalarTwins.Keys];
+        [.. SupportedScalarTypes, .. FormulaScalarTwins.Keys, ReportLinkTypeCode];
 
     /// <summary>Every target <paramref name="sourceTypeCode"/> may change into, in dropdown order, with its check.</summary>
     public static IReadOnlyList<ConversionCheck> GetAllowedTargets(string sourceTypeCode, FieldConversionConstraints? constraints = null) =>
@@ -81,8 +89,22 @@ public static class FieldTypeConversionMatrix
 
         if (constraints.IsSystemField)
             return ConversionCheck.Blocked(sourceTypeCode, targetTypeCode, "System fields can't change type.");
+        if (constraints.Role != RelationshipRole.None)
+            return CheckRelationshipRole(sourceTypeCode, targetTypeCode, constraints);
         if (!IsSupported(sourceTypeCode))
             return ConversionCheck.Blocked(sourceTypeCode, targetTypeCode, $"Changing the type of a {sourceTypeCode} field isn't supported.");
+        if (TargetOnlyTypes.Contains(sourceTypeCode))
+            return ConversionCheck.Blocked(sourceTypeCode, targetTypeCode, $"Changing the type of a {sourceTypeCode} field isn't supported.");
+        if (targetTypeCode == ReportLinkTypeCode)
+        {
+            if (constraints.IsRelationshipKey)
+                return ConversionCheck.Blocked(sourceTypeCode, targetTypeCode,
+                    "This field is a relationship key; it can only become Text, Numeric, Currency, Percent, Rating or Date.");
+            if (constraints.IsUniqueLocked)
+                return ConversionCheck.Blocked(sourceTypeCode, targetTypeCode,
+                    "This field is a key and must stay unique; a field of this type can't be unique.");
+            return ConversionCheck.Allowed(sourceTypeCode, targetTypeCode, ConversionKind.ToReportLink, DataLossLevel.Destructive);
+        }
         if (!IsSupported(targetTypeCode))
             return ConversionCheck.Blocked(sourceTypeCode, targetTypeCode, $"Changing a field to {targetTypeCode} isn't supported.");
         if (sourceTypeCode == targetTypeCode)
@@ -102,9 +124,7 @@ public static class FieldTypeConversionMatrix
         if (targetIsFormula)
             return ConversionCheck.Allowed(sourceTypeCode, targetTypeCode, ConversionKind.ScalarToFormula, DataLossLevel.Destructive);
 
-        // File holds blobs: as a source it only turns into its file names; nothing evaluates into a File.
-        if (sourceTypeCode == "File" && targetTypeCode is not ("Text" or "TextMultiLine"))
-            return ConversionCheck.Blocked(sourceTypeCode, targetTypeCode, "A File Attachment field can only become a text field.");
+        // As a source, File converts through its file names; nothing evaluates into a File.
         if (sourceIsFormula && targetTypeCode == "File")
             return ConversionCheck.Blocked(sourceTypeCode, targetTypeCode, "A formula can't become a File Attachment field.");
 
@@ -118,9 +138,54 @@ public static class FieldTypeConversionMatrix
         return ConversionCheck.Allowed(sourceTypeCode, targetTypeCode, kind, LossFor(sourceTypeCode, targetTypeCode));
     }
 
+    /// <summary>The formula types a Reference may become: those returning its parent key's value
+    /// (Record ID# counts as Number; other text-like keys as Text).</summary>
+    public static IReadOnlyList<string> ReferenceFormulaTargets(string keyTypeCode) => keyTypeCode switch
+    {
+        "Number" or "Currency" or "Percent" or "Rating" or "RecordId" => ["Formula_Number"],
+        "Date" or "DateTime" => ["Formula_Date", "Formula_DateTime"],
+        _ => ["Formula_Text"],
+    };
+
+    private static ConversionCheck CheckRelationshipRole(string source, string target, FieldConversionConstraints c)
+    {
+        if (c.RoleBlockedReason is { } reason) return ConversionCheck.Blocked(source, target, reason);
+
+        if (c.Role == RelationshipRole.Reference)
+        {
+            if (!ReferenceFormulaTargets(c.ReferenceKeyTypeCode ?? "Text").Contains(target, StringComparer.Ordinal))
+                return ConversionCheck.Blocked(source, target, "A reference can only become a formula that returns its parent's key.");
+            return ConversionCheck.Allowed(source, target, ConversionKind.ReferenceToFormula, DataLossLevel.None);
+        }
+
+        if (target == ReportLinkTypeCode && c.Role == RelationshipRole.ReportLink)
+            return ConversionCheck.Blocked(source, target, "The field already has this type.");
+        if (target != ReportLinkTypeCode && !IsSupported(target))
+            return ConversionCheck.Blocked(source, target, $"Changing a field to {target} isn't supported.");
+
+        // A Lookup / Summary / Report Link that is a relationship key (or a key that must stay unique) keeps the same
+        // limits as any other key field. A Report Link has no column, so it can be neither.
+        if (c.IsRelationshipKey && (target == ReportLinkTypeCode || !KeyEligibleTypes.Contains(target)))
+            return ConversionCheck.Blocked(source, target,
+                "This field is a relationship key; it can only become Text, Numeric, Currency, Percent, Rating or Date.");
+        if (c.IsUniqueLocked && (target == ReportLinkTypeCode || !CanBeUnique(target)))
+            return ConversionCheck.Blocked(source, target,
+                "This field is a key and must stay unique; a field of this type can't be unique.");
+
+        if (target == ReportLinkTypeCode)
+            return ConversionCheck.Allowed(source, target, ConversionKind.ToReportLink, DataLossLevel.Destructive);
+        // Like a formula, a computed value can't be frozen into a file.
+        if (target == "File")
+            return ConversionCheck.Blocked(source, target, "A lookup, summary or report link can't become a File Attachment field.");
+        if (IsFormula(target))
+            return ConversionCheck.Allowed(source, target, ConversionKind.ComputedToFormula, DataLossLevel.Destructive);
+        return ConversionCheck.Allowed(source, target, ConversionKind.ComputedToScalar, LossFor(c.ValueTypeCode ?? "Text", target));
+    }
+
     private static DataLossLevel LossFor(string valueType, string target)
     {
         if (target == "File") return DataLossLevel.Destructive;
+        if (target == "MultiSelect") return DataLossLevel.None;        // all text is kept as items
         if (valueType == target) return DataLossLevel.None;           // formula → its own scalar twin
         if (target is "Text" or "TextMultiLine" or "RichText") return DataLossLevel.None;
         return LosslessPairs.Contains((valueType, target)) ? DataLossLevel.None : DataLossLevel.Possible;

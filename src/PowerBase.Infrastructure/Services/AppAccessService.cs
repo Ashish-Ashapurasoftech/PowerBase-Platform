@@ -53,6 +53,21 @@ public class AppAccessService : IAppAccessService
         await RequirePermissionByAppIdAsync(appId, permissionCode, ct);
     }
 
+    public async Task RequireAppUsersAccessByAppPublicIdAsync(Guid appPublicId, string[] anyOfPermissionCodes, CancellationToken ct = default)
+    {
+        var app = await _appRepo.GetByPublicIdAsync(appPublicId, ct);
+        EnsureTokenAppAccess(app.Id);
+        if (_queryContext.IsSuperAdmin || _queryContext.IsTenantAdmin || _queryContext.UserId == app.OwnerId) return;
+        var permissions = await _appUserRepo.GetUserAppPermissionsAsync(app.Id, _queryContext.UserId, ct);
+        if (anyOfPermissionCodes.Length == 0)
+        {
+            if (permissions.Count == 0) throw new UnauthorizedActionException("You are not a member of this app.");
+            return;
+        }
+        if (!anyOfPermissionCodes.Any(permissions.Contains))
+            throw new UnauthorizedActionException("You do not have permission to perform this action in this app.");
+    }
+
     public async Task RequirePermissionByTablePublicIdAsync(Guid tablePublicId, string permissionCode, CancellationToken ct = default)
     {
         var appId = await _tableRepo.GetAppIdByPublicIdAsync(tablePublicId, ct);
@@ -139,6 +154,22 @@ public class AppAccessService : IAppAccessService
         await RequirePermissionByAppIdAsync(pipeline.AppId, permissionCode, ct);
     }
 
+    public async Task RequirePipelineEditAsync(Guid pipelinePublicId, CancellationToken ct = default)
+    {
+        var pipeline = await _pipelineRepo.GetByPublicIdAsync(pipelinePublicId, ct);
+        if (pipeline.CreatedBy != _queryContext.UserId)
+            throw new UnauthorizedActionException("You do not own this pipeline.");
+
+        EnsureTokenAppAccess(pipeline.AppId);
+        var permissions = await _appUserRepo.GetUserAppPermissionsAsync(pipeline.AppId, _queryContext.UserId, ct);
+        if (permissions.Contains(PermissionCodes.PowerFlowsUpdate)) return;
+        // Whoever may create PowerFlows may set up their own new one: it is not running yet (a new PowerFlow starts switched off).
+        if (!pipeline.IsActive && permissions.Contains(PermissionCodes.PowerFlowsCreate)) return;
+        throw new UnauthorizedActionException(pipeline.IsActive
+            ? "Your role cannot change a PowerFlow that is switched on."
+            : "You do not have permission to perform this action in this app.");
+    }
+
     public async Task RequirePermissionByRolePublicIdAsync(Guid rolePublicId, string permissionCode, CancellationToken ct = default)
     {
         if (_appRoleRepo == null)
@@ -163,10 +194,16 @@ public class AppAccessService : IAppAccessService
     {
         EnsureTokenAppAccess(appId);
         var permissions = await _appUserRepo.GetUserAppPermissionsAsync(appId, _queryContext.UserId, ct);
-        if (!permissions.Contains(permissionCode))
-        {
-            throw new UnauthorizedActionException("You do not have permission to perform this action in this app.");
-        }
+        if (permissions.Contains(permissionCode)) return;
+        // "View" Tables / Fields / Reports / Forms (Roles > Advanced Permissions) only guards an item's DEFINITION — its
+        // detail page (PageContext). Everything else that reads with these codes (the table list and sidebar, a table's
+        // fields, report and form lists, report view, record forms …) only needs the user to be in the app; what they can
+        // see there is decided by Data Permissions. So without the View code a member is still let through, except on a
+        // detail call. No permissions at all = "access to the app disabled" — still refused.
+        if (TableViewCodes.Contains(permissionCode) && permissions.Count > 0
+            && !PowerBase.Application.Common.PageContext.EnforcesTableView(permissionCode, _queryContext.ApiReadPath, _queryContext.ClientPage))
+            return;
+        throw new UnauthorizedActionException("You do not have permission to perform this action in this app.");
     }
 
     public async Task RequireAppRoleAsync(Guid appPublicId, string roleName, CancellationToken ct = default)

@@ -966,6 +966,17 @@ public class RecordRepository : TenantRepositoryBase, IRecordRepository
         var where = "IsDeleted = 0";
         var parentFieldLookup = BuildFieldLookup(allParentFields ?? labelFields);
 
+        // A role rule on an encrypted field (e.g. Region contains East in an encrypted app) can't be a WHERE clause — the column holds
+        // ciphertext, so it would match nothing and the picker would list no record at all. Judged in memory over the decrypted rows
+        // instead, as a record read does; the matching Ids then narrow the SQL like any other id list.
+        if (roleFilter is not null
+            && await MatchingIdsWhenEncryptedAsync(parentTable, allParentFields ?? labelFields, roleFilter, restrictToCreatedBy, ct) is { } roleIds)
+        {
+            onlyRowIds = onlyRowIds is null ? roleIds : onlyRowIds.Intersect(roleIds).ToList();
+            roleFilter = null;
+            restrictToCreatedBy = null;
+        }
+
         if (roleFilter is not null || extraFilter is not null || restrictToCreatedBy.HasValue)
         {
             // One tree, one builder call: two calls on the same parameter bag would reuse the same parameter names.
@@ -1125,15 +1136,55 @@ public class RecordRepository : TenantRepositoryBase, IRecordRepository
         }
     }
 
+    /// <summary>The Ids of the rows matching <paramref name="filter"/> (and, with <paramref name="restrictToCreatedBy"/>, created by that
+    /// user) when the filter reads an encrypted field — judged in memory over the decrypted rows, since SQL only sees ciphertext. Null
+    /// when the filter reads none: the caller keeps its SQL path. Calculated (Formula / Lookup / Summary) conditions have no column and are left out,
+    /// as in <see cref="ExistsWithViewFilterAsync"/>.</summary>
+    private async Task<IReadOnlyList<long>?> MatchingIdsWhenEncryptedAsync(
+        AppTable table, IReadOnlyList<AppField> fields, FilterGroup? filter, long? restrictToCreatedBy, CancellationToken ct)
+    {
+        if (filter is null) return null;
+        bool appEncrypted;
+        await using (var encConnection = await ConnectionFactory.CreateAsync(ct))
+            appEncrypted = (await GetEncryptionContextAsync(encConnection, table.AppId, null, ct)).IsAppEncrypted;
+        if (!EncryptedRowFilter.TouchesEncrypted(filter, fields, appEncrypted)) return null;
+
+        // Read and judged in keyset batches of decrypted rows (no row cap, one batch in memory at a time); only the matching Ids are kept.
+        var inMemoryFilter = PruneComputedConditions(filter, fields);
+        var matching = new List<long>();
+        long afterId = 0;
+        const int batchSize = 5000;
+        while (true)
+        {
+            ct.ThrowIfCancellationRequested();
+            var rows = await ListBatchAfterIdAsync(table, fields, afterId, batchSize, null, restrictToCreatedBy, ct);
+            if (rows.Count == 0) break;
+            afterId = Convert.ToInt64(rows[^1]["Id"], System.Globalization.CultureInfo.InvariantCulture);
+
+            if (inMemoryFilter is null)
+                matching.AddRange(rows.Where(r => r.TryGetValue("Id", out var id) && id is not null)
+                    .Select(r => Convert.ToInt64(r["Id"], System.Globalization.CultureInfo.InvariantCulture)));
+            else
+                matching.AddRange(EncryptedRowFilter.MatchingIds(rows, fields, inMemoryFilter));
+
+            if (rows.Count < batchSize) break;
+        }
+        return matching;
+    }
+
     /// <inheritdoc />
     public async Task<IReadOnlyList<long>> ListMatchingRowIdsAsync(
         AppTable table, IReadOnlyList<AppField> fields,
         FilterGroup? filterTree = null,
         long? restrictToCreatedBy = null,
-        int maxRows = 10000,
+        int maxRows = int.MaxValue,
         int timeoutSeconds = 30,
         CancellationToken ct = default)
     {
+        // A filter on an encrypted field can't run in SQL (ciphertext): judged in memory over the decrypted rows.
+        if (await MatchingIdsWhenEncryptedAsync(table, fields, filterTree, restrictToCreatedBy, ct) is { } inMemoryIds)
+            return inMemoryIds.Take(maxRows).ToList();
+
         var parameters = new DynamicParameters();
         var fieldLookup = BuildFieldLookup(fields);
         var filterWhere = BuildFilterTreeWhere(filterTree, parameters, fieldLookup) + BuildOwnerWhere(restrictToCreatedBy, parameters);
@@ -1640,6 +1691,37 @@ public class RecordRepository : TenantRepositoryBase, IRecordRepository
             if (!string.IsNullOrWhiteSpace(plain)) result.Add((id, plain));
         }
         return result;
+    }
+
+    public async Task<int> SetReferenceColumnAsync(
+        AppTable child, AppField reference, IReadOnlyDictionary<long, long?> parentIdByRowId, CancellationToken ct = default)
+    {
+        if (parentIdByRowId.Count == 0) return 0;
+        var physicalTable = PhysicalNaming.FullTableName(child.Id);
+        var referenceColumn = PhysicalNaming.GetPhysicalColumnName(reference);
+
+        await using var connection = await ConnectionFactory.CreateAsync(ct);
+
+        // Only rows whose parent really changes are written (NULL-safe comparison), so a recalculation that finds nothing
+        // new leaves the table alone. Date Modified / Last Modified By are not touched: this is a schema change, not an edit.
+        var sql = $"""
+            UPDATE t
+            SET {referenceColumn} = m.parentId
+            FROM {physicalTable} t
+            JOIN OPENJSON(@links) WITH (id BIGINT '$.id', parentId BIGINT '$.parentId') m ON t.Id = m.id
+            WHERE t.IsDeleted = 0
+              AND ((t.{referenceColumn} IS NULL AND m.parentId IS NOT NULL)
+                OR (t.{referenceColumn} IS NOT NULL AND m.parentId IS NULL)
+                OR t.{referenceColumn} <> m.parentId)
+            """;
+        var changed = 0;
+        foreach (var batch in parentIdByRowId.Chunk(RelinkBatchSize))
+        {
+            var links = JsonSerializer.Serialize(batch.Select(p => new { id = p.Key, parentId = p.Value }));
+            changed += await connection.ExecuteAsync(new CommandDefinition(
+                sql, new { links }, commandTimeout: RelinkCommandTimeoutSeconds, cancellationToken: ct));
+        }
+        return changed;
     }
 
     public async Task<IReadOnlyList<(Guid PublicId, long ParentId)>> LinkUnlinkedReferencesAsync(

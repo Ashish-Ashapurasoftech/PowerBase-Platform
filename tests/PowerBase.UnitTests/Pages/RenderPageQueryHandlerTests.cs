@@ -65,7 +65,7 @@ public class RenderPageQueryHandlerTests
         Name = "My Report",
         ReportType = reportType,
         Visibility = "Shared",
-        Definition = JsonSerializer.Serialize(new ReportDefinition()),
+        Definition = JsonSerializer.Serialize(new ReportDefinition { ColumnsMode = "Default" }),
         CreatedOn = DateTime.UtcNow,
     };
 

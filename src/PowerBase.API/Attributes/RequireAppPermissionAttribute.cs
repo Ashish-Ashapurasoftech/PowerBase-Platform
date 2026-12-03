@@ -6,7 +6,7 @@ using Microsoft.Extensions.DependencyInjection;
 
 namespace PowerBase.API.Attributes;
 
-public enum AppAccessResolver { ByAppId, ByAppPublicId, ByTableId, ByTablePublicId, ByReportPublicId, ByFormPublicId, ByFormRulePublicId, ByPagePublicId, ByPipelinePublicId, ByRoleId, ByRelationshipId }
+public enum AppAccessResolver { ByAppId, ByAppPublicId, ByTableId, ByTablePublicId, ByReportPublicId, ByFormPublicId, ByFormRulePublicId, ByPagePublicId, ByPipelinePublicId, ByPipelineEdit, ByRoleId, ByRelationshipId }
 
 /// <summary>
 /// Requires the caller to be an app member (any role). Does NOT require a specific permission code.
@@ -166,6 +166,11 @@ internal class AppPermissionFilter : IAsyncActionFilter
                     await _accessService.RequirePermissionByPipelinePublicIdAsync(pipelinePubId, _permissionCode, context.HttpContext.RequestAborted);
                     break;
 
+                case AppAccessResolver.ByPipelineEdit:
+                    var pipelineEditId = Guid.Parse(route["publicId"]!.ToString()!);
+                    await _accessService.RequirePipelineEditAsync(pipelineEditId, context.HttpContext.RequestAborted);
+                    break;
+
                 case AppAccessResolver.ByRoleId:
                     var roleId = Guid.Parse(route["roleId"]!.ToString()!);
                     await _accessService.RequirePermissionByRolePublicIdAsync(roleId, _permissionCode, context.HttpContext.RequestAborted);
@@ -192,6 +197,57 @@ internal class AppPermissionFilter : IAsyncActionFilter
              {
                 error = new { code = "NOT_FOUND", message = ex.Message }
             })
+            { StatusCode = StatusCodes.Status404NotFound };
+            return;
+        }
+
+        await next();
+    }
+}
+
+
+/// <summary>App Users endpoints (route <c>apps/{appId}/users</c>): needs ANY of the given permission codes — none = any member of
+/// the app. Super Admin, Tenant Admin and the app owner always pass. Role hierarchy rules stay in the command handlers.</summary>
+[AttributeUsage(AttributeTargets.Method)]
+public class RequireAppUsersAccessAttribute : Attribute, IFilterFactory
+{
+    private readonly string[] _anyOf;
+
+    public RequireAppUsersAccessAttribute(params string[] anyOfPermissionCodes) => _anyOf = anyOfPermissionCodes;
+
+    public bool IsReusable => false;
+
+    public IFilterMetadata CreateInstance(IServiceProvider serviceProvider) =>
+        new AppUsersAccessFilter(serviceProvider.GetRequiredService<IAppAccessService>(), _anyOf);
+}
+
+internal class AppUsersAccessFilter : IAsyncActionFilter
+{
+    private readonly IAppAccessService _accessService;
+    private readonly string[] _anyOf;
+
+    public AppUsersAccessFilter(IAppAccessService accessService, string[] anyOf)
+    {
+        _accessService = accessService;
+        _anyOf = anyOf;
+    }
+
+    public async Task OnActionExecutionAsync(ActionExecutingContext context, ActionExecutionDelegate next)
+    {
+        try
+        {
+            var appId = Guid.Parse(context.RouteData.Values["appId"]!.ToString()!);
+            await _accessService.RequireAppUsersAccessByAppPublicIdAsync(appId, _anyOf, context.HttpContext.RequestAborted);
+        }
+        catch (UnauthorizedActionException ex)
+        {
+            context.Result = new ObjectResult(new { error = new { code = "FORBIDDEN", message = ex.Message } })
+            { StatusCode = StatusCodes.Status403Forbidden };
+            return;
+        }
+        catch (NotFoundException ex)
+        {
+            context.Result = new ObjectResult(new { error = new { code = "NOT_FOUND", message = ex.Message } })
             { StatusCode = StatusCodes.Status404NotFound };
             return;
         }

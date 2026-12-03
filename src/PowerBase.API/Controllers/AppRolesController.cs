@@ -89,6 +89,7 @@ public class AppRolesController : ControllerBase
             Rank = r.Rank,
             ManageableRolePublicIds = r.ManageableRolePublicIds,
             HomePagePublicId = r.HomePagePublicId,
+            IsDisabled = r.IsDisabled,
         }).ToList();
         return Ok(new ApiResponse<IReadOnlyList<AppRoleResponse>>(response));
     }
@@ -119,6 +120,7 @@ public class AppRolesController : ControllerBase
             ManageableRolesType = result.ManageableRolesType,
             Rank = result.Rank,
             ManageableRolePublicIds = result.ManageableRolePublicIds,
+            IsDisabled = false,
         }));
     }
 
@@ -142,7 +144,8 @@ public class AppRolesController : ControllerBase
             request.Rank,
             request.ManageableRolePublicIds,
             request.Name,
-            request.TableExclusions), ct);
+            request.TableExclusions,
+            request.IsDisabled), ct);
         return NoContent();
     }
 

@@ -10,7 +10,8 @@ namespace PowerBase.Infrastructure.Repositories;
 public class AppRoleRepository : TenantRepositoryBase, IAppRoleRepository
 {
     private const string ListDetailsByAppIdSql = """
-        SELECT r.Id, r.PublicId, r.AppId, r.Name, r.IsDefault, r.IsSystem, r.ManageableRolesType, r.Rank,
+        SELECT r.Id, r.PublicId, r.AppId, r.Name, r.IsDefault, r.IsSystem, ISNULL(r.IsDisabled, 0) AS IsDisabled,
+               r.ManageableRolesType, r.Rank,
                hp.PublicId AS HomePagePublicId,
                ISNULL(STRING_AGG(p.Code, ','), '') AS PermissionsString
         FROM meta.AppRole r
@@ -18,7 +19,7 @@ public class AppRoleRepository : TenantRepositoryBase, IAppRoleRepository
         LEFT JOIN meta.AppRolePermission arp ON arp.AppRoleId = r.Id
         LEFT JOIN meta.Permission p ON p.Id = arp.PermissionId
         WHERE r.AppId = @appId AND r.IsDeleted = 0
-        GROUP BY r.Id, r.PublicId, r.AppId, r.Name, r.IsDefault, r.IsSystem, r.ManageableRolesType, r.Rank, hp.PublicId
+        GROUP BY r.Id, r.PublicId, r.AppId, r.Name, r.IsDefault, r.IsSystem, r.IsDisabled, r.ManageableRolesType, r.Rank, hp.PublicId
         ORDER BY ISNULL(r.Rank, 999999) ASC, r.Name
         """;
 
@@ -38,7 +39,7 @@ public class AppRoleRepository : TenantRepositoryBase, IAppRoleRepository
         """;
 
     private const string GetByPublicIdSql = """
-        SELECT Id, PublicId, AppId, Name, IsDefault, IsSystem, ManageableRolesType, Rank, HomePageId
+        SELECT Id, PublicId, AppId, Name, IsDefault, IsSystem, ISNULL(IsDisabled, 0) AS IsDisabled, ManageableRolesType, Rank, HomePageId
         FROM meta.AppRole
         WHERE PublicId = @publicId AND IsDeleted = 0
         """;
@@ -121,7 +122,8 @@ public class AppRoleRepository : TenantRepositoryBase, IAppRoleRepository
                 (string)(r.ManageableRolesType ?? "None"),
                 r.Rank == null ? (int?)null : (int)r.Rank,
                 manageableList,
-                (Guid?)r.HomePagePublicId
+                (Guid?)r.HomePagePublicId,
+                (bool)r.IsDisabled
             );
         }).ToList();
     }
@@ -146,6 +148,15 @@ public class AppRoleRepository : TenantRepositoryBase, IAppRoleRepository
         await using var connection = await ConnectionFactory.CreateAsync(ct);
         await connection.ExecuteAsync(
             new CommandDefinition(UpdateNameSql, new { roleId, name }, cancellationToken: ct));
+    }
+
+    public async Task SetDisabledAsync(long roleId, bool isDisabled, CancellationToken ct = default)
+    {
+        AccessChanging();
+        await using var connection = await ConnectionFactory.CreateAsync(ct);
+        await connection.ExecuteAsync(new CommandDefinition(
+            "UPDATE meta.AppRole SET IsDisabled = @isDisabled WHERE Id = @roleId AND IsDeleted = 0",
+            new { roleId, isDisabled }, cancellationToken: ct));
     }
 
     public async Task SetDefaultAsync(long appId, long roleId, CancellationToken ct = default)

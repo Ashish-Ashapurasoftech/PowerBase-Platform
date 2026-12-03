@@ -39,7 +39,7 @@ public class PipelineRequestConnectionsControllerTests
         });
         if (!allowed)
         {
-            access.RequirePermissionByPipelinePublicIdAsync(pipeline.PublicId, PowerBase.Domain.Constants.PermissionCodes.PowerFlowsUpdate, default)
+            access.RequirePipelineEditAsync(pipeline.PublicId, default)
                 .Returns(Task.FromException(new PowerBase.Domain.Exceptions.UnauthorizedActionException("Denied")));
             await Assert.ThrowsAsync<PowerBase.Domain.Exceptions.UnauthorizedActionException>(() => controller.Connect(input, default));
             await repo.DidNotReceive().CreateConnectionAsync(Arg.Any<PipelineConnection>(), ct: default);
@@ -51,7 +51,7 @@ public class PipelineRequestConnectionsControllerTests
             Assert.True(response.GetProperty("connected").GetBoolean());
             Assert.Equal(connectionId, response.GetProperty("connectionId").GetGuid());
         }
-        await access.Received(1).RequirePermissionByPipelinePublicIdAsync(pipeline.PublicId, PowerBase.Domain.Constants.PermissionCodes.PowerFlowsUpdate, default);
+        await access.Received(1).RequirePipelineEditAsync(pipeline.PublicId, default);
         Assert.Empty(identity.Permissions);
         Assert.DoesNotContain(typeof(PipelineRequestConnectionsController).GetMethod("Connect")!.GetCustomAttributes(true),
             attribute => attribute is PowerBase.API.Attributes.RequirePermissionAttribute);

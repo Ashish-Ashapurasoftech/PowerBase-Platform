@@ -93,7 +93,8 @@ public class UpdateReportCommandHandler
             [.. tableFields, .. ReportFormulaFields.Build(reportFormulas, reportTableId), .. SummaryFormulaFields.BuildFormulaFields(summaryFormulas, reportTableId)];
         var configErrors = _configValidatorRegistry.Validate(existingReport.ReportType, ReportConfigValidationInput.FromUpdate(command), fieldsWithReportFormulas);
         ReportFormulaValidator.Validate(existingReport.ReportType, command.ColumnsMode, reportFormulas, tableFields, _exprValidator, configErrors);
-        SummaryFormulaValidator.Validate(existingReport.ReportType, summaryVariables, summaryFormulas, tableFields, _exprValidator, configErrors);
+        SummaryFormulaValidator.Validate(existingReport.ReportType, summaryVariables, summaryFormulas,
+            [.. tableFields, .. ReportFormulaFields.Build(reportFormulas, reportTableId)], _exprValidator, configErrors); // a variable may summarize a report formula
         if (configErrors.Count > 0)
             throw new ValidationException(new Dictionary<string, string[]>(configErrors));
 

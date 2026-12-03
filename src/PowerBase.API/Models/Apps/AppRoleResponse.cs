@@ -12,4 +12,5 @@ public class AppRoleResponse
     public IReadOnlyList<Guid> ManageableRolePublicIds { get; init; } = Array.Empty<Guid>();
     /// <summary>Dashboard page this role lands on as its app home; null = the app default.</summary>
     public Guid? HomePagePublicId { get; init; }
+    public bool IsDisabled { get; init; }
 }

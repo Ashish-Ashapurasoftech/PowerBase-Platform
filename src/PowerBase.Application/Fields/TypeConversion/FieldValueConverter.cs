@@ -27,6 +27,14 @@ public static class FieldValueConverter
         var source = FieldTypeConversionMatrix.ValueTypeOf(sourceTypeCode);
         var target = FieldTypeConversionMatrix.ValueTypeOf(targetTypeCode);
 
+        // File converts through its file names, read as Text (a File can't become a File: that stays "same type").
+        if (source == "File" && target != "File")
+        {
+            raw = ToText(raw!, "File", context, singleLine: false);
+            if (raw is null) return new ConvertedValue(null, true);
+            source = "Text";
+        }
+
         // Formula → its own scalar twin (Formula_Bool → Boolean, …): only the storage form changes.
         if (source == target && FieldTypeConversionMatrix.IsFormula(sourceTypeCode))
         {
@@ -40,6 +48,7 @@ public static class FieldValueConverter
             "TextMultiLine" => ToText(raw!, source, context, singleLine: false),
             "RichText" => ToRichText(raw!, source, context),
             "SingleSelect" => ToText(raw!, source, context, singleLine: true),
+            "MultiSelect" => ToMultiSelect(raw!, source, context),
             "Number" or "Currency" or "Rating" => ToNumber(raw!, source, target, context),
             "Percent" => ToNumber(raw!, source, target, context),
             "Boolean" => ToBoolean(raw!, source),
@@ -112,6 +121,25 @@ public static class FieldValueConverter
         if (text is null) return null;
         if (singleLine) text = string.Join(' ', text.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries));
         return text.Length == 0 ? null : text;
+    }
+
+    /// <summary>MultiSelect is stored as a JSON array of strings: the text form split on ";", trimmed, empties dropped,
+    /// repeats dropped case-insensitively (first spelling kept). Null when no item is left.</summary>
+    private static string? ToMultiSelect(object raw, string source, FieldValueConversionContext context)
+    {
+        var text = ToText(raw, source, context, singleLine: true);
+        if (text is null) return null;
+        var items = text.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+        return items.Count == 0 ? null : JsonSerializer.Serialize(items, StoreJsonOpts);
+    }
+
+    /// <summary>The items of a stored MultiSelect value (JSON array of strings); empty when it isn't one.</summary>
+    internal static IReadOnlyList<string> MultiSelectItems(string stored)
+    {
+        try { return JsonSerializer.Deserialize<List<string>>(stored) ?? []; }
+        catch (JsonException) { return []; }
     }
 
     /// <summary>RichText is rendered as trusted HTML, so plain text is HTML-encoded on the way in — markup typed

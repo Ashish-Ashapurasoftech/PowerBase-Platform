@@ -53,7 +53,7 @@ public static class SummaryFormulaValidator
                 CommonReportValidationHelpers.AddError(errors, key, $"Unknown field ID in summary variable: {v.FieldId}");
                 continue;
             }
-            var allowed = FieldTypeCategoryHelper.GetAllowedSummarizeByFunctions(source.TypeCode, SummaryReportConfigValidator.GetFormulaResultType(source));
+            var allowed = FieldTypeCategoryHelper.GetAllowedSummarizeByFunctions(source); // field-aware: a Lookup / Summary / Formula field by its value type
             if (!allowed.Contains(v.Function, StringComparer.OrdinalIgnoreCase))
                 CommonReportValidationHelpers.AddError(errors, key,
                     $"'{v.Function}' is not a valid Summarize-By option for field '{source.Name}' ({PowerBase.Application.Relationships.RelationshipTypeLabel.Of(source)}). Allowed: {string.Join(", ", allowed)}");
