@@ -121,6 +121,12 @@ public sealed class QbmReportCollector(ITenantConnectionFactory tenant, Func<Sql
             issueSelect + " WHERE i.TableMapId IN @chosenIds AND i.Code IN @valueCodes ORDER BY i.TableMapId, i.QbRecordId",
             new { cap = rowCap, chosenIds, valueCodes }, commandTimeout: Timeout, cancellationToken: ct)))
             .Select(ToIssue).ToList();
+        // Gate 6: newest first so the row cap keeps each table's latest check; older checks are dropped by the rule.
+        var gate6Codes = QbComputedCheck.Codes.ToArray();
+        var gate6 = QbmReportRules.CurrentGate6((await conn.QueryAsync<IssueRow>(new CommandDefinition(
+                issueSelect + " WHERE i.TableMapId IN @chosenIds AND i.Code IN @gate6Codes ORDER BY i.Id DESC",
+                new { cap = rowCap, chosenIds, gate6Codes }, commandTimeout: Timeout, cancellationToken: ct)))
+            .Select(ToIssue));
         var notFound = (await conn.QueryAsync<string>(new CommandDefinition(
             "SELECT DISTINCT Message FROM qbm.Issue WHERE RunId IN @runIds AND Code = 'QBM_TABLE_NOT_FOUND'", new { runIds }, commandTimeout: Timeout, cancellationToken: ct))) // scans every issue row of the app (millions); SQL's 30 s default timed the report out
             .Select(m => m.Split('\'') is { Length: > 2 } p ? p[1] : m)
@@ -156,7 +162,7 @@ public sealed class QbmReportCollector(ITenantConnectionFactory tenant, Func<Sql
             AppName = appName, QbRealm = anchor.QbRealm, QbAppId = anchor.QbAppId, PbAppId = anchor.PbAppId, TenantId = tenantId,
             GeneratedOn = DateTime.UtcNow, RowCap = rowCap, Runs = runs, Tables = tables, Fields = fields, Chunks = chunks,
             Issues = issues, IssueTotal = issueTotal, ValueIssues = valueIssues, ValueIssueTotal = valueTotal,
-            BrokenLinks = brokenLinks, BrokenLinkTotal = brokenTotal, Attachments = attachments, Users = users,
+            Gate6Issues = gate6, BrokenLinks = brokenLinks, BrokenLinkTotal = brokenTotal, Attachments = attachments, Users = users,
             DeadLetters = deadLetters, TablesNotFound = notFound,
         };
     }

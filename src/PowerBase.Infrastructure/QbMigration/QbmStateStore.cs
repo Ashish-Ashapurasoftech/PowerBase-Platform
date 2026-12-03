@@ -427,6 +427,16 @@ public sealed class QbmStateStore(ITenantConnectionFactory connections)
             """, new { tableMapId }, cancellationToken: ct));
     }
 
+    /// <summary>When the run's first records were loaded (the earliest done chunk), or null before any load. Field changes before it
+    /// are the app being set up (e.g. its QBL import), not PowerBase changes a sync would overwrite.</summary>
+    public async Task<DateTime?> FirstLoadAsync(long runId, CancellationToken ct = default)
+    {
+        await using var conn = await connections.CreateAsync(ct);
+        return await conn.ExecuteScalarAsync<DateTime?>(new CommandDefinition("""
+            SELECT MIN(c.StartedOn) FROM qbm.Chunk c JOIN qbm.TableMap t ON t.Id = c.TableMapId WHERE t.RunId = @runId AND c.Status = 'done'
+            """, new { runId }, cancellationToken: ct));
+    }
+
     /// <summary>Records that a sync of the table starts now (the database clock), before anything is read from QuickBase.</summary>
     public async Task<long> StartSyncAsync(long runId, long tableMapId, DateTime sinceUtc, bool dryRun, CancellationToken ct = default)
     {
@@ -450,6 +460,15 @@ public sealed class QbmStateStore(ITenantConnectionFactory connections)
         await using var conn = await connections.CreateAsync(ct);
         return (await conn.QueryAsync<long>(new CommandDefinition(
             $"SELECT Id FROM {PhysicalNaming.FullTableName(pbTableId)} WHERE IsDeleted = 0 ORDER BY Id", commandTimeout: 600, cancellationToken: ct))).ToList();
+    }
+
+    /// <summary>Final sync deletes: the table's live rows with their public ids, so records created in PowerBase can be told apart
+    /// from the ones the migration copied (those carry <see cref="QbmChunkLoader.StablePublicId"/>).</summary>
+    public async Task<List<(long Id, Guid PublicId)>> LiveRowsAsync(long pbTableId, CancellationToken ct = default)
+    {
+        await using var conn = await connections.CreateAsync(ct);
+        return (await conn.QueryAsync<(long, Guid)>(new CommandDefinition(
+            $"SELECT Id, PublicId FROM {PhysicalNaming.FullTableName(pbTableId)} WHERE IsDeleted = 0 ORDER BY Id", commandTimeout: 600, cancellationToken: ct))).ToList();
     }
 
     /// <summary>Conflict check: the table's rows that are deleted, or created or modified since <paramref name="sinceUtc"/>.</summary>

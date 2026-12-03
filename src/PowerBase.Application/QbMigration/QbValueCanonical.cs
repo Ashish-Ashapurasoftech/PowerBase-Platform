@@ -37,4 +37,13 @@ public static class QbValueCanonical
         var tolerance = Math.Min(0.000000001m * Math.Max(1m, Math.Abs(e)), 0.000001m);
         return Math.Abs(e - a) <= tolerance;
     }
+
+    /// <summary>For computed values (gate 6): PowerBase keeps 4 decimals, so 0.0166666666667 and 0.0167 are the same value.
+    /// Equal when they round to the same 4 decimals or differ by at most half the 4th decimal (or a billionth of their size).</summary>
+    public static bool SameRounded(decimal expected, decimal actual)
+    {
+        if (Math.Round(expected, 4, MidpointRounding.AwayFromZero) == Math.Round(actual, 4, MidpointRounding.AwayFromZero)) return true;
+        var difference = Math.Abs(expected - actual);
+        return difference <= 0.00005m || difference <= 0.000000001m * Math.Abs(expected);
+    }
 }

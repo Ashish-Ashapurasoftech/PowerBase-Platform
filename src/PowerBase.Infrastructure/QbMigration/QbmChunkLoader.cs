@@ -49,6 +49,7 @@ public sealed class QbmChunkLoader(ITenantConnectionFactory connections, IEncryp
         await using var tx = (SqlTransaction)await conn.BeginTransactionAsync(ct);
         try
         {
+            await EnsureNoPowerBaseRecordsAsync(conn, tx, table, "Id >= @from AND Id < @to", new { from = range.From, to = range.To }, ct);
             await conn.ExecuteAsync(new CommandDefinition(
                 // A replay clears the chunk's earlier rows first. On a wide table (Sessions: 163 columns, 39 indexes) 12,000 rows take longer
                 // than SQL's 30 s default when several chunks run at once and the database throttles log writes.
@@ -86,10 +87,26 @@ public sealed class QbmChunkLoader(ITenantConnectionFactory connections, IEncryp
         await using var tx = (SqlTransaction)await conn.BeginTransactionAsync(ct);
         try
         {
+            var ids = JsonSerializer.Serialize(rows.Select(r => r.RecordId));
+            await EnsureNoPowerBaseRecordsAsync(conn, tx, table, "Id IN (SELECT CAST([value] AS BIGINT) FROM OPENJSON(@ids))", new { ids }, ct);
+            // File attachments aren't part of a record copy (the files command copies them): keep the ones already there.
+            var fileColumns = FileColumns(fields);
+            if (fileColumns.Count > 0)
+                // No parameters on purpose: a parameterized batch runs in its own scope and its #table would be gone afterwards.
+                // The ids are numbers (long), so writing them into the statement is safe.
+                await conn.ExecuteAsync(new CommandDefinition(
+                    $"SELECT Id, {string.Join(", ", fileColumns)} INTO #qbm_files FROM {tableName} WHERE Id IN ({string.Join(",", rows.Select(r => r.RecordId))})",
+                    transaction: tx, commandTimeout: 600, cancellationToken: ct));
             await conn.ExecuteAsync(new CommandDefinition(
                 $"DELETE FROM {tableName} WHERE Id IN (SELECT CAST([value] AS BIGINT) FROM OPENJSON(@ids))",
-                new { ids = JsonSerializer.Serialize(rows.Select(r => r.RecordId)) }, tx, commandTimeout: 600, cancellationToken: ct));
+                new { ids }, tx, commandTimeout: 600, cancellationToken: ct));
             await BulkAsync(conn, tx, tableName, data, ct);
+            if (fileColumns.Count > 0)
+                await conn.ExecuteAsync(new CommandDefinition($"""
+                    UPDATE t SET {string.Join(", ", fileColumns.Select(c => $"t.{c} = k.{c}"))}
+                    FROM {tableName} t JOIN #qbm_files k ON k.Id = t.Id;
+                    DROP TABLE #qbm_files;
+                    """, transaction: tx, commandTimeout: 600, cancellationToken: ct));
             await QueueSearchAsync(conn, tx, table, rows.Select(r => StablePublicId(table.Id, r.RecordId)).ToList(), SearchUpsert, ct);
             await tx.CommitAsync(ct);
         }
@@ -99,6 +116,22 @@ public sealed class QbmChunkLoader(ITenantConnectionFactory connections, IEncryp
             throw;
         }
         return rows.Count;
+    }
+
+    /// <summary>The physical columns of the table's File fields (their values are written by the files command, never by a copy).</summary>
+    public static List<string> FileColumns(IReadOnlyList<AppField> fields) =>
+        fields.Where(f => f.Fid.HasValue && !f.IsDeleted && !f.IsSystem && f.TypeCode == "File")
+              .Select(f => PhysicalNaming.ColumnName(f.Fid!.Value)).Distinct().ToList();
+
+    /// <summary>Loads and syncs replace rows by Record ID. A row in the way that the migration didn't copy (its PublicId isn't the
+    /// stable one) was created in PowerBase, and the same Record ID now names a different QuickBase record: replacing it would
+    /// destroy a PowerBase record, so nothing is written and the operator decides.</summary>
+    private static async Task EnsureNoPowerBaseRecordsAsync(SqlConnection conn, SqlTransaction tx, AppTable table, string where, object args, CancellationToken ct)
+    {
+        var rows = await conn.QueryAsync<(long Id, Guid PublicId)>(new CommandDefinition(
+            $"SELECT Id, PublicId FROM {PhysicalNaming.FullTableName(table.Id)} WITH (UPDLOCK, HOLDLOCK) WHERE {where}", args, tx, commandTimeout: 600, cancellationToken: ct));
+        var foreign = rows.Where(r => r.PublicId != StablePublicId(table.Id, r.Id)).Select(r => r.Id).OrderBy(id => id).ToList();
+        if (foreign.Count > 0) throw new QbmRecordIdCollisionException(table.Name, foreign);
     }
 
     /// <summary>Final sync: marks records deleted (IsDeleted = 1), the way PowerBase deletes a record, and removes them from
@@ -247,4 +280,13 @@ public sealed class QbmChunkLoader(ITenantConnectionFactory connections, IEncryp
         }
         return sha.GetHashAndReset();
     }
+}
+
+/// <summary>A load or sync would replace records created in PowerBase that hold the same Record IDs as QuickBase records.</summary>
+public sealed class QbmRecordIdCollisionException(string table, IReadOnlyList<long> ids)
+    : InvalidOperationException($"{table}: Record ID# {string.Join(", ", ids.Take(20))}{(ids.Count > 20 ? $" and {ids.Count - 20} more" : "")} " +
+        "were created in PowerBase after the load, and QuickBase now has its own records with these ids. Nothing was written. " +
+        "Records must not be created in PowerBase before switch-over; move or delete those PowerBase records (after checking with the app owner), then sync again.")
+{
+    public IReadOnlyList<long> Ids { get; } = ids;
 }

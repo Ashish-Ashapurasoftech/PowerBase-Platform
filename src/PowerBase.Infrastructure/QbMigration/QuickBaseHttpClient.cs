@@ -19,6 +19,8 @@ public sealed record QuickBaseClientOptions
     public TimeSpan RequestTimeout { get; init; } = TimeSpan.FromSeconds(60);
     public int MaxRateLimitRetries { get; init; } = 10;
     public int MaxServerErrorRetries { get; init; } = 5;
+    /// <summary>Per-request timeout for file downloads (a file can be up to QuickBase's attachment limit).</summary>
+    public TimeSpan FileTimeout { get; init; } = TimeSpan.FromMinutes(5);
 }
 
 /// <summary>QuickBase took too long twice in a row; the caller halves the range (QuickBase's own advice).</summary>
@@ -125,7 +127,27 @@ public sealed class QuickBaseHttpClient : IQuickBaseClient
         return new QbQueryPage(rows, meta.GetProperty("totalRecords").GetInt32(), meta.GetProperty("numRecords").GetInt32(), meta.GetProperty("skip").GetInt32());
     }
 
-    private async Task<JsonDocument> SendAsync(Func<HttpRequestMessage> build, CancellationToken ct)
+    /// <summary>The bytes of one version of a file attachment (GET /v1/files/{table}/{record}/{field}/{version}, which answers base64),
+    /// through the same rate limiter and retry rules as every other call. Files can be large, so the timeout is the longer
+    /// <see cref="QuickBaseClientOptions.FileTimeout"/>.</summary>
+    public Task<byte[]> DownloadFileAsync(string tableId, long recordId, int fieldId, int versionNumber, CancellationToken ct = default) =>
+        SendAsync(() => new HttpRequestMessage(HttpMethod.Get,
+                $"files/{Uri.EscapeDataString(tableId)}/{recordId.ToString(CultureInfo.InvariantCulture)}/{fieldId.ToString(CultureInfo.InvariantCulture)}/{versionNumber.ToString(CultureInfo.InvariantCulture)}"),
+            async (response, token) => DecodeFile(await response.Content.ReadAsStringAsync(token)), _options.FileTimeout, ct);
+
+    /// <summary>QuickBase sends a file's content as base64 text.</summary>
+    public static byte[] DecodeFile(string body)
+    {
+        try { return Convert.FromBase64String(body.Trim().Trim('"')); }
+        catch (FormatException) { throw new QuickBaseRequestException(200, "QuickBase sent file content that is not base64."); }
+    }
+
+    private Task<JsonDocument> SendAsync(Func<HttpRequestMessage> build, CancellationToken ct) =>
+        SendAsync(build, async (response, token) => await JsonDocument.ParseAsync(await response.Content.ReadAsStreamAsync(token), cancellationToken: token),
+            _options.RequestTimeout, ct);
+
+    private async Task<T> SendAsync<T>(Func<HttpRequestMessage> build, Func<HttpResponseMessage, CancellationToken, Task<T>> read, TimeSpan requestTimeout,
+        CancellationToken ct)
     {
         var rateLimited = 0;
         var serverErrors = 0;
@@ -140,14 +162,14 @@ public sealed class QuickBaseHttpClient : IQuickBaseClient
 
             HttpResponseMessage response;
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            timeout.CancelAfter(_options.RequestTimeout);
+            timeout.CancelAfter(requestTimeout);
             try
             {
                 response = await _http.SendAsync(request, HttpCompletionOption.ResponseContentRead, timeout.Token);
             }
             catch (OperationCanceledException) when (!ct.IsCancellationRequested)
             {
-                if (++timeouts > 1) throw new QuickBaseTimeoutException($"{request.RequestUri} timed out twice ({_options.RequestTimeout.TotalSeconds:0} s).");
+                if (++timeouts > 1) throw new QuickBaseTimeoutException($"{request.RequestUri} timed out twice ({requestTimeout.TotalSeconds:0} s).");
                 _logger.LogWarning("QuickBase timed out on {Uri}; retrying in 15 s", request.RequestUri);
                 await _delay(TimeSpan.FromSeconds(15), ct);
                 continue;
@@ -163,10 +185,7 @@ public sealed class QuickBaseHttpClient : IQuickBaseClient
             using (response)
             {
                 if (response.IsSuccessStatusCode)
-                {
-                    var stream = await response.Content.ReadAsStreamAsync(ct);
-                    return await JsonDocument.ParseAsync(stream, cancellationToken: ct);
-                }
+                    return await read(response, ct);
 
                 var status = (int)response.StatusCode;
                 var text = await response.Content.ReadAsStringAsync(ct);

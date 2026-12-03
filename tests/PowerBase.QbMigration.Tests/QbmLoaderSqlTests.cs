@@ -240,6 +240,43 @@ public sealed class QbmLoaderSqlTests : IAsyncLifetime
     }
 
     [SqlFact]
+    public async Task A_record_created_in_PowerBase_is_never_replaced_by_a_QuickBase_record_with_the_same_id()
+    {
+        var chunk = await ChunkAsync(1, 1000);
+        await _loader.LoadAsync(1, Table(PlainApp), _fields, chunk, new QbRange(1, 1000), [R(3, "a")]);
+        await _state.FinalizeTableAsync(_tableId);
+        await using var c = new SqlConnection(SqlDb.ConnectionString);
+        var personId = await c.ExecuteScalarAsync<long>($"INSERT INTO {DataTable} (f_6) OUTPUT INSERTED.Id VALUES ('made by a person')");
+
+        // The sync's upsert of a new QuickBase record with that id, and a load of a chunk over it, both refuse and write nothing.
+        var upsert = () => _loader.UpsertAsync(1, Table(PlainApp), _fields, [R(3, "a2"), R(personId, "from QuickBase")]);
+        (await upsert.Should().ThrowAsync<QbmRecordIdCollisionException>()).Which.Ids.Should().Equal(personId);
+        var next = await ChunkAsync(personId, personId + 100);
+        var load = () => _loader.LoadAsync(1, Table(PlainApp), _fields, next, new QbRange(personId, personId + 100), [R(personId, "from QuickBase")]);
+        await load.Should().ThrowAsync<QbmRecordIdCollisionException>();
+
+        (await c.ExecuteScalarAsync<string>($"SELECT f_6 FROM {DataTable} WHERE Id = @personId", new { personId })).Should().Be("made by a person");
+        (await c.ExecuteScalarAsync<string>($"SELECT f_6 FROM {DataTable} WHERE Id = 3")).Should().Be("a"); // the batch rolled back whole
+    }
+
+    [SqlFact]
+    public async Task A_sync_copy_keeps_the_file_attachments_the_files_command_wrote()
+    {
+        await using var c = new SqlConnection(SqlDb.ConnectionString);
+        await c.ExecuteAsync($"ALTER TABLE {DataTable} ADD f_10 NVARCHAR(MAX) NULL");
+        var fields = _fields.Append(Pb(10, "File", "Attachment")).ToList();
+        var chunk = await ChunkAsync(1, 100);
+        await _loader.LoadAsync(1, Table(PlainApp), fields, chunk, new QbRange(1, 100), [R(3, "a"), R(4, "b")]);
+        await c.ExecuteAsync($"UPDATE {DataTable} SET f_10 = '{{\"name\":\"x.pdf\"}}' WHERE Id = 3");
+
+        await _loader.UpsertAsync(1, Table(PlainApp), fields, [R(3, "a2"), R(4, "b2")]);
+
+        (await c.ExecuteScalarAsync<string>($"SELECT f_6 FROM {DataTable} WHERE Id = 3")).Should().Be("a2");
+        (await c.ExecuteScalarAsync<string>($"SELECT f_10 FROM {DataTable} WHERE Id = 3")).Should().Be("{\"name\":\"x.pdf\"}");
+        (await c.ExecuteScalarAsync<string?>($"SELECT f_10 FROM {DataTable} WHERE Id = 4")).Should().BeNull();
+    }
+
+    [SqlFact]
     public async Task A_destination_with_rows_is_reported_so_the_run_can_refuse_it()
     {
         (await _state.CountRowsAsync(_tableId)).Should().Be(0);
@@ -308,6 +345,10 @@ public sealed class QbmLoaderSqlTests : IAsyncLifetime
 
         await _loader.UpsertAsync(1, Table(PlainApp), _fields, [R(4, "b2")]);
         (await _state.LiveIdsAsync(_tableId)).Should().Equal(3, 4);
+
+        // Loaded records carry the stable public id, so the sync's delete check counts them as migrated.
+        var rows = await _state.LiveRowsAsync(_tableId);
+        QbmSyncer.MigratedIds(_tableId, rows).Should().Equal(3, 4);
     }
 
     [SqlFact]

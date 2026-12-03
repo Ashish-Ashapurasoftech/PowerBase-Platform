@@ -28,6 +28,15 @@ public sealed class QbmPowerBaseReader(ITenantConnectionFactory tenant, Func<Sql
             new { appId }, cancellationToken: ct))).ToList();
     }
 
+    /// <summary>The app's PublicId, which PowerBase's API routes use.</summary>
+    public async Task<Guid> AppPublicIdAsync(long appId, CancellationToken ct = default)
+    {
+        await using var conn = await tenant.CreateAsync(ct);
+        return await conn.QuerySingleOrDefaultAsync<Guid?>(new CommandDefinition(
+            "SELECT PublicId FROM meta.App WHERE Id = @appId AND IsDeleted = 0", new { appId }, cancellationToken: ct))
+            ?? throw new InvalidOperationException($"App {appId} does not exist.");
+    }
+
     public async Task<IReadOnlyList<AppField>> FieldsAsync(long tableId, CancellationToken ct = default)
     {
         await using var conn = await tenant.CreateAsync(ct);

@@ -150,7 +150,7 @@ public class QbmReportRulesTests
 
         stream.Position = 0;
         using var wb = new XLWorkbook(stream);
-        wb.Worksheets.Select(w => w.Name).Should().Equal("Summary", "Tables", "Not Migrated", "Broken Links", "Fields", "Chunks", "Issues", "Users", "Dead Letters");
+        wb.Worksheets.Select(w => w.Name).Should().Equal("Summary", "Tables", "Not Migrated", "Broken Links", "Computed Values", "Fields", "Chunks", "Issues", "Users", "Dead Letters");
         var summary = wb.Worksheet("Summary");
         var cells = summary.RangeUsed()!.Rows().Where(r => !r.Cell(2).IsEmpty()).GroupBy(r => r.Cell(1).GetString()).ToDictionary(g => g.Key, g => g.First().Cell(2));
         cells["QuickBase records"].GetDouble().Should().Be(1_000_002);

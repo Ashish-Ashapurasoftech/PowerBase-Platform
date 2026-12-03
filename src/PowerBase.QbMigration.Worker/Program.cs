@@ -11,24 +11,31 @@ using PowerBase.QbMigration.Worker;
 //            [--activate-tenant-members]   also activate inactive tenant memberships of existing accounts QuickBase lists as Registered
 //   finalize --run <id>
 //   validate --run <id> [--sample 1.0]           gates 3, 4, 7 (sample 1 = compare every record)
+//            [--gate6 [--gate6-sample 50] [--api <PowerBase API url>]]   also gate 6 (informational, never fails validate)
+//   gate6    --run <id> [--gate6-sample 50] [--api <PowerBase API url>]   computed values (formula/lookup/summary) of sampled
+//            records, QuickBase against the PowerBase API; needs PowerBase:ApiToken; read-only, informational
 //   reindex  --run <id> --api <PowerBase API url>  needs PowerBase:ApiToken (super admin user token)
 //   report   --run <id> [--out <folder or .xlsx>]   Excel report of every run of that app
 //
 // Operator commands (docs/qb-migration/operator-guide.md):
 //   migrate  --qb-app <dbid> --pb-app <id> --run-as <userId> [--new]   start (or continue the latest run of that app)
-//   migrate  --run <id>                          continue a run: users -> plan -> load -> finalize -> validate -> reindex -> report
+//   migrate  --run <id>                          continue a run: users -> plan -> load -> finalize -> validate -> reindex -> gate 6 -> report
 //            [--qbl <QBL export file>] [--api <PowerBase API url>] [--skip-users] [--allow-super-users] [--activate-tenant-members]
 //            --api must be https and the PowerBase API host (or one in PowerBase:AllowedApiHosts)
 //            [--queue local|servicebus] [--sample 1.0] [--out <folder or .xlsx>]
 //   pause | resume | stop  --run <id>            the running worker finishes the chunks in progress first
 //   status   --run <id>                          progress, speed, dead letters, chunks to fix first
 //   retry-dlq --run <id> [--list] [--chunk <id,id>] [--no-continue]   retry chunks the queue gave up on, then continue
-//   sync     --run <id> [--dry-run] [--no-deletes] [--max-delete-percent 5] [--since <UTC time>] [--overwrite-powerbase-changes]
-//            final sync: new, changed and deleted QuickBase records since the load (or the last sync), then finalize
+//   sync     --run <id> [--dry-run] [--no-deletes] [--max-delete-percent 5] [--since <UTC time>] [--overwrite-powerbase-changes] [--api <url>]
+//            final sync: new, changed and deleted QuickBase records since the load (or the last sync), then finalize;
+//            with --api the tables it changed are reindexed in search
+//   files    --run <id> [--dry-run] [--table <QuickBase table id>] [--api <PowerBase API url>] [--verify]
+//            copy file attachments (every version) through PowerBase's upload API (PowerBase:ApiToken); run after the load and
+//            again after a final sync. --verify reads each uploaded file back and compares the bytes.
 if (args.Length == 0 || args[0] is "-h" or "--help")
 {
-    Console.WriteLine("commands: migrate | pause | resume | stop | status | retry-dlq | report | sync");
-    Console.WriteLine("          init | map | plan | run | users | finalize | validate | reindex   (see Program.cs for options)");
+    Console.WriteLine("commands: migrate | pause | resume | stop | status | retry-dlq | report | sync | files");
+    Console.WriteLine("          init | map | plan | run | users | finalize | validate | gate6 | reindex   (see Program.cs for options)");
     return 0;
 }
 
@@ -66,7 +73,9 @@ try
         case "users": return await commands.UsersAsync(Required("run"), options.GetValueOrDefault("qbl"), options.ContainsKey("apply"),
             options.ContainsKey("allow-super-users"), options.ContainsKey("activate-tenant-members"), cts.Token);
         case "finalize": return await commands.FinalizeAsync(Required("run"), cts.Token) ? 0 : 2;
-        case "validate": return await commands.ValidateAsync(Required("run"), double.Parse(options.GetValueOrDefault("sample") ?? "1", System.Globalization.CultureInfo.InvariantCulture), cts.Token) ? 0 : 2;
+        case "validate": return await commands.ValidateAsync(Required("run"), double.Parse(options.GetValueOrDefault("sample") ?? "1", System.Globalization.CultureInfo.InvariantCulture), cts.Token,
+            options.ContainsKey("gate6"), options.GetValueOrDefault("api"), (int)(Optional("gate6-sample") ?? Commands.DefaultGate6Sample)) ? 0 : 2;
+        case "gate6": return await commands.Gate6Async(Required("run"), options.GetValueOrDefault("api"), (int)(Optional("gate6-sample") ?? Commands.DefaultGate6Sample), cts.Token);
         case "reindex": await commands.ReindexAsync(Required("run"), Text("api"), cts.Token); break;
         case "report": await commands.ReportAsync(Required("run"), options.GetValueOrDefault("out"), cts.Token); break;
         case "migrate":
@@ -86,7 +95,10 @@ try
                 options.GetValueOrDefault("since") is { Length: > 0 } since
                     ? DateTime.Parse(since, System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.AdjustToUniversal | System.Globalization.DateTimeStyles.AssumeUniversal)
                     : null,
-                options.ContainsKey("overwrite-powerbase-changes"), queue, cts.Token);
+                options.ContainsKey("overwrite-powerbase-changes"), queue, cts.Token, options.GetValueOrDefault("api"));
+        case "files":
+            return await commands.FilesAsync(Required("run"), options.ContainsKey("dry-run"), options.GetValueOrDefault("table"),
+                options.GetValueOrDefault("api"), options.ContainsKey("verify"), cts.Token);
         default: Console.Error.WriteLine($"Unknown command '{args[0]}'."); return 1;
     }
     return 0;

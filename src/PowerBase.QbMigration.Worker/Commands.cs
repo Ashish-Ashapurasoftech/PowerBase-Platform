@@ -13,7 +13,7 @@ namespace PowerBase.QbMigration.Worker;
 
 /// <summary>The worker's commands. Each one is safe to run again: map/plan refuse to redo a planned table, run skips done
 /// chunks, and every chunk write replaces its own range.</summary>
-public sealed class Commands(Composition c)
+public sealed partial class Commands(Composition c)
 {
     private readonly ILogger _log = c.Logs.CreateLogger("qbm");
     // Tables the last ContextsAsync skipped because their fields no longer match.
@@ -208,7 +208,9 @@ public sealed class Commands(Composition c)
     }
 
     /// <summary>The load itself. Returns true when no chunk is left. Honours pause/stop between chunks.</summary>
-    private async Task<bool> LoadAsync(long runId, string queue, bool reload, QbRunControl control, CancellationToken ct)
+    /// <param name="ignoreBlocked">Final sync: chunks of tables that are blocked (fields changed since map) can't load and don't
+    /// count as left; those tables are reported and skipped by the sync instead of stopping every other table's sync.</param>
+    private async Task<bool> LoadAsync(long runId, string queue, bool reload, QbRunControl control, CancellationToken ct, bool ignoreBlocked = false)
     {
         var state = c.State();
         var run = await state.RunAsync(runId, ct);
@@ -237,6 +239,13 @@ public sealed class Commands(Composition c)
         else await RunLocalAsync(pending, contexts, processor, workers, control, ct);
 
         var left = await state.PendingChunksAsync(runId, ct);
+        if (ignoreBlocked && !control.Stopped)
+        {
+            var blocked = left.Where(ch => !contexts.ContainsKey(ch.TableMapId)).ToList();
+            if (blocked.Count > 0)
+                _log.LogWarning("Run {Run}: {Count} chunks of blocked tables can't load (fields changed since map); those tables are not synced", runId, blocked.Count);
+            left = left.Where(ch => contexts.ContainsKey(ch.TableMapId)).ToList();
+        }
         if (control.Stopped)
             _log.LogWarning("Run {Run}: stopped by an operator; {Left} chunks not done. Start again to continue.", runId, left.Count);
         else
@@ -672,10 +681,13 @@ public sealed class Commands(Composition c)
 
     /// <summary>Gates 3, 4 and 7 for every loaded table: every value compared with QuickBase (sample 1 = all chunks),
     /// references resolve, encrypted columns hold ciphertext. A table that passes is marked validated.</summary>
-    public async Task<bool> ValidateAsync(long runId, double sample, CancellationToken ct)
+    /// <param name="gate6">Also gate 6 (computed values, informational: it doesn't change the result).</param>
+    public async Task<bool> ValidateAsync(long runId, double sample, CancellationToken ct, bool gate6 = false, string? apiUrl = null, int gate6Sample = DefaultGate6Sample)
     {
         await using var runLock = await LockAsync(runId, ct);
-        return await ValidateCoreAsync(runId, sample, ct);
+        var passed = await ValidateCoreAsync(runId, sample, ct);
+        if (gate6) await Gate6CoreAsync(runId, apiUrl, gate6Sample, ct);
+        return passed;
     }
 
     private async Task<bool> ValidateCoreAsync(long runId, double sample, CancellationToken ct)
@@ -711,28 +723,96 @@ public sealed class Commands(Composition c)
 
     /// <summary>Puts the migrated records into search through PowerBase's own admin backfill endpoint (POST admin/search/backfill),
     /// one call per table. Needs the PowerBase API URL and a super admin's user token (PowerBase:ApiToken, never in appsettings).</summary>
-    public async Task ReindexAsync(long runId, string apiUrl, CancellationToken ct)
+    /// <param name="onlyTableMapIds">Only these tables (the ones a sync changed); null = every loaded table.</param>
+    public async Task ReindexAsync(long runId, string apiUrl, CancellationToken ct, IReadOnlySet<long>? onlyTableMapIds = null)
     {
         var token = c.Config["PowerBase:ApiToken"];
         if (string.IsNullOrWhiteSpace(token)) throw new InvalidOperationException("PowerBase:ApiToken (a super admin's user token) is required.");
         var baseUri = QbmSafety.ApiUri(apiUrl, c.Config["PowerBase:AllowedApiHosts"]);
         using var http = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false }) { BaseAddress = baseUri };
         http.DefaultRequestHeaders.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", token);
+        var started = 0;
         foreach (var t in await c.State().TableMapsAsync(runId, ct))
         {
-            if (t.Status is not ("loaded" or "validated")) continue;
+            // A table the sync just wrote is reindexed whatever its status (a failed gate doesn't undo what was written).
+            if (onlyTableMapIds is not null ? !onlyTableMapIds.Contains(t.Id) : t.Status is not ("loaded" or "validated")) continue;
+            started++;
             using var response = await http.PostAsync($"admin/search/backfill?tableId={t.PbTableId}&tenantId={c.TenantId}", null, ct);
             var body = await response.Content.ReadAsStringAsync(ct);
             if (!response.IsSuccessStatusCode) throw new InvalidOperationException($"Backfill for table {t.PbTableId} failed: {(int)response.StatusCode} {body}");
             _log.LogInformation("{Table}: search backfill started ({Status}); check GET admin/search/backfill/status", t.QbTableName, (int)response.StatusCode);
         }
+        _log.LogInformation("Search: {Count} table backfill(s) started", started);
+    }
+
+    /// <summary>Copies QuickBase file attachments (every version) into the loaded records' PowerBase File fields through PowerBase's
+    /// upload API (PowerBase:ApiToken; --api defaults to the PowerBase API host). Run after the load, and again after a final sync
+    /// (a sync rewrites changed records without their files). Safe to repeat: records already holding the same versions are skipped.
+    /// --dry-run only counts. Returns 0 when every file was copied, 2 when some were not, 1 if PowerBase refused the token.</summary>
+    public async Task<int> FilesAsync(long runId, bool dryRun, string? qbTableId, string? apiUrl, bool verify, CancellationToken ct)
+    {
+        var state = c.State();
+        var run = await state.RunAsync(runId, ct);
+        var tables = (await state.TableMapsAsync(runId, ct)).Where(t => qbTableId is null || t.QbTableId == qbTableId).ToList();
+        if (qbTableId is not null && tables.Count == 0) throw new ArgumentException($"QuickBase table '{qbTableId}' is not in run {runId}.");
+
+        QbmPowerBaseFiles? files = null;
+        using var http = dryRun ? null : new HttpClient(new HttpClientHandler { AllowAutoRedirect = false })
+            { BaseAddress = QbmSafety.ApiUri(apiUrl ?? $"https://{QbmSafety.DefaultApiHost}/", c.Config["PowerBase:AllowedApiHosts"]), Timeout = TimeSpan.FromMinutes(10) };
+        if (http is not null)
+        {
+            var token = c.Config["PowerBase:ApiToken"];
+            if (string.IsNullOrWhiteSpace(token)) throw new InvalidOperationException("PowerBase:ApiToken (the migration's PowerBase API token) is required.");
+            http.DefaultRequestHeaders.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", token);
+            files = new QbmPowerBaseFiles(http, await c.PowerBase().AppPublicIdAsync(run.PbAppId, ct));
+        }
+
+        await using var runLock = await LockAsync(runId, ct);
+        var qb = c.QuickBase();
+        var pb = c.PowerBase();
+        var migrator = new QbmFileMigrator(c.TenantId, c.Tenant, c.Encryption, qb, files, _log);
+        var total = new QbmFileMigrator.Counts();
+        foreach (var t in tables)
+        {
+            if (t.Status is not ("loaded" or "validated"))
+            {
+                if (qbTableId is not null) _log.LogWarning("{Table}: status {Status}; files are copied only into loaded tables", t.QbTableId, t.Status);
+                continue;
+            }
+            var pbFields = await pb.FieldsAsync(t.PbTableId, ct);
+            var fileFields = QbFieldMapper.FileFields(QbFieldMapper.Map(await qb.GetFieldsAsync(t.QbTableId, ct), pbFields));
+            var table = new AppTable { Id = t.PbTableId, AppId = run.PbAppId, Name = t.QbTableName };
+            foreach (var m in fileFields)
+            {
+                var issues = new List<QbIssue>();
+                QbmFileMigrator.Counts counts;
+                try
+                {
+                    counts = await migrator.CopyFieldAsync(t.QbTableId, table, pbFields.Single(f => f.Fid == m.PbFid), new(dryRun, verify,
+                        MaxUploadBytes: c.Config.GetValue("Migration:MaxFileUploadBytes", QbmFileMigrator.DefaultMaxUploadBytes)), issues, ct);
+                }
+                catch (QbmApiAuthException ex)
+                {
+                    _log.LogError("Stopped: {Error}", ex.Message);
+                    await state.AddIssuesAsync(runId, t.Id, null, [.. issues, new("error", "QBM_FILE_AUTH_REFUSED", ex.Message, null, m.Qb.Id)], ct);
+                    return 1;
+                }
+                total.Add(counts);
+                _log.LogInformation("{Table} field {Fid}{Dry}: {Counts}", t.QbTableId, m.Qb.Id, dryRun ? " (dry run)" : "", counts);
+                if (dryRun) continue;
+                issues.Add(new(counts.Failed > 0 ? "error" : "info", "QBM_FILE_COPIED", $"Field {m.Qb.Id}: {counts}", null, m.Qb.Id));
+                await state.AddIssuesAsync(runId, t.Id, null, issues, ct);
+            }
+        }
+        _log.LogInformation("Files{Dry}: {Counts}", dryRun ? " (dry run, nothing written)" : "", total);
+        return total.Failed > 0 ? 2 : 0;
     }
 
     /// <summary>Final sync before switch-over (docs/qb-migration/operator-guide.md): loads records created in QuickBase since the
     /// plan, copies again the records changed since the load (or the last sync), marks deleted the records QuickBase no
     /// longer has, then finalizes (gates 1 and 2). --dry-run only counts. Safe to run as often as wanted.</summary>
     public async Task<int> SyncAsync(long runId, bool dryRun, bool deletes, int maxDeletePercent, DateTime? sinceUtc, bool overwritePowerBase,
-        string queue, CancellationToken ct)
+        string queue, CancellationToken ct, string? apiUrl = null)
     {
         await using var runLock = await LockAsync(runId, ct);
         await ClearStopAsync(runId, ct);
@@ -762,7 +842,7 @@ public sealed class Commands(Composition c)
         {
             _log.LogInformation("Step: records created in QuickBase since the plan");
             await ExtendAsync(runId, c.Config.GetValue("Migration:RowsPerChunk", 12000), ct);
-            if (!await LoadAsync(runId, queue, reload: false, control, ct))
+            if (!await LoadAsync(runId, queue, reload: false, control, ct, ignoreBlocked: true))
             {
                 if (control.Stopped) return ExitStopped;
                 _log.LogError("Run {Run}: some chunks failed; see 'status --run {Run}' and 'retry-dlq --run {Run}', then sync again", runId, runId, runId);
@@ -777,6 +857,7 @@ public sealed class Commands(Composition c)
         var problems = _blockedTables.Count > 0 || (dryRun && conflicts && !overwritePowerBase);
         if (_blockedTables.Count > 0) _log.LogError("Not synced (fields changed since map): {Tables}", string.Join(", ", _blockedTables));
         long changedTotal = 0, deletedTotal = 0, newTotal = 0;
+        var touched = new HashSet<long>();
         foreach (var (tableMapId, ctx) in contexts)
         {
             if (!await control.WaitUntilAllowedAsync(ct)) { _log.LogWarning("Run {Run}: stopped during sync", runId); return ExitStopped; }
@@ -794,6 +875,7 @@ public sealed class Commands(Composition c)
             var recopy = overwritePowerBase ? conflictIds.GetValueOrDefault(tableMapId) ?? [] : [];
             var r = await syncer.SyncTableAsync(ctx, end, options, ct, recopy);
             changedTotal += r.Changed; deletedTotal += r.Deleted ?? 0; newTotal += created;
+            if (created > 0 || r.Changed > 0 || r.Deleted > 0) touched.Add(tableMapId);
             problems |= r.Blocked is not null;
             var summary = dryRun
                 ? $"Dry run: {created} new, {r.Changed} changed, {(r.Deleted is { } d ? d.ToString() : "not checked")} deleted in QuickBase since the load."
@@ -809,6 +891,19 @@ public sealed class Commands(Composition c)
 
         _log.LogInformation("Step: finalize");
         problems |= !await FinalizeCoreAsync(runId, ct);
+
+        // PowerBase is asked to update search for every written record (meta.SearchOutbox), but encrypted apps read their grids
+        // from search, so the tables the sync changed are reindexed too: the outbox alone has been seen not to drain.
+        if (touched.Count == 0)
+            _log.LogInformation("Search: nothing changed, nothing to reindex.");
+        else if (string.IsNullOrWhiteSpace(apiUrl))
+            _log.LogWarning("Search not reindexed for the {Count} changed table(s): no --api <PowerBase API url>. Run 'reindex --run {Run} --api <url>' " +
+                            "(encrypted apps show the old values in reports until then).", touched.Count, runId);
+        else
+        {
+            _log.LogInformation("Step: reindex the {Count} changed table(s)", touched.Count);
+            await ReindexAsync(runId, apiUrl, ct, touched);
+        }
         _log.LogInformation("Next: 'validate --run {Run} --sample <0..1>' to compare values again, then 'report --run {Run}'.", runId, runId);
         return problems ? ExitGatesFailed : ExitOk;
     }
@@ -827,7 +922,10 @@ public sealed class Commands(Composition c)
         var found = false;
 
         // Field changes can rewrite values without touching the records' Date Modified (a type change can empty a column).
-        var fieldChanges = activity.Where(a => a.EntityType == "AppField").ToList();
+        // Only from the first load on: an empty table has no load time and reads from the run's creation, which would take in the
+        // app's own setup (the QBL import creates every field minutes before the run).
+        var fieldsFrom = await state.FirstLoadAsync(run.Id, ct) is { } firstLoad ? firstLoad.AddMinutes(-10) : DateTime.MinValue;
+        var fieldChanges = activity.Where(a => a.EntityType == "AppField" && a.OccurredOn >= fieldsFrom).ToList();
         if (fieldChanges.Count > 0)
         {
             found = true;
@@ -928,6 +1026,9 @@ public sealed class Commands(Composition c)
                 await ReindexAsync(id, api, ct);
                 await c.State().AddIssuesAsync(id, null, null, [new("info", "QBM_REINDEX", $"Search reindex started for every loaded table on {DateTime.UtcNow:u}.")], ct);
             }
+            // Gate 6 after the reindex and outside the result: computed values are informational.
+            if (!await NextAsync("gate 6 (computed values)")) return ExitStopped;
+            await TryGate6Async(id, api, ct);
             return ok ? ExitOk : ExitGatesFailed;
         }
 

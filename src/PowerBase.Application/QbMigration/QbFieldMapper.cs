@@ -73,7 +73,7 @@ public static class QbFieldMapper
 
         if (pb is null)
             return qb.FieldType.Equals("file", StringComparison.OrdinalIgnoreCase)
-                ? new(qb, null, null, QbFieldAction.Skip, "File attachments move in the pilot stage.")
+                ? new(qb, null, null, QbFieldAction.Skip, "No PowerBase File field with this number; its attachments are not copied.")
                 : new(qb, null, null, QbFieldAction.Block, $"No PowerBase field with number {qb.Id}; the QBL import skipped or renumbered it.");
 
         if (pb.Description?.StartsWith(PlaceholderMarker, StringComparison.Ordinal) == true)
@@ -85,7 +85,9 @@ public static class QbFieldMapper
         if (PhysicalNaming.IsRangeTypeCode(pb.TypeCode))
             return new(qb, pb.Fid, pb.TypeCode, QbFieldAction.Block, $"{pb.TypeCode} has no QuickBase equivalent.");
         if (pb.TypeCode == "File")
-            return new(qb, pb.Fid, pb.TypeCode, QbFieldAction.Skip, "File attachments move in the pilot stage.");
+            return qb.FieldType.Equals("file", StringComparison.OrdinalIgnoreCase)
+                ? new(qb, pb.Fid, pb.TypeCode, QbFieldAction.Skip, FilesCommandReason)
+                : new(qb, pb.Fid, pb.TypeCode, QbFieldAction.Skip, $"QuickBase type '{qb.FieldType}' is not a file attachment; the PowerBase File field is left empty.");
         if (!Compatible.TryGetValue(qb.FieldType, out var allowed) || !allowed.Contains(pb.TypeCode))
             return new(qb, pb.Fid, pb.TypeCode, QbFieldAction.Block, $"QuickBase type '{qb.FieldType}' can't be written into PowerBase {pb.TypeCode}.");
 
@@ -102,6 +104,14 @@ public static class QbFieldMapper
         var part = idx >= 0 ? label[(idx + 1)..] : label;
         return AddressParts.KeyOf(part);
     }
+
+    /// <summary>Why the load skips a QuickBase file field that has a PowerBase File field: the files command copies it.</summary>
+    public const string FilesCommandReason = "File attachments are copied by the files command after the load.";
+
+    /// <summary>The QuickBase file fields whose attachments the files command copies (a PowerBase File field with the same number).</summary>
+    public static IReadOnlyList<QbFieldMapping> FileFields(IReadOnlyList<QbFieldMapping> mappings) =>
+        mappings.Where(m => m.Action == QbFieldAction.Skip && m.PbFid is not null && m.PbTypeCode == "File"
+                            && m.Qb.FieldType.Equals("file", StringComparison.OrdinalIgnoreCase)).ToList();
 
     /// <summary>A table is safe to load only when no field is blocked.</summary>
     public static bool IsLoadable(IReadOnlyList<QbFieldMapping> mappings) => mappings.All(m => m.Action != QbFieldAction.Block);

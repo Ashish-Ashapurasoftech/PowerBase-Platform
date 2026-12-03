@@ -113,10 +113,19 @@ public sealed class QbmSyncer(IQuickBaseClient client, QbmChunkLoader loader, Qb
         return written;
     }
 
+    /// <summary>The ids of the live rows the migration copied from QuickBase (public id = the stable id the loader gives them),
+    /// in id order. Rows created in PowerBase have a random public id and are never candidates for "deleted in QuickBase".</summary>
+    public static List<long> MigratedIds(long pbTableId, IEnumerable<(long Id, Guid PublicId)> rows) =>
+        rows.Where(r => r.PublicId == QbmChunkLoader.StablePublicId(pbTableId, r.Id)).Select(r => r.Id).OrderBy(id => id).ToList();
+
     private async Task<(int? Deleted, string? Blocked)> DeletesAsync(QbmTableContext ctx, Options options, CancellationToken ct)
     {
         var qbIds = await new QbKeysetReader(client).RecordIdsAsync(ctx.QbTableId, ct);
-        var pbIds = await store.LiveIdsAsync(ctx.PbTable.Id, ct);
+        // Only records the migration copied can have been deleted in QuickBase: one created in PowerBase was never there.
+        var rows = await store.LiveRowsAsync(ctx.PbTable.Id, ct);
+        var pbIds = MigratedIds(ctx.PbTable.Id, rows);
+        if (pbIds.Count < rows.Count)
+            logger.LogInformation("{Table}: {Count} records created in PowerBase are left alone by the delete check", ctx.PbTable.Name, rows.Count - pbIds.Count);
         var gone = QbKeysetReader.Missing(qbIds, pbIds);
         if (gone.Count == 0) return (0, null);
 

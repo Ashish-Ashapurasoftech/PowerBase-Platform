@@ -27,6 +27,8 @@ public sealed record QbmReport
     public IReadOnlyList<Attachment> Attachments { get; init; } = [];
     public IReadOnlyList<User> Users { get; init; } = [];
     public IReadOnlyList<DeadLetter> DeadLetters { get; init; } = [];
+    /// <summary>Gate 6 (computed values) issues of each table's latest gate 6 check (QbmReportRules.CurrentGate6).</summary>
+    public IReadOnlyList<Issue> Gate6Issues { get; init; } = [];
     /// <summary>QuickBase tables with no PowerBase table (QBM_TABLE_NOT_FOUND).</summary>
     public IReadOnlyList<string> TablesNotFound { get; init; } = [];
 
@@ -78,9 +80,14 @@ public static class QbmReportRules
 
     /// <summary>Whether an issue still describes the data. Validations append their findings, so only those of a table's latest
     /// validation are current; a field plan belongs to the run that loaded the table.</summary>
+    /// <param name="gate6Latest">Per table map: when its latest gate 6 check was logged (<see cref="Gate6Latest"/>).</param>
     public static (string State, string Note) StateOf(QbmReport.Issue issue, IReadOnlyDictionary<long, QbmReport.Table> tablesByMap,
-        IReadOnlySet<string> loadedQbTables)
+        IReadOnlySet<string> loadedQbTables, IReadOnlyDictionary<long, DateTime>? gate6Latest = null)
     {
+        if (QbComputedCheck.Codes.Contains(issue.Code))
+            return IsCurrentGate6(issue, gate6Latest ?? new Dictionary<long, DateTime>())
+                ? (issue.Code == QbComputedCheck.Summary ? Info : Current, "Gate 6 is informational; see Computed Values.")
+                : (Superseded, "From an earlier gate 6 check; the latest one is on Computed Values.");
         var owned = issue.TableMapId is { } id && tablesByMap.ContainsKey(id);
         var table = owned ? tablesByMap[issue.TableMapId!.Value] : null;
         if (issue.Code == "QBM_TABLE_IN_OTHER_RUN")
@@ -101,6 +108,24 @@ public static class QbmReportRules
                 return (Superseded, "Plan of a run that did not load this table.");
         }
         return (Current, ValueCodes.Contains(issue.Code) ? "Listed on Not Migrated." : "");
+    }
+
+    /// <summary>Per table map, when its latest gate 6 check was logged (its QBM_GATE6_SUMMARY; one check writes all its
+    /// issues in one statement, so they share that time).</summary>
+    public static IReadOnlyDictionary<long, DateTime> Gate6Latest(IEnumerable<QbmReport.Issue> issues) =>
+        issues.Where(i => i.Code == QbComputedCheck.Summary && i.TableMapId is not null)
+            .GroupBy(i => i.TableMapId!.Value).ToDictionary(g => g.Key, g => g.Max(i => i.CreatedOn));
+
+    // A check takes minutes, so a second of slack can't mix two checks up.
+    private static bool IsCurrentGate6(QbmReport.Issue issue, IReadOnlyDictionary<long, DateTime> latest) =>
+        issue.TableMapId is not { } id || !latest.TryGetValue(id, out var at) || issue.CreatedOn >= at.AddSeconds(-1);
+
+    /// <summary>The gate 6 issues of each table's latest check, oldest first.</summary>
+    public static IReadOnlyList<QbmReport.Issue> CurrentGate6(IEnumerable<QbmReport.Issue> issues)
+    {
+        var list = issues.Where(i => QbComputedCheck.Codes.Contains(i.Code)).ToList();
+        var latest = Gate6Latest(list);
+        return list.Where(i => IsCurrentGate6(i, latest)).OrderBy(i => i.Id).ToList();
     }
 
     public sealed record NotMigratedItem(string Category, string? Table, string? QbTableId, long? RecordId, int? QbFid, string? Field,
@@ -158,7 +183,7 @@ public static class QbmReportRules
         return items;
     }
 
-    private static string? Quoted(string message)
+    internal static string? Quoted(string message)
     {
         var start = message.IndexOf('\'');
         var end = start < 0 ? -1 : message.IndexOf('\'', start + 1);

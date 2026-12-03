@@ -2,8 +2,8 @@ using ClosedXML.Excel;
 
 namespace PowerBase.Application.QbMigration;
 
-/// <summary>Writes the migration report workbook: Summary, Tables, Not Migrated, Broken Links, Fields, Chunks, Issues, Users,
-/// Dead Letters. Cells hold values computed here (the report is a snapshot made on a server with no spreadsheet engine).</summary>
+/// <summary>Writes the migration report workbook: Summary, Tables, Not Migrated, Broken Links, Computed Values, Fields, Chunks,
+/// Issues, Users, Dead Letters. Cells hold values computed here (the report is a snapshot made on a server with no spreadsheet engine).</summary>
 public static class QbmReportWriter
 {
     private const string Count = "#,##0", Diff = "#,##0;-#,##0;0", Pct = "0.00%", Time = "yyyy-mm-dd hh:mm:ss", Dec = "#,##0.0";
@@ -27,6 +27,7 @@ public static class QbmReportWriter
         var nmByTable = notMigrated.Where(n => n.QbTableId is not null).GroupBy(n => n.QbTableId!).ToDictionary(g => g.Key, g => g.Count());
         var fieldsByTable = report.Fields.GroupBy(f => f.TableMapId).ToDictionary(g => g.Key, g => g.GroupBy(f => f.Action).ToDictionary(a => a.Key, a => a.Count()));
         var chunksByTable = report.Chunks.GroupBy(ch => ch.QbTableId).ToDictionary(g => g.Key, g => g.ToList());
+        var gate6Latest = QbmReportRules.Gate6Latest(report.Gate6Issues);
         Sheet(wb, "Tables",
             [new("QB table id", 12), new("Table", 26), new("PB table id", 9), new("Tier", 6), new("Run", 6), new("Status", 10),
              new("QB records", 12, Count), new("PB records", 12, Count), new("Difference", 10, Diff), new("% migrated", 10, Pct),
@@ -35,7 +36,8 @@ public static class QbmReportWriter
              new("Gate 7 encryption", 10), new("Validated (UTC)", 18, Time), new("Records compared", 12, Count),
              new("Fields loaded", 9, Count), new("Address parts", 9, Count), new("System fields", 9, Count), new("Computed fields", 9, Count),
              new("Fields skipped", 9, Count), new("Fields blocked", 9, Count), new("Not-migrated items", 11, Count),
-             new("Chunks", 8, Count), new("Load attempts", 9, Count), new("Load seconds (sum of chunks)", 12, Dec)],
+             new("Chunks", 8, Count), new("Load attempts", 9, Count), new("Load seconds (sum of chunks)", 12, Dec),
+             new("Gate 6 computed values (sample)", 13)],
             tables.Select(t =>
             {
                 var actions = fieldsByTable.GetValueOrDefault(t.TableMapId) ?? [];
@@ -54,6 +56,7 @@ public static class QbmReportWriter
                     actions.GetValueOrDefault("load"), actions.GetValueOrDefault("address-part"), actions.GetValueOrDefault("system"),
                     actions.GetValueOrDefault("computed"), actions.GetValueOrDefault("skip"), actions.GetValueOrDefault("block"),
                     nmByTable.GetValueOrDefault(t.QbTableId), chunks.Count, chunks.Sum(ch => ch.Attempts), chunks.Sum(ch => ch.Seconds ?? 0),
+                    Gate6Cell(report.Gate6Issues, t.TableMapId, gate6Latest),
                 };
             }),
             ws =>
@@ -63,6 +66,9 @@ public static class QbmReportWriter
                 foreach (var col in new[] { 15, 16, 17, 19 })
                     foreach (var cell in ws.Column(col).CellsUsed().Skip(1))
                         cell.Style.Fill.BackgroundColor = cell.GetString().StartsWith("Pass") ? Good : cell.GetString() == "Not run" ? Warn : Bad;
+                Comment(ws.Cell(1, 32), "Gate 6, informational: formula / lookup / summary values of sampled records, QuickBase against PowerBase. See Computed Values.");
+                foreach (var cell in ws.Column(32).CellsUsed().Skip(1))
+                    cell.Style.Fill.BackgroundColor = cell.GetString() == "Match" ? Good : Warn;
             });
 
         Sheet(wb, "Not Migrated",
@@ -81,6 +87,14 @@ public static class QbmReportWriter
              new("Points to Record ID", 14, Count), new("Note", 62)],
             report.BrokenLinks.Select(b => new object?[] { b.Table, b.QbTableId, b.LinkFid, b.ParentTable, b.RecordId, b.PointsTo,
                 "Migrated as in QuickBase; no parent record with this Record ID." }));
+
+        Sheet(wb, "Computed Values",
+            [new("Table", 20), new("QB table id", 12), new("Record ID", 10, Count), new("QB field id", 9), new("Field", 26), new("Code", 28),
+             new("What", 80), new("Checked (UTC)", 19, Time)],
+            report.Gate6Issues.Where(i => i.Code != QbComputedCheck.Summary)
+                .OrderBy(i => i.Table).ThenBy(i => i.Code == QbComputedCheck.NotComparable).ThenBy(i => i.Code == QbComputedCheck.Mismatch).ThenBy(i => i.QbFid).ThenBy(i => i.RecordId)
+                .Select(i => new object?[] { i.Table, i.QbTableId, i.RecordId, i.QbFid, QbmReportRules.Quoted(i.Message), i.Code, i.Message, i.CreatedOn }),
+            ws => ws.Column(7).Style.Alignment.WrapText = true);
 
         Sheet(wb, "Fields",
             [new("QB table id", 12), new("Table", 24), new("QB field id", 9), new("Field", 30), new("QB type", 20), new("Action", 13),
@@ -103,7 +117,7 @@ public static class QbmReportWriter
              new("Code", 30), new("Message", 70), new("Logged (UTC)", 19, Time), new("State", 11), new("Note", 60)],
             report.Issues.Select(i =>
             {
-                var (state, note) = QbmReportRules.StateOf(i, tablesByMap, loadedQbTables);
+                var (state, note) = QbmReportRules.StateOf(i, tablesByMap, loadedQbTables, gate6Latest);
                 return new object?[] { i.Id, i.RunId, i.Table, i.RecordId, i.QbFid, i.Severity, i.Code, i.Message, i.CreatedOn, state, note };
             }));
 
@@ -132,6 +146,14 @@ public static class QbmReportWriter
         "Link value left empty" => "No parent record with the linked key (missing in QuickBase as well).",
         _ => "See Not Migrated.",
     };
+
+    /// <summary>Match / Differ (n) / Not run, from the table's latest gate 6 check (a table with no computed field shows Not run).</summary>
+    private static string Gate6Cell(IReadOnlyList<QbmReport.Issue> gate6, long tableMapId, IReadOnlyDictionary<long, DateTime> latest)
+    {
+        if (!latest.ContainsKey(tableMapId)) return "Not run";
+        var found = gate6.Count(i => i.TableMapId == tableMapId && !QbComputedCheck.InfoCodes.Contains(i.Code));
+        return found == 0 ? "Match" : $"Differ ({found:N0})";
+    }
 
     private static long? Id(long? id) => id is null or 0 ? null : id;
     private static string PassFail(bool pass) => pass ? "Pass" : "Fail";
@@ -217,6 +239,12 @@ public static class QbmReportWriter
         Line("Gate 4 – tables with no broken links", $"{counted.Count(t => t.BrokenLinks == 0)} of {counted.Count}", null,
             $"{r.BrokenLinkTotal:N0} broken link(s) in total; see Broken Links.");
         Line("Gate 7 – encryption", $"{counted.Count(t => t.Gate7NotEncrypted == 0)} of {counted.Count}", null, "Every encrypted field holds valid ciphertext.");
+        var gate6 = counted.Select(t => Gate6Cell(r.Gate6Issues, t.TableMapId, QbmReportRules.Gate6Latest(r.Gate6Issues))).ToList();
+        var gate6Broken = r.Gate6Issues.Count(i => i.Code == QbComputedCheck.FormulaBroken);
+        Line("Gate 6 – computed values (sample, informational)", $"{gate6.Count(g => g == "Match")} of {gate6.Count(g => g != "Not run")}", null,
+            $"Not run on {gate6.Count(g => g == "Not run")} table(s). {r.Gate6Issues.Count(i => i.Code == QbComputedCheck.Mismatch):N0} differing value(s) listed, " +
+            $"{gate6Broken} formula field(s) saved broken by the import, {r.Gate6Issues.Count(i => i.Code == QbComputedCheck.NotLoaded)} stored in PowerBase but not loaded, " +
+            $"{r.Gate6Issues.Count(i => i.Code == QbComputedCheck.NotComparable)} not comparable; see Computed Values. Doesn't block anything.");
 
         Section("Fields");
         var actions = r.Fields.GroupBy(f => f.Action).ToDictionary(g => g.Key, g => g.Count());
@@ -246,6 +274,7 @@ public static class QbmReportWriter
             ("Tables", "One row per table: counts, Record ID ranges, gates, fields, load time."),
             ("Not Migrated", "Every table, field, file and value that was not carried over, with the reason and next step."),
             ("Broken Links", "Links whose parent record doesn't exist."),
+            ("Computed Values", "Gate 6: formula / lookup / summary values that differ from QuickBase in sampled records, and formulas saved broken."),
             ("Fields", "Every QuickBase field and what happened to it."),
             ("Chunks", "Every load chunk: Record ID range, rows, attempts, time, speed, last error."),
             ("Issues", "The migration's issue log, each entry marked Current / Superseded / Resolved / Info."),
