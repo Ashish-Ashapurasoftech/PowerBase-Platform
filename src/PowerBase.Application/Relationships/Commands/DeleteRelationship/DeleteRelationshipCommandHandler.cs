@@ -102,7 +102,10 @@ public class DeleteRelationshipCommandHandler
                     Console.WriteLine($"[DeleteRelationship] '{refField.Name}' (fid {refField.Fid}) reverted to Number, not restored: {why}");
                 }
                 if (outcome != RestoreOutcome.Restored)
+                {
                     await _fieldRepo.RevertToNumberFieldAsync(refField.Id, ct);
+                    await DeleteCalculatedOriginalAsync(refField, childFields, child, ct);
+                }
             }
             else if (command.Restore != OriginalFieldRestore.None)
             {
@@ -111,11 +114,15 @@ public class DeleteRelationshipCommandHandler
                 // relationship loses nothing. Only when that can't be done is it deleted, as before.
                 var (outcome, why) = await TryRestoreOriginalFieldAsync(rel, child, parent, childFields, parentFields, refField, ct);
                 if (outcome == RestoreOutcome.RevertToNumber)
+                {
                     await _fieldRepo.RevertToNumberFieldAsync(refField.Id, ct);
+                    await DeleteCalculatedOriginalAsync(refField, childFields, child, ct);
+                }
                 else if (outcome == RestoreOutcome.Failed)
                 {
                     Console.WriteLine($"[DeleteRelationship] '{refField.Name}' (fid {refField.Fid}) deleted, not restored: {why}");
                     await _fieldRepo.DeleteAsync(refField.PublicId, child.Id, ct);
+                    await DeleteCalculatedOriginalAsync(refField, childFields, child, ct);
                 }
             }
             else
@@ -336,6 +343,16 @@ public class DeleteRelationshipCommandHandler
     }
 
     /// <summary>The hidden "(original)" text field a reference keeps unmatched values in, if it has one.</summary>
+    /// <summary>A calculated Reference's "(original)" field only ever held its formula's value (worked out, never typed), so once
+    /// the Reference is no longer restored as that formula it has nothing to keep: delete it rather than leave a hidden orphan.
+    /// A Reference that is not calculated keeps its "(original)" field — that one can hold text a user typed or imported.</summary>
+    private async Task DeleteCalculatedOriginalAsync(AppField refField, IReadOnlyList<AppField> childFields, AppTable child, CancellationToken ct)
+    {
+        if (string.IsNullOrWhiteSpace(FormulaTypeMap.ParseReferenceSettings(refField.Settings)?.FormulaExpression)) return;
+        if (OriginalFieldOf(refField, childFields) is { IsDeleted: false } original)
+            await _fieldRepo.DeleteAsync(original.PublicId, child.Id, ct);
+    }
+
     private static AppField? OriginalFieldOf(AppField refField, IReadOnlyList<AppField> childFields) =>
         FormulaTypeMap.ParseReferenceSettings(refField.Settings)?.OriginalFid is int ofid
             ? childFields.FirstOrDefault(f => f.Fid == ofid)

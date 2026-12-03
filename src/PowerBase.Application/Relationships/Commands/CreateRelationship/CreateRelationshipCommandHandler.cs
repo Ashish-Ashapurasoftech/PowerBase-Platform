@@ -231,6 +231,18 @@ public class CreateRelationshipCommandHandler
             refField = existing;
         }
 
+        // A calculated Reference always gets its hidden "(original)" field (the conversion makes one only when some row was
+        // unmatched, and never in an encrypted app). It holds the formula's value while no parent has that key: the grid shows it,
+        // as Quickbase shows the formula's value, and the re-link job links the record once such a parent is added.
+        if (calculatedExpression is not null && originalFid is null)
+        {
+            var appEncrypted = (await _appRepo.GetByIdAsync(child.AppId, ct))?.IsEncrypted == true;
+            var original = await _fieldFactory.CreateAsync(child, nameof(Domain.Enums.FieldTypeCode.Text),
+                $"{refField.Label ?? refField.Name} (original)", false, new Dictionary<string, bool>(), ct,
+                isEncrypted: appEncrypted, hidden: true);
+            originalFid = original.Fid;
+        }
+
         // 2. Relationship row.
         var (relId, relPublicId) = await _relRepo.CreateAsync(new Relationship
         {
@@ -252,6 +264,31 @@ public class CreateRelationshipCommandHandler
                 ResultTypeCode = referenceResultTypeCode,
                 FormulaExpression = calculatedExpression, FormulaResultType = calculatedResultType,
             }), ct);
+
+        // Fill the calculated Reference's "(original)" field for the records it already has.
+        string? originalsWarning = null;
+        if (calculatedExpression is not null)
+        {
+            try
+            {
+                var freshFields = await _fieldRepo.ListByTableAsync(child.Id, ct);
+                var calcSettings = new ReferenceSettings
+                {
+                    RelationshipId = relId, ParentTableId = parent.Id, OriginalFid = originalFid,
+                    FormulaExpression = calculatedExpression, FormulaResultType = calculatedResultType,
+                };
+                var rows = await _recordRepo.ListAllRowsDecryptedAsync(child, freshFields, ct);
+                var keyTexts = new Dictionary<long, string>();
+                var parentIdByRow = await CalculatedReferenceResolver.ResolveRowsAsync(
+                    child, freshFields, calcSettings, rows, _tableRepo, _fieldRepo, _recordRepo, _relRepo, _engine, ct, keyTextByRow: keyTexts);
+                await CalculatedReferenceResolver.WriteOriginalsAsync(
+                    child, CalculatedReferenceResolver.OriginalFieldOf(calcSettings, freshFields), parentIdByRow, keyTexts, _recordRepo, ct);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                originalsWarning = "The formula values of records without a parent could not be kept; they show once each record is saved again.";
+            }
+        }
 
         // The conversion rewrote the column's values with a set-based UPDATE, which no record write saw: push the field to the
         // search index again. Done now — after the field is a Reference and the relationship exists — not inside the
@@ -400,7 +437,7 @@ public class CreateRelationshipCommandHandler
             ProxyFid = firstLookup?.Fid,
             DisplayKeyFid = displayKeyFid,
             Fields = createdFields,
-            Warnings = new[] { conversionWarning, calculatedProblem }.Where(w => w is not null).Select(w => w!).ToList(),
+            Warnings = new[] { conversionWarning, calculatedProblem, originalsWarning }.Where(w => w is not null).Select(w => w!).ToList(),
         };
     }
 

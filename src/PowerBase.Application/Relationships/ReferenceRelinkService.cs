@@ -63,7 +63,8 @@ public sealed class ReferenceRelinkService(
     IQueryContext queryContext,
     IReferenceRelinkQueue queue,
     ILogger<ReferenceRelinkService> logger,
-    ISearchOutbox? outbox = null) : IReferenceRelinkService
+    ISearchOutbox? outbox = null,
+    CalculatedReferenceRecalculator? calculatedReferences = null) : IReferenceRelinkService
 {
     /// <summary>Parent records whose key is read per query: well under SQL Server's 2,100 parameters per statement.</summary>
     private const int ReadBatchSize = 1000;
@@ -123,7 +124,8 @@ public sealed class ReferenceRelinkService(
         if (before.Count == 0) return;
         try
         {
-            var keyFids = KeyFids(await TargetsAsync(parent, ct));
+            var targets = await TargetsAsync(parent, ct);
+            var keyFids = KeyFids(targets);
             if (keyFids.Count == 0) return;
 
             // Only a key this write set to a new, non-blank value: a child already had its chance to match the key the record held before.
@@ -131,7 +133,16 @@ public sealed class ReferenceRelinkService(
                 .Where(r => keyFids.Any(fid => written.TryGetValue(fid, out var now) && KeyText(now) is not null
                                                && !SameKey(r.Values.GetValueOrDefault(fid), now)))
                 .Select(r => r.RecordId).ToList();
-            if (changed.Count == 1) await queue.EnqueueAfterCommitAsync(parent.Id, changed, ct);
+
+            // A calculated Reference's children linked to a record whose key changed (to anything, blank included, on any number of
+            // records) no longer match it and are unlinked by the job, as Quickbase shows them: the formula's value, lookups blank.
+            var calculatedKeyFids = targets.Where(t => IsCalculated(t.Reference)).Select(t => (long)t.Key.Fid!.Value).ToHashSet();
+            var unlinkable = calculatedKeyFids.Count == 0 ? [] : before
+                .Where(r => calculatedKeyFids.Any(fid => written.TryGetValue(fid, out var now) && !SameKey(r.Values.GetValueOrDefault(fid), now)))
+                .Select(r => r.RecordId).ToList();
+
+            var queued = (changed.Count == 1 ? changed : []).Union(unlinkable).ToList();
+            if (queued.Count > 0) await queue.EnqueueAfterCommitAsync(parent.Id, queued, ct);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
@@ -160,9 +171,10 @@ public sealed class ReferenceRelinkService(
                     if (!valuesById.TryGetValue(id, out var byFid)) valuesById[id] = byFid = new Dictionary<long, object?>();
                     byFid[key.Fid!.Value] = value;
                 }
-        if (valuesById.Count == 0) return 0;
-
-        var parents = valuesById.Select(p => new RelinkParent(p.Key, p.Value)).ToList();
+        // A parent whose key is now blank may not be read back; it is still listed (no key), so a calculated Reference's children
+        // still linked to it are re-checked.
+        var parents = parentRecordIds.Distinct()
+            .Select(id => new RelinkParent(id, valuesById.TryGetValue(id, out var v) ? v : new Dictionary<long, object?>())).ToList();
         var linked = 0;
         foreach (var target in targets)
             linked += await RelinkTargetAsync(parent, target, parents, ct);
@@ -180,15 +192,39 @@ public sealed class ReferenceRelinkService(
             Add(byText, text, record.RecordId);
             if (KeyFieldResolver.ConvertToColumnType(target.Key, text) is { } typed && typed is not string) Add(byValue, typed, record.RecordId);
         }
-        if (byText.Count == 0) return 0;
+        var isCalculated = calculatedReferences is not null && IsCalculated(target.Reference);
+        // A calculated Reference also re-checks the children still pointing at these parents: when a parent's key was changed
+        // away from the value their formula gives, they no longer match it (Quickbase: the lookups go blank and the field shows
+        // the formula's value), so that holds even when the key is now blank.
+        if (byText.Count == 0 && !isCalculated) return 0;
 
-        var unlinked = await records.ListUnlinkedOriginalsAsync(target.Child, target.Reference, target.Original, transaction: null, ct);
         var parentIdByRow = new Dictionary<long, long>();
-        foreach (var (rowId, text) in unlinked)
+        if (byText.Count > 0)
         {
-            if (Match(target.Key, text.Trim(), byText, byValue) is not long parentId) continue;
-            if (target.Child.Id == parent.Id && parentId == rowId) continue; // a record of a self-relationship is never its own parent
-            parentIdByRow[rowId] = parentId;
+            var unlinked = await records.ListUnlinkedOriginalsAsync(target.Child, target.Reference, target.Original, transaction: null, ct);
+            foreach (var (rowId, text) in unlinked)
+            {
+                if (Match(target.Key, text.Trim(), byText, byValue) is not long parentId) continue;
+                if (target.Child.Id == parent.Id && parentId == rowId) continue; // a record of a self-relationship is never its own parent
+                parentIdByRow[rowId] = parentId;
+            }
+        }
+
+        // A calculated Reference (its parent worked out by a formula) is linked exactly as a save of the record would link it:
+        // the formula's parent, only if the Reference's dropdown filter offers it, and its "(original)" field kept in step.
+        // The rows found are only the candidates; the recalculation decides (and unlinks a child whose parent no longer matches).
+        if (isCalculated)
+        {
+            var candidates = parentIdByRow.Keys.ToHashSet();
+            var linkedRows = await records.ListRowsByReferenceAsync(
+                target.Child, [target.Reference], target.Reference.Fid!.Value,
+                parents.Select(p => (object)p.RecordId).ToList(), filterTree: null, ct: ct);
+            foreach (var row in linkedRows)
+                if (row.TryGetValue("Id", out var id) && id is not null) candidates.Add(Convert.ToInt64(id));
+            if (candidates.Count == 0) return 0;
+
+            var childFields = await fields.ListByTableAsync(target.Child.Id, ct);
+            return await calculatedReferences!.RecalculateAsync(target.Child, childFields, candidates.ToList(), writtenFids: null, ct);
         }
         if (parentIdByRow.Count == 0) return 0;
 
@@ -243,6 +279,9 @@ public sealed class ReferenceRelinkService(
         // Like every other write path: the search index catching up is not a condition of the data change.
         _ = publisher.PublishBatchAsync(messages, default);
     }
+
+    private static bool IsCalculated(AppField reference)
+        => !string.IsNullOrWhiteSpace(FormulaTypeMap.ParseReferenceSettings(reference.Settings)?.FormulaExpression);
 
     private static IReadOnlySet<long> KeyFids(IReadOnlyList<Target> targets) => targets.Select(t => (long)t.Key.Fid!.Value).ToHashSet();
 

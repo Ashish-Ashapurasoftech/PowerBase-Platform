@@ -47,6 +47,8 @@ public class UpdateReferenceFormulaCommandHandler
     private readonly ISearchFieldJobs? _fieldJobs;
     private readonly IUserRepository? _userRepo;
     private readonly IAppUserRepository? _appUserRepo;
+    private readonly RelationshipFieldFactory? _fieldFactory;
+    private readonly IAppRepository? _appRepo;
 
     public UpdateReferenceFormulaCommandHandler(
         IRelationshipRepository relRepo,
@@ -62,8 +64,12 @@ public class UpdateReferenceFormulaCommandHandler
         IQueryContext? queryContext = null,
         ISearchFieldJobs? fieldJobs = null,
         IUserRepository? userRepo = null,
-        IAppUserRepository? appUserRepo = null)
+        IAppUserRepository? appUserRepo = null,
+        RelationshipFieldFactory? fieldFactory = null,
+        IAppRepository? appRepo = null)
     {
+        _fieldFactory = fieldFactory;
+        _appRepo = appRepo;
         _relRepo = relRepo;
         _tableRepo = tableRepo;
         _fieldRepo = fieldRepo;
@@ -120,8 +126,9 @@ public class UpdateReferenceFormulaCommandHandler
         // Stored by field id, so a later rename of a field it reads can't break it (see FormulaCanonicalizer).
         var stored = new FormulaCanonicalizer(childFields).ToStored(expression);
         if (wasCalculated && string.Equals(settings.FormulaExpression, stored, StringComparison.Ordinal)
-            && string.Equals(settings.FormulaResultType, expected.ToString(), StringComparison.Ordinal))
-            return new UpdateReferenceFormulaResult(true, 0);   // nothing changed
+            && string.Equals(settings.FormulaResultType, expected.ToString(), StringComparison.Ordinal)
+            && (_fieldFactory is null || CalculatedReferenceResolver.OriginalFieldOf(settings, childFields) is not null))
+            return new UpdateReferenceFormulaResult(true, 0);   // nothing changed (a Reference made before it kept its "(original)" field gets one now)
 
         var aliasSchema = await AppTableAliasSchema.BuildAsync(_tableRepo, table.AppId, ct);
         var problem = CalculatedReferenceResolver.FindProblem(_engine, childFields, field, stored, expected, aliasSchema);
@@ -132,12 +139,25 @@ public class UpdateReferenceFormulaCommandHandler
 
         // Every record's parent, worked out before anything is saved: a formula that fails here leaves the field as it was.
         var rows = await _recordRepo.ListAllRowsDecryptedAsync(table, childFields, ct);
+        var keyTexts = new Dictionary<long, string>();
         var parentIdByRow = await CalculatedReferenceResolver.ResolveRowsAsync(
             table, childFields, settings, rows, _tableRepo, _fieldRepo, _recordRepo, _relRepo, _engine, ct,
-            _userRepo is null ? null : new ReferenceFilterUsers(_userRepo, _appUserRepo));
+            _userRepo is null ? null : new ReferenceFilterUsers(_userRepo, _appUserRepo), keyTexts);
+
+        // The hidden "(original)" field keeps the formula's value while no parent has it (shown in the grid; the re-link job
+        // links the record once such a parent is added). A Reference converted earlier may already have one.
+        var original = CalculatedReferenceResolver.OriginalFieldOf(settings, childFields);
+        if (original is null && _fieldFactory is not null)
+        {
+            var appEncrypted = _appRepo is not null && (await _appRepo.GetByIdAsync(table.AppId, ct))?.IsEncrypted == true;
+            original = await _fieldFactory.CreateAsync(table, "Text", $"{field.Label ?? field.Name} (original)", false,
+                new Dictionary<string, bool>(), ct, isEncrypted: appEncrypted, hidden: true);
+            settings.OriginalFid = original.Fid;
+        }
 
         await SaveAsync(table, field, settings, command.CommitMessage ?? ToFormulaMessage, ct);
         var changed = await _recordRepo.SetReferenceColumnAsync(table, field, parentIdByRow, ct);
+        await CalculatedReferenceResolver.WriteOriginalsAsync(table, original, parentIdByRow, keyTexts, _recordRepo, ct);
 
         // The column was rewritten with a set-based UPDATE, which no record write saw: push the field to the index again.
         if (changed > 0)

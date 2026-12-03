@@ -1724,6 +1724,34 @@ public class RecordRepository : TenantRepositoryBase, IRecordRepository
         return changed;
     }
 
+    public async Task<int> SetTextColumnAsync(
+        AppTable table, AppField field, IReadOnlyDictionary<long, string?> storedTextByRowId, CancellationToken ct = default)
+    {
+        if (storedTextByRowId.Count == 0) return 0;
+        var physicalTable = PhysicalNaming.FullTableName(table.Id);
+        var column = PhysicalNaming.GetPhysicalColumnName(field);
+
+        await using var connection = await ConnectionFactory.CreateAsync(ct);
+        var sql = $"""
+            UPDATE t
+            SET {column} = m.v
+            FROM {physicalTable} t
+            JOIN OPENJSON(@values) WITH (id BIGINT '$.id', v NVARCHAR(MAX) '$.v') m ON t.Id = m.id
+            WHERE t.IsDeleted = 0
+              AND ((t.{column} IS NULL AND m.v IS NOT NULL)
+                OR (t.{column} IS NOT NULL AND m.v IS NULL)
+                OR t.{column} <> m.v)
+            """;
+        var changed = 0;
+        foreach (var batch in storedTextByRowId.Chunk(RelinkBatchSize))
+        {
+            var values = JsonSerializer.Serialize(batch.Select(p => new { id = p.Key, v = p.Value }));
+            changed += await connection.ExecuteAsync(new CommandDefinition(
+                sql, new { values }, commandTimeout: RelinkCommandTimeoutSeconds, cancellationToken: ct));
+        }
+        return changed;
+    }
+
     public async Task<IReadOnlyList<(Guid PublicId, long ParentId)>> LinkUnlinkedReferencesAsync(
         AppTable child, AppField reference, AppField original, IReadOnlyDictionary<long, long> parentIdByRowId,
         IDbTransaction? transaction = null, CancellationToken ct = default)

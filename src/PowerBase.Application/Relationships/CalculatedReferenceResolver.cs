@@ -92,7 +92,13 @@ public static class CalculatedReferenceResolver
             try { keyText = KeyText(FormulaRawValue.ToRaw(engine.Evaluate(compiled, context, options))); }
             catch (FormulaEvaluationException) { continue; }
 
-            if (string.IsNullOrWhiteSpace(keyText)) { result[fid] = null; continue; }
+            var originalFid = OriginalFieldOf(settings, fields)?.Fid;
+            if (string.IsNullOrWhiteSpace(keyText))
+            {
+                result[fid] = null;
+                if (originalFid is int blankOriginal) result[blankOriginal] = null;
+                continue;
+            }
 
             var parent = await tableRepo.GetByIdAsync(settings.ParentTableId!.Value, ct);
             var rel = settings.RelationshipId is long relId && relRepo is not null ? await relRepo.GetByIdAsync(relId, ct) : null;
@@ -105,6 +111,9 @@ public static class CalculatedReferenceResolver
                     parentId = null;
             }
             result[fid] = parentId;
+            // No parent: the formula's value is kept in the hidden "(original)" field, so the grid shows it (as Quickbase shows the
+            // formula's value) and the re-link job can link the record once a parent with that key is added.
+            if (originalFid is int o) result[o] = parentId is null ? keyText : null;
         }
         return result;
     }
@@ -242,7 +251,8 @@ public static class CalculatedReferenceResolver
         IRelationshipRepository? relRepo,
         FormulaEngine engine,
         CancellationToken ct,
-        ReferenceFilterUsers? users = null)
+        ReferenceFilterUsers? users = null,
+        Dictionary<long, string>? keyTextByRow = null)
     {
         var parentIdByRow = new Dictionary<long, long?>(rows.Count);
         var expected = FormulaTypeMap.ParseExpected(settings.FormulaResultType) ?? FormulaType.Text;
@@ -271,10 +281,11 @@ public static class CalculatedReferenceResolver
             string? keyText;
             try { keyText = KeyText(FormulaRawValue.ToRaw(engine.Evaluate(compiled, context, options))); }
             catch (FormulaEvaluationException) { continue; }
+            if (keyTextByRow is not null && !string.IsNullOrWhiteSpace(keyText)) keyTextByRow[rowId] = keyText;
             if (KeyFieldResolver.ConvertToColumnType(key, keyText) is { } typed) typedKeyByRow[rowId] = typed;
         }
 
-        var parentIdByKey = new Dictionary<object, long>();
+        var parentIdByKey = new Dictionary<object, long>(KeyValueComparer.Instance);
         foreach (var batch in typedKeyByRow.Values.Distinct().Chunk(1000))
             foreach (var (typedKey, parentId) in await recordRepo.GetIdsByColumnValuesAsync(parent, KeyFieldResolver.ColumnName(key), batch, ct))
                 parentIdByKey.TryAdd(typedKey, parentId);
@@ -356,15 +367,36 @@ public static class CalculatedReferenceResolver
             {
                 var rows = await recordRepo.GetRowsByIdsAsync(table, fields, chunk, ct);
                 if (rows.Count == 0) continue;
+                var keyTexts = new Dictionary<long, string>();
                 var parentIdByRow = await ResolveRowsAsync(table, fields, settings, rows.Values.ToList(),
-                    tableRepo, fieldRepo, recordRepo, relRepo, engine, ct, users);
+                    tableRepo, fieldRepo, recordRepo, relRepo, engine, ct, users, keyTexts);
                 changed += await recordRepo.SetReferenceColumnAsync(table, field, parentIdByRow, ct);
+                await WriteOriginalsAsync(table, OriginalFieldOf(settings, fields), parentIdByRow, keyTexts, recordRepo, ct);
             }
             if (changed > 0)
                 await PowerBase.Application.Search.SearchFieldReindex.RequestAsync(publisher, queryContext, table, field, ct, fieldJobs);
             total += changed;
         }
         return total;
+    }
+
+    /// <summary>The calculated Reference's hidden "(original)" field (<see cref="ReferenceSettings.OriginalFid"/>), when it has one.</summary>
+    public static AppField? OriginalFieldOf(ReferenceSettings settings, IReadOnlyList<AppField> fields) =>
+        settings.OriginalFid is int fid ? fields.FirstOrDefault(f => f.Fid == fid && !f.IsDeleted) : null;
+
+    /// <summary>Keeps the "(original)" field of rows worked out in bulk in step with their formula: the formula's value where no
+    /// parent was found, blank where one was (or the formula returned nothing). Encrypted like any stored value of the field.</summary>
+    public static async Task<int> WriteOriginalsAsync(
+        AppTable table, AppField? original, IReadOnlyDictionary<long, long?> parentIdByRow, IReadOnlyDictionary<long, string> keyTextByRow,
+        IRecordRepository recordRepo, CancellationToken ct)
+    {
+        if (original is null || parentIdByRow.Count == 0) return 0;
+        var plain = new Dictionary<long, string>();
+        foreach (var (rowId, parentId) in parentIdByRow)
+            if (parentId is null && keyTextByRow.TryGetValue(rowId, out var text)) plain[rowId] = text;
+        var stored = plain.Count == 0 ? plain : await recordRepo.EncryptColumnTextsAsync(table, original, plain, ct);
+        var values = parentIdByRow.Keys.ToDictionary(id => id, id => stored.TryGetValue(id, out var v) ? v : null);
+        return await recordRepo.SetTextColumnAsync(table, original, values, ct);
     }
 
     /// <summary>The formula's result as the culture-independent key text used to look a parent up.</summary>
@@ -395,4 +427,19 @@ public static class CalculatedReferenceResolver
         var matches = await recordRepo.GetIdsByColumnValuesAsync(parent, KeyFieldResolver.ColumnName(key), [typed], ct);
         return matches.Count > 0 ? matches.Values.First() : null;
     }
+}
+
+/// <summary>Compares two parent key values as the database's key match does: text ignoring case (SQL Server's default
+/// collation, and how a single save finds its parent), anything else (numbers, dates) by value.</summary>
+internal sealed class KeyValueComparer : IEqualityComparer<object>
+{
+    public static readonly KeyValueComparer Instance = new();
+
+    public new bool Equals(object? x, object? y) => x is string a && y is string b
+        ? string.Equals(a.Trim(), b.Trim(), StringComparison.OrdinalIgnoreCase)
+        : object.Equals(x, y);
+
+    public int GetHashCode(object obj) => obj is string s
+        ? StringComparer.OrdinalIgnoreCase.GetHashCode(s.Trim())
+        : obj.GetHashCode();
 }

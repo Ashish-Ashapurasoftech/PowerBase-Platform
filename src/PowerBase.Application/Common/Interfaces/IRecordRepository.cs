@@ -174,6 +174,12 @@ public interface IRecordRepository
     Task<int> SetReferenceColumnAsync(
         AppTable child, AppField reference, IReadOnlyDictionary<long, long?> parentIdByRowId, CancellationToken ct = default);
 
+    /// <summary>Sets a text column of each listed row (row Id → stored text, or null to clear) exactly as given: the caller encrypts
+    /// first (<see cref="EncryptColumnTextsAsync"/>). Only live rows whose value actually changes are written; Date Modified is not
+    /// touched. Used to keep a calculated Reference's hidden "(original)" field in step with its formula. Returns the rows changed.</summary>
+    Task<int> SetTextColumnAsync(
+        AppTable table, AppField field, IReadOnlyDictionary<long, string?> storedTextByRowId, CancellationToken ct = default);
+
     /// <summary>Points each row of <paramref name="parentIdByRowId"/> (row Id → parent Record ID) at its parent and clears its
     /// <paramref name="original"/> text — only while its reference is still blank, so a link made in the meantime is never
     /// overwritten. Returns the rows changed (PublicId and the parent Record ID they now hold).</summary>
