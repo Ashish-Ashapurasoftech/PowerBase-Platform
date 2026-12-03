@@ -63,6 +63,10 @@ public class MetadataCacheOptions
     /// <summary>Longest wait for an L2 read before answering from SQL (and skipping L2 for 30 s).</summary>
     public int L2TimeoutMs { get; set; } = 100;
 
+    /// <summary>Longest the start-up warm-up waits for the Redis connection to open before the instance takes traffic anyway
+    /// (<see cref="PowerBase.Application.Common.Interfaces.IMetadataCache.ConnectL2Async"/>). A connect that outlives it keeps going.</summary>
+    public int L2ConnectBudgetMs { get; set; } = 10_000;
+
     /// <summary>Prefix of every L2 key (one Redis can serve several environments).</summary>
     public string L2KeyPrefix { get; set; } = "pb";
 

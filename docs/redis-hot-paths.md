@@ -13,7 +13,8 @@ App Service uses `__` for `:`. Set these on **every** API instance and on the Co
 | — or — `MetadataCache__Redis__ConnectionString` | `host:10000,password=…,ssl=True,abortConnect=False` (from Key Vault) | Key-based alternative. Do not set both. |
 | `MetadataCache__Redis__InstanceName` | leave empty | Default `powerbase:{environment}:`, so UAT and prod can share one Redis. |
 | `MetadataCache__UseInMemoryCache` | see §2 | |
-| `MetadataCache__L2TimeoutMs` | `100` (default) | One slow read past this turns L2 off for 30 s on that instance (the log says "Metadata L2 cache (Redis) unavailable"). Raise to 200–300 if the logs show it. |
+| `MetadataCache__L2TimeoutMs` | `100` (default) | One slow read past this turns L2 off for 30 s on that instance (the log says "Metadata L2 cache (Redis) unavailable", with what the call waited for: see "Redis at start-up and the timeout log"). Raise to 200–300 only if that log shows slow calls that are not at start-up. |
+| `MetadataCache__L2ConnectBudgetMs` | `10000` (default) | Longest the start-up warm-up waits for the Redis connection before the instance takes traffic anyway. |
 | `MetadataCache__WarmAppPermissions` | `true` (default) | Opening an app loads that user's permission entries for it in the background (see "Permission warm-up when an app is opened"). `…__WarmAppPermissionsBudgetSeconds` (30) and `…__WarmAppPermissionsParallelism` (4) tune it. |
 | `ResultCache__Enabled` | `true` | Report result cache (Summary/Chart of unencrypted apps; every Table report; ≤ 60 s). Only works with Redis configured. |
 | `ReadReplica__Enabled` | unchanged | Independent of Redis. Cache versions are always read from the primary. |
@@ -140,3 +141,23 @@ I have not measured anything yet; the numbers come from the Network tab once thi
    - `/permissions` went from ~9 sequential SQL round trips to 1 `cache-sync` + Redis hits.
    - `db-conn` should show `0tenant/0–1control` when warm.
 4. If `cache-l2` shows misses on every warm request, L2 is off. Check the log for "Metadata L2 cache (Redis) unavailable" and the "Cache metrics since start" line (every 5 min).
+
+## 5. Redis at start-up and the timeout log
+
+**Why.** UAT logged 9 Redis read timeouts in 3 hours (3 Dec 2026); three came within seconds of an API deploy finishing. The Redis client opens its connection (TLS, managed-identity token) inside its first command and waits for it without looking at that command's cancellation token, so on a new instance the first request waits for the connect and the requests that arrive meanwhile run out of the 100 ms read budget. Each one turned Redis off for 30 s on that instance, so every read in those 30 s went to SQL.
+
+**What happens now.**
+- `StartupWarmup` calls `IMetadataCache.ConnectL2Async` first and alongside its other work; `/health/ready` answers Healthy only after that, so the instance gets traffic with Redis connected. It is bounded by `MetadataCache__L2ConnectBudgetMs` (10 s) and never throws: past the budget the instance takes traffic anyway and the connect carries on in the background. No Redis configured = nothing to do.
+- It reads one key that is never written (`pb:connect-probe`): one round trip, nothing stored. A failed probe does not switch Redis off for requests.
+- Log lines: `Metadata L2 cache (Redis) connected in N ms before the first request`, or a warning (`did not connect within N ms` / `could not connect after N ms`). The warm-up line now ends with `(Redis ready)` or `(Redis not connected)`.
+
+**Reading a timeout.** The warning still starts with "Metadata L2 cache (Redis) unavailable; using SQL for 30 s." and goes on:
+
+`Read of group fields ran out of its budget after 112 ms (budget 100 ms); start-up connect: ok in 640 ms; cache created 412 s ago; thread pool 24 threads, 0 queued; gen2 GCs 3`
+
+- `Read`/`Write` and the group say which call; `ran out of its budget` (cancelled) versus `failed (SomeException)` says how it ended; `after N ms` against the budget says how long it really waited.
+- `start-up connect` is how the connect before the first request ended (`not run` = no warm-up ran yet).
+- `cache created N s ago` small = right after a start. `thread pool … queued` high or `gen2 GCs` jumping between two warnings = the stall was in this process, not in Redis. A normal queue and `after` close to the budget with Redis latency high in the Azure metrics = Redis.
+- Warnings that carry an exception are stored in Application Insights `exceptions`, not `traces`; the template values should be in `customDimensions` (Operation, Group, ElapsedMs, BudgetMs, StartupConnect, UptimeSec, PoolThreads, PoolQueued, Gen2Collections); not yet checked on a deployed instance.
+
+Not changed: `MetadataCache__L2TimeoutMs` (100 ms) and the 30 s circuit. Look at the logged waits first; only a pattern of slow calls away from start-up justifies a larger budget.
