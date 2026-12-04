@@ -213,7 +213,7 @@ public sealed class ImportPlanBuilder(
             }
             mappings.Add(m.Source switch
             {
-                ImportMappingSource.Dynamic => ResolveDynamic(m, dest, sourceWithVirtuals, anySourceType: file is not null || (m.SourceFid is { } sf && ImportVirtual.IsVirtualFid(sf)), cfg.RunTimeZone),
+                ImportMappingSource.Dynamic => ResolveDynamic(m, dest, sourceWithVirtuals, anySourceType: file is not null || (m.SourceFid is { } sf && ImportVirtual.IsVirtualFid(sf)), zone),
                 ImportMappingSource.Static => ResolveStatic(m, dest, dest.Fid == mergeKey?.Fid),
                 ImportMappingSource.Formula => ResolveFormula(m, dest, sourceSchema),
                 _ => throw Invalid($"'{ImportTypeCompatibility.DisplayName(dest)}' has an unknown value source.")
@@ -485,7 +485,7 @@ public sealed class ImportPlanBuilder(
         };
     }
 
-    private ResolvedMapping ResolveDynamic(ImportFieldMapping m, AppField dest, IReadOnlyList<AppField> visibleSource, bool anySourceType, string? runTimeZone = null)
+    private ResolvedMapping ResolveDynamic(ImportFieldMapping m, AppField dest, IReadOnlyList<AppField> visibleSource, bool anySourceType, TimeZoneInfo appZone)
     {
         var src = m.SourceFid.HasValue ? visibleSource.FirstOrDefault(f => f.Fid == m.SourceFid && !f.IsDeleted) : null;
         if (src is null) throw Invalid($"The source field for '{ImportTypeCompatibility.DisplayName(dest)}' is missing or not visible to you.");
@@ -499,8 +499,8 @@ public sealed class ImportPlanBuilder(
         {
             Destination = dest, Kind = ImportMappingSource.Dynamic, Source = src, SourceColumn = PhysicalNaming.GetPhysicalColumnName(src),
             DateFormat = needsDate ? m.DateFormat : null, TimeFormat = needsTime ? m.TimeFormat : null,
-            // The zone the mapping names, else that of the person running it: a Date and Time shows as written in their browser.
-            Zone = dest.TypeCode == "DateTime" ? ImportDateFormats.ZoneOf(m.TimeZone) ?? ImportDateFormats.ZoneOf(runTimeZone) : null
+            // The zone the mapping names, else the destination app's: a Date and Time shows as written in the app, wherever the person running the import is.
+            Zone = dest.TypeCode == "DateTime" ? ImportDateFormats.ZoneOf(m.TimeZone) ?? appZone : null
         };
     }
 

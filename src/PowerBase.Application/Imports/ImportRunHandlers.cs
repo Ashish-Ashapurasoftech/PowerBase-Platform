@@ -42,7 +42,7 @@ public sealed class StartImportRunHandler(
         var source = isFile ? null : await tables.GetByIdAsync(def.SourceTableId ?? 0, ct);
         var config = ImportConfigMapper.ToConfig(def, source?.PublicId ?? Guid.Empty);
         if (notifyOverride is not null) config.NotifyEmails = ImportNotify.Normalize(notifyOverride);
-        // The browser's own time zone, so a Date and Time column shows as written (see ImportDefinitionConfig.RunTimeZone); a run with no browser (a schedule, the API) has none.
+        // The browser's own time zone is noted on the run but no longer decides how a Date and Time column is read: that is the mapping's zone, else the app's.
         if (ImportDateFormats.ZoneOf(clientTimeZone) is not null) config.RunTimeZone = clientTimeZone!.Trim();
         // A scheduled run of an import that only reads what changed since its last finished run says from when (nothing, and so everything, for the first run or
         // after an edit). A run somebody starts by hand always reads every record: they asked for it now.
