@@ -2354,6 +2354,7 @@ public partial class PipelineEngine : IPipelineEngine
             var (table, fields) = await GetRecordStepMetadataAsync(tableRepo, fieldRepo, tableGuid, ct);
             LoopBatchProfile.Phase("metadata", ref phaseMark);
 
+            var appZone = await AppZoneOfAsync(table, ct);
             var values = new Dictionary<long, object?>();
             var resolvedMappings = new Dictionary<string, object?>();
             var addressParts = new PipelineAddressMappings();
@@ -2372,7 +2373,7 @@ public partial class PipelineEngine : IPipelineEngine
                         // Quickbase single-record steps omit blank mappings instead of
                         // writing NULL (which would clear an existing value on update).
                         if (string.IsNullOrWhiteSpace(resolvedValStr)) continue;
-                        var parsedVal = ParseRecordMappingValueWithFormat(resolvedValStr, field, mapping.Value, mapping.FormatString);
+                        var parsedVal = ParseRecordMappingValueInZone(resolvedValStr, field, mapping.Value, mapping.FormatString, appZone);
                         values[field.Fid.Value] = parsedVal;
                         resolvedMappings[mapping.Field] = parsedVal;
                     }
@@ -2536,6 +2537,7 @@ public partial class PipelineEngine : IPipelineEngine
             var tableGuid = Guid.Parse(config.TableId);
             var (table, fields) = await GetRecordStepMetadataAsync(tableRepo, fieldRepo, tableGuid, ct);
 
+            var appZone = await AppZoneOfAsync(table, ct);
             var values = new Dictionary<long, object?>();
             var resolvedMappings = new Dictionary<string, object?>();
             var addressParts = new PipelineAddressMappings();
@@ -2560,7 +2562,7 @@ public partial class PipelineEngine : IPipelineEngine
                             resolvedMappings[mapping.Field] = null;
                             continue;
                         }
-                        var parsedVal = ParseRecordMappingValueWithFormat(resolvedValStr, field, mapping.Value, mapping.FormatString);
+                        var parsedVal = ParseRecordMappingValueInZone(resolvedValStr, field, mapping.Value, mapping.FormatString, appZone);
                         values[field.Fid.Value] = parsedVal;
                         resolvedMappings[mapping.Field] = parsedVal;
                     }
@@ -3357,6 +3359,7 @@ public partial class PipelineEngine : IPipelineEngine
                 root.Fields = fields;
             }
 
+            var appZone = await AppZoneOfAsync(table, ct);
             var rowValues = new Dictionary<long, object?>();
             // A selected bulk-import column is present in every row, even when its mapping is blank.
             if (root.SelectedFieldFids != null)
@@ -3384,7 +3387,7 @@ public partial class PipelineEngine : IPipelineEngine
                     if (field != null && field.Fid.HasValue)
                     {
                         var resolvedValStr = mapping.Value != null ? EvaluateTokens(await RenderUserTokensForTextAsync(mapping.Value, field, payloadJson, executionPath, allSteps, fieldRepo, tableRepo, ct), payloadJson, executionPath, allSteps) : null;
-                        var parsedVal = mapping.Value != null ? ParseBulkUpsertValueType(resolvedValStr, field.TypeCode, field.Settings) : null;
+                        var parsedVal = mapping.Value != null ? ParseBulkUpsertValueInZone(resolvedValStr, field.TypeCode, field.Settings, appZone) : null;
                         rowValues[field.Fid.Value] = parsedVal;
                         resolvedMappings[mapping.Field] = parsedVal;
                     }
@@ -3416,18 +3419,18 @@ public partial class PipelineEngine : IPipelineEngine
                             else if (el.ValueKind == JsonValueKind.String)
                             {
                                 var resolvedValStr = EvaluateTokens(el.GetString(), payloadJson, executionPath, allSteps);
-                                parsedVal = ParseBulkUpsertValueType(resolvedValStr, field.TypeCode, field.Settings);
+                                parsedVal = ParseBulkUpsertValueInZone(resolvedValStr, field.TypeCode, field.Settings, appZone);
                             }
                             else
                             {
                                 var resolvedValStr = EvaluateTokens(el.GetRawText(), payloadJson, executionPath, allSteps);
-                                parsedVal = ParseBulkUpsertValueType(resolvedValStr, field.TypeCode, field.Settings);
+                                parsedVal = ParseBulkUpsertValueInZone(resolvedValStr, field.TypeCode, field.Settings, appZone);
                             }
                         }
                         else if (rawVal is string s)
                         {
                             var resolvedValStr = EvaluateTokens(s, payloadJson, executionPath, allSteps);
-                            parsedVal = ParseBulkUpsertValueType(resolvedValStr, field.TypeCode, field.Settings);
+                            parsedVal = ParseBulkUpsertValueInZone(resolvedValStr, field.TypeCode, field.Settings, appZone);
                         }
                         else
                         {
@@ -6031,6 +6034,11 @@ public partial class PipelineEngine : IPipelineEngine
         => ParseRecordMappingValueWithFormat(value, field, expression, null);
 
     private object? ParseRecordMappingValueWithFormat(string value, AppField field, string? expression, string? dateFormat)
+        => ParseRecordMappingValueInZone(value, field, expression, dateFormat, null);
+
+    /// <summary>The mapping value as the field stores it. <paramref name="zone"/> is the app's time zone: a zone-less Date &amp; Time is that zone's wall clock
+    /// (null stores it as written).</summary>
+    private object? ParseRecordMappingValueInZone(string value, AppField field, string? expression, string? dateFormat, TimeZoneInfo? zone)
     {
         var label = !string.IsNullOrWhiteSpace(field.Label) ? field.Label : field.Name;
         // A Multi-select Text field stores a JSON array of its choices, as the record form saves it.
@@ -6038,7 +6046,7 @@ public partial class PipelineEngine : IPipelineEngine
             return PipelineChoiceValues.ToStoredMultiSelect(value, field.Settings);
         var quickbase = QuickbaseRecordValue.Read(value, field, label);
         if (quickbase.Handled) return quickbase.Value;
-        try { return ParseValueTypeWithFormat(value, field.TypeCode, label, dateFormat); }
+        try { return ParseValueTypeInZone(value, field.TypeCode, label, dateFormat, zone); }
         catch (FormatException ex) when (QuickbaseRecordValue.IsDateType(field.TypeCode))
         {
             throw new PipelineMappingException(QuickbaseRecordValue.InvalidDate(label, value), ex);
@@ -6066,10 +6074,42 @@ public partial class PipelineEngine : IPipelineEngine
     /// <summary>The parsed value as the wall-clock time a Date / Date &amp; Time / Time column stores (no time-zone kind).</summary>
     private static DateTime WallClock(DateTime parsed) => DateTime.SpecifyKind(parsed, DateTimeKind.Unspecified);
 
+    /// <summary>Time text that ends in a zone designator after the minutes / seconds: "...10:30Z", "...10:30:00+05:30". A bare date ("11-15-2026") never matches.</summary>
+    private static readonly Regex ZoneDesignator = new(@":\d{2}(?:\.\d+)?\s*(?:Z|[+-]\d{2}:?\d{2})\s*$", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    /// <summary>A parsed Date / Date &amp; Time mapping value. A Date &amp; Time is an instant: text with a Z or an offset is that exact instant (already UTC in
+    /// <paramref name="parsed"/>), text without a zone is the app zone's wall clock. A Date is a calendar day: the app zone's day for an instant, as written
+    /// otherwise. Without a zone nothing is converted (the value is stored as written, as before).</summary>
+    internal static DateTime DateValue(DateTime parsed, string text, string normalizedCode, TimeZoneInfo? zone)
+    {
+        var isDate = normalizedCode == "DATE";
+        if (zone is null) return isDate ? WallClock(parsed).Date : WallClock(parsed);
+        var hasZone = ZoneDesignator.IsMatch(text.Trim());
+        if (isDate)
+            return hasZone ? PowerBase.Domain.ValueObjects.AppTimeZone.ToLocal(DateTime.SpecifyKind(parsed, DateTimeKind.Utc), zone).Date : WallClock(parsed).Date;
+        return hasZone
+            ? DateTime.SpecifyKind(parsed, DateTimeKind.Utc)
+            : DateTime.SpecifyKind(PowerBase.Domain.ValueObjects.AppTimeZone.ToUtc(WallClock(parsed), zone), DateTimeKind.Utc);
+    }
+
+    private readonly Dictionary<long, TimeZoneInfo> _appZones = new();
+
+    /// <summary>The zone of the table's app, read once per app by this engine.</summary>
+    private async Task<TimeZoneInfo> AppZoneOfAsync(AppTable table, CancellationToken ct)
+    {
+        lock (_appZones) if (_appZones.TryGetValue(table.AppId, out var known)) return known;
+        var zone = await PipelineCreateRecordRules.GetAppZoneAsync(table, CurrentStepServices, ct);
+        lock (_appZones) _appZones[table.AppId] = zone;
+        return zone;
+    }
+
     private object? ParseValueType(string valueStr, string typeCode, string fieldName)
         => ParseValueTypeWithFormat(valueStr, typeCode, fieldName, null);
 
     private object? ParseValueTypeWithFormat(string valueStr, string typeCode, string fieldName, string? dateFormat)
+        => ParseValueTypeInZone(valueStr, typeCode, fieldName, dateFormat, null);
+
+    private object? ParseValueTypeInZone(string valueStr, string typeCode, string fieldName, string? dateFormat, TimeZoneInfo? zone)
     {
         if (string.IsNullOrWhiteSpace(valueStr)) return null;
 
@@ -6104,10 +6144,10 @@ public partial class PipelineEngine : IPipelineEngine
             };
             var canonicalFormats = normalizedCode == "DATE" ? new[] { "yyyy-MM-dd" } : isoFormats;
             if (DateTime.TryParseExact(valueStr.Trim(), canonicalFormats, CultureInfo.InvariantCulture,
-                WallClockStyles, out var dtVal)) return WallClock(dtVal);
+                WallClockStyles, out var dtVal)) return DateValue(dtVal, valueStr, normalizedCode, zone);
             // A Date field fed a full timestamp keeps its calendar day.
             if (normalizedCode == "DATE" && DateTime.TryParseExact(valueStr.Trim(), isoFormats, CultureInfo.InvariantCulture,
-                WallClockStyles, out var dateFromTimestamp)) return WallClock(dateFromTimestamp).Date;
+                WallClockStyles, out var dateFromTimestamp)) return DateValue(dateFromTimestamp, valueStr, "DATE", zone);
 
             var dotNetDateFormat = dateFormat?.ToUpperInvariant() switch
             {
@@ -6127,11 +6167,11 @@ public partial class PipelineEngine : IPipelineEngine
                     dotNetDateFormat, dotNetDateFormat.Replace('-', '/')
                 };
             if (DateTime.TryParseExact(valueStr.Trim(), localizedFormats, CultureInfo.InvariantCulture,
-                WallClockStyles, out dtVal)) return WallClock(dtVal);
+                WallClockStyles, out dtVal)) return DateValue(dtVal, valueStr, normalizedCode, zone);
             // The text of a DateTime formatted by the host ("10/8/2026 5:57:12 AM" — single-digit month/day,
             // which the fixed MM/dd patterns above reject). Tried last so the configured format always wins.
             if (DateTime.TryParse(valueStr.Trim(), CultureInfo.InvariantCulture, WallClockStyles, out dtVal))
-                return normalizedCode == "DATE" ? WallClock(dtVal).Date : WallClock(dtVal);
+                return DateValue(dtVal, valueStr, normalizedCode, zone);
             throw new FormatException($"Validation error: cannot convert value to {typeCode} for field '{fieldName}'.");
         }
         if (normalizedCode is "TIME" or "TIME_OF_DAY")
@@ -6151,6 +6191,9 @@ public partial class PipelineEngine : IPipelineEngine
     }
 
     private object? ParseBulkUpsertValueType(string? valueStr, string? typeCode, string? settings = null)
+        => ParseBulkUpsertValueInZone(valueStr, typeCode, settings, null);
+
+    private object? ParseBulkUpsertValueInZone(string? valueStr, string? typeCode, string? settings, TimeZoneInfo? zone)
     {
         if (valueStr == null) return null;
 
@@ -6200,6 +6243,9 @@ public partial class PipelineEngine : IPipelineEngine
 
         if (new[] { "DATE", "DATETIME", "DATE_TIME", "TIME", "TIME_OF_DAY", "TIMESTAMP" }.Contains(normalizedCode))
         {
+            // A Date & Time is an instant: ISO text with a Z or an offset is exact, one without is the app zone's wall clock.
+            if (zone is not null && normalizedCode is "DATETIME" or "DATE_TIME" or "TIMESTAMP"
+                && PowerBase.Domain.ValueObjects.AppTimeZone.TryParseInstant(valueStr, zone, out var instant)) return instant;
             if (DateTime.TryParse(valueStr, out var dtVal)) return dtVal;
             return null;
         }
