@@ -38,6 +38,18 @@ public static class RelationshipTypeLabel
         return saved == nameof(Domain.Enums.FieldTypeCode.Reference) ? nameof(Domain.Enums.FieldTypeCode.Number) : saved;
     }
 
+    /// <summary>A Reference calculated by a formula: the formula's result type (Number, Text, Date, DateTime) from its
+    /// settings; null for any other field and for a Reference with no formula. The field list reads the same rule in SQL
+    /// (AppFieldRepository), as that payload carries no settings.</summary>
+    public static string? CalculatedResultType(string? typeCode, string? settingsJson)
+    {
+        if (typeCode != nameof(Domain.Enums.FieldTypeCode.Reference) || string.IsNullOrWhiteSpace(settingsJson)) return null;
+        var settings = Formulas.FormulaTypeMap.ParseReferenceSettings(settingsJson);
+        return string.IsNullOrWhiteSpace(settings?.FormulaExpression) || string.IsNullOrWhiteSpace(settings.FormulaResultType)
+            ? null
+            : settings.FormulaResultType;
+    }
+
     /// <summary>The field's type as people read it: "Currency (Lookup)" for a tagged field with a saved type, the bare tag
     /// ("Lookup") without one, the type code itself for any other field.</summary>
     public static string Of(string typeCode, string? settingsJson) =>

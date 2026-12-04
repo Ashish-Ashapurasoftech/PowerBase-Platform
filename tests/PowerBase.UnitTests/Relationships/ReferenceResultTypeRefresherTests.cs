@@ -108,4 +108,42 @@ public class ReferenceResultTypeRefresherTests
 
         _writes.Should().ContainSingle(w => w.Id == 100 && w.Settings!.Contains("\"resultTypeCode\":\"Text\""));
     }
+
+    [Fact]
+    public async Task CurrencyOnNumberKey_StaysCurrency_WhenKeyStaysNumeric()
+    {
+        var seats = new AppField { Id = 80, Fid = 8, AppTableId = DeptId, Name = "Seats", TypeCode = "Number", IsUnique = true };
+        _fieldRepo.ListByTableAsync(DeptId, Arg.Any<CancellationToken>()).Returns(new List<AppField> { RecordId, DeptName, Budget, seats });
+        _dept.KeyFieldId = seats.Id;
+        Given((Rel(1, 100, existing: false), Reference(100, "Currency")));
+
+        var updated = await ReferenceResultTypeRefresher.RefreshForParentAsync(DeptId, _relRepo, _tableRepo, _fieldRepo);
+
+        updated.Should().Be(0);
+        _writes.Should().BeEmpty();
+        await _fieldRepo.DidNotReceiveWithAnyArgs().UpdateSettingsAsync(default, default, default);
+    }
+
+    [Fact]
+    public async Task CurrencyOnNumberKey_BecomesText_WhenKeyBecomesText()
+    {
+        _dept.KeyFieldId = DeptName.Id;
+        Given((Rel(1, 100, existing: false), Reference(100, "Currency")));
+
+        await ReferenceResultTypeRefresher.RefreshForParentAsync(DeptId, _relRepo, _tableRepo, _fieldRepo);
+
+        _writes.Should().ContainSingle(w => w.Id == 100 && w.Settings!.Contains("\"resultTypeCode\":\"Text\""));
+    }
+
+    [Fact]
+    public async Task NullResultType_IsSetToKeyType()
+    {
+        _dept.KeyFieldId = DeptName.Id;
+        Given((Rel(1, 100, existing: false), Reference(100, null)));
+
+        var updated = await ReferenceResultTypeRefresher.RefreshForParentAsync(DeptId, _relRepo, _tableRepo, _fieldRepo);
+
+        updated.Should().Be(1);
+        _writes.Should().ContainSingle(w => w.Id == 100 && w.Settings!.Contains("\"resultTypeCode\":\"Text\""));
+    }
 }

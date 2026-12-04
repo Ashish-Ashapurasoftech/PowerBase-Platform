@@ -304,7 +304,7 @@ public class ComputedFieldFreezeTests
         var act = () => Change(reference, "Formula_Text");
 
         var ex = (await act.Should().ThrowAsync<ValidationException>()).Which;
-        ex.Errors["targetTypeCode"].Should().Equal("Set the formula on the field's page: Parent record › Calculated by a formula.");
+        ex.Errors["targetTypeCode"].Should().Equal("Write the formula on the field page. The type changes when the formula is saved.");
         await _columns.DidNotReceiveWithAnyArgs().ApplyMetadataAsync(default!, default!, default);
     }
 
