@@ -168,7 +168,7 @@ public static class FormRuleServerValidator
             }
             else
             {
-                met = ConditionsMet(rule, conditionValues, oldValuesByFid, userRoles, currentUserId, fieldsByFid, userNames);
+                met = ConditionsMet(rule, conditionValues, oldValuesByFid, userRoles, currentUserId, fieldsByFid, userNames, timeZone ?? TimeZoneInfo.Utc);
             }
             if (!met) continue;
 
@@ -242,7 +242,8 @@ public static class FormRuleServerValidator
         IReadOnlyList<string> userRoles,
         long currentUserId,
         IReadOnlyDictionary<long, AppField> fieldsByFid,
-        IReadOnlyDictionary<long, string> userNames)
+        IReadOnlyDictionary<long, string> userNames,
+        TimeZoneInfo zone)
     {
         if (rule.Conditions.Count == 0) return true;
 
@@ -267,11 +268,11 @@ public static class FormRuleServerValidator
                 // identical refinement in form-renderer.component.ts/grid-rule-evaluator.ts.
                 if (!string.IsNullOrEmpty(c.ChangeFromOperator) && !EvaluateSnapshotCondition(
                         c.ChangeFromOperator, c.ChangeFromValue, c.ChangeFromValueType, c.ChangeFromValueFieldId,
-                        fid, oldVal, effectiveValues, currentUserId, fieldsByFid, userNames))
+                        fid, oldVal, effectiveValues, currentUserId, fieldsByFid, userNames, zone))
                     return false;
                 if (!string.IsNullOrEmpty(c.ChangeToOperator) && !EvaluateSnapshotCondition(
                         c.ChangeToOperator, c.ChangeToValue, c.ChangeToValueType, c.ChangeToValueFieldId,
-                        fid, newVal, effectiveValues, currentUserId, fieldsByFid, userNames))
+                        fid, newVal, effectiveValues, currentUserId, fieldsByFid, userNames, zone))
                     return false;
                 return true;
             }
@@ -292,13 +293,13 @@ public static class FormRuleServerValidator
                     return false;
                 var dateStr = dval switch
                 {
-                    DateTime dt => dt.ToString("yyyy-MM-dd"),
+                    DateTime dt => DayOf(dt, fieldsByFid.GetValueOrDefault(dfid), zone),
                     DateOnly d => d.ToString("yyyy-MM-dd"),
                     _ => Convert.ToString(dval, System.Globalization.CultureInfo.InvariantCulture)?.Split('T')[0] ?? "",
                 };
                 var (count, unit) = ParseDuringValue(c.Value);
                 var direction = c.ValueType ?? "duringCurrent";
-                var (start, end) = ComputeDuringRange(direction, count, unit);
+                var (start, end) = ComputeDuringRange(direction, count, unit, zone);
                 var inRange = string.CompareOrdinal(dateStr, start) >= 0 && string.CompareOrdinal(dateStr, end) <= 0;
                 return c.Operator == "during" ? inRange : !inRange;
             }
@@ -328,13 +329,13 @@ public static class FormRuleServerValidator
 
             var fieldVal = c.AppFieldId is { } f && effectiveValues.TryGetValue(f, out var v) ? v : null;
             var typeCode = rangeTypeCode;
-            object? normalizedVal = NormalizeForCompare(typeCode, fieldVal);
+            object? normalizedVal = NormalizeForCompare(typeCode, fieldVal, zone);
             // Only 'contains' — eq/ne/includes/notIncludes must keep comparing raw user ids, which
             // NormalizeForCompare already leaves untouched (it only special-cases File/Address/
             // DateTime), mirroring the frontend's own contains-only gating in conditionsMet.
             if ((typeCode == "User" || typeCode == "MultiUser") && c.Operator == "contains")
                 normalizedVal = ResolveUserDisplayNames(fieldVal, userNames);
-            var ruleVal = ResolveConditionValue(c, effectiveValues, currentUserId, fieldsByFid);
+            var ruleVal = ResolveConditionValue(c, effectiveValues, currentUserId, fieldsByFid, zone);
             return EvalOp(c.Operator, normalizedVal, ruleVal);
         }).ToList();
 
@@ -353,7 +354,7 @@ public static class FormRuleServerValidator
         string op, string? value, string? valueType, long? valueFieldId,
         long fid, object? snapshotVal,
         IReadOnlyDictionary<long, object?> effectiveValues, long currentUserId,
-        IReadOnlyDictionary<long, AppField> fieldsByFid, IReadOnlyDictionary<long, string> userNames)
+        IReadOnlyDictionary<long, AppField> fieldsByFid, IReadOnlyDictionary<long, string> userNames, TimeZoneInfo zone)
     {
         var typeCode = fieldsByFid.TryGetValue(fid, out var fld) ? fld.TypeCode : null;
 
@@ -362,13 +363,13 @@ public static class FormRuleServerValidator
             if (snapshotVal is null) return false;
             var dateStr = snapshotVal switch
             {
-                DateTime dt => dt.ToString("yyyy-MM-dd"),
+                DateTime dt => DayOf(dt, fld, zone),
                 DateOnly d => d.ToString("yyyy-MM-dd"),
                 _ => Convert.ToString(snapshotVal, System.Globalization.CultureInfo.InvariantCulture)?.Split('T')[0] ?? "",
             };
             var (count, unit) = ParseDuringValue(value);
             var direction = valueType ?? "duringCurrent";
-            var (start, end) = ComputeDuringRange(direction, count, unit);
+            var (start, end) = ComputeDuringRange(direction, count, unit, zone);
             var inRange = string.CompareOrdinal(dateStr, start) >= 0 && string.CompareOrdinal(dateStr, end) <= 0;
             return op == "during" ? inRange : !inRange;
         }
@@ -388,11 +389,11 @@ public static class FormRuleServerValidator
             return op == "contains" ? within : !within;
         }
 
-        var normalizedVal = NormalizeForCompare(typeCode, snapshotVal);
+        var normalizedVal = NormalizeForCompare(typeCode, snapshotVal, zone);
         if ((typeCode == "User" || typeCode == "MultiUser") && op == "contains")
             normalizedVal = ResolveUserDisplayNames(snapshotVal, userNames);
         var synthetic = new FormRuleCondition { AppFieldId = fid, Operator = op, Value = value, ValueType = valueType, ValueFieldId = valueFieldId };
-        var ruleVal = ResolveConditionValue(synthetic, effectiveValues, currentUserId, fieldsByFid);
+        var ruleVal = ResolveConditionValue(synthetic, effectiveValues, currentUserId, fieldsByFid, zone);
         return EvalOp(op, normalizedVal, ruleVal);
     }
 
@@ -484,12 +485,13 @@ public static class FormRuleServerValidator
     /// formats those as date-only, which is correct for Date; only DateTime needs the extra
     /// time-of-day component). Anything else (typeCode null/unrecognized) passes through
     /// unchanged.</summary>
-    private static object? NormalizeForCompare(string? typeCode, object? raw)
+    private static object? NormalizeForCompare(string? typeCode, object? raw, TimeZoneInfo zone)
     {
         if (raw is null) return raw;
         if (typeCode == "File") return ExtractFileNames(raw);
         if (typeCode == "Address") return ExtractAddressText(raw);
-        if (typeCode == "DateTime" && raw is DateTime dt) return dt.ToString("yyyy-MM-ddTHH:mm");
+        // A Date & Time is an instant; the rule's value is the app zone's wall clock, so the field is read in that zone too.
+        if (typeCode == "DateTime" && raw is DateTime dt) return PowerBase.Domain.ValueObjects.AppTimeZone.ToLocal(dt, zone).ToString("yyyy-MM-ddTHH:mm");
         return raw;
     }
 
@@ -608,9 +610,9 @@ public static class FormRuleServerValidator
     /// resolveConditionValue. Falls back to the condition's literal Value for everything else —
     /// substituting the '__current_user__' sentinel (comma-joined alongside literal userIds for
     /// includes/notIncludes, or standalone for eq/ne) with the evaluating user's own id first.</summary>
-    private static string? ResolveConditionValue(FormRuleCondition c, IReadOnlyDictionary<long, object?> effectiveValues, long currentUserId, IReadOnlyDictionary<long, AppField> fieldsByFid)
+    private static string? ResolveConditionValue(FormRuleCondition c, IReadOnlyDictionary<long, object?> effectiveValues, long currentUserId, IReadOnlyDictionary<long, AppField> fieldsByFid, TimeZoneInfo zone)
     {
-        var today = DateTime.UtcNow.Date;
+        var today = PowerBase.Domain.ValueObjects.AppTimeZone.LocalToday(zone);   // the app's today
         string Fmt(DateTime d) => d.ToString("yyyy-MM-dd");
 
         switch (c.ValueType)
@@ -630,7 +632,7 @@ public static class FormRuleServerValidator
                     // the same way the 'today' branches above already do; NormalizeForCompare covers
                     // File/Address/DateTime-precision the same as the condition's OWN field.
                     var refTypeCode = fieldsByFid.TryGetValue(vf, out var refField) ? refField.TypeCode : null;
-                    var normalizedRef = NormalizeForCompare(refTypeCode, refVal);
+                    var normalizedRef = NormalizeForCompare(refTypeCode, refVal, zone);
                     if (normalizedRef is DateTime refDt) return Fmt(refDt);
                     return Convert.ToString(normalizedRef, System.Globalization.CultureInfo.InvariantCulture);
                 }
@@ -643,6 +645,11 @@ public static class FormRuleServerValidator
     }
 
     private static readonly string[] DuringUnits = ["day", "week", "month", "quarter", "year"];
+
+    /// <summary>The calendar day a stored value falls on: a Date &amp; Time is an instant, so its day is the app zone's; a Date is as it is.</summary>
+    private static string DayOf(DateTime value, AppField? field, TimeZoneInfo zone) =>
+        (field is not null && PowerBase.Application.Reports.DateFilterZone.IsInstantField(field)
+            ? PowerBase.Domain.ValueObjects.AppTimeZone.ToLocal(value, zone) : value).ToString("yyyy-MM-dd");
 
     /// <summary>"count:unit" (e.g. "2:month") — same encoding the frontend's parseDuringValue
     /// (both rule-condition-row.component.ts's UI copy and form-renderer.component.ts's runtime
@@ -663,9 +670,9 @@ public static class FormRuleServerValidator
     /// DateTime.UtcNow.Date like every other date resolution in THIS file (see
     /// ResolveConditionValue's 'today') — see ConditionsMet's call site for why this stays UTC
     /// rather than matching the frontend's local-date version.</summary>
-    private static (string Start, string End) ComputeDuringRange(string direction, int count, string unit)
+    private static (string Start, string End) ComputeDuringRange(string direction, int count, string unit, TimeZoneInfo zone)
     {
-        var today = DateTime.UtcNow.Date;
+        var today = PowerBase.Domain.ValueObjects.AppTimeZone.LocalToday(zone);   // the app's today
         string Fmt(DateTime d) => d.ToString("yyyy-MM-dd");
 
         DateTime StartOfPeriod(DateTime d) => unit switch
