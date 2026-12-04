@@ -26,6 +26,15 @@ public sealed class QbXmlController : ControllerBase
     [ProducesResponseType(typeof(string), StatusCodes.Status200OK)]
     public async Task<ContentResult> Handle(string dbid, CancellationToken ct)
     {
+        // Live realm 2026-12-04: a dbid that cannot be one (wrong characters / length, upper case) is not routed at all: errcode 102
+        // in Quickbase's front-end layout (no XML declaration, two-space indent, <errdetails> with a request id).
+        if (!dbid.Equals("main", StringComparison.OrdinalIgnoreCase) && Common.QbIdResolver.CheckShape(dbid, "dbid", table: true) is not null)
+            return new ContentResult
+            {
+                StatusCode = 400, ContentType = "text/xml; charset=utf-8",
+                Content = "<qdbapi>\n  <errtext>Invalid request - we cannot understand the URL you specified.</errtext>\n  <errcode>102</errcode>\n"
+                    + $"  <errdetails>{Guid.NewGuid()}:unrecognized URI</errdetails>\n</qdbapi>",
+            };
         string? body = null;
         if (Request.ContentLength is > 0 || Request.Headers.TransferEncoding.Count > 0)
         {

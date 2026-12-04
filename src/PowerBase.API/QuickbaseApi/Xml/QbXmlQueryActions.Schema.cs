@@ -111,11 +111,17 @@ public sealed partial class QbXmlQueryActions
         catch (Domain.Exceptions.NotFoundException) { return ("", app.OwnerName ?? ""); }
     }
 
-    private async Task<AppTable?> TryTableAsync(string dbid, CancellationToken ct)
+    private async Task<AppTable?> TryTableAsync(string dbid, CancellationToken ct, bool orApp = true)
     {
         try { return (await LoadTableAsync(dbid, ct)).Table; }
         catch (QbXmlException e) when (e.Code == QbXmlErrors.WRONG_DBID_TYPE) { return null; }
+        // A number can name a table and an app at once (our extension, Quickbase has no number ids): the table wins only
+        // when the caller can open it; otherwise the number is read as an app id and the app path answers.
+        catch (Exception e) when (orApp && IsNumberId(dbid) && e is QbXmlException or QbApiException) { return null; }
     }
+
+    /// <summary>A dbid made only of digits: a PowerBase number id, never a Quickbase dbid.</summary>
+    public static bool IsNumberId(string? dbid) => !string.IsNullOrWhiteSpace(dbid) && dbid.Trim().All(char.IsAsciiDigit);
 
     // ---------------------------------------------------------------- API_GetSchema
 
@@ -198,7 +204,7 @@ public sealed partial class QbXmlQueryActions
     /// </summary>
     public async Task<QbXmlResponse> GetRecordInfoAsync(QbXmlRequest req, CancellationToken ct)
     {
-        var table = await TryTableAsync(req.DbId, ct);
+        var table = await TryTableAsync(req.DbId, ct, orApp: false);
         var ridText = req.Get("rid")?.Trim();
         var key = req.Get("key");
         if (table is null || (string.IsNullOrEmpty(ridText) && key is null))

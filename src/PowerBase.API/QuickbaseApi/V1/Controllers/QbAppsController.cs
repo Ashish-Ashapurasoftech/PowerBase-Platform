@@ -38,6 +38,12 @@ public sealed class QbAppsController : ControllerBase
     [ProducesResponseType(StatusCodes.Status200OK)]
     [ProducesResponseType(typeof(QbErrorBody), StatusCodes.Status401Unauthorized)]
     [ProducesResponseType(typeof(QbErrorBody), StatusCodes.Status404NotFound)]
-    public async Task<IActionResult> GetRelationships(string tableId, [FromQuery] int? skip, CancellationToken ct) =>
-        Ok(await _apps.GetRelationshipsAsync(await _ids.TableAsync(tableId, "tableId", ct), skip ?? 0, ct));
+    public async Task<IActionResult> GetRelationships(string tableId, [FromQuery] string? skip, CancellationToken ct)
+    {
+        // Live realm: skip must be an integer ("'skip' must be integer"); a negative one reads from the start.
+        var skipValue = 0;
+        if (!string.IsNullOrWhiteSpace(skip) && !int.TryParse(skip.Trim(), out skipValue))
+            throw QbApiException.BadRequest("'skip' must be integer");
+        return Ok(await _apps.GetRelationshipsAsync(await _ids.TableAsync(tableId, "tableId", ct), skipValue, ct));
+    }
 }

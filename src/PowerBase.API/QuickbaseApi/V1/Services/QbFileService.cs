@@ -82,7 +82,9 @@ public sealed class QbFileService
         Guid tablePublicId;
         try { tablePublicId = await _ids.TableAsync(tableId, "tableId", ct); }
         // Live realm (2026-12-04): downloadFile on a table the token cannot reach is 400 "Invalid usertoken"; deleteFile is 401.
-        catch (Exception e) when (!forDelete && (e is Domain.Exceptions.NotFoundException || e is QbApiException { StatusCode: 401 }))
+        // An app's id is 404 "Table not found"; any other id it cannot use (malformed included) is "Invalid usertoken".
+        catch (QbApiException e404) when (e404.StatusCode == 404 && !forDelete) { throw new QbApiException(404, "Item not found", "Table not found"); }
+        catch (Exception e) when (!forDelete && (e is Domain.Exceptions.NotFoundException || e is QbApiException { StatusCode: 400 or 401 }))
         { throw new QbApiException(400, "Invalid input", "Invalid usertoken"); }
         try { await _access.RequireMembershipByTablePublicIdAsync(tablePublicId, ct); }
         catch (Domain.Exceptions.NotFoundException) when (!forDelete) { throw new QbApiException(400, "Invalid input", "Invalid usertoken"); }

@@ -38,3 +38,34 @@ public class QbJsonTypeErrorTests
     [Fact]
     public void Period_WordUnits_AreNotPeriods() => QbWhereParser.Period("15", "last 30 days", false, new System.DateTime(2026, 12, 4)).Should().BeNull();
 }
+
+public class QbIdShapeTests
+{
+    [Theory]
+    [InlineData("bwi95mhkb", null)]
+    [InlineData("bzzzz", null)]
+    [InlineData("2222222222", null)]
+    [InlineData("ab2764b5-aaef-f111-bc01-002324be71d7", null)]
+    [InlineData("12345", null)]
+    [InlineData("zzz", "Invalid request")]
+    [InlineData("BWI95MHKB", "Invalid request")]
+    [InlineData("blllllllll", "Invalid request")]
+    [InlineData("bzzzzzzzzzzzzzzz", "Invalid request")]
+    [InlineData("a-b", "Bad Request")]
+    [InlineData("", "Bad Request")]
+    public void CheckShape_FollowsQuickbase(string raw, string? message) =>
+        ((PowerBase.API.QuickbaseApi.Common.QbApiException?)PowerBase.API.QuickbaseApi.Common.QbIdResolver.CheckShape(raw, "tableId", table: true))?.Message.Should().Be(message);
+}
+
+public class QbXmlNumberIdTests
+{
+    [Theory]
+    [InlineData("1", true)]
+    [InlineData(" 17161 ", true)]
+    [InlineData("btyae52qa", false)]
+    [InlineData("ab2764b5-aaef-f111-bc01-002324be71d7", false)]
+    [InlineData("", false)]
+    [InlineData(null, false)]
+    public void NumberId_IsDigitsOnly(string? dbid, bool expected) =>
+        PowerBase.API.QuickbaseApi.Xml.QbXmlQueryActions.IsNumberId(dbid).Should().Be(expected);
+}

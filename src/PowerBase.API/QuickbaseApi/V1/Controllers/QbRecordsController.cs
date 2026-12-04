@@ -25,7 +25,14 @@ public sealed class QbRecordsController : ControllerBase
             var error = ModelState.Values.SelectMany(v => v.Errors).FirstOrDefault();
             var text = error?.Exception?.Message ?? error?.ErrorMessage ?? "";
             if (text.Contains("could not be converted", StringComparison.Ordinal))
-                throw QbApiException.BadRequest(QbJsonErrors.TypeError(text));
+            {
+                var described = QbJsonErrors.TypeError(text);
+                // Live realm: where is "string or array", so a wrong type lists all three schema errors.
+                if (described == "'where' must be string")
+                    throw new QbApiException(400, "Bad Request", "Multiple errors found")
+                    { Details = new[] { "'where' must be string", "'where' must be array", "'where' must match a schema in anyOf" } };
+                throw QbApiException.BadRequest(described);
+            }
             throw new QbApiException(400, "Invalid Input", QbJsonErrors.Describe(text));
         }
         return empty();
