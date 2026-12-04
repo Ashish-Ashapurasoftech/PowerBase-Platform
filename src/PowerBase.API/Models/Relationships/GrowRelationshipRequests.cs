@@ -71,11 +71,13 @@ public class UpdateLookupSourceRequest
     public string? CommitMessage { get; set; }
 }
 
-/// <summary>Switch a Reference between chosen-by-the-user and calculated-by-a-formula.</summary>
+/// <summary>Make a Reference calculated by a formula.</summary>
 public class UpdateReferenceFormulaRequest
 {
-    /// <summary>The formula that returns the parent's key, as typed (fields by name). Blank = a normal Reference.</summary>
+    /// <summary>The formula that returns the parent's key, as typed (fields by name). Required.</summary>
     public string? Expression { get; set; }
+    /// <summary>The chosen formula type (Formula_Number / Formula_Text / Formula_Date / Formula_DateTime). Null = the parent key's type.</summary>
+    public string? TargetTypeCode { get; set; }
     /// <summary>Reason recorded on the field's Version History. Optional.</summary>
     public string? CommitMessage { get; set; }
 }

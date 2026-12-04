@@ -1,6 +1,7 @@
 using Microsoft.Extensions.Logging;
 using PowerBase.Application.Common.Interfaces;
 using PowerBase.Application.FieldReferences;
+using PowerBase.Application.Fields.Versioning;
 using PowerBase.Application.Search;
 using PowerBase.Domain.Constants;
 using PowerBase.Domain.Entities;
@@ -41,6 +42,8 @@ public sealed class ChangeFieldTypeCommandHandler
     private readonly ILogger<ChangeFieldTypeCommandHandler>? _logger;
     private readonly ISearchFieldJobs? _fieldJobs;
     private readonly IAppTableRepository? _tableRepo;
+    private readonly FieldVersionService? _versionService;
+    private readonly ITenantUnitOfWork? _uow;
 
     public ChangeFieldTypeCommandHandler(
         FieldTypeChangePlanner planner, FieldTypeChangeAnalyzer analyzer, IFieldColumnConversionService columns,
@@ -48,8 +51,10 @@ public sealed class ChangeFieldTypeCommandHandler
         IAzureSearchService searchService, IMessagePublisher messagePublisher, IQueryContext queryContext,
         IAuditRepository auditRepo, IFieldReferenceIndexer? refIndexer = null, IRelationshipRepository? relRepo = null,
         ILogger<ChangeFieldTypeCommandHandler>? logger = null, ISearchFieldJobs? fieldJobs = null,
-        IAppTableRepository? tableRepo = null)
+        IAppTableRepository? tableRepo = null, FieldVersionService? versionService = null, ITenantUnitOfWork? uow = null)
     {
+        _versionService = versionService;
+        _uow = uow;
         _tableRepo = tableRepo;
         _logger = logger;
         _fieldJobs = fieldJobs;
@@ -83,8 +88,16 @@ public sealed class ChangeFieldTypeCommandHandler
         if (kind == ConversionKind.ReferenceToFormula)
             throw new ValidationException(new Dictionary<string, string[]>
             {
-                ["targetTypeCode"] = ["Set the formula on the field's page: Parent record › Calculated by a formula."],
+                ["targetTypeCode"] = ["Write the formula on the field page. The type changes when the formula is saved."],
             });
+        // Reference → a regular type that fits the parent's key: settings only, no column or data change.
+        if (kind == ConversionKind.ReferenceRetype)
+        {
+            var uow = _uow ?? throw new InvalidOperationException("A unit of work is required to retype a reference field.");
+            var versions = _versionService ?? throw new InvalidOperationException("A field version service is required to retype a reference field.");
+            return await new ReferenceRetypeApplier(_fieldRepo, _relRepo, versions, uow, _auditRepo, _refIndexer)
+                .ApplyAsync(plan, command.CommitMessage, ct);
+        }
         var targetType = plan.TargetType!;
         // Report Link: the link's table and field come with the request; checked before anything is read or written.
         var reportLinkSettings = kind == ConversionKind.ToReportLink ? await BuildReportLinkSettingsAsync(plan, command.ReportLinkTarget, ct) : null;
