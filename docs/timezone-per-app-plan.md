@@ -221,3 +221,30 @@ Total about 3–4 weeks (a little less now that the rewrite is dropped). PR 2 an
 - **SQL Server wants Windows zone names**; the resolver needs a tested IANA→Windows mapping on Linux hosts (ICU).
 - **Zone change cost**: recomputing every zone-dependent stored column on large tables; needs the existing background job path and progress reporting.
 - **CLAUDE.md is stale** (still says formulas, imports and reports are out of scope); update it with the time-zone rules when this lands.
+
+---
+
+## 8. As built (4 Dec 2026)
+
+Everything below is committed locally and nothing is pushed. Phase 8 (data rewrite) was dropped: UAT is the only environment, so the cutover is single and no stored value is rewritten.
+
+**Deploy order.** Run migration 109 (`meta.App.TimeZoneId`, `dotnet run -- migrate tenants`) before the API. Then deploy the backend commits and the frontend together as one cutover: an old client against the new server sends a wall clock that the server now reads in the app zone. Afterwards set UAT app 9 to Eastern in App Properties (every app starts as UTC).
+
+**Backend commits (in order):** `993b4eab` foundation (`AppTimeZone`, migration 109, App Properties field) · `1b4fa7c6` central write/read, formula engine, hosts · `ea6ee312` stored columns follow the zone, `DateFilterZone` · `b2aac860` group-by, export, display text, type conversion, Quickbase `where`, encrypted-row filter · `14702ac1` server-side form rules · `e2a3c1d5` pipelines (value parsing, audit, Date defaults) · `043c038e` Quickbase REST input values and query text · `f7b3632b` imports · `c01a9fa4` schedule defaults (pipeline schedule, connected tables) · `fc91183e` summary formulas, mass update, calculated references · `0206d0ad` audit day range.
+
+**Frontend:** `core/utils/app-time-zone.ts` is the one place that converts. A picker `Date` holds the app zone's wall clock in its local fields. Filters and records send zone-less wall-clock text (`toWallClockIso`); pipelines, which expect instants, send `appZoneWallToInstantIso`. Day-range screens (audit, import history) ask in app-zone days through `appZoneDayStartIso` and `appZoneNextDayStartIso`. Grid rules, relative-date pickers, import and connected-table schedule defaults and the report view's date-only filters all read the app zone.
+
+**Deviations from the plan**
+- D6: a pipeline Date field's "today" default is the app zone's today, not UTC's.
+- A saved pipeline filter instant picked earlier in some other browser zone now displays as the app zone's wall clock (no data rewrite, by decision).
+- Imports: a zone-less Date & Time in a file now means the app zone (it was the browser zone, or UTC). A zone chosen on the mapping line still wins; the browser zone is no longer sent or read (`X-Time-Zone` removed). QBL and PBL imports that name a source zone keep it.
+- Audit log day filters are app-zone days.
+- Left alone on purpose: QBL Jinja `|timezone()` (fixed zones named in the template) and Quickbase's per-field `displayTimezone` flag.
+
+**Not measured:** Sydney daylight-saving rules are derived from the same code as Eastern, not checked against Quickbase (no more Quickbase access by decision). The 10M-row group-by with `AT TIME ZONE` has not been timed.
+
+**Known test failures that are not from this work:** three unit tests (`AppImportJobTests.Policy_OnlyFilesOverThreeMegabytesRunInBackground`, `ImportAppFromPblCommandHandlerTests.HandleAsync_CleanFormula_CreatesFormulaFieldAfterScalarFields`, `AesGcmParityTests.Decrypt_speed_and_allocations_old_path_against_new`) and 32 Imports.Tests that need SQL Server.
+
+**Shared files with another session's uncommitted work:** `RunReportQueryHandler.cs`, `Program.cs`, the formula files (`DateFunctions`, `EvaluationOptions`), `ConnectedTableHandlers.cs`, `ImportRunHandlers.cs`. My hunks were staged one by one; check the tree before committing there.
+
+**Still open:** a progress display for the zone rebuild in App Properties (the rebuild runs in the background, with no progress shown); a first-day-of-week setting (D8).
