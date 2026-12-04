@@ -59,27 +59,49 @@ public sealed class QbFileService
             .Where(v => v.Path.Length > 0).ToList();
     }
 
-    /// <summary>The requested version: 0 = the current file.</summary>
-    public static Version Pick(IReadOnlyList<Version> versions, int number, long fid)
+    /// <summary>The requested version: 0 (download: any number below 1) = the current file. Quickbase's texts (live realm,
+    /// 2026-12-04): download "The file doesn't exist or has been deleted", delete "Version not found.".</summary>
+    public static Version Pick(IReadOnlyList<Version> versions, int number, long fid, bool forDelete = false)
     {
-        if (versions.Count == 0) throw QbApiException.NotFound($"No file attachment in field {fid}.");
-        var version = number == 0 ? versions[^1] : versions.FirstOrDefault(v => v.Number == number);
-        return version ?? throw QbApiException.NotFound($"File version {number} not found in field {fid}.");
+        var missing = forDelete ? "Version not found." : "The file doesn't exist or has been deleted";
+        if (versions.Count == 0) throw QbApiException.NotFound(missing);
+        var version = number == 0 || (!forDelete && number < 0) ? versions[^1] : versions.FirstOrDefault(v => v.Number == number);
+        return version ?? throw QbApiException.NotFound(missing);
     }
 
-    private async Task<(Guid TableId, AppTable Table, Guid RecordId, object? Value)> LoadAsync(string? tableId, string recordId, string fieldId, CancellationToken ct)
+    /// <summary>Path ids must be integers: Quickbase answers 400 "'recordId' must be integer".</summary>
+    public static long ParsePathInt(string? value, string name)
     {
-        var tablePublicId = await _ids.TableAsync(tableId, "tableId", ct);
-        await _access.RequireMembershipByTablePublicIdAsync(tablePublicId, ct);
+        var s = value?.Trim();
+        if (string.IsNullOrEmpty(s) || !long.TryParse(s, out var n)) throw QbApiException.BadRequest($"'{name}' must be integer");
+        return n;
+    }
+
+    private async Task<(Guid TableId, AppTable Table, Guid RecordId, object? Value)> LoadAsync(string? tableId, string recordId, string fieldId, CancellationToken ct, bool forDelete = false)
+    {
+        Guid tablePublicId;
+        try { tablePublicId = await _ids.TableAsync(tableId, "tableId", ct); }
+        // Live realm (2026-12-04): downloadFile on a table the token cannot reach is 400 "Invalid usertoken"; deleteFile is 401.
+        catch (Exception e) when (!forDelete && (e is Domain.Exceptions.NotFoundException || e is QbApiException { StatusCode: 401 }))
+        { throw new QbApiException(400, "Invalid input", "Invalid usertoken"); }
+        try { await _access.RequireMembershipByTablePublicIdAsync(tablePublicId, ct); }
+        catch (Domain.Exceptions.NotFoundException) when (!forDelete) { throw new QbApiException(400, "Invalid input", "Invalid usertoken"); }
         var table = await _tables.GetByPublicIdAsync(tablePublicId, ct);
-        if (!long.TryParse(recordId, out var rid) || rid <= 0) throw QbApiException.BadRequest($"Invalid record id '{recordId}'.");
-        var fid = QbIds.ParseFid(fieldId, "fieldId");
+        var rid = ParsePathInt(recordId, "recordId");
+        var fid = ParsePathInt(fieldId, "fieldId");
         var fields = await _fields.ListByTableAsync(table.Id, ct);
-        var field = fields.FirstOrDefault(f => f.Fid == fid && string.Equals(f.TypeCode, "File", StringComparison.OrdinalIgnoreCase))
-            ?? throw QbApiException.BadRequest($"Field {fid} is not a file attachment field.");
-        var rows = await _records.GetRowsByIdsAsync(table, Array.Empty<AppField>(), new[] { rid }, ct);
+        // deleteFile answers these with its own texts (live realm 2026-12-04).
+        var field = fields.FirstOrDefault(f => f.Fid == fid && !f.IsDeleted) ?? throw (forDelete
+            ? new QbApiException(403, "Insufficient permissions", "Not enough rights to execute this request.")
+            : new QbApiException(404, "No such field", "The specified field does not exist."));
+        if (!string.Equals(field.TypeCode, "File", StringComparison.OrdinalIgnoreCase))
+            throw forDelete ? new QbApiException(400, "Invalid input", "The field is not a file attachment field.")
+                : new QbApiException(400, "Invalid field type", "The specified field was not a File Attachment field");
+        var rows = rid > 0 ? await _records.GetRowsByIdsAsync(table, Array.Empty<AppField>(), new[] { rid }, ct)
+            : new Dictionary<long, IReadOnlyDictionary<string, object?>>();
         if (!rows.TryGetValue(rid, out var row) || !row.TryGetValue("PublicId", out var p) || p is not Guid publicId)
-            throw QbApiException.NotFound($"Record {rid} not found.");
+            throw forDelete ? new QbApiException(404, "Item not found", "Record not found.")
+                : new QbApiException(404, "No such record", "The specified Row does not exist.");
         // The record read applies the role's view scope and hidden fields: a file the caller cannot see is not there.
         var record = await _get.HandleAsync(new GetRecordQuery(tablePublicId, publicId), ct);
         if (!record.Fields.ContainsKey(fid.ToString())) throw QbApiException.AccessDenied($"You do not have permission to view field {fid}.");
@@ -91,7 +113,7 @@ public sealed class QbFileService
     public async Task<(string Base64, string FileName)> DownloadAsync(string? tableId, string recordId, string fieldId, int version, CancellationToken ct)
     {
         var (_, _, _, value) = await LoadAsync(tableId, recordId, fieldId, ct);
-        var picked = Pick(Versions(value), version, QbIds.ParseFid(fieldId, "fieldId"));
+        var picked = Pick(Versions(value), version, ParsePathInt(fieldId, "fieldId"));
         if (_storage is not IFileStorageReadService readable) throw new InvalidOperationException("The configured file storage cannot read files back.");
         await using var stream = await readable.OpenReadAsync(picked.Path, ct);
         using var buffer = new MemoryStream();
@@ -102,10 +124,10 @@ public sealed class QbFileService
     /// <summary>Deletes one version; Quickbase answers with that version's details.</summary>
     public async Task<object?> DeleteAsync(string? tableId, string recordId, string fieldId, int version, CancellationToken ct)
     {
-        var (tablePublicId, _, recordPublicId, value) = await LoadAsync(tableId, recordId, fieldId, ct);
-        var fid = QbIds.ParseFid(fieldId, "fieldId");
+        var (tablePublicId, _, recordPublicId, value) = await LoadAsync(tableId, recordId, fieldId, ct, forDelete: true);
+        var fid = ParsePathInt(fieldId, "fieldId");
         var versions = Versions(value);
-        var picked = Pick(versions, version, fid);
+        var picked = Pick(versions, version, fid, forDelete: true);
         var details = (QbValueFormatter.ToFile(value!, null) as Dictionary<string, object?>)?["versions"] as List<object>;
         var index = versions.ToList().IndexOf(picked);
         await _files.DeleteRevisionAsync(tablePublicId, recordPublicId, fid, picked.Path, ct);

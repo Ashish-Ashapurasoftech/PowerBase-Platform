@@ -58,14 +58,19 @@ public static class QbFieldShape
             ["foreignKey"] = f.TypeCode == "Reference",
             ["formula"] = formula,
             ["primaryKey"] = f.Fid == QbIds.RECORD_ID_FID,
-            ["sortAsGiven"] = true,
+            ["sortAsGiven"] = (bool?)Ours("sortAsGiven") ?? true,   // live realm: true unless the field says otherwise
         };
         if (IsReference(f))
         {
-            // A reference field: Quickbase describes it as a whole number pointing at the parent table's key.
-            p["blankIsZero"] = true; p["commaStart"] = 4; p["decimalPlaces"] = 0; p["doesAverage"] = false; p["doesTotal"] = false; p["numberFormat"] = 0;
+            // A reference field has the type of the parent table's key (QbReferenceTypes) and names the parent table.
             p["masterTableId"] = ctx?.MasterTableId; p["masterTableKeyFid"] = ctx?.MasterKeyFid ?? QbIds.RECORD_ID_FID; p["masterTableTag"] = ctx?.MasterTableTag;
-            return new Dictionary<string, object?>(p);
+            if (t.FieldType == "numeric")
+            {
+                // Record ID# key: a whole number.
+                p["blankIsZero"] = true; p["commaStart"] = 4; p["decimalPlaces"] = 0; p["doesAverage"] = false; p["doesTotal"] = false; p["numberFormat"] = 0;
+                return new Dictionary<string, object?>(p);
+            }
+            // A text key (live realm "Related dept"): the text properties below, no number properties.
         }
         if (t.Mode == "lookup") p["displayAsLink"] = (bool?)Ours("displayAsLink") ?? false;
         switch (t.FieldType)
@@ -79,9 +84,11 @@ public static class QbFieldShape
                 p["allowMentions"] = false;
                 p["appendOnly"] = false;
                 p["maxLength"] = Ours("maxLength") ?? 0;
-                p["numLines"] = t.FieldType is "rich-text" or "text-multi-line" ? 6 : 1;
+                // A lookup shows one line and has no width of its own (live realm: rich-text lookup numLines 1, no "width").
+                p["numLines"] = Ours("numLines") ?? (t.Mode != "lookup" && t.FieldType is "rich-text" or "text-multi-line" ? 6 : 1);
                 // Quickbase lists "width" only when one was set (text / choice: e.g. 40); rich / multi-line default 60.
-                if (Ours("width") is { } tw) p["width"] = tw;
+                if (t.Mode == "lookup") { }
+                else if (Ours("width") is { } tw) p["width"] = tw;
                 else if (t.FieldType is "rich-text" or "text-multi-line") p["width"] = 60;
                 if (t.FieldType == "text-multiple-choice") p["choices"] = Ours("choices") ?? new List<string>();
                 break;
@@ -99,7 +106,8 @@ public static class QbFieldShape
                 else if (t.FieldType == "rating") p["decimalPlaces"] = 1;
                 p["doesAverage"] = (bool?)Ours("doesAverage") ?? t.FieldType == "rating";
                 p["doesTotal"] = (bool?)Ours("doesTotal") ?? t.FieldType is not ("rating" or "recordid");
-                p["numberFormat"] = t.FieldType == "recordid" ? 0 : 8;
+                // Quickbase: 0 = the app's own number format (every field made through the API; live realm 2026-12-04).
+                p["numberFormat"] = Ours("numberFormat") ?? 0;
                 if (Ours("units") is { } units) p["units"] = units;
                 if (Ours("width") is { } nw) p["width"] = nw;   // set width only (live realm: numeric 10)
                 if (t.FieldType == "currency")

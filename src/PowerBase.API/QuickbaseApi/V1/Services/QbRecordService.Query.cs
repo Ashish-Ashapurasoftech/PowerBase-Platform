@@ -40,27 +40,36 @@ public sealed partial class QbRecordService
             .Select(f => (long)f.Fid!.Value).ToHashSet();
         visible.Add(QbIds.RECORD_ID_FID);
 
-        var skip = request.Options?.Skip ?? 0;
-        if (skip < 0) throw QbApiException.BadRequest("'options.skip' must be >= 0");
-        if (request.Options?.Top is <= 0) throw QbApiException.BadRequest("'options.top' must be greater than zero");
-        var take = Math.Min(request.Options?.Top ?? QbReportService.DEFAULT_TOP, QbReportService.MAX_TOP);
+        // Live realm (2026-12-04): a negative skip reads from the first row (metadata still echoes it) and top <= 0 means no top.
+        var askedSkip = request.Options?.Skip ?? 0;
+        var skip = Math.Max(0, askedSkip);
+        var take = Math.Min(request.Options?.Top is > 0 and var t ? t : QbReportService.DEFAULT_TOP, QbReportService.MAX_TOP);
 
         // select: the fields to return. Quickbase returns the table's default columns when it is left out; here that is
         // every field the caller may see.
-        var select = (request.Select ?? new()).Select(e => (long)QbIds.ParseFid(e.ValueKind == JsonValueKind.Number ? e.GetRawText() : e.GetString(), "select"))
-            .Distinct().ToList();
-        // Live realm: a select id the table does not have is skipped (200), not an error.
-        select = select.Where(fid => byFid.ContainsKey(fid) || fid == QbIds.RECORD_ID_FID).ToList();
+        var asked = (request.Select ?? new()).Select(e => (long)QbIds.ParseFid(e.ValueKind == JsonValueKind.Number ? e.GetRawText() : e.GetString(), "select"))
+            .Where(fid => byFid.ContainsKey(fid) || fid == QbIds.RECORD_ID_FID).ToList();
+        // Live realm: a select id the table does not have is skipped (200), not an error — unless none is left.
+        if (request.Select is { Count: > 0 } && asked.Count == 0)
+            throw new QbApiException(400, "Report contains a restricted field",
+                "The report is unavailable, because none of the fields used as columns can be shown.<br/><br/>Try customizing the report.");
+        var select = asked.Distinct().ToList();
         if (select.Count == 0 && (request.Select is null || request.Select.Count == 0))
             // Live realm: no select = the table's default columns (fields shown by default; the built-in fields 1-5 are not).
             select = fields.Where(f => f.Fid.HasValue && !f.IsDeleted && visible.Contains(f.Fid.Value) && !QbFieldShape.IsSystem(f)
                     && QbFieldShape.AppearsByDefault(f)).Select(f => (long)f.Fid!.Value)
                 .Distinct().OrderBy(f => f).ToList();
         var returned = select.Where(visible.Contains).ToList(); // a hidden field is left out, as in Quickbase
+        // Live realm 2026-12-04: a field asked for twice is listed twice in "fields" (and counted in numFields).
+        var listed = asked.Count > 0 ? asked.Where(visible.Contains).ToList() : returned;
 
         var sort = SortOf(request, byFid);
-        foreach (var s in sort)
-            if (!byFid.ContainsKey(s.FieldId) && s.FieldId != QbIds.RECORD_ID_FID) throw QbApiException.BadRequest($"Unknown field with Id \"{s.FieldId}\".");
+        // Live realm 2026-12-04: a sort field the table does not have is ignored; sortBy [] (or only unknown fields) uses the
+        // table's default sort.
+        sort.RemoveAll(s => !byFid.ContainsKey(s.FieldId) && s.FieldId != QbIds.RECORD_ID_FID);
+        if (sort.Count == 0 && request.SortBy is { ValueKind: JsonValueKind.Array } && request.GroupBy is not { Count: > 0 })
+            foreach (var d in await DefaultSortAsync(table.PublicId, ct))
+                if (byFid.ContainsKey(d.FieldId)) sort.Add(d);
         // Live realm: rows that tie on the requested sort keep the table's default sort (List All), then Record ID# ascending.
         if (sort.Count > 0)
         {
@@ -179,7 +188,7 @@ public sealed partial class QbRecordService
         }
 
         var refTypes = await _referenceTypes.ForAsync(fields, ct);
-        var qbFields = returned.Select(fid => fid == QbIds.RECORD_ID_FID && !byFid.ContainsKey(fid)
+        var qbFields = listed.Select(fid => fid == QbIds.RECORD_ID_FID && !byFid.ContainsKey(fid)
             ? new QbReportField(fid, "Record ID#", "recordid", null)
             : new QbReportField(fid, byFid[fid].Label ?? byFid[fid].Name, QbFieldPropertiesBuilder.TypeOf(byFid[fid], refTypes).FieldType, null)).ToList();
         var userFields = returned.Where(f => byFid.TryGetValue(f, out var x) && QbUserValueResolver.IsStoredUserField(x)).Select(f => byFid[f]).ToList();
@@ -201,8 +210,8 @@ public sealed partial class QbRecordService
                 TotalRecords = total,
                 NumRecords = data.Count,
                 NumFields = qbFields.Count,
-                Skip = skip,
-                Top = request.Options?.Top,
+                Skip = askedSkip,
+                Top = request.Options?.Top is > 0 ? request.Options.Top : null,   // live: no "top" when it is 0 or negative
             },
         };
     }
@@ -224,20 +233,35 @@ public sealed partial class QbRecordService
     public static List<SortSpec> SortOf(QbQueryRequest request, IReadOnlyDictionary<long, AppField> byFid)
     {
         var sort = new List<SortSpec>();
-        foreach (var g in request.GroupBy ?? new())
-            if (g.FieldId is { } gf && sort.All(s => s.FieldId != gf)) sort.Add(new SortSpec { FieldId = gf });
+        for (var i = 0; i < (request.GroupBy?.Count ?? 0); i++)
+            if (request.GroupBy![i].Grouping is { } gv && gv is not ("ASC" or "DESC" or "equal-values"))
+                throw QbApiException.BadRequest($"'groupBy[{i}].grouping' must be equal to one of the allowed values: ASC, DESC, equal-values");
+        var index = -1;
         if (request.SortBy is { ValueKind: JsonValueKind.Array } list)
             foreach (var item in list.EnumerateArray())
             {
+                index++;
                 if (item.ValueKind != JsonValueKind.Object || !item.TryGetProperty("fieldId", out var idEl))
                     throw QbApiException.BadRequest("'sortBy' items must have a 'fieldId'");
                 var fid = QbIds.ParseFid(idEl.ValueKind == JsonValueKind.Number ? idEl.GetRawText() : idEl.GetString(), "sortBy.fieldId");
                 var order = item.TryGetProperty("order", out var o) && o.ValueKind == JsonValueKind.String ? o.GetString() : "ASC";
+                if (order is not ("ASC" or "DESC" or "equal-values"))
+                    throw new QbApiException(400, "Bad Request", "Multiple errors found")
+                    {
+                        Details = new List<string>
+                        {
+                            $"'sortBy[{index}].order' must be equal to one of the allowed values: ASC, DESC, equal-values",
+                            "'sortBy' must be boolean", "'sortBy' must be equal to one of the allowed values: false",
+                            "'sortBy' must match exactly one schema in oneOf",
+                        },
+                    };
                 if (sort.All(s => s.FieldId != fid))
                     sort.Add(new SortSpec { FieldId = fid, Desc = string.Equals(order, "DESC", StringComparison.OrdinalIgnoreCase) });
             }
         else if (request.SortBy is { } other && other.ValueKind is not (JsonValueKind.False or JsonValueKind.Null or JsonValueKind.Undefined))
             throw QbApiException.BadRequest("'sortBy' must be an array or false");
+        // Live realm (2026-12-04): any groupBy entry makes runQuery return rows in Record ID# order; sortBy is then ignored.
+        if (request.GroupBy is { Count: > 0 }) return new List<SortSpec> { new() { FieldId = QbIds.RECORD_ID_FID } };
         return sort;
     }
 
@@ -264,7 +288,8 @@ public sealed partial class QbRecordService
     {
         var t = QbFieldPropertiesBuilder.TypeOf(f);
         if (t.Mode != "") return 0;
-        if (t.FieldType == "text-multiple-choice" && QbFieldPropertiesBuilder.BuildProperties(f).GetValueOrDefault("choices") is IEnumerable<string>) return 1;
+        // Live realm 2026-12-04: a multi-select sorts by its first value's place in the choice list too (Red;Blue before Green).
+        if (t.FieldType is "text-multiple-choice" or "multitext" && QbFieldPropertiesBuilder.BuildProperties(f).GetValueOrDefault("choices") is IEnumerable<string>) return 1;
         if (t.FieldType is "numeric" or "currency" or "percent" && QbFieldShape.Properties(f, t).GetValueOrDefault("blankIsZero") is true) return 2;
         if (t.FieldType == "checkbox") return 3;
         return 0;
@@ -277,7 +302,12 @@ public sealed partial class QbRecordService
         {
             case 1:
             {
-                var text = value?.ToString();
+                var text = value is IEnumerable<string> items ? items.FirstOrDefault() : value?.ToString();
+                if (text is not null && text.StartsWith('['))
+                {
+                    try { text = System.Text.Json.JsonSerializer.Deserialize<List<string>>(text)?.FirstOrDefault(); }
+                    catch (System.Text.Json.JsonException) { }
+                }
                 if (string.IsNullOrEmpty(text)) return -1m;
                 var choices = ((IEnumerable<string>)QbFieldPropertiesBuilder.BuildProperties(f)["choices"]!).ToList();
                 var i = choices.FindIndex(c => string.Equals(c, text, StringComparison.Ordinal));

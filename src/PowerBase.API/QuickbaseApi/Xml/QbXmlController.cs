@@ -35,7 +35,7 @@ public sealed class QbXmlController : ControllerBase
         }
 
         QbXmlRequest? req = null;
-        string action = Request.Headers[QbXmlRequest.ACTION_HEADER].FirstOrDefault() ?? Request.Query["a"].FirstOrDefault() ?? "";
+        string action = Request.Headers[QbXmlRequest.ACTION_HEADER].FirstOrDefault() ?? Request.Query["a"].FirstOrDefault() ?? Request.Query["act"].FirstOrDefault() ?? "";
         try
         {
             req = QbXmlRequest.Parse(dbid, Request.Headers[QbXmlRequest.ACTION_HEADER].FirstOrDefault(), Request.Query, body);
@@ -43,9 +43,7 @@ public sealed class QbXmlController : ControllerBase
             if (string.IsNullOrWhiteSpace(action))
                 throw new QbXmlException(QbXmlErrors.NO_SUCH_OPERATION, "No Such Operation", "This operation does not exist. Please check the URL.");
             if (_identity.UserId <= 0 || _identity.TenantId <= 0)
-                throw string.IsNullOrWhiteSpace(req.Get("ticket")) || !string.IsNullOrWhiteSpace(req.Get("usertoken"))
-                    ? new QbXmlException(QbXmlErrors.INVALID_USER_TOKEN, "Invalid error code: 83", "User token is invalid") // Quickbase's own text
-                    : new QbXmlException(QbXmlErrors.BAD_TICKET, "Bad ticket", "Supply a valid ticket");
+                throw NoIdentity(req);
             var response = await _dispatcher.DispatchAsync(req, ct);
             if (response.Html is { } html)
                 return new ContentResult { Content = html, ContentType = "text/html; charset=utf-8", StatusCode = 200 };
@@ -62,6 +60,22 @@ public sealed class QbXmlController : ControllerBase
             if (QbXmlQueryActions.UsesCrlf(action)) errorXml = QbXmlQueryActions.ToCrlf(errorXml);
             return Xml(errorXml, err.Status ?? QbXmlErrors.HttpStatus(err.Code));
         }
+    }
+
+    /// <summary>
+    /// Live realm 2026-12-04: a user token that does not resolve → 83; a ticket → 4 "Bad ticket" (HTTP 401); neither → 24, naming
+    /// the app token when one was given (we have no app tokens on this API, so any app token is "not assigned").
+    /// </summary>
+    private static QbXmlException NoIdentity(QbXmlRequest req)
+    {
+        if (!string.IsNullOrWhiteSpace(req.Get("usertoken")))
+            return new QbXmlException(QbXmlErrors.INVALID_USER_TOKEN, "Invalid error code: 83", "User token is invalid"); // Quickbase's own text
+        if (!string.IsNullOrWhiteSpace(req.Get("ticket")))
+            return new QbXmlException(QbXmlErrors.BAD_TICKET, "Bad ticket", "Your ticket was not formatted correctly.") { Status = 401 };
+        var appToken = req.Get("apptoken");
+        return new QbXmlException(QbXmlErrors.INVALID_APP_TOKEN, "Invalid Application Token", string.IsNullOrWhiteSpace(appToken)
+            ? "An Application Token must be supplied."
+            : $"The Application Token {appToken.Trim()} has not been assigned to this Application. To read about assigning an Application Token to your application go to https://help.quickbase.com/user-assistance/app_tokens.html") { Status = 400 };
     }
 
     private static ContentResult Xml(string xml, int status) => new() { Content = AsciiEntities(xml), ContentType = "text/xml; charset=utf-8", StatusCode = status };

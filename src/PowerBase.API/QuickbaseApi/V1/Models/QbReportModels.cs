@@ -18,7 +18,10 @@ public sealed class QbReportResponse
     public IDictionary<string, object?> Properties { get; init; } = new Dictionary<string, object?>();
     /// <summary>Quickbase: {"behavior": "table"} — the report follows its table's caching (PowerBase has no report cache).</summary>
     public IDictionary<string, object?>? ReportCaching { get; init; }
+    /// <summary>Quickbase leaves usedLast out for a report nobody has run (live realm, 2026-12-04); PowerBase does not track runs.</summary>
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
     public string? UsedLast { get; init; }
+    /// <summary>Quickbase: 0 for a report never run.</summary>
     public long? UsedCount { get; init; }
 }
 

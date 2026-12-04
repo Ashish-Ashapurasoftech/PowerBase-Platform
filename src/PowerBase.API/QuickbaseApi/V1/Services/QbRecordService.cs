@@ -86,6 +86,7 @@ public sealed partial class QbRecordService
         var table = await _tables.GetByPublicIdAsync(tableId, ct);
         var fields = await _fields.ListByTableAsync(table.Id, ct);
         var byFid = fields.Where(f => f.Fid.HasValue).GroupBy(f => (long)f.Fid!.Value).ToDictionary(g => g.Key, g => g.First());
+        _zone = QbTimeZone.OfApp((await _apps.GetByIdAsync(table.AppId, ct)).Formatting);
 
         var mergeFid = request.MergeFieldId is { } m && m.ValueKind != JsonValueKind.Null
             ? QbIds.ParseFid(m.ValueKind == JsonValueKind.Number ? m.GetRawText() : m.GetString(), "mergeFieldId")
@@ -223,6 +224,8 @@ public sealed partial class QbRecordService
         };
     }
 
+    private TimeZoneInfo _zone = TimeZoneInfo.Utc;
+
     private async Task<object?> ToOurValueAsync(JsonElement v, AppField field, CancellationToken ct)
     {
         var isUser = field.TypeCode is "User" or "MultiUser";
@@ -232,6 +235,8 @@ public sealed partial class QbRecordService
             var ids = new List<string>();
             foreach (var item in items)
             {
+                // Quickbase resolves a user object only by "id"; {"email": …} alone is stored as no user (live realm).
+                if (item.ValueKind == JsonValueKind.Object && !item.TryGetProperty("id", out _)) continue;
                 // Quickbase stores an e-mail / id it cannot find as "no user" instead of rejecting the row.
                 try { if (await ResolveUserAsync(item, ct) is { } id) ids.Add(id); }
                 catch (QbApiException) { }
@@ -243,6 +248,13 @@ public sealed partial class QbRecordService
         if (field.TypeCode is "NumericRange" or "DateRange")
             return RangeValue(v, field);
         var qbType = QbFieldPropertiesBuilder.TypeOf(field).FieldType;
+        var ruled = QbInputRules.Rest(qbType, v, field, _zone);
+        if (ReferenceEquals(ruled, QbInputRules.Fail)) throw Incompatible(field);
+        return ReferenceEquals(ruled, QbInputRules.Pass) ? await ToOurValueCoreAsync(v, field, qbType, ct) : ruled;
+    }
+
+    private async Task<object?> ToOurValueCoreAsync(JsonElement v, AppField field, string qbType, CancellationToken ct)
+    {
         if (qbType == "address" && v.ValueKind is JsonValueKind.Number or JsonValueKind.True or JsonValueKind.False or JsonValueKind.Array)
             throw QbApiException.BadRequest($"Incompatible value for field with ID \"{field.Fid}\".");
         if (qbType == "duration" && v.ValueKind == JsonValueKind.Number)
@@ -265,7 +277,7 @@ public sealed partial class QbRecordService
             var raw = v.GetString()!.Trim();
             if (raw.Length == 0) return null;
             var keyword = raw.Equals("now", StringComparison.OrdinalIgnoreCase) || raw.Equals("today", StringComparison.OrdinalIgnoreCase);
-            var dt = QbInputValues.DateTime(raw);
+            var dt = QbInputValues.DateTime(raw, zone: _zone);
             if (!keyword && (!raw.Contains('T') || dt is null || !System.Text.RegularExpressions.Regex.IsMatch(dt, @"^\d{4}-\d{2}-\d{2}T")))
                 throw Incompatible(field);
             return dt;
@@ -325,10 +337,7 @@ public sealed partial class QbRecordService
                 return value is string ? n : value;
             case "timeofday":
             {
-                var text = value.ToString()!.Trim();
-                if (!TimeSpan.TryParse(text, System.Globalization.CultureInfo.InvariantCulture, out var t) || t < TimeSpan.Zero || t >= TimeSpan.FromDays(1))
-                    return Bad($"The value for Time Of Day field with ID \"{field.Fid}\" is invalid.");
-                return t.ToString(@"hh\:mm\:ss", System.Globalization.CultureInfo.InvariantCulture);
+                return QbInputRules.TimeOfDay(value.ToString()!.Trim()) ?? Bad($"The value for Time Of Day field with ID \"{field.Fid}\" is invalid.");
             }
             case "checkbox":
                 // Quickbase: "yes"/"true"/"1" are true, anything else it cannot read is false (no error).
@@ -342,6 +351,7 @@ public sealed partial class QbRecordService
                 };
             case "text" or "rich-text" or "text-multi-line" or "text-multiple-choice" or "email" or "phone" or "url" when value is string str:
             {
+                if (type == "phone") { str = QbInputValues.Phone(str); value = str.Length == 0 ? null : str; if (value is null) return null; }
                 var max = MaxLength(field);
                 if (max > 0 && str.Length > max)
                     return Bad($"Value \"{str}\" exceeds the length limit for field with ID \"{field.Fid}\".");
@@ -448,15 +458,17 @@ public sealed partial class QbRecordService
     }
 
     /// <summary>Quickbase file input:<c>{"fileName": "...", "data": "&lt;base64&gt;"}</c>. Stored like the app's own upload.</summary>
-    private async Task<string> SaveFileValueAsync(JsonElement v, int fileFid, CancellationToken ct)
+    private async Task<string?> SaveFileValueAsync(JsonElement v, int fileFid, CancellationToken ct)
     {
-        var name = v.TryGetProperty("fileName", out var n) && n.ValueKind == JsonValueKind.String ? Path.GetFileName(n.GetString()) : null;
+        var hasName = v.TryGetProperty("fileName", out var n) && n.ValueKind == JsonValueKind.String;
+        var name = hasName ? n.GetString() : null;
         var data = v.TryGetProperty("data", out var d) && d.ValueKind == JsonValueKind.String ? d.GetString() : null;
-        if (string.IsNullOrWhiteSpace(name) || data is null)
-            throw QbApiException.BadRequest($"Can not find file attachment content for field with ID '{fileFid}'.");
-        byte[] bytes;
-        try { bytes = Convert.FromBase64String(data.Trim()); }
-        catch (FormatException) { throw QbApiException.BadRequest($"Can not find file attachment content for field with ID '{fileFid}'."); }
+        if (data is null)
+            throw QbApiException.BadRequest($"Cannot find file attachment content for field with ID '{fileFid}'.");
+        if (hasName && string.IsNullOrEmpty(name))
+            throw QbApiException.BadRequest($"File name can not be empty for field with ID '{fileFid}'.");
+        if (!hasName) return null;   // Quickbase (live 2026-12-04): data without a fileName leaves the field empty
+        var bytes = QbInputRules.LenientBase64(data);
         await using var stream = new MemoryStream(bytes);
         var type = QbInputValues.ContentType(name);
         var stored = await _storage.SaveAsync(stream, name, type, ct);
@@ -710,7 +722,7 @@ public sealed partial class QbRecordService
             if (!record.Fields.TryGetValue(fid.ToString(), out var raw)) continue; // hidden from this role
             if (raw is null && fid == QbIds.DATE_MODIFIED_FID) raw = record.CreatedOn; // never empty in Quickbase
             if (users is not null && users.TryGetValue(fid, out var user)) { cells[fid.ToString()] = new QbCell(user); continue; }
-            cells[fid.ToString()] = new QbCell(QbValueFormatter.Format(raw, QbFieldPropertiesBuilder.TypeOf(field, refTypes).FieldType, fileBase));
+            cells[fid.ToString()] = new QbCell(QbValueFormatter.Format(raw, QbFieldPropertiesBuilder.TypeOf(field, refTypes).FieldType, $"/files/{tableId}/{rid}/{fid}"));
         }
         return cells;
     }

@@ -16,7 +16,7 @@ namespace PowerBase.API.QuickbaseApi.Xml;
 /// default format (field labels as element names, <c>&lt;dbinfo&gt;</c>, <c>&lt;variables&gt;</c>, <c>&lt;chdbids&gt;</c>) and
 /// <c>fmt=structured</c> (table schema + <c>&lt;f id&gt;</c> cells), CRLF line ends, Quickbase's own indentation.
 /// </summary>
-public sealed class QbXmlQueryActions
+public sealed partial class QbXmlQueryActions
 {
     public const int NO_SUCH_QUERY = 33;
 
@@ -32,11 +32,13 @@ public sealed class QbXmlQueryActions
     private readonly QbReferenceTypes _referenceTypes;
     private readonly IHttpContextAccessor _http;
     private readonly IRecordRepository _recordRows;
+    private readonly IUserRepository _users;
 
     public QbXmlQueryActions(IAppTableRepository tables, IAppFieldRepository fields, IAppRepository apps, IAppVariableRepository variables,
         IReportRepository reports, IAppAccessService access, QbRecordService records, QbReportService reportService, QbIdResolver ids,
-        QbReferenceTypes referenceTypes, IHttpContextAccessor http, IRecordRepository recordRows)
+        QbReferenceTypes referenceTypes, IHttpContextAccessor http, IRecordRepository recordRows, IUserRepository users)
     {
+        _users = users;
         _recordRows = recordRows;
         _tables = tables;
         _fields = fields;
@@ -65,7 +67,7 @@ public sealed class QbXmlQueryActions
             if (o.StartsWith("num-") && int.TryParse(o[4..], out var n) && n >= 0) num = n;
             else if (o.StartsWith("skip-") && int.TryParse(o[5..], out var k) && k >= 0) skip = k;
             else if (o.StartsWith("skp-") && int.TryParse(o[4..], out var kp) && kp >= 0) skip = kp;   // Quickbase's documented spelling
-            else if (o.StartsWith("sortorder-")) order = raw[10..].Replace("-", "").ToUpperInvariant();
+            else if (o.StartsWith("sortorder-")) order += raw[10..].Replace("-", "").ToUpperInvariant();   // live: "sortorder-D.sortorder-A" = D then A
             else if (o == "onlynew") onlyNew = true;
             else if (o == "nosort") noSort = true;
         }
@@ -233,7 +235,8 @@ public sealed class QbXmlQueryActions
         // Quickbase answers a query it cannot read with no records instead of an error (live realm).
         // A report marked "only new or changed records" (Quickbase's List Changes; ours: sorted on Date Modified newest first —
         // see Qyopts) gives an API caller no records (live realm: qid=2 → none).
-        var empty = opts.OnlyNew;
+        // Live realm (2026-12-04): options=onlynew on its own changes nothing — every matching record comes back.
+        var empty = false;
         // API_DoQueryCount still counts every match of such a report (live realm: qid=2 → numMatches 7).
         var onlyNewReport = report?.Query.SortBy is { } rs && Qyopts(rs).Contains("onlynew.", StringComparison.Ordinal);
         if (where is not null)
@@ -294,11 +297,12 @@ public sealed class QbXmlQueryActions
         var structured = string.Equals(req.Get("fmt")?.Trim(), "structured", StringComparison.OrdinalIgnoreCase);
         var useFids = req.Flag("useFids");
         var includeRids = req.Flag("includeRids");
+        var asPercent = req.Flag("returnpercentage");
         var byFid = plan.Fields.Where(f => f.Fid.HasValue && !f.IsDeleted).GroupBy(f => (long)f.Fid!.Value).ToDictionary(g => g.Key, g => g.First());
 
         var rows = new List<Row>();
         var returned = plan.Columns;
-        if (!plan.Empty && !plan.OnlyNewReport && plan.Columns.Count > 0)
+        if (!plan.Empty && plan.Columns.Count > 0)   // live 2026-12-04: List Changes (qid=2) returns every record to an API caller with no UI visit
         {
             var wanted = opts.Num;
             var skip = opts.Skip;
@@ -368,7 +372,7 @@ public sealed class QbXmlQueryActions
                 sb.Append(includeRids ? $"  <record rid=\"{row.Rid}\">" : "  <record>").Append(CRLF);
                 foreach (var c in cols)
                 {
-                    var text = CellText(c, row, structured: false, origin);
+                    var text = Percent(CellText(c, row, structured: false, origin), c, asPercent);
                     var tag = useFids ? null : ElementName(c.Label);
                     Cell(sb, tag, c.Fid, text);
                     // An address lookup is one column in Quickbase (live realm: no parent___p_address__street_1 ... parts).
@@ -388,19 +392,22 @@ public sealed class QbXmlQueryActions
         var queryNumbers = await QueryNumbersAsync(plan.Table, ct);
         long QueryNumber(Report r) => queryNumbers.GetValueOrDefault(r.PublicId, -1);
         var lastFid = byFid.Keys.DefaultIfEmpty(0).Max();
-        var defSort = await DefaultSortAsync(plan.Table, ct) ?? new QbSortBy(QbIds.RECORD_ID_FID, "ASC"); // no default: Record ID# order
+        var defSort = await DefaultSortAsync(plan.Table, ct) ?? QbSchemaService.DEFAULT_SORT; // no default: Record ID# order
         // Quickbase's next record id is its counter: deleted records still count (live realm: 54 after test rows were deleted).
         var nextRid = await _recordRows.GetNextRecordIdAsync(plan.Table, ct);
+        // Quickbase's table mod_date moves with record changes too (live: equals API_GetDBInfo lastModifiedTime).
+        var tableMod = Ms(plan.Table.ModifiedOn ?? plan.Table.CreatedOn);
+        if (await LastRecordChangeAsync(plan.Table, ct) is { } lastRec && lastRec > tableMod) tableMod = lastRec;
         sb.Append("    <qid>").Append(plan.Qid).Append("</qid>").Append(CRLF)
           .Append("    <qname>").Append(Esc(plan.QName)).Append("</qname>").Append(CRLF)
           .Append("    <table>").Append(CRLF)
           .Append("      <name>").Append(Esc(plan.Table.Name)).Append("</name>").Append(CRLF)
-          .Append("      <desc>").Append(Esc(plan.Table.Description ?? "")).Append("</desc>").Append(CRLF)
+          .Append(string.IsNullOrEmpty(plan.Table.Description) ? "" : "      <desc>" + Esc(plan.Table.Description) + "</desc>" + CRLF)   // Quickbase: no <desc> when blank
           .Append("      <original>").Append(CRLF)
           .Append("        <table_id>").Append(QbIds.Format(plan.Table.PublicId)).Append("</table_id>").Append(CRLF)
           .Append("\t\t <app_id>").Append(QbIds.Format(app.PublicId)).Append("</app_id>").Append(CRLF)
           .Append("        <cre_date>").Append(Ms(plan.Table.CreatedOn)).Append("</cre_date>").Append(CRLF)
-          .Append("        <mod_date>").Append(Ms(plan.Table.ModifiedOn ?? plan.Table.CreatedOn)).Append("</mod_date>").Append(CRLF)
+          .Append("        <mod_date>").Append(tableMod).Append("</mod_date>").Append(CRLF)
           .Append("        <next_record_id>").Append(nextRid).Append("</next_record_id>").Append(CRLF)
           .Append("        <next_field_id>").Append(lastFid + 1).Append("</next_field_id>").Append(CRLF)
           .Append("        <next_query_id>").Append(queryNumbers.Values.DefaultIfEmpty(4).Max() < 4 ? 5 : queryNumbers.Values.DefaultIfEmpty(4).Max() + 1).Append("</next_query_id>").Append(CRLF)
@@ -430,10 +437,13 @@ public sealed class QbXmlQueryActions
             // The report's sort: <qyslst> fids and <qyopts> "so-" one letter per field (live realm: List Changes = 2 / so-D.).
             IReadOnlyList<QbSortBy> repSort = Array.Empty<QbSortBy>();
             // The table's default report sorts by the table's default sort, which Quickbase does not repeat in the query
-            // (live realm: List All sorted 6 DESC → <qyopts>nos.qws.</qyopts>, no <qyslst>).
-            if (!rep.IsDefault)
-                try { repSort = (await _reportService.GetReportAsync(rep.PublicId, plan.Table.PublicId, ct)).Query.SortBy ?? repSort; }
+            // (live realm: List All sorted 6 DESC → <qyopts>nos.qws.</qyopts>, no <qyslst>). Its filter is written as <qycrit>.
+            QbReportResponse? repInfo = null;
+            try { repInfo = await _reportService.GetReportAsync(rep.PublicId, plan.Table.PublicId, ct); }
             catch (QbApiException) { }
+            if (!rep.IsDefault && repInfo?.Query.SortBy is { } rs) repSort = rs;
+            if (!string.IsNullOrEmpty(repInfo?.Query.Filter))
+                sb.Append("          <qycrit>").Append(Esc(repInfo!.Query.Filter!)).Append("</qycrit>").Append(CRLF);
             if (repSort.Count > 0)
                 sb.Append("          <qyslst>").Append(string.Join(".", repSort.Select(x => x.FieldId))).Append("</qyslst>").Append(CRLF);
             sb.Append("          <qyopts>").Append(Qyopts(repSort)).Append("</qyopts>").Append(CRLF);
@@ -502,7 +512,7 @@ public sealed class QbXmlQueryActions
             sb.Append(includeRids ? $"        <record rid=\"{row.Rid}\">" : "        <record>").Append(CRLF);
             foreach (var c in cols)
             {
-                var text = CellText(c, row, structured: true, origin);
+                var text = Percent(CellText(c, row, structured: true, origin), c, asPercent);
                 sb.Append("          ");
                 Cell(sb, null, c.Fid, text);
             }
@@ -534,7 +544,7 @@ public sealed class QbXmlQueryActions
     }
 
     /// <summary>These actions answer errors with Quickbase's line ends too (CRLF everywhere but after &lt;qdbapi&gt;).</summary>
-    public static bool UsesCrlf(string action) => action.ToUpperInvariant() is "API_DOQUERY" or "API_DOQUERYCOUNT";
+    public static bool UsesCrlf(string action) => action.ToUpperInvariant() is "API_DOQUERY" or "API_DOQUERYCOUNT" or "API_GETSCHEMA" or "API_GETRECORDINFO" or "API_GETNUMRECORDS" or "API_GETDBINFO";
 
     public static string ToCrlf(string xml) => xml.Replace("\r\n", "\n").Replace("\n", CRLF).Replace("<qdbapi>" + CRLF, "<qdbapi>\n");
 
@@ -556,13 +566,23 @@ public sealed class QbXmlQueryActions
         else sb.Append(open).Append('>').Append(text).Append(tag is null ? "</f>" : "</" + tag + ">").Append(CRLF);
     }
 
-    /// <summary>XML text escaping as Quickbase does it (quotes in text as &amp;quot;), minus characters XML cannot carry.</summary>
+    /// <summary>XML text escaping as Quickbase does it (quotes as &amp;quot;, apostrophes as &amp;#039;), minus characters XML cannot carry.</summary>
     public static string Esc(string value) =>
-        QbXmlResponse.Clean(value).Replace("&", "&amp;").Replace("<", "&lt;").Replace(">", "&gt;").Replace("\"", "&quot;");
+        QbXmlResponse.Clean(value).Replace("&", "&amp;").Replace("<", "&lt;").Replace(">", "&gt;").Replace("\"", "&quot;").Replace("'", "&#039;");
 
     private static long Ms(DateTime d) => new DateTimeOffset(DateTime.SpecifyKind(d, d.Kind == DateTimeKind.Unspecified ? DateTimeKind.Utc : d.Kind)).ToUnixTimeMilliseconds();
 
     /// <summary>Already-escaped XML content of one cell.</summary>
+    /// <summary>returnpercentage=1: a percent field as a percentage (live realm 2026-12-04: 1.5 → 150, 0.25 → 25).</summary>
+    public static string Percent(string text, string type, int? decimals, bool asPercent)
+    {
+        if (!asPercent || type != "percent" || !decimal.TryParse(text, NumberStyles.Any, CultureInfo.InvariantCulture, out var n)) return text;
+        n *= 100;
+        return decimals is { } dp ? n.ToString("F" + dp, CultureInfo.InvariantCulture) : (n / 1.000000000000000000000000000000000m).ToString(CultureInfo.InvariantCulture);
+    }
+
+    private static string Percent(string text, Col c, bool asPercent) => Percent(text, c.Type, c.Decimals, asPercent);
+
     private static string CellText(Col c, Row row, bool structured, string origin)
     {
         if (c.Type == "dblink") return row.Rid.ToString(CultureInfo.InvariantCulture); // a report link carries the record's id
@@ -669,6 +689,7 @@ public sealed class QbXmlQueryActions
         var name = versions.LastOrDefault() is IDictionary<string, object?> last && last.TryGetValue("fileName", out var fn) ? fn?.ToString() ?? "" : "";
         if (name.Length == 0) return "";
         var url = file.TryGetValue("url", out var u) ? u?.ToString() ?? "" : "";
+        if (url.StartsWith("/files/", StringComparison.Ordinal) && Common.QbFileUrl.FromRestUrl(url, name) is { } up) url = up;
         if (url.StartsWith('/')) url = origin + url;
         return structured && url.Length > 0 ? $"{Esc(name)}<url>{Esc(url)}</url>" : Esc(name);
     }

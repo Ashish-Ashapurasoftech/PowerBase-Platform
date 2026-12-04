@@ -11,6 +11,9 @@ public record AppRoleDetail(
 public interface IAppRoleRepository
 {
     Task<IReadOnlyList<AppRoleDetail>> ListDetailsByAppIdAsync(long appId, CancellationToken ct = default);
+    /// <summary>Every role the app ever had, deleted ones too (Id, PublicId, IsSystem), oldest first. Quickbase-compatible role numbers are derived from it.</summary>
+    Task<IReadOnlyList<(long Id, Guid PublicId, bool IsSystem)>> ListIdsIncludingDeletedAsync(long appId, CancellationToken ct = default) =>
+        Task.FromResult<IReadOnlyList<(long Id, Guid PublicId, bool IsSystem)>>(Array.Empty<(long, Guid, bool)>());
     Task<AppRole?> GetByPublicIdAsync(Guid publicId, CancellationToken ct = default);
     Task<(long Id, Guid PublicId)> CreateAsync(AppRole role, IDbTransaction? transaction = null, CancellationToken ct = default);
     Task<bool> NameExistsInAppAsync(long appId, string name, long? excludeRoleId = null, CancellationToken ct = default);
