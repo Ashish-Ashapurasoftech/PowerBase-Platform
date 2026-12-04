@@ -2546,15 +2546,16 @@ public class RunReportQueryHandler
             ? await InMemorySummarizer.SummarizeAsync(
                 _recordRepo, _relationalProjector, _formulaProjector,
                 table, rowGroupSpecs, queryAggregations, allFields,
+        // A Date & Time group (day, week, month ...) is bucketed in the app's zone, as the SQL path does; a summary formula reads "today" in it too.
+        var summaryZone = _appRepo is null ? null : PowerBase.Domain.ValueObjects.AppTimeZone.ResolveOrUtc((await _appRepo.GetByIdAsync(table.AppId, ct)).TimeZoneId);
                 summaryFilterTree, access.RestrictToCreatedBy, seriesField, seriesMode, summarySort, ct,
                 new InMemorySummarizer.SummaryRunSettings(_logger, _summaryWorkers, _summaryOptions, Kind: "summary", Monitor: _summaryMonitor, TenantId: _queryContext.TenantId),
-                // A Date & Time group (day, week, month ...) is bucketed in the app's zone, as the SQL path does.
-                _appRepo is null ? null : PowerBase.Domain.ValueObjects.AppTimeZone.ResolveOrUtc((await _appRepo.GetByIdAsync(table.AppId, ct)).TimeZoneId))
+                summaryZone)
             : await _recordRepo.SummarizeAsync(
                 table, sql.RowGroups, queryAggregations, sql.Fields,
                 filterTree: summaryFilterTree, restrictToCreatedBy: access.RestrictToCreatedBy,
                 seriesField: sql.Series, seriesMode: seriesMode, sort: summarySort, ct: ct);
-        rows = SummaryFormulaEvaluator.Apply(rows, summaryFormulaPlan);
+        rows = SummaryFormulaEvaluator.Apply(rows, summaryFormulaPlan, summaryZone);
         if (definition.SummarySortFields.Any(f => f.AggregationFieldId is { } id && SummaryFormulaFields.IsSummaryFormulaFid(id)))
             rows = SummaryFormulaEvaluator.Sort(rows, definition.SummarySortFields, rowGroupSpecs.Count, fieldMap);
 

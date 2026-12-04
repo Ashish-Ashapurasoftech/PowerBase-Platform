@@ -332,18 +332,19 @@ public class ExportReportQueryHandler
         // Ready stored Lookup / Summary / Formula fields are grouped and aggregated in SQL through c_ (see RunReportQueryHandler).
         var ready = _materialized is null ? new HashSet<long>() : await _materialized.ReadyFieldIdsAsync(ct);
         var sql = Compute.SummarySqlFields.For(ready, allFields, rowGroupSpecs, seriesField);
+        var summaryZone = (await ExportDisplayAsync(table.AppId, ct))?.Zone;
         var rows = InMemorySummarizer.IsRequired(sql.RowGroups, queryAggregations, sql.Series, sql.Fields, summaryFilterTree)
             ? await InMemorySummarizer.SummarizeAsync(
                 _recordRepo, _relationalProjector, _formulaProjector,
                 table, rowGroupSpecs, queryAggregations, allFields,
                 summaryFilterTree, access.RestrictToCreatedBy, seriesField, seriesMode, summarySort, ct,
                 new InMemorySummarizer.SummaryRunSettings(_logger, _summaryWorkers, _summaryOptions, Kind: "export", Monitor: _summaryMonitor, TenantId: _queryContext.TenantId),
-                (await ExportDisplayAsync(table.AppId, ct))?.Zone)
+                summaryZone)
             : await _recordRepo.SummarizeAsync(
                 table, sql.RowGroups, queryAggregations, sql.Fields,
                 filterTree: summaryFilterTree, restrictToCreatedBy: access.RestrictToCreatedBy,
                 seriesField: sql.Series, seriesMode: seriesMode, sort: summarySort, ct: ct);
-        rows = SummaryFormulaEvaluator.Apply(rows, summaryFormulaPlan);
+        rows = SummaryFormulaEvaluator.Apply(rows, summaryFormulaPlan, summaryZone);
         if (definition.SummarySortFields.Any(f => f.AggregationFieldId is { } id && SummaryFormulaFields.IsSummaryFormulaFid(id)))
             rows = SummaryFormulaEvaluator.Sort(rows, definition.SummarySortFields, rowGroupSpecs.Count, fieldMap);
 
