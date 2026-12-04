@@ -157,6 +157,11 @@ public class AppRepository : TenantRepositoryBase, IAppRepository
         WHERE Id = @appId AND IsDeleted = 0
         """;
 
+    private const string GetTimeZoneIdByIdSql = """
+        SELECT TimeZoneId FROM meta.App
+        WHERE Id = @appId AND IsDeleted = 0
+        """;
+
     private const string InsertSql = """
         INSERT INTO meta.App (OwnerId, OwnerName, Name, Description, Icon, Color, Status, Formatting, TimeZoneId, SecurityOptions, IsEncrypted, IsDeleted, CreatedOn, CreatedBy)
         OUTPUT INSERTED.PublicId, INSERTED.Id
@@ -310,6 +315,13 @@ public class AppRepository : TenantRepositoryBase, IAppRepository
         var publicId = await connection.ExecuteScalarAsync<Guid?>(
             new CommandDefinition(GetPublicIdByIdSql, new { appId }, cancellationToken: ct));
         return publicId ?? throw new NotFoundException("App", appId);
+    }
+
+    public async Task<string?> GetTimeZoneIdByIdAsync(long appId, CancellationToken ct = default)
+    {
+        await using var connection = await ConnectionFactory.CreateAsync(ct);
+        return await connection.ExecuteScalarAsync<string?>(
+            new CommandDefinition(GetTimeZoneIdByIdSql, new { appId }, cancellationToken: ct));
     }
 
     public async Task<Guid?> FindPublicIdByQbAppIdAsync(string qbAppId, CancellationToken ct = default)

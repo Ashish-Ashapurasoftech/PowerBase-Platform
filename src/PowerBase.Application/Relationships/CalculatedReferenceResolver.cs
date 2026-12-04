@@ -82,7 +82,8 @@ public static class CalculatedReferenceResolver
         IRelationshipRepository? relRepo,
         FormulaEngine engine,
         CancellationToken ct,
-        ReferenceFilterUsers? users = null)
+        ReferenceFilterUsers? users = null,
+        TimeZoneInfo? timeZone = null)
     {
         var result = new Dictionary<long, object?>();
         var calculated = CalculatedFields(fields);
@@ -92,7 +93,7 @@ public static class CalculatedReferenceResolver
         var aliasSchema = await AppTableAliasSchema.BuildAsync(tableRepo, table.AppId, ct);
         var crossTable = new CrossTableQueryContext(tableRepo, fieldRepo, recordRepo, table);
         var context = new CrossTableRecordContext(new StructuredValueContext(new ValuesRecordContext(values), fields), crossTable);
-        var options = new EvaluationOptions { TableId = table.PublicId.ToString(), UtcNow = DateTime.UtcNow };
+        var options = new EvaluationOptions { TableId = table.PublicId.ToString(), UtcNow = DateTime.UtcNow, TimeZone = timeZone ?? TimeZoneInfo.Utc };
 
         foreach (var (field, settings) in calculated)
         {
@@ -283,7 +284,8 @@ public static class CalculatedReferenceResolver
         FormulaEngine engine,
         CancellationToken ct,
         ReferenceFilterUsers? users = null,
-        Dictionary<long, string>? keyTextByRow = null)
+        Dictionary<long, string>? keyTextByRow = null,
+        TimeZoneInfo? timeZone = null)
     {
         var parentIdByRow = new Dictionary<long, long?>(rows.Count);
         // Made from a Lookup: each row's key is the Lookup's value (read once per parent of the Lookup's own Reference).
@@ -308,7 +310,7 @@ public static class CalculatedReferenceResolver
 
         var fidToColumn = fields.Where(f => f.Fid.HasValue).ToDictionary(f => (long)f.Fid!.Value, f => PhysicalNaming.GetPhysicalColumnName(f));
         var crossTable = new CrossTableQueryContext(tableRepo, fieldRepo, recordRepo, table);
-        var options = new EvaluationOptions { TableId = table.PublicId.ToString(), UtcNow = DateTime.UtcNow };
+        var options = new EvaluationOptions { TableId = table.PublicId.ToString(), UtcNow = DateTime.UtcNow, TimeZone = timeZone ?? TimeZoneInfo.Utc };
 
         // Each row's key (typed for the parent's key column), then one lookup per batch of distinct keys.
         var typedKeyByRow = new Dictionary<long, object>();
@@ -463,6 +465,10 @@ public static class CalculatedReferenceResolver
         null => null,
         DateTime d => d.TimeOfDay == TimeSpan.Zero ? d.ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture) : d.ToString("yyyy-MM-ddTHH:mm:ss", System.Globalization.CultureInfo.InvariantCulture),
         DateOnly d => d.ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture),
+        // A formula timestamp arrives as UTC text with a Z (FormulaRawValue); the key column holds the instant as UTC, so the key is that
+        // same wall clock without the Z, as it was before timestamps carried one.
+        string t when t.Length == 20 && t[^1] == 'Z' && DateTime.TryParseExact(t, "yyyy-MM-dd'T'HH:mm:ss'Z'", System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.None, out var instant)
+            => instant.TimeOfDay == TimeSpan.Zero ? instant.ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture) : instant.ToString("yyyy-MM-ddTHH:mm:ss", System.Globalization.CultureInfo.InvariantCulture),
         // A stored Number reads back as DECIMAL(18,4) (2.0000): without trailing zeros, so it matches a Record ID# key (2) or a
         // Text key ("2") the same way the value typed into a form does.
         decimal m => m.ToString("0.############################", System.Globalization.CultureInfo.InvariantCulture),

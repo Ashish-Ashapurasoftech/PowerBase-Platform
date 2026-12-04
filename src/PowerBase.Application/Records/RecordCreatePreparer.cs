@@ -104,6 +104,11 @@ public sealed class RecordCreatePreparer
         // is dropped here and the formula decides the parent below.
         submitted = CalculatedReferenceResolver.WithoutCalculated(fields, submitted);
 
+        // Date & Time values are read as UTC instants in the app's zone (text without a zone = the app's wall clock, Z or an offset =
+        // exact), before anything validates or stores them; "default to today" on a Date field is today in that zone too.
+        var zone = await AppZoneAsync(table, ct);
+        submitted = RecordInstantValues.ToInstants(fields, submitted, zone);
+
         // Reference fields must point at an existing parent record; a value submitted as a
         // human key is resolved to the parent row Id here.
         var refOverrides = await ReferenceWriteValidator.ValidateAsync(fields, submitted, _tableRepo, _fieldRepo, _recordRepo, _relRepo, ct,
@@ -127,7 +132,7 @@ public sealed class RecordCreatePreparer
             if (effectiveValues.ContainsKey((long)field.Fid.Value)) continue;
             if (string.IsNullOrWhiteSpace(field.DefaultValue)) continue;
 
-            var (apply, value) = await ResolveDefaultValueAsync(field, ct);
+            var (apply, value) = await ResolveDefaultValueAsync(field, zone, ct);
             if (apply)
                 effectiveValues[(long)field.Fid.Value] = value;
         }
@@ -144,7 +149,7 @@ public sealed class RecordCreatePreparer
         // Calculated References: the parent each one's formula points at, worked out from the values about to be stored.
         foreach (var (fid, parentRecordId) in await CalculatedReferenceResolver.ResolveAsync(
                      table, fields, effectiveValues, null, _tableRepo, _fieldRepo, _recordRepo, _relRepo, _engine, ct,
-                     new ReferenceFilterUsers(_userRepo, _appUserRepo)))
+                     new ReferenceFilterUsers(_userRepo, _appUserRepo), zone))
             effectiveValues[fid] = parentRecordId;
 
         return effectiveValues;
@@ -170,7 +175,8 @@ public sealed class RecordCreatePreparer
         // Custom Data Rule — the table's own formula-based save gate (Add/Update only, never
         // Delete or other tables' writes). Runs after the built-in constraints above so a plain
         // Required/Unique violation is reported first.
-        await CustomDataRuleValidator.ValidateAsync(table, fields, effectiveValues, _tableRepo, _fieldRepo, _recordRepo, _engine, ct);
+        var zone = await AppZoneAsync(table, ct);
+        await CustomDataRuleValidator.ValidateAsync(table, fields, effectiveValues, _tableRepo, _fieldRepo, _recordRepo, _engine, ct, zone);
 
         // Form Rules — server-side mirror of the Add/Edit Record form's client-side rule
         // evaluation, so a client that bypasses the UI and calls this API directly still can't
@@ -178,7 +184,7 @@ public sealed class RecordCreatePreparer
         // 'changed'/'notChanged' conditions never match here.
         await FormRuleServerValidator.ValidateAsync(
             table, fields, effectiveValues, oldValuesByFid: null, _queryContext.UserId,
-            _formRuleRepo, _formRepo, _tableRepo, _fieldRepo, _recordRepo, _userRepo, _appUserRepo, _engine, ct);
+            _formRuleRepo, _formRepo, _tableRepo, _fieldRepo, _recordRepo, _userRepo, _appUserRepo, _engine, ct, timeZone: zone);
     }
 
     /// <summary>The same checks as <see cref="ValidateAsync"/>, but every failure is collected instead of
@@ -193,9 +199,10 @@ public sealed class RecordCreatePreparer
         var violations = await RecordConstraintValidator.CollectViolationsAsync(
             table, fields, effectiveValues, _recordRepo, isCreate: true, excludeRecordId: null, ct, appDateFormat: dateFormat);
 
+        var zone = await AppZoneAsync(table, ct);
         try
         {
-            await CustomDataRuleValidator.ValidateAsync(table, fields, effectiveValues, _tableRepo, _fieldRepo, _recordRepo, _engine, ct);
+            await CustomDataRuleValidator.ValidateAsync(table, fields, effectiveValues, _tableRepo, _fieldRepo, _recordRepo, _engine, ct, zone);
         }
         catch (ValidationException e)
         {
@@ -206,9 +213,18 @@ public sealed class RecordCreatePreparer
         violations.AddRange(await FormRuleServerValidator.CollectViolationsAsync(
             table, fields, effectiveValues, oldValuesByFid: null, _queryContext.UserId,
             _formRuleRepo, _formRepo, _tableRepo, _fieldRepo, _recordRepo, _userRepo, _appUserRepo, _engine, ct,
-            reportRepo: _reportRepo, reportId: reportId, isGridEditSave: isGridEditSave));
+            reportRepo: _reportRepo, reportId: reportId, isGridEditSave: isGridEditSave, timeZone: zone));
 
         return violations;
+    }
+
+    private readonly Dictionary<long, TimeZoneInfo> _appZones = new();
+
+    /// <summary>The app's time zone, read once per app for this preparer's scope (a request or a job).</summary>
+    private async Task<TimeZoneInfo> AppZoneAsync(AppTable table, CancellationToken ct)
+    {
+        if (_appZones.TryGetValue(table.AppId, out var zone)) return zone;
+        return _appZones[table.AppId] = AppTimeZone.ResolveOrUtc(await _appRepo.GetTimeZoneIdByIdAsync(table.AppId, ct));
     }
 
     /// <summary>Interprets a field's stored DefaultValue against its type — most types are a literal
@@ -216,7 +232,7 @@ public sealed class RecordCreatePreparer
     /// <see cref="PowerBase.Application.Fields.FieldGeneralSettingsCapability"/> for the shapes) that
     /// needs coercion/resolution before it can be written. Returns Apply=false when no default should be
     /// applied (malformed JSON, or a User/MultiUser default whose mode is "None").</summary>
-    private async Task<(bool Apply, object? Value)> ResolveDefaultValueAsync(AppField field, CancellationToken ct)
+    private async Task<(bool Apply, object? Value)> ResolveDefaultValueAsync(AppField field, TimeZoneInfo zone, CancellationToken ct)
     {
         var raw = field.DefaultValue!;
         switch (field.TypeCode)
@@ -239,12 +255,12 @@ public sealed class RecordCreatePreparer
             // with "must be a valid date". Resolve "true" to a real value; anything else = no default.
             case "Date":
                 return string.Equals(raw, "true", StringComparison.OrdinalIgnoreCase)
-                    ? (true, DateTime.UtcNow.ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture))
+                    ? (true, AppTimeZone.LocalToday(zone).ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture))
                     : (false, null);
 
             case "DateTime":
                 return string.Equals(raw, "true", StringComparison.OrdinalIgnoreCase)
-                    ? (true, DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ss'Z'", System.Globalization.CultureInfo.InvariantCulture))
+                    ? (true, DateTime.UtcNow)   // an instant
                     : (false, null);
 
             case "User":

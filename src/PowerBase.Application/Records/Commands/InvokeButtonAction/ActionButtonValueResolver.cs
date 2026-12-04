@@ -119,6 +119,7 @@ public sealed class ActionButtonValueResolver : IActionButtonValueResolver
         var options = new EvaluationOptions
         {
             UtcNow = DateTime.UtcNow,
+            TimeZone = PowerBase.Domain.ValueObjects.AppTimeZone.ResolveOrUtc(await _appRepo.GetTimeZoneIdByIdAsync(table.AppId, ct)),
             UserLookup = _users is null ? null : _users.Lookup,
             CurrentUser = _queryContext.UserId > 0
                 ? new UserRef(_queryContext.UserId.ToString(CultureInfo.InvariantCulture), _queryContext.UserEmail, _queryContext.UserName)

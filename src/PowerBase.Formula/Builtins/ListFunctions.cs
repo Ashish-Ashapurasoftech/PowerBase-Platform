@@ -62,7 +62,7 @@ internal static class ListFunctions
                         .Select(s => new UserRef(s.Trim()))
                         .ToList();
             default:
-                return ValueConvert.ToTextString(v)
+                return ValueConvert.ToTextString(v, TimeZoneInfo.Utc)
                         .Split(new[] { ';', ',' }, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
                         .Select(s => new UserRef(s))
                         .ToList();

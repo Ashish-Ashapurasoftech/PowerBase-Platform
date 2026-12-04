@@ -137,6 +137,7 @@ public class MassUpdateRecordsCommandHandler
         // than inside the per-record loop below.
         var app = await _appRepo.GetByIdAsync(table.AppId, ct);
         var dateFormat = AppFormattingSettings.GetDateFormatString(app.Formatting);
+        var appZone = PowerBase.Domain.ValueObjects.AppTimeZone.ResolveOrUtc(app.TimeZoneId);
 
         foreach (var recordId in command.RecordPublicIds)
         {
@@ -252,7 +253,7 @@ public class MassUpdateRecordsCommandHandler
 
                 var formRuleViolations = await FormRuleServerValidator.CollectViolationsAsync(
                     table, fields, effectiveValues, oldValuesByFid, _queryContext.UserId,
-                    _formRuleRepo, _formRepo, _tableRepo, _fieldRepo, _recordRepo, _userRepo, _appUserRepo, _engine, ct, recordPublicId);
+                    _formRuleRepo, _formRepo, _tableRepo, _fieldRepo, _recordRepo, _userRepo, _appUserRepo, _engine, ct, recordPublicId, timeZone: appZone);
                 violations.AddRange(formRuleViolations);
             }
             catch (NotFoundException)

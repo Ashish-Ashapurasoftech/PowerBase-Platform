@@ -84,7 +84,7 @@ public class RecordRepository : TenantRepositoryBase, IRecordRepository
 
         foreach (var (field, plan) in plans)
         {
-            var values = UniqueFormulaEvaluator.Evaluate(plan, fields, rows);
+            var values = UniqueFormulaEvaluator.Evaluate(plan, fields, rows, enc.TimeZone);
             var column = PhysicalNaming.MaterializedColumnName(plan.Fid);
             var label = string.IsNullOrWhiteSpace(field.Label) ? field.Name : field.Label;
             await EnsureUniqueFormulaValuesFreeAsync(table, column, plan, values, rows, rowIds, label, transaction, ct);
@@ -2232,6 +2232,7 @@ public class RecordRepository : TenantRepositoryBase, IRecordRepository
             {
                 await enc.EnsureDekAsync(transaction.Connection!, transaction, ct);
             }
+            values = enc.ToInstants(fields, values);
             encryptedValues = await enc.EncryptValuesAsync(fields, values, ct);
         }
         else
@@ -2243,6 +2244,7 @@ public class RecordRepository : TenantRepositoryBase, IRecordRepository
                 await using var tenantConn = await ConnectionFactory.CreateAsync(ct);
                 await enc.EnsureDekAsync(tenantConn, null, ct);
             }
+            values = enc.ToInstants(fields, values);
             encryptedValues = await enc.EncryptValuesAsync(fields, values, ct);
         }
 
@@ -2330,6 +2332,8 @@ public class RecordRepository : TenantRepositoryBase, IRecordRepository
         var enc = await GetEncryptionContextAsync(connection, table.AppId, transaction, ct);
         if (!enc.IsActive && (enc.IsAppEncrypted || fields.Any(f => f.IsEncrypted)))
             await enc.EnsureDekAsync(connection, transaction, ct);
+        // Date & Time values read as UTC instants in the app's zone, once for every row (search payloads below use these too).
+        rows = rows.Select(r => enc.ToInstants(fields, r)).ToList();
 
         // Rows that write the same columns share one INSERT shape; a row that writes a different set of columns goes in another group.
         var groups = new Dictionary<string, (List<AppField> Fields, List<int> Rows)>(StringComparer.Ordinal);
@@ -2490,6 +2494,7 @@ public class RecordRepository : TenantRepositoryBase, IRecordRepository
             {
                 await enc.EnsureDekAsync(transaction.Connection!, transaction, ct);
             }
+            values = enc.ToInstants(fields, values);
             encryptedValues = await enc.EncryptValuesAsync(fields, values, ct);
         }
         else
@@ -2501,6 +2506,7 @@ public class RecordRepository : TenantRepositoryBase, IRecordRepository
                 await using var tenantConn = await ConnectionFactory.CreateAsync(ct);
                 await enc.EnsureDekAsync(tenantConn, null, ct);
             }
+            values = enc.ToInstants(fields, values);
             encryptedValues = await enc.EncryptValuesAsync(fields, values, ct);
         }
 
@@ -2644,6 +2650,7 @@ public class RecordRepository : TenantRepositoryBase, IRecordRepository
         enc = await GetEncryptionContextAsync(connection, table.AppId, transaction, ct);
         if (!enc.IsActive && (enc.IsAppEncrypted || relevantFields.Any(f => f.IsEncrypted)))
             await enc.EnsureDekAsync(connection, transaction, ct);
+        values = enc.ToInstants(fields, values);
         encryptedValues = await enc.EncryptValuesAsync(fields, values, ct);
 
         var parameters = new DynamicParameters();

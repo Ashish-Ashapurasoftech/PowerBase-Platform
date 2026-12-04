@@ -399,7 +399,7 @@ public static class MaterializedColumnWriter
         if (plan.DecryptAppId is long appId)
             await decryptor!.DecryptRowsAsync(connection, appId, mutable, PhysicalFields(readFields), ct);
         var rows = mutable.Select(r => (IReadOnlyDictionary<string, object?>)(Dictionary<string, object?>)r).ToList();
-        var values = Formulas.Evaluate(plan, tableFields, rows);
+        var values = Formulas.Evaluate(plan, tableFields, rows, schema.TimeZoneOf(plan.TableId));
 
         var data = new DataTable();
         data.Columns.Add("Id", typeof(long));

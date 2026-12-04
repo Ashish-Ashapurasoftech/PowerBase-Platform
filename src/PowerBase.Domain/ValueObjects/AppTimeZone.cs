@@ -174,6 +174,78 @@ public static class AppTimeZone
         return DateTime.SpecifyKind(TimeZoneInfo.ConvertTimeToUtc(w, zone), DateTimeKind.Utc);
     }
 
+    // ISO 8601 as the UI, the API and the pipelines write it: a date, optionally a time (seconds and fraction optional), optionally Z or an offset.
+    private static readonly System.Text.RegularExpressions.Regex IsoInstant = new(
+        @"^(?<date>\d{4}-\d{2}-\d{2})(?:[T ](?<time>\d{2}:\d{2}(?::\d{2}(?:\.\d{1,7})?)?))?\s*(?<zone>Z|z|[+-]\d{2}(?::?\d{2})?)?$",
+        System.Text.RegularExpressions.RegexOptions.Compiled | System.Text.RegularExpressions.RegexOptions.CultureInvariant);
+
+    /// <summary>
+    /// Reads a value written to a Date &amp; Time field as the UTC instant it names (decision D3):
+    /// <list type="bullet">
+    /// <item>text with <c>Z</c> or an offset ("2026-11-15T12:30:00Z", "2026-11-15T18:00:00+05:30") is that exact instant;</item>
+    /// <item>text without a zone ("2026-11-15T07:30:00", "2026-11-15") is a wall-clock time in <paramref name="zone"/> (the app's zone),
+    /// with the daylight-saving rules of <see cref="ToUtc"/>; the browser's zone plays no part;</item>
+    /// <item>a <see cref="DateTime"/> or <see cref="DateTimeOffset"/> is already an instant (a writer that built one meant it: imports,
+    /// pipelines, the system columns); a DateTime of unspecified kind is taken as UTC, which is how it was stored before.</item>
+    /// </list>
+    /// False (and the value is left alone) for anything else: blank, a non-ISO text ("05-04-2026"), a number.
+    /// </summary>
+    public static bool TryParseInstant(object? raw, TimeZoneInfo zone, out DateTime utc)
+    {
+        utc = default;
+        switch (raw)
+        {
+            case DateTime d:
+                utc = d.Kind switch
+                {
+                    DateTimeKind.Utc => d,
+                    DateTimeKind.Local => d.ToUniversalTime(),
+                    _ => DateTime.SpecifyKind(d, DateTimeKind.Utc),
+                };
+                return true;
+            case DateTimeOffset o:
+                utc = o.UtcDateTime;
+                return true;
+            case string s:
+            {
+                var m = IsoInstant.Match(s.Trim());
+                if (!m.Success) return false;
+                try { return TryParseIso(m, zone, out utc); }
+                catch (ArgumentOutOfRangeException) { return false; }   // an instant outside DateTime's range
+            }
+            default:
+                return false;
+        }
+    }
+
+    private static bool TryParseIso(System.Text.RegularExpressions.Match m, TimeZoneInfo zone, out DateTime utc)
+    {
+        utc = default;
+        var time = m.Groups["time"].Success ? m.Groups["time"].Value : "00:00:00";
+        var text = $"{m.Groups["date"].Value}T{time}";
+        if (!DateTime.TryParse(text, System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.None, out var wall))
+            return false;
+
+        if (!m.Groups["zone"].Success)
+        {
+            utc = ToUtc(wall, zone);
+            return true;
+        }
+
+        var z = m.Groups["zone"].Value;
+        var offset = TimeSpan.Zero;
+        if (z is not ("Z" or "z"))
+        {
+            var digits = z[1..].Replace(":", "");
+            var hours = int.Parse(digits[..2], System.Globalization.CultureInfo.InvariantCulture);
+            var minutes = digits.Length > 2 ? int.Parse(digits[2..], System.Globalization.CultureInfo.InvariantCulture) : 0;
+            offset = new TimeSpan(hours, minutes, 0);
+            if (z[0] == '-') offset = -offset;
+        }
+        utc = DateTime.SpecifyKind(wall - offset, DateTimeKind.Utc);
+        return true;
+    }
+
     /// <summary>A UTC instant as the wall-clock time in <paramref name="zone"/> (kind Unspecified, because it is not an instant).</summary>
     public static DateTime ToLocal(DateTime utc, TimeZoneInfo zone) =>
         DateTime.SpecifyKind(TimeZoneInfo.ConvertTimeFromUtc(DateTime.SpecifyKind(utc, DateTimeKind.Utc), zone), DateTimeKind.Unspecified);

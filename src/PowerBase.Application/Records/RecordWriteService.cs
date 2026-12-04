@@ -142,6 +142,13 @@ public sealed class RecordWriteService : IRecordWriteService
         // second connection waiting on locks held by the bulk commit itself.
         var oldRecord = existingRecord ?? await _recordRepo.GetByPublicIdAsync(table, fields, recordPublicId, transaction, ct);
 
+        // What the caller wrote into Date & Time fields is read as UTC instants in the app's zone before anything compares, validates or
+        // audits it (text without a zone is the app's wall clock, text with Z or an offset is exact); the repository does the same for
+        // writers that do not come through here.
+        var app = await _appRepo.GetByIdAsync(table.AppId, ct);
+        var appZone = PowerBase.Domain.ValueObjects.AppTimeZone.ResolveOrUtc(app.TimeZoneId);
+        fieldValues = RecordInstantValues.ToInstants(fields, fieldValues, appZone);
+
         // Current stored values by Fid, so a dependent-dropdown Reference is only re-validated when
         // it (or its controlling field) actually changes — see ReferenceWriteValidator.
         var existingByFid = new Dictionary<long, object?>();
@@ -183,7 +190,7 @@ public sealed class RecordWriteService : IRecordWriteService
             foreach (var kvp in effectiveValues) recordAfterWrite[kvp.Key] = kvp.Value;
             foreach (var (fid, parentRecordId) in await CalculatedReferenceResolver.ResolveAsync(
                          table, fields, recordAfterWrite, effectiveValues.Keys.ToList(), _tableRepo, _fieldRepo, _recordRepo, _relRepo, _engine, ct,
-                         new ReferenceFilterUsers(_userRepo, _appUserRepo)))
+                         new ReferenceFilterUsers(_userRepo, _appUserRepo), appZone))
                 effectiveValues[fid] = parentRecordId;
         }
 
@@ -192,7 +199,6 @@ public sealed class RecordWriteService : IRecordWriteService
         // collision check. The app's configured Date Formatting is looked up here so Date/DateTime
         // text values from a client that bypasses the UI are validated against this app's format.
         var recordId = Convert.ToInt64(oldRecord["Id"]);
-        var app = await _appRepo.GetByIdAsync(table.AppId, ct);
         var dateFormat = AppFormattingSettings.GetDateFormatString(app.Formatting);
         // A Unique value the edit leaves as it was is not checked again: a field made unique for new entries only (Quickbase's
         // "Check existing entries" off) may still hold an older repeat, and editing another field of that record must still save.
@@ -202,7 +208,7 @@ public sealed class RecordWriteService : IRecordWriteService
         // Custom Data Rule — same formula-based save gate as record creation (see
         // CreateRecordCommandHandler), covering both plain record edits and Action Button writes
         // that go through this shared service.
-        await CustomDataRuleValidator.ValidateAsync(table, fields, effectiveValues, _tableRepo, _fieldRepo, _recordRepo, _engine, ct);
+        await CustomDataRuleValidator.ValidateAsync(table, fields, effectiveValues, _tableRepo, _fieldRepo, _recordRepo, _engine, ct, appZone);
 
         // Form Rules — server-side mirror of the form's client-side rule evaluation, covering
         // both plain record edits and Action Button writes that go through this shared service.
@@ -218,7 +224,7 @@ public sealed class RecordWriteService : IRecordWriteService
         await FormRuleServerValidator.ValidateAsync(
             table, fields, effectiveValues, oldValuesByFid, _queryContext.UserId,
             _formRuleRepo, _formRepo, _tableRepo, _fieldRepo, _recordRepo, _userRepo, _appUserRepo, _engine, ct,
-            reportRepo: _reportRepo, reportId: reportId, isGridEditSave: isGridEditSave);
+            reportRepo: _reportRepo, reportId: reportId, isGridEditSave: isGridEditSave, timeZone: appZone);
 
         await _recordRepo.UpdateAsync(table, fields, recordPublicId, effectiveValues, transaction, ct, onIndexMessageCreated);
 

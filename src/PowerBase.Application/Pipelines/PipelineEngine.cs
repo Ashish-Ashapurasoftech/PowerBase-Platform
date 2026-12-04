@@ -5169,6 +5169,7 @@ public partial class PipelineEngine : IPipelineEngine
         CurrentStepServices.GetService<PowerBase.Formula.FormulaEngine>() ?? (_fallbackFormulaEngine ??= new PowerBase.Formula.FormulaEngine());
 
     private readonly System.Collections.Concurrent.ConcurrentDictionary<long, string> _formulaAppIds = new();
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<long, TimeZoneInfo> _formulaZones = new();
 
     /// <summary>The evaluation options a step value's formula runs with, built as the record formulas build them (FormulaProjector):
     /// the clock, the acting user and the user directory, the fields' types, the PowerFlow's app and the frontend's URLs. A step value
@@ -5182,6 +5183,7 @@ public partial class PipelineEngine : IPipelineEngine
         return new PowerBase.Formula.Evaluation.EvaluationOptions
         {
             UtcNow = DateTime.UtcNow,
+            TimeZone = FormulaTimeZone(allSteps, services),
             UserLookup = users is null ? null : new FormulaUserDirectory(users).Lookup,
             FieldTypes = FormulaTypeMap.FieldTypesByFid(fields),
             CurrentUser = query.UserId > 0
@@ -5192,6 +5194,29 @@ public partial class PipelineEngine : IPipelineEngine
             UrlRoot = runtime?.UrlRoot ?? string.Empty,
             ReturnUrl = runtime?.ReturnUrl ?? string.Empty,
         };
+    }
+
+    /// <summary>The time zone of the PowerFlow's app, looked up once per PowerFlow: a step value that reads the hour or day of a timestamp, or
+    /// builds one from a date and a time, works in the zone the app's records do. UTC when it cannot be read.</summary>
+    private TimeZoneInfo FormulaTimeZone(List<PipelineStep>? allSteps, IServiceProvider services)
+    {
+        var pipelineId = allSteps?.FirstOrDefault(s => s.PipelineId > 0)?.PipelineId ?? 0;
+        if (pipelineId <= 0) return TimeZoneInfo.Utc;
+        return _formulaZones.GetOrAdd(pipelineId, id =>
+        {
+            try
+            {
+                var pipeline = _pipelineRepo.GetByIdAsync(id).GetAwaiter().GetResult();
+                var apps = services.GetService<IAppRepository>();
+                return pipeline is null || apps is null
+                    ? TimeZoneInfo.Utc
+                    : PowerBase.Domain.ValueObjects.AppTimeZone.ResolveOrUtc(apps.GetTimeZoneIdByIdAsync(pipeline.AppId).GetAwaiter().GetResult());
+            }
+            catch (Exception)
+            {
+                return TimeZoneInfo.Utc;
+            }
+        });
     }
 
     /// <summary>The PowerFlow's app public id (what AppID() returns), looked up once per PowerFlow. The evaluator is synchronous, so the

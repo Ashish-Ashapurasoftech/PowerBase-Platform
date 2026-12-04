@@ -52,13 +52,14 @@ public class UniqueFormulaGuard
         var fields = tableFields.Where(f => f.Id != updated.Id).Append(updated).ToList();
         var app = await _appRepo.GetByIdAsync(table.AppId, ct);
         var schema = new ComputeSchema(fields, new Dictionary<long, long> { [table.Id] = table.AppId },
-            app.IsEncrypted ? new HashSet<long> { table.AppId } : new HashSet<long>());
+            app.IsEncrypted ? new HashSet<long> { table.AppId } : new HashSet<long>(),
+            new Dictionary<long, string?> { [table.AppId] = app.TimeZoneId });
         var decision = MaterializeRules.Evaluate(updated, schema);
         if (decision is not { Outcome: MaterializeOutcome.Allowed, Plan: FormulaPlan plan })
             throw Refuse($"'{label}' cannot be unique: {decision.Reason ?? "its value cannot be stored."}");
 
         if (!checkExisting) return;
-        var repeats = await FindRepeatsAsync(table, fields, plan, ct);
+        var repeats = await FindRepeatsAsync(table, fields, plan, schema.TimeZoneOf(table.Id), ct);
         if (repeats.Count > 0)
             throw Refuse($"Cannot make '{label}' unique — duplicate values already exist ({string.Join(", ", repeats.Select(v => $"'{v}'"))}). " +
                          "Remove duplicates first.");
@@ -70,7 +71,7 @@ public class UniqueFormulaGuard
 
     /// <summary>The first few values the formula gives more than one record, compared the way the stored column's unique index compares them
     /// (trimmed; text ignoring case, as the column's collation does).</summary>
-    private async Task<IReadOnlyList<string>> FindRepeatsAsync(AppTable table, IReadOnlyList<AppField> fields, FormulaPlan plan, CancellationToken ct)
+    private async Task<IReadOnlyList<string>> FindRepeatsAsync(AppTable table, IReadOnlyList<AppField> fields, FormulaPlan plan, TimeZoneInfo timeZone, CancellationToken ct)
     {
         var seen = new HashSet<object>(UniqueValueComparer.Instance);
         var repeats = new List<string>();
@@ -79,7 +80,7 @@ public class UniqueFormulaGuard
         {
             var rows = await _recordRepo.ReadRowsForFormulaAsync(table, fields, afterId, ScanPageSize, ct);
             if (rows.Count == 0) break;
-            foreach (var (_, raw) in _evaluator.Evaluate(plan, fields, rows))
+            foreach (var (_, raw) in _evaluator.Evaluate(plan, fields, rows, timeZone))
             {
                 if (StoredFormulaEvaluator.Normalize(StoredFormulaEvaluator.ToStored(raw, plan.ResultType)) is not { } value) continue;
                 if (seen.Add(value)) continue;

@@ -10,6 +10,9 @@ public interface IAppRepository
     Task<App> GetByPublicIdAsync(Guid publicId, CancellationToken ct = default);
     Task<long> GetIdByPublicIdAsync(Guid publicId, CancellationToken ct = default);
     Task<Guid> GetPublicIdByIdAsync(long appId, CancellationToken ct = default);
+    /// <summary>The raw time zone setting of a (not deleted) app: what <c>meta.App.TimeZoneId</c> holds, null when the row has none.
+    /// Turn it into a zone with <c>AppTimeZone.ResolveOrUtc</c>. Formula hosts read it to evaluate in the app's zone.</summary>
+    Task<string?> GetTimeZoneIdByIdAsync(long appId, CancellationToken ct = default);
     /// <summary>PublicId of the (not deleted) app whose meta.App.QBAppID equals the given Quickbase app id; newest wins. Null when none.</summary>
     Task<Guid?> FindPublicIdByQbAppIdAsync(string qbAppId, CancellationToken ct = default);
     Task<IReadOnlyList<App>> ListAsync(int page, int pageSize, CancellationToken ct = default);

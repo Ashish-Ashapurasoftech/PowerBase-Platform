@@ -132,13 +132,15 @@ public sealed class ImportPlanBuilder(
         // {{var_name}} in a filter or a fixed value is replaced by the variable's text, so everything below sees plain values. In a formula a variable is a
         // column like a virtual column (they are added to the virtual columns below), so it is typed by its result.
         runClock ??= DateTime.UtcNow;
+        // The import's formulas work in the time zone of the app the rows go into.
+        var zone = await DestinationZoneAsync(destinationTableId, ct);
         var variables = cfg.Variables;
         if (ImportVariables.Check(variables) is { } variableProblem) throw Invalid(variableProblem);
-        var (variableValues, variableError) = ImportVariables.Evaluate(variables, formulaEngine, FormulaOptionsForVariables(runClock.Value));
+        var (variableValues, variableError) = ImportVariables.Evaluate(variables, formulaEngine, FormulaOptionsForVariables(runClock.Value, zone));
         if (variableError is not null) throw Invalid(variableError);
         cfg = ImportVariables.Apply(cfg, variableValues);
         // A variable or a formula on either side of a condition is the same for every row: worked out once here, so the rest of the plan sees ordinary conditions.
-        cfg = ImportFilterOperands.Apply(cfg, formulaEngine, FormulaOptionsForVariables(runClock.Value));
+        cfg = ImportFilterOperands.Apply(cfg, formulaEngine, FormulaOptionsForVariables(runClock.Value, zone));
         if (file is not null) cfg = ImportFileRemap.Apply(cfg, file);
         if (string.IsNullOrWhiteSpace(cfg.Name)) throw Invalid("Give the import a name.");
         if (cfg.Name.Length > 200) throw Invalid("The import name is too long.");
@@ -277,7 +279,7 @@ public sealed class ImportPlanBuilder(
             Mappings = mappings, ReferenceTargets = referenceTargets, ImportType = cfg.ImportType, MergeKey = mergeKey, Rules = rules, DuplicatePolicy = cfg.DuplicatePolicy, ErrorPolicy = cfg.ErrorPolicy,
             SourceFilter = sqlFilter, RowFilter = rowFilterTree is null ? null : new ImportRowFilter(rowFilterTree, sourceFields),
             SourceOwnerRestriction = sourceAccess?.RestrictToCreatedBy, File = file, ReadFields = readFields, NeedsProjection = needsProjection,
-            FormulaOptions = FormulaOptionsForRun(source, runClock), Virtuals = virtuals, TableFilter = tableFilter,
+            FormulaOptions = FormulaOptionsForRun(source, runClock, zone), Virtuals = virtuals, TableFilter = tableFilter,
             DateFormat = await DateFormatAsync(destination.AppId, ct), ColumnFormats = ColumnFormatsOf(mappings)
         };
     }
@@ -506,6 +508,18 @@ public sealed class ImportPlanBuilder(
             .GroupBy(m => m.Source!.Fid!.Value)
             .ToDictionary(g => g.Key, g => new ImportColumnFormat(g.First().Destination.TypeCode, g.First().DateFormat, g.First().TimeFormat));
 
+    /// <summary>The time zone of the app the destination table is in; UTC when it cannot be read.</summary>
+    private async Task<TimeZoneInfo> DestinationZoneAsync(Guid destinationTableId, CancellationToken ct)
+    {
+        if (apps is null) return TimeZoneInfo.Utc;
+        try
+        {
+            var destination = await tables.GetByPublicIdAsync(destinationTableId, ct);
+            return PowerBase.Domain.ValueObjects.AppTimeZone.ResolveOrUtc(await apps.GetTimeZoneIdByIdAsync(destination.AppId, ct));
+        }
+        catch (NotFoundException) { return TimeZoneInfo.Utc; }
+    }
+
     /// <summary>The date format the destination's app is set to; null when it cannot be read (dates are then read month first).</summary>
     private async Task<string?> DateFormatAsync(long appId, CancellationToken ct)
     {
@@ -561,15 +575,17 @@ public sealed class ImportPlanBuilder(
     }
 
     /// <summary>How a variable's formula is calculated: with the run's clock and the person running it. There is no table, a variable being the import's.</summary>
-    private EvaluationOptions FormulaOptionsForVariables(DateTime runClock) => new()
+    private EvaluationOptions FormulaOptionsForVariables(DateTime runClock, TimeZoneInfo zone) => new()
     {
         UtcNow = runClock,
+        TimeZone = zone,
         CurrentUser = user.UserId > 0 ? new UserRef(user.UserId.ToString(System.Globalization.CultureInfo.InvariantCulture), user.UserEmail, user.UserName) : null
     };
 
-    private EvaluationOptions FormulaOptionsForRun(AppTable source, DateTime? runClock) => new()
+    private EvaluationOptions FormulaOptionsForRun(AppTable source, DateTime? runClock, TimeZoneInfo zone) => new()
     {
         UtcNow = runClock ?? DateTime.UtcNow,
+        TimeZone = zone,
         CurrentUser = user.UserId > 0
             ? new UserRef(user.UserId.ToString(System.Globalization.CultureInfo.InvariantCulture), user.UserEmail, user.UserName)
             : null,

@@ -23,12 +23,16 @@ public sealed class ComputeSchema
     private readonly Dictionary<FieldKey, AppField> _byKey;
     private readonly IReadOnlyDictionary<long, long> _appByTable;
     private readonly IReadOnlySet<long> _encryptedApps;
+    private readonly IReadOnlyDictionary<long, string?>? _timeZoneByApp;
 
-    public ComputeSchema(IReadOnlyList<AppField> fields, IReadOnlyDictionary<long, long> appByTable, IReadOnlySet<long> encryptedApps)
+    /// <param name="timeZoneByApp">Each app's time zone setting (<c>meta.App.TimeZoneId</c>); an app that is missing or has none computes in UTC.</param>
+    public ComputeSchema(IReadOnlyList<AppField> fields, IReadOnlyDictionary<long, long> appByTable, IReadOnlySet<long> encryptedApps,
+        IReadOnlyDictionary<long, string?>? timeZoneByApp = null)
     {
         Fields = fields;
         _appByTable = appByTable;
         _encryptedApps = encryptedApps;
+        _timeZoneByApp = timeZoneByApp;
         _byTable = fields.GroupBy(f => f.AppTableId).ToDictionary(g => g.Key, g => g.ToList());
         _byKey = new Dictionary<FieldKey, AppField>();
         foreach (var f in fields)
@@ -47,6 +51,13 @@ public sealed class ComputeSchema
 
     /// <summary>The app the table belongs to; null for a table that is gone.</summary>
     public long? AppIdOf(long tableId) => _appByTable.TryGetValue(tableId, out var appId) ? appId : null;
+
+    /// <summary>The time zone the table's app computes in: a stored formula that reads the hour, day or weekday of a timestamp, or builds one
+    /// from a date and a time, gives its answer in this zone. UTC for an app with no zone set.</summary>
+    public TimeZoneInfo TimeZoneOf(long tableId) =>
+        _timeZoneByApp is not null && _appByTable.TryGetValue(tableId, out var appId) && _timeZoneByApp.TryGetValue(appId, out var id)
+            ? PowerBase.Domain.ValueObjects.AppTimeZone.ResolveOrUtc(id)
+            : TimeZoneInfo.Utc;
 
     /// <summary>
     /// Whether the field's column holds ciphertext, so the worker has to decrypt it before computing (the same rule as

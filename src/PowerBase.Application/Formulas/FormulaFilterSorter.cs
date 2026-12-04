@@ -479,7 +479,8 @@ public static class FormulaFilterSorter
         null => null,
         DateTime d => d,
         DateTimeOffset o => o.UtcDateTime,
-        string s => DateTime.TryParse(s, CultureInfo.InvariantCulture, DateTimeStyles.None, out var parsed) ? parsed : null,
+        // Text with a Z (a formula timestamp) is an exact instant: read it as UTC, never as the server's local time.
+        string s => DateTime.TryParse(s, CultureInfo.InvariantCulture, DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal, out var parsed) ? parsed : null,
         _ => null,
     };
 

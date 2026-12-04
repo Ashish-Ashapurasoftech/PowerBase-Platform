@@ -1,3 +1,4 @@
+using PowerBase.Application.Records;
 using System.Data;
 using Dapper;
 using PowerBase.Application.Common.Interfaces;
@@ -35,8 +36,8 @@ public sealed class FieldEncryptionContext
     }
 
     /// <summary>A context over an already-known wrapped DEK, without reading it from the tenant database (tests, and callers that hold it).</summary>
-    internal static FieldEncryptionContext Create(IEncryptionService encryptionService, long tenantId, long appId, string? wrappedDek, bool isAppEncrypted) =>
-        new(encryptionService, tenantId, appId, wrappedDek) { IsAppEncrypted = isAppEncrypted };
+    internal static FieldEncryptionContext Create(IEncryptionService encryptionService, long tenantId, long appId, string? wrappedDek, bool isAppEncrypted, TimeZoneInfo? timeZone = null) =>
+        new(encryptionService, tenantId, appId, wrappedDek) { IsAppEncrypted = isAppEncrypted, TimeZone = timeZone ?? TimeZoneInfo.Utc };
 
     /// <summary>Whether encryption is active (DEK is available).</summary>
     public bool IsActive => !string.IsNullOrEmpty(_wrappedDek);
@@ -47,6 +48,10 @@ public sealed class FieldEncryptionContext
     /// <summary>Whether the App is marked as globally encrypted.</summary>
     public bool IsAppEncrypted { get; private set; }
 
+    /// <summary>The app's time zone (UTC when it has none or the context was built without one): how a Date &amp; Time value written
+    /// without a zone is read. It rides on this context because every record write and read already looks the app up for encryption.</summary>
+    public TimeZoneInfo TimeZone { get; private set; } = TimeZoneInfo.Utc;
+
     // ------------------------------------------------------------------
     // Factory
     // ------------------------------------------------------------------
@@ -55,6 +60,7 @@ public sealed class FieldEncryptionContext
     {
         public string? SecurityOptions { get; set; }
         public bool IsEncrypted { get; set; }
+        public string? TimeZoneId { get; set; }
     }
 
     /// <summary>
@@ -71,13 +77,14 @@ public sealed class FieldEncryptionContext
         CancellationToken ct = default)
     {
         const string sql = """
-            SELECT SecurityOptions, IsEncrypted
+            SELECT SecurityOptions, IsEncrypted, TimeZoneId
             FROM meta.App
             WHERE Id = @appId AND IsDeleted = 0
             """;
 
         string? wrappedDek = null;
         bool isAppEncrypted = false;
+        var timeZone = TimeZoneInfo.Utc;
         try
         {
             var row = await tenantConnection.QuerySingleOrDefaultAsync<AppEncryptionInfo>(
@@ -86,6 +93,7 @@ public sealed class FieldEncryptionContext
             if (row != null)
             {
                 isAppEncrypted = row.IsEncrypted;
+                timeZone = PowerBase.Domain.ValueObjects.AppTimeZone.ResolveOrUtc(row.TimeZoneId);
                 string? secOpts = row.SecurityOptions;
                 if (!string.IsNullOrWhiteSpace(secOpts) && secOpts.TrimStart().StartsWith("{"))
                 {
@@ -105,6 +113,7 @@ public sealed class FieldEncryptionContext
 
         var ctx = new FieldEncryptionContext(encryptionService, tenantId, appId, wrappedDek);
         ctx.IsAppEncrypted = isAppEncrypted;
+        ctx.TimeZone = timeZone;
         return ctx;
     }
 
@@ -166,6 +175,13 @@ public sealed class FieldEncryptionContext
     // ------------------------------------------------------------------
 
     /// <summary>
+    /// What a client wrote into the Date &amp; Time fields, read as UTC instants in the app's zone (see <see cref="RecordInstantValues"/>).
+    /// Runs before encryption and before the values are bound or sent to the search index, so all of them see the same instant.
+    /// </summary>
+    public IReadOnlyDictionary<long, object?> ToInstants(IReadOnlyList<AppField> fields, IReadOnlyDictionary<long, object?> values) =>
+        RecordInstantValues.ToInstants(fields, values, TimeZone);
+
+    /// <summary>
     /// Encrypts plaintext values for ALL non-system fields when the App is
     /// encrypted.  Returns a new dictionary — the original is never mutated.
     /// If encryption is not active, returns the same reference unchanged.
@@ -224,6 +240,7 @@ public sealed class FieldEncryptionContext
         IEnumerable<AppField> fields,
         CancellationToken ct = default)
     {
+        RecordInstantValues.TagRowInstants(row, fields);
         if (!IsActive) return Task.CompletedTask;
         return DecryptRowAsync(row, ColumnsToCheck(FieldsToEncrypt(fields)), ct);
     }
@@ -331,6 +348,13 @@ public sealed class FieldEncryptionContext
         IReadOnlyList<AppField> fields,
         CancellationToken ct = default)
     {
+        // Every record read passes here with the app's context, so this is where its Date & Time values are marked as UTC (they come
+        // out of DATETIME2 with an unspecified kind and would serialise without the Z).
+        var instantColumns = RecordInstantValues.InstantColumns(fields);
+        var rowList = rows as IList<IDictionary<string, object?>> ?? rows.ToList();
+        foreach (var row in rowList) RecordInstantValues.TagColumns(row, instantColumns);
+        rows = rowList;
+
         if (!IsActive) return;
         var toDecrypt = FieldsToEncrypt(fields).ToList();
         if (toDecrypt.Count == 0) return;

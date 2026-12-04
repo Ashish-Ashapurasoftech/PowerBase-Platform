@@ -64,7 +64,11 @@ public sealed class StoredFormulaEvaluator
     private static readonly FormulaEngine Engine = new();
     private readonly ConcurrentDictionary<string, CompiledFormula?> _compiled = new();
 
-    public IReadOnlyList<(long Id, object? Value)> Evaluate(FormulaPlan plan, IReadOnlyList<AppField> tableFields, IReadOnlyList<IReadOnlyDictionary<string, object?>> rows)
+    /// <param name="timeZone">The app's zone: the hour, day and weekday of a timestamp, and a timestamp built from a date and a time, are
+    /// read in it. Null is UTC. A stored column is only right while the zone it was computed in is the app's, which is why a zone change
+    /// rebuilds the columns that depend on it.</param>
+    public IReadOnlyList<(long Id, object? Value)> Evaluate(FormulaPlan plan, IReadOnlyList<AppField> tableFields, IReadOnlyList<IReadOnlyDictionary<string, object?>> rows,
+        TimeZoneInfo? timeZone = null)
     {
         var compiled = _compiled.GetOrAdd($"{plan.FieldId}:{plan.Expression}", _ =>
         {
@@ -73,7 +77,7 @@ public sealed class StoredFormulaEvaluator
         });
         var fidToColumn = tableFields.Where(f => f.Fid.HasValue).GroupBy(f => (long)f.Fid!.Value)
             .ToDictionary(g => g.Key, g => g.First().PhysicalColumnName ?? string.Empty);
-        var options = new EvaluationOptions { UtcNow = DateTime.UtcNow, FieldTypes = FormulaTypeMap.FieldTypesByFid(tableFields) };
+        var options = new EvaluationOptions { UtcNow = DateTime.UtcNow, TimeZone = timeZone ?? TimeZoneInfo.Utc, FieldTypes = FormulaTypeMap.FieldTypesByFid(tableFields) };
 
         var result = new List<(long, object?)>(rows.Count);
         // Once per batch, not per row: see StructuredValueContext.KindsOf.

@@ -15,7 +15,8 @@ internal static class FormulaRawValue
             FormulaType.Number => v.AsNumber(),
             FormulaType.Bool => v.AsBool(),
             FormulaType.Date => v.AsDate().ToString("yyyy-MM-dd", CultureInfo.InvariantCulture),
-            FormulaType.DateTime => v.AsDateTime().ToString("yyyy-MM-ddTHH:mm:ss", CultureInfo.InvariantCulture),
+            // An instant, so it carries its zone: the trailing Z tells every reader (the client, a stored column writer) it is exact UTC.
+            FormulaType.DateTime => v.AsDateTime().ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", CultureInfo.InvariantCulture),
             FormulaType.Time => v.AsTime().ToString("HH:mm:ss", CultureInfo.InvariantCulture),
             FormulaType.Duration => (decimal)v.AsDuration().TotalMinutes,
             FormulaType.User => v.AsUser().UserId,

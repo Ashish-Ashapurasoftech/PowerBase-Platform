@@ -28,7 +28,7 @@ public sealed class ComputeSchemaRepository : TenantRepositoryBase
         JOIN meta.App a ON a.Id = t.AppId AND a.IsDeleted = 0   -- a deleted app keeps its tables "live": its fields are never built
         WHERE af.IsDeleted = 0;
 
-        SELECT t.Id AS TableId, t.AppId, CAST(a.IsEncrypted AS BIT) AS IsEncrypted
+        SELECT t.Id AS TableId, t.AppId, CAST(a.IsEncrypted AS BIT) AS IsEncrypted, a.TimeZoneId
         FROM meta.AppTable t
         JOIN meta.App a ON a.Id = t.AppId AND a.IsDeleted = 0
         WHERE t.IsDeleted = 0;
@@ -39,10 +39,11 @@ public sealed class ComputeSchemaRepository : TenantRepositoryBase
         await using var connection = await OpenConnectionAsync(ct);
         using var grid = await connection.QueryMultipleAsync(new CommandDefinition(FieldsSql, cancellationToken: ct));
         var fields = (await grid.ReadAsync<AppField>()).AsList();
-        var tables = (await grid.ReadAsync<(long TableId, long AppId, bool IsEncrypted)>()).AsList();
+        var tables = (await grid.ReadAsync<(long TableId, long AppId, bool IsEncrypted, string? TimeZoneId)>()).AsList();
         return new ComputeSchema(fields,
             tables.ToDictionary(t => t.TableId, t => t.AppId),
-            tables.Where(t => t.IsEncrypted).Select(t => t.AppId).ToHashSet());
+            tables.Where(t => t.IsEncrypted).Select(t => t.AppId).ToHashSet(),
+            tables.GroupBy(t => t.AppId).ToDictionary(g => g.Key, g => g.First().TimeZoneId));
     }
 
     /// <summary>
