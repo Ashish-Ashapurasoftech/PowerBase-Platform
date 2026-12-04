@@ -111,6 +111,86 @@ public class RecordPickerOptionsTests
         args[14].Should().BeNull("a Record ID# key has no key text to carry");
     }
 
+    // ── A big parent table lists its first records by record number (no A–Z sort); the search still filters. ──
+
+    private const int UnsortedArg = 17; // SearchForReferenceAsync: the `unsorted` flag (0-based, after skip at 16)
+
+    [Theory]
+    [InlineData(0, false)]
+    [InlineData(5_000, false)]
+    [InlineData(GetParentOptionsQueryHandler.UnsortedPickerMinRecords, false)]
+    [InlineData(GetParentOptionsQueryHandler.UnsortedPickerMinRecords + 1, true)]
+    [InlineData(1_659_203, true)]
+    public async Task ParentTableSize_DecidesWhetherThePickerIsSorted(int recordCount, bool expectedUnsorted)
+    {
+        _tableRepo.GetRecordCountAsync(10, Arg.Any<CancellationToken>()).Returns(recordCount);
+
+        await CreateSut().HandleAsync(_rel.PublicId, "acme", 50);
+
+        SearchCall()[UnsortedArg].Should().Be(expectedUnsorted);
+    }
+
+    [Fact]
+    public async Task BigParentTable_ReadsTheExactCounter_NotTheCachedTableRow()
+    {
+        // The cached AppTable row (metadata cache, up to a day old) says 0; the live counter says the table is big.
+        _parent.RecordCount = 0;
+        _tableRepo.GetRecordCountAsync(10, Arg.Any<CancellationToken>()).Returns(2_000_000);
+
+        await CreateSut().HandleAsync(_rel.PublicId, null, 50);
+
+        SearchCall()[UnsortedArg].Should().Be(true);
+    }
+
+    [Fact]
+    public async Task BigParentTable_WithAReportsOwnSort_KeepsThatSort()
+    {
+        _tableRepo.GetRecordCountAsync(10, Arg.Any<CancellationToken>()).Returns(2_000_000);
+        var report = ReportWith(new ReportDefinition
+        {
+            Columns = [7, 9, 6],
+            TableSortGroup = [new SortGroupLevel { FieldId = 9, Desc = true }],
+        });
+        ElementIs(RecordPickerModes.Report, reportId: report.PublicId);
+
+        await CreateSut().HandleAsync(_rel.PublicId, null, 50, elementId: _elementId);
+
+        var args = SearchCall();
+        args[UnsortedArg].Should().Be(false, "the admin chose this sort for the picker, so it stays");
+        ((IReadOnlyList<SortSpec>)args[13]!).Should().ContainSingle();
+    }
+
+    [Fact]
+    public async Task BigParentTable_ReportWithoutASort_IsNotSorted()
+    {
+        _tableRepo.GetRecordCountAsync(10, Arg.Any<CancellationToken>()).Returns(2_000_000);
+        var report = ReportWith(new ReportDefinition { Columns = [7, 9, 6] });
+        ElementIs(RecordPickerModes.Report, reportId: report.PublicId);
+
+        await CreateSut().HandleAsync(_rel.PublicId, null, 50, elementId: _elementId);
+
+        SearchCall()[UnsortedArg].Should().Be(true);
+    }
+
+    [Fact]
+    public async Task BigParentTable_PagingAndSearch_StillReturnOnePageWithHasMore()
+    {
+        _tableRepo.GetRecordCountAsync(10, Arg.Any<CancellationToken>()).Returns(2_000_000);
+        // 51 rows come back for a page of 50: the 51st only tells the picker that more follow.
+        _recordRepo.SearchForReferenceAsync(default!, default!, default, default, default, default, default, default, default, default, default, default, default, default, default, default, default, default)
+            .ReturnsForAnyArgs(Enumerable.Range(1, 51).Select(i => new ReferenceOption { Id = i.ToString(), Value1 = $"D{i}" }).ToList());
+
+        var result = await CreateSut().HandleAsync(_rel.PublicId, "D", 50);
+
+        result.Options.Should().HaveCount(50);
+        result.HasMore.Should().BeTrue();
+        await _recordRepo.Received(1).SearchForReferenceAsync(
+            Arg.Any<AppTable>(), Arg.Any<IReadOnlyList<AppField>>(), "D", 51, Arg.Any<AppField?>(), Arg.Any<CancellationToken>(),
+            Arg.Any<IReadOnlyList<ReferenceFilterClause>?>(), Arg.Any<IReadOnlyCollection<long>?>(), Arg.Any<FilterGroup?>(), Arg.Any<long?>(),
+            Arg.Any<int>(), Arg.Any<IReadOnlyList<AppField>?>(), Arg.Any<FilterGroup?>(), Arg.Any<IReadOnlyList<SortSpec>?>(),
+            Arg.Any<AppField?>(), Arg.Any<IReadOnlyList<AppField>?>(), 0, true);
+    }
+
     // ── The parent's Set Key / Display Key is never a column (Quickbase: a table keyed on "Email Template ID" with
     //    picker Name / Subject / Related File Type lists exactly those 3). It only rides along as KeyValue. ──
 

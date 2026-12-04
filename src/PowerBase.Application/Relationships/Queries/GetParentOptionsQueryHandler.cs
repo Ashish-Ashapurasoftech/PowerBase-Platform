@@ -18,6 +18,11 @@ namespace PowerBase.Application.Relationships.Queries;
 /// Table report of the parent table or on one lookup field of the relationship (see <see cref="RecordPickerRules"/>).</summary>
 public class GetParentOptionsQueryHandler
 {
+    /// <summary>A parent table with more records than this lists its first records by record number, not A–Z: sorting a table this
+    /// size to hand back one page of 50 takes seconds (1.6 M rows: 1–6 s, sometimes past the 30 s limit), while the first rows by Id
+    /// are read in milliseconds. The search box still filters (its matches also come in record-number order). Smaller tables stay A–Z.</summary>
+    public const int UnsortedPickerMinRecords = 100_000;
+
     private readonly IAppTableRepository _tableRepo;
     private readonly IAppFieldRepository _fieldRepo;
     private readonly IRelationshipRepository _relRepo;
@@ -204,13 +209,18 @@ public class GetParentOptionsQueryHandler
         // Paged: one page of effectiveTake options from position skip, read as effectiveTake + 1 so the client knows whether
         // scrolling can load more (hasMore). The search runs in the database (the repository also handles encrypted labels).
         var filterFields = await FilterFieldsAsync(parentFields, ct);
+        // A big parent table is not sorted (see UnsortedPickerMinRecords). The exact counter is read (one indexed row of meta.AppTable):
+        // parent.RecordCount comes from the metadata cache and may be a day old. A report-based picker with its own sort keeps it.
+        var unsorted = plan?.Sort is not { Count: > 0 }
+            && await _tableRepo.GetRecordCountAsync(parent.Id, ct) > UnsortedPickerMinRecords;
         var hasMore = false;
         if (!hasComputed || string.IsNullOrWhiteSpace(search))
         {
             options = await _recordRepo.SearchForReferenceAsync(
                 parent, labelFields, hasComputed ? null : search, effectiveTake + 1, primaryLabelField, ct, filters, onlyRowIds,
                 roleFilter: roleFilter, restrictToCreatedBy: restrictToCreatedBy, timeoutSeconds: 30, allParentFields: parentFields,
-                extraFilter: plan?.Filter, orderBy: plan?.Sort, keyField: displayKey, filterFields: filterFields, skip: skip);
+                extraFilter: plan?.Filter, orderBy: plan?.Sort, keyField: displayKey, filterFields: filterFields, skip: skip,
+                unsorted: unsorted);
             hasMore = options.Count > effectiveTake;
             if (hasMore) options = options.Take(effectiveTake).ToList();
             // A computed label (Formula/Lookup/Summary) is worked out for the page's rows after the SQL read.
@@ -229,7 +239,8 @@ public class GetParentOptionsQueryHandler
                 var rows = await _recordRepo.SearchForReferenceAsync(
                     parent, labelFields, null, batch, primaryLabelField, ct, filters, onlyRowIds,
                     roleFilter: roleFilter, restrictToCreatedBy: restrictToCreatedBy, timeoutSeconds: 30, allParentFields: parentFields,
-                    extraFilter: plan?.Filter, orderBy: plan?.Sort, keyField: displayKey, filterFields: filterFields, skip: offset);
+                    extraFilter: plan?.Filter, orderBy: plan?.Sort, keyField: displayKey, filterFields: filterFields, skip: offset,
+                    unsorted: unsorted);
                 await FillComputedLabelsAsync(parent, parentFields, labelFields, primaryLabelField, rows, ct);
                 foreach (var o in rows.Where(o => new[] { o.Value1, o.Value2, o.Value3, o.Label }
                              .Any(v => v is not null && v.Contains(search!, StringComparison.OrdinalIgnoreCase))))

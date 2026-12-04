@@ -954,7 +954,8 @@ public class RecordRepository : TenantRepositoryBase, IRecordRepository
         IReadOnlyList<SortSpec>? orderBy = null,
         AppField? keyField = null,
         IReadOnlyList<AppField>? filterFields = null,
-        int skip = 0)
+        int skip = 0,
+        bool unsorted = false)
     {
         // 201: a page of up to 200 plus one row that tells the caller more follow.
         take = Math.Clamp(take, 1, 201);
@@ -1053,7 +1054,8 @@ public class RecordRepository : TenantRepositoryBase, IRecordRepository
             .Where(s => !sortLookup.TryGetValue(s.FieldId, out var sf) || !PhysicalNaming.IsComputedTypeCode(sf.TypeCode))
             .ToList();
         var reportOrderBy = physicalSort is { Count: > 0 } ? BuildReportOrderBy(physicalSort, sortLookup, null, idTiebreak: false) : "Id";
-        var orderByExpr = physicalSort is { Count: > 0 } && reportOrderBy != "Id" ? reportOrderBy : searchColExpr;
+        var hasReportSort = physicalSort is { Count: > 0 } && reportOrderBy != "Id";
+        var orderByExpr = hasReportSort ? reportOrderBy : searchColExpr;
 
         if (searchesCiphertext)
         {
@@ -1089,6 +1091,10 @@ public class RecordRepository : TenantRepositoryBase, IRecordRepository
 
         // Paged: a total order (Id breaks ties) so OFFSET pages neither repeat nor skip a row.
         var pageOrderBy = System.Text.RegularExpressions.Regex.IsMatch(orderByExpr, @"\bId\b") ? orderByExpr : $"{orderByExpr}, p.Id";
+        // A big parent table: no A–Z sort (it reads and sorts every row to hand back 50). The first rows by record number come straight
+        // off the clustered Id order and the read stops once the page is full — with a search too, which then filters in that order.
+        // A report-based picker's own sort is the admin's choice and stays.
+        if (unsorted && !hasReportSort) pageOrderBy = "p.Id";
         var sql = $"""
             SELECT {string.Join(", ", selectCols)}
             FROM {PhysicalNaming.FullTableName(parentTable.Id)} AS p
