@@ -4,6 +4,7 @@ using PowerBase.Application.Common.Interfaces;
 using PowerBase.API.Models;
 using PowerBase.API.Models.Apps;
 using PowerBase.Application.Apps.Commands.BulkDeleteApps;
+using PowerBase.Application.Apps.Commands.ChangeAppTimeZone;
 using PowerBase.Application.Apps.Commands.CreateApp;
 using PowerBase.Application.Apps.Commands.DeleteApp;
 using PowerBase.Application.Apps.Commands.UpdateApp;
@@ -25,6 +26,7 @@ public class AppsController : ControllerBase
 {
     private readonly CreateAppCommandHandler _createHandler;
     private readonly UpdateAppCommandHandler _updateHandler;
+    private readonly ChangeAppTimeZoneCommandHandler _changeTimeZoneHandler;
     private readonly DeleteAppCommandHandler _deleteHandler;
     private readonly BulkDeleteAppsCommandHandler _bulkDeleteHandler;
     private readonly GetAppQueryHandler _getHandler;
@@ -40,6 +42,7 @@ public class AppsController : ControllerBase
     public AppsController(
         CreateAppCommandHandler createHandler,
         UpdateAppCommandHandler updateHandler,
+        ChangeAppTimeZoneCommandHandler changeTimeZoneHandler,
         DeleteAppCommandHandler deleteHandler,
         BulkDeleteAppsCommandHandler bulkDeleteHandler,
         GetAppQueryHandler getHandler,
@@ -54,6 +57,7 @@ public class AppsController : ControllerBase
     {
         _createHandler = createHandler;
         _updateHandler = updateHandler;
+        _changeTimeZoneHandler = changeTimeZoneHandler;
         _deleteHandler = deleteHandler;
         _bulkDeleteHandler = bulkDeleteHandler;
         _getHandler = getHandler;
@@ -305,6 +309,21 @@ public class AppsController : ControllerBase
         return NoContent();
     }
 
+    /// <summary>Change the app's time zone. Stored Date/Time values are instants and do not move; their display, typing and formulas follow
+    /// the new zone. App administrators only; the change is audited with the zone before and after.</summary>
+    [HttpPut("{publicId:guid}/timezone")]
+    [RequireAppPermission(PermissionCodes.AppsUpdate, AppAccessResolver.ByAppPublicId)]
+    [ProducesResponseType(typeof(ApiResponse<ChangeAppTimeZoneResponse>), StatusCodes.Status200OK)]
+    [ProducesResponseType(StatusCodes.Status400BadRequest)]
+    [ProducesResponseType(StatusCodes.Status401Unauthorized)]
+    [ProducesResponseType(StatusCodes.Status403Forbidden)]
+    [ProducesResponseType(StatusCodes.Status404NotFound)]
+    public async Task<IActionResult> ChangeTimeZone(Guid publicId, [FromBody] ChangeAppTimeZoneRequest request, CancellationToken ct)
+    {
+        var result = await _changeTimeZoneHandler.HandleAsync(new ChangeAppTimeZoneCommand(publicId, request.TimeZoneId), ct);
+        return Ok(new ApiResponse<ChangeAppTimeZoneResponse>(new ChangeAppTimeZoneResponse(result.TimeZoneId, result.PreviousTimeZoneId, result.Changed)));
+    }
+
     /// <summary>Soft-delete an app by its public ID.</summary>
     [HttpDelete("{publicId:guid}")]
     [RequirePermission(PermissionCodes.AppsDelete)]
@@ -371,6 +390,12 @@ public class AppsController : ControllerBase
         var formatting = string.IsNullOrEmpty(app.Formatting)
             ? null
             : JsonSerializer.Deserialize<AppFormattingSettings>(app.Formatting, new JsonSerializerOptions { PropertyNameCaseInsensitive = true }) ?? new AppFormattingSettings();
+        // meta.App.TimeZoneId is the source of truth; the JSON's Date.TimeZone only mirrors it, so a screen reading formatting sees the real zone.
+        if (formatting is not null)
+        {
+            formatting.Date ??= new DateFormatSettings();
+            formatting.Date.TimeZone = app.TimeZoneId;
+        }
 
         var security = string.IsNullOrEmpty(app.SecurityOptions)
             ? null
@@ -384,6 +409,7 @@ public class AppsController : ControllerBase
             Icon = app.Icon,
             Color = app.Color,
             Formatting = formatting,
+            TimeZoneId = app.TimeZoneId,
             SecurityOptions = security,
             Status = app.Status,
             CreatedOn = app.CreatedOn,

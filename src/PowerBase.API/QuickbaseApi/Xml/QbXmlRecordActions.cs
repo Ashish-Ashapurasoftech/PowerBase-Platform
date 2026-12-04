@@ -82,7 +82,7 @@ public sealed class QbXmlRecordActions
     {
         // Cached per request: API_ImportFromCSV asks once per row.
         if (!_zones.TryGetValue(table.AppId, out var zone))
-            _zones[table.AppId] = zone = QbTimeZone.OfApp((await _apps.GetByIdAsync(table.AppId, ct)).Formatting);
+            _zones[table.AppId] = zone = QbTimeZone.ForApp(await _apps.GetByIdAsync(table.AppId, ct));
         return zone;
     }
 

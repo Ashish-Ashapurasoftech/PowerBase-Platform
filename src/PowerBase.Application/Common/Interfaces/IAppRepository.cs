@@ -24,6 +24,9 @@ public interface IAppRepository
     Task<(Guid PublicId, long Id)> CreateAsync(App app, IDbTransaction? transaction = null, CancellationToken ct = default);
     Task<int> UpdateAsync(Guid publicId, string name, string? description, string? icon, string? color, string? formatting, string? securityOptions, bool isEncrypted, CancellationToken ct = default);
     Task<int> UpdateBrandingAsync(Guid publicId, string? branding, string? layoutSettings, CancellationToken ct = default);
+    /// <summary>Sets the app's time zone (an IANA id the caller has already validated) and updates the Date.TimeZone mirror inside the
+    /// Formatting JSON, leaving every other formatting setting as it is. The only write path for the zone besides Create.</summary>
+    Task<int> UpdateTimeZoneAsync(Guid publicId, string timeZoneId, CancellationToken ct = default);
     Task SetDefaultRoleAsync(long appId, long roleId, System.Data.IDbTransaction? transaction = null, CancellationToken ct = default);
     Task<long?> GetDefaultRoleIdAsync(long appId, CancellationToken ct = default);
     Task<long> GetDatabaseSizeBytesAsync(CancellationToken ct = default);

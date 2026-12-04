@@ -76,7 +76,7 @@ public sealed partial class QbRecordService
         try
         {
             where = string.IsNullOrWhiteSpace(request.Where) ? null
-                : QbWhereParser.Parse(request.Where, knownFids, QbType, QbTimeZone.OfApp(appRow.Formatting));
+                : QbWhereParser.Parse(request.Where, knownFids, QbType, QbTimeZone.ForApp(appRow));
         }
         catch (QbApiException e) when (e.StatusCode == 400 && e.Description.StartsWith("Invalid query", StringComparison.Ordinal))
         {

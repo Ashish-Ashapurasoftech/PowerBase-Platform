@@ -13,6 +13,12 @@ public class App
     public string Status { get; set; } = "Active";
     public bool IsEncrypted { get; set; }
     public string? Formatting { get; set; }
+
+    /// <summary>The app's time zone, an IANA id ("America/New_York"; "UTC" until one is chosen). The one source of truth: the
+    /// <c>Date.TimeZone</c> in <see cref="Formatting"/> only mirrors it. Read it through <see cref="ValueObjects.AppTimeZone"/>
+    /// (migration 109).</summary>
+    public string TimeZoneId { get; set; } = ValueObjects.AppTimeZone.DefaultId;
+
     public string? SecurityOptions { get; set; }
     public string? Branding { get; set; }
     public string? LayoutSettings { get; set; }

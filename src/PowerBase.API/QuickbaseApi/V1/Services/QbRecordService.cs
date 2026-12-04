@@ -739,7 +739,7 @@ public sealed partial class QbRecordService
         try
         {
             where = QbWhereParser.Parse(request.Where, knownFids,
-                fid => byFidDel.TryGetValue(fid, out var tf) ? QbFieldPropertiesBuilder.TypeOf(tf).FieldType : null, QbTimeZone.OfApp(appRow.Formatting));
+                fid => byFidDel.TryGetValue(fid, out var tf) ? QbFieldPropertiesBuilder.TypeOf(tf).FieldType : null, QbTimeZone.ForApp(appRow));
         }
         catch (QbApiException) { return new QbDeleteRecordsResponse(0); }
         var filter = new FilterGroup { Logic = "AND" };

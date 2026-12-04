@@ -687,6 +687,7 @@ builder.Services.AddScoped<PowerBase.Application.Import.Commands.UpdateAppFromPb
 builder.Services.AddScoped<PowerBase.Application.Import.Services.ImportSourceRefRecorder>();
 builder.Services.AddScoped<PowerBase.Application.Import.Commands.ImportAppFromPbl.ImportAppFromPblCommandHandler>();
 builder.Services.AddScoped<UpdateAppCommandHandler>();
+builder.Services.AddScoped<PowerBase.Application.Apps.Commands.ChangeAppTimeZone.ChangeAppTimeZoneCommandHandler>();
 builder.Services.AddScoped<ListAppUsersQueryHandler>();
 builder.Services.AddScoped<ListAppUsersForPickerQueryHandler>();
 builder.Services.AddScoped<AddAppUserCommandHandler>();

@@ -1,4 +1,5 @@
 using System.Globalization;
+using PowerBase.Domain.Entities;
 using PowerBase.Domain.ValueObjects;
 
 namespace PowerBase.API.QuickbaseApi.Common;
@@ -14,40 +15,15 @@ namespace PowerBase.API.QuickbaseApi.Common;
 /// </summary>
 public static class QbTimeZone
 {
-    /// <summary>The zone named by the app's Formatting JSON (IANA id, Windows id, or a Quickbase display name such as
-    /// "(UTC-05:00) Eastern Time (US &amp; Canada)"); UTC when none is set or it is not a known zone.</summary>
-    public static TimeZoneInfo OfApp(string? formattingJson) => Resolve(AppFormattingSettings.GetTimeZone(formattingJson)) ?? TimeZoneInfo.Utc;
+    /// <summary>The app's zone (<c>meta.App.TimeZoneId</c>, an IANA id); UTC when it is not a known zone.</summary>
+    public static TimeZoneInfo ForApp(App app) => AppTimeZone.ResolveOrUtc(app.TimeZoneId);
 
-    public static TimeZoneInfo? Resolve(string? id)
-    {
-        if (string.IsNullOrWhiteSpace(id)) return null;
-        var name = id.Trim();
-        if (TimeZoneInfo.TryFindSystemTimeZoneById(name, out var zone)) return zone;
-        // Quickbase display names: "(UTC-05:00) Eastern Time (US & Canada)" → the zone whose display name / standard name matches.
-        var label = name.StartsWith('(') && name.IndexOf(')') is var close and > 0 ? name[(close + 1)..].Trim() : name;
-        foreach (var z in TimeZoneInfo.GetSystemTimeZones())
-        {
-            var display = z.DisplayName.StartsWith('(') && z.DisplayName.IndexOf(')') is var c and > 0 ? z.DisplayName[(c + 1)..].Trim() : z.DisplayName;
-            if (string.Equals(display, label, StringComparison.OrdinalIgnoreCase) || string.Equals(z.StandardName, label, StringComparison.OrdinalIgnoreCase))
-                return z;
-        }
-        return KNOWN.TryGetValue(label, out var iana) && TimeZoneInfo.TryFindSystemTimeZoneById(iana, out var known) ? known : null;
-    }
+    /// <summary>The zone named by an app's raw Formatting JSON (<c>Date.TimeZone</c>), UTC when none is set. Only for callers that hold the
+    /// JSON and not the app; the app's own zone is <see cref="ForApp"/>.</summary>
+    public static TimeZoneInfo OfApp(string? formattingJson) => AppTimeZone.ResolveOrUtc(AppFormattingSettings.GetTimeZone(formattingJson));
 
-    /// <summary>Quickbase labels whose system display name differs between Windows and Linux.</summary>
-    private static readonly Dictionary<string, string> KNOWN = new(StringComparer.OrdinalIgnoreCase)
-    {
-        ["Eastern Time (US & Canada)"] = "America/New_York",
-        ["Central Time (US & Canada)"] = "America/Chicago",
-        ["Mountain Time (US & Canada)"] = "America/Denver",
-        ["Arizona"] = "America/Phoenix",
-        ["Pacific Time (US & Canada)"] = "America/Los_Angeles",
-        ["Alaska"] = "America/Anchorage",
-        ["Hawaii"] = "Pacific/Honolulu",
-        ["Coordinated Universal Time"] = "UTC",
-        ["Chennai, Kolkata, Mumbai, New Delhi"] = "Asia/Kolkata",
-        ["Dublin, Edinburgh, Lisbon, London"] = "Europe/London",
-    };
+    /// <summary>IANA id, Windows id, or a Quickbase display name such as "(UTC-05:00) Eastern Time (US &amp; Canada)"; null when unknown.</summary>
+    public static TimeZoneInfo? Resolve(string? id) => AppTimeZone.Resolve(id);
 
     private static readonly string[] WALL_FORMATS =
     {
@@ -79,11 +55,7 @@ public static class QbTimeZone
         return null;
     }
 
-    private static DateTime FromWall(DateTime wall, TimeZoneInfo zone)
-    {
-        var unspecified = DateTime.SpecifyKind(wall, DateTimeKind.Unspecified);
-        // A wall time skipped by a DST change moves forward an hour, as clocks do.
-        if (zone.IsInvalidTime(unspecified)) unspecified = unspecified.AddHours(1);
-        return DateTime.SpecifyKind(TimeZoneInfo.ConvertTimeToUtc(unspecified, zone), DateTimeKind.Utc);
-    }
+    /// <summary>A wall-clock time in the app's zone as UTC, with Quickbase's daylight-saving rules (a skipped time reads an hour earlier,
+    /// an ambiguous one takes its first occurrence): see <see cref="AppTimeZone.ToUtc"/>.</summary>
+    private static DateTime FromWall(DateTime wall, TimeZoneInfo zone) => AppTimeZone.ToUtc(wall, zone);
 }
