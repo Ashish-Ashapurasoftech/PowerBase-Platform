@@ -9,6 +9,8 @@ public class FormRuleDetailResponse
     public bool IsActive { get; init; }
     public string RunTrigger { get; init; } = string.Empty;
     public string ConditionLogic { get; init; } = string.Empty;
+    /// <summary>Nested subsets of conditions (FormRuleConditionTree); empty = a flat list.</summary>
+    public List<PowerBase.Domain.Entities.FormRuleConditionGroup> ConditionGroups { get; init; } = [];
     public bool IsExpressionMode { get; init; }
     public string? ExpressionText { get; init; }
     public int DisplayOrder { get; init; }
@@ -27,6 +29,7 @@ public class FormRuleConditionResponse
     public string? ValueType { get; init; }
     public long? ValueFieldId { get; init; }
     public int DisplayOrder { get; init; }
+    public string? GroupKey { get; init; }
     public string? ChangeFromOperator { get; init; }
     public string? ChangeFromValue { get; init; }
     public string? ChangeFromValueType { get; init; }

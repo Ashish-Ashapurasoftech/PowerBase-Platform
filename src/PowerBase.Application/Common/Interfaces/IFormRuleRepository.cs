@@ -15,7 +15,7 @@ public interface IFormRuleRepository
     Task SaveRuleBodyAsync(Guid publicId, string name, string? description, string? tags,
         bool isActive, string runTrigger, string conditionLogic, bool isExpressionMode,
         string? expressionText, IReadOnlyList<FormRuleCondition> conditions,
-        IReadOnlyList<FormRuleAction> actions, byte[] rowVersion, CancellationToken ct = default);
+        IReadOnlyList<FormRuleAction> actions, byte[] rowVersion, string? conditionGroupsJson = null, CancellationToken ct = default);
     Task<int> DeleteAsync(Guid publicId, CancellationToken ct = default);
     Task ReorderAsync(long formId, IReadOnlyList<Guid> orderedPublicIds, CancellationToken ct = default);
     Task<int> SetActiveAsync(Guid publicId, bool isActive, CancellationToken ct = default);

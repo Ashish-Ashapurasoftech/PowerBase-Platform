@@ -667,11 +667,11 @@ public class ReportRepository : TenantRepositoryBase, IReportRepository
         ORDER BY CASE WHEN g.Id IS NULL THEN 1 ELSE 0 END, g.DisplayOrder, rf.DisplayOrder, r.DisplayOrder, r.Id;
 
         SELECT r.Id AS RuleId, t.FormId AS FormInternalId, r.PublicId, r.Name, f.PublicId AS FormPublicId,
-               r.IsExpressionMode, r.ExpressionText, r.ConditionLogic
+               r.IsExpressionMode, r.ExpressionText, r.ConditionLogic, r.ConditionGroupsJson
         FROM @rules t JOIN meta.FormRule r ON r.Id = t.RuleId JOIN meta.Form f ON f.Id = t.FormId
         ORDER BY t.Seq;
 
-        SELECT c.FormRuleId, c.ConditionKind, c.AppFieldId, c.Operator, c.Value, c.ValueType, c.ValueFieldId, c.DisplayOrder
+        SELECT c.FormRuleId, c.ConditionKind, c.AppFieldId, c.Operator, c.Value, c.ValueType, c.ValueFieldId, c.DisplayOrder, c.GroupKey
         FROM meta.FormRuleCondition c JOIN @rules t ON t.RuleId = c.FormRuleId
         ORDER BY c.FormRuleId, c.DisplayOrder;
 
@@ -765,6 +765,7 @@ public class ReportRepository : TenantRepositoryBase, IReportRepository
             IsExpressionMode = r.IsExpressionMode,
             ExpressionText = r.ExpressionText,
             ConditionLogic = r.ConditionLogic,
+            ConditionGroups = FormRuleConditionTree.Parse(r.ConditionGroupsJson).ToList(),
             Conditions = conditions[r.RuleId].ToList(),
             Actions = actions[r.RuleId].ToList(),
             ElementFieldMap = elements[r.FormInternalId].ToDictionary(e => e.ElementId, e => (long)e.AppFieldId),
@@ -799,12 +800,12 @@ public class ReportRepository : TenantRepositoryBase, IReportRepository
         ORDER BY CASE WHEN g.Id IS NULL THEN 1 ELSE 0 END, g.DisplayOrder, rf.DisplayOrder, r.DisplayOrder, r.Id;
 
         SELECT r.Id, r.PublicId, r.FormId, r.Name, r.Description, r.Tags, r.IsActive,
-               r.IsExpressionMode, r.ExpressionText, r.RunTrigger, r.ConditionLogic, r.DisplayOrder,
+               r.IsExpressionMode, r.ExpressionText, r.RunTrigger, r.ConditionLogic, r.ConditionGroupsJson, r.DisplayOrder,
                r.IsDeleted, r.CreatedOn, r.CreatedBy, r.ModifiedOn, r.ModifiedBy, r.RowVersion
         FROM @rules t JOIN meta.FormRule r ON r.Id = t.RuleId
         ORDER BY t.Seq;
 
-        SELECT c.Id, c.FormRuleId, c.ConditionKind, c.AppFieldId, c.Operator, c.Value, c.ValueType, c.ValueFieldId, c.DisplayOrder,
+        SELECT c.Id, c.FormRuleId, c.ConditionKind, c.AppFieldId, c.Operator, c.Value, c.ValueType, c.ValueFieldId, c.DisplayOrder, c.GroupKey,
                c.ChangeFromOperator, c.ChangeFromValue, c.ChangeFromValueType, c.ChangeFromValueFieldId,
                c.ChangeToOperator, c.ChangeToValue, c.ChangeToValueType, c.ChangeToValueFieldId
         FROM meta.FormRuleCondition c JOIN @rules t ON t.RuleId = c.FormRuleId
@@ -844,6 +845,7 @@ public class ReportRepository : TenantRepositoryBase, IReportRepository
         public bool IsExpressionMode { get; set; }
         public string? ExpressionText { get; set; }
         public string ConditionLogic { get; set; } = "all";
+        public string? ConditionGroupsJson { get; set; }
     }
 
     private sealed class GridEditElementRow

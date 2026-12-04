@@ -318,10 +318,11 @@ public class ReportsController : ControllerBase
             IsExpressionMode = r.IsExpressionMode,
             ExpressionText = r.ExpressionText,
             ConditionLogic = r.ConditionLogic,
+            ConditionGroups = r.ConditionGroups,
             Conditions = r.Conditions.Select(c => new FormRuleConditionResponse
             {
                 ConditionKind = c.ConditionKind, AppFieldId = c.AppFieldId, Operator = c.Operator,
-                Value = c.Value, ValueType = c.ValueType, ValueFieldId = c.ValueFieldId, DisplayOrder = c.DisplayOrder,
+                Value = c.Value, ValueType = c.ValueType, ValueFieldId = c.ValueFieldId, DisplayOrder = c.DisplayOrder, GroupKey = c.GroupKey,
             }).ToList(),
             Actions = r.Actions.Select(a => new FormRuleActionResponse
             {

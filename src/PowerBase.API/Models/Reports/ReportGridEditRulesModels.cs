@@ -47,6 +47,8 @@ public class GridEditRuntimeRuleResponse
     public bool IsExpressionMode { get; init; }
     public string? ExpressionText { get; init; }
     public string ConditionLogic { get; init; } = "all";
+    /// <summary>Nested subsets of conditions (FormRuleConditionTree); empty = a flat list.</summary>
+    public List<PowerBase.Domain.Entities.FormRuleConditionGroup> ConditionGroups { get; init; } = [];
     public List<FormRuleConditionResponse> Conditions { get; init; } = [];
     public List<FormRuleActionResponse> Actions { get; init; } = [];
     /// <summary>Form element id -> field id: a rule action targets a form ELEMENT, so this replaces

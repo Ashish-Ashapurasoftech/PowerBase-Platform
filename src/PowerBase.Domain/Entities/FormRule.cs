@@ -13,6 +13,8 @@ public class FormRule
     public string? ExpressionText { get; set; }
     public string RunTrigger { get; set; } = "AnyChange";
     public string ConditionLogic { get; set; } = "all";
+    /// <summary>JSON list of FormRuleConditionGroup (nested subsets); null = a flat list. See FormRuleConditionTree.</summary>
+    public string? ConditionGroupsJson { get; set; }
     public int DisplayOrder { get; set; }
     public bool IsDeleted { get; set; }
     public DateTime CreatedOn { get; set; }

@@ -81,9 +81,8 @@ public sealed class PblFormBlock
 
 /// <summary>A dynamic form rule. QBL always wraps a rule's conditions in exactly one top-level
 /// <c>Condition::Group</c> (confirmed real shape) — that group's own <c>TrueWhen</c> becomes
-/// this rule's single <see cref="ConditionLogic"/>, since PowerBase has no per-nested-group
-/// logic (a QBL rule with genuinely mixed nested AND/OR groups has no PowerBase equivalent and
-/// is flagged, not flattened).</summary>
+/// this rule's <see cref="ConditionLogic"/>. Nested groups with their own All/Any become
+/// <see cref="ConditionGroups"/> (at most two levels below the top, as in Quickbase).</summary>
 public sealed class PblFormRule
 {
     public string LogicalRef { get; set; } = string.Empty;
@@ -104,7 +103,22 @@ public sealed class PblFormRule
     public string? ExpressionText { get; set; }
 
     public List<PblFormRuleCondition> Conditions { get; set; } = [];
+
+    /// <summary>Nested subsets ("and any of these conditions are true"); empty = a flat list.
+    /// A condition's <see cref="PblFormRuleCondition.GroupKey"/> names its subset.</summary>
+    public List<PblFormRuleConditionGroup> ConditionGroups { get; set; } = [];
     public List<PblFormRuleAction> Actions { get; set; } = [];
+}
+
+public sealed class PblFormRuleConditionGroup
+{
+    public string Key { get; set; } = string.Empty;
+    /// <summary>Null = a subset of the rule's top-level list.</summary>
+    public string? ParentKey { get; set; }
+    /// <summary>"all" or "any".</summary>
+    public string Logic { get; set; } = "all";
+    /// <summary>Shares one order with the conditions and subsets of the same parent.</summary>
+    public int DisplayOrder { get; set; }
 }
 
 public sealed class PblFormRuleCondition
@@ -123,6 +137,9 @@ public sealed class PblFormRuleCondition
     /// <summary>A <see cref="PblField.Name"/> on the form's table, when comparing against another field's value.</summary>
     public string? ValueFieldName { get; set; }
     public int DisplayOrder { get; set; }
+
+    /// <summary>The <see cref="PblFormRuleConditionGroup.Key"/> of the subset this condition is in; null = the top-level list.</summary>
+    public string? GroupKey { get; set; }
 }
 
 public sealed class PblFormRuleAction
@@ -160,6 +177,10 @@ public sealed class PblFormRuleAction
     /// <summary>For DisplayMessage: "notification", "modal" or "field"; severity "success", "info", "warning" or "error".</summary>
     public string? MessageType { get; set; }
     public string? MessageSeverity { get; set; }
+
+    /// <summary>ChangeValue only: apply the change once, when the rule's condition turns from false to true, rather than on every
+    /// matching change (Quickbase's rule-wide "Run change actions when a condition changes from false to true").</summary>
+    public bool RunOnceOnActivation { get; set; }
 }
 
 public sealed class PblFormElement
@@ -202,6 +223,16 @@ public sealed class PblFormElement
     /// <summary>For ElementType "Report" (an embedded related-records grid): the PBL report to embed, the table it belongs to, and the source options.</summary>
     public string? EmbeddedReportRef { get; set; }
     public string? EmbeddedReportTableRef { get; set; }
+
+    /// <summary>ElementType "Report": the report link that picks the related records (Quickbase "Filter using report link settings"), as the
+    /// link's <c>LogicalRef</c>, and the name PowerBase gives that report-link field. Either a relationship's own link or a standalone one that
+    /// matches a field of this table with a field of the report's table (for example Client ID with a text "Related Client").</summary>
+    public string? EmbeddedReportLinkRef { get; set; }
+    public string? EmbeddedReportLinkName { get; set; }
+
+    /// <summary>ElementType "Report": Quickbase shows the report's records unfiltered ("Do not filter for related records") — it has no report
+    /// link, or the one it had was deleted.</summary>
+    public bool EmbeddedReportUnfiltered { get; set; }
 
     /// <summary>Field elements of a Reference (or its proxy): the parent-table report whose records the dropdown offers (Quickbase
     /// "Filter choices by" a report), as a report <c>LogicalRef</c>. Null = every parent record.</summary>

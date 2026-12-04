@@ -336,7 +336,11 @@ public static class FormRuleServerValidator
             return EvalOp(c.Operator, normalizedVal, ruleVal);
         }).ToList();
 
-        return rule.ConditionLogic == "all" ? results.All(r => r) : results.Any(r => r);
+        // Through the rule's nested subsets, if it has any (Quickbase's "and any of these…").
+        var indexes = Enumerable.Range(0, results.Count).ToList();
+        return FormRuleConditionTree.Evaluate(
+            rule.ConditionLogic, FormRuleConditionTree.Parse(rule.ConditionGroupsJson), indexes,
+            i => rule.Conditions[i].GroupKey, i => rule.Conditions[i].DisplayOrder, i => results[i]);
     }
 
     /// <summary>Evaluates ONE operator/value/valueType/valueFieldId spec (the same shape a normal

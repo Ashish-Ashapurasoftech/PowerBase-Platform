@@ -1,3 +1,4 @@
+using PowerBase.Application.Relationships;
 using System.Globalization;
 using System.Text.Json;
 using System.Text.RegularExpressions;
@@ -242,6 +243,15 @@ public static class FormulaFilterSorter
         return val;
     }
 
+    /// <summary>The type a condition judges <paramref name="field"/>'s value as: a Lookup / Summary as the type of value it
+    /// shows (a lookup of a date is a Date, so "is before" compares days and "on or before 2026-10-05" takes that whole
+    /// day), anything else as <see cref="EffectiveTypeCode"/>.</summary>
+    private static string? FilterValueTypeCode(AppField? field)
+    {
+        if (field is null || field.TypeCode is not ("Lookup" or "Summary")) return EffectiveTypeCode(field);
+        return FieldValueTypes.Of(field) ?? field.TypeCode;
+    }
+
     private static bool IsDateType(string? typeCode) =>
         typeCode is "Date" or "DateTime" or "Formula_Date" or "Formula_DateTime";
 
@@ -249,7 +259,7 @@ public static class FormulaFilterSorter
     {
         fieldLookup.TryGetValue(c.FieldId, out var field);
         var val = ReadValue(p, c.FieldId, field);
-        var kind = EffectiveTypeCode(field);
+        var kind = FilterValueTypeCode(field);
         var isDate = IsDateType(kind);
 
         // An address sub-field ("city", "zip"…) filters one part of the stored JSON address.
@@ -291,7 +301,7 @@ public static class FormulaFilterSorter
         if (string.Equals(c.ValueMode, "field", StringComparison.OrdinalIgnoreCase) && c.ValueFieldId is { } otherFid)
         {
             fieldLookup.TryGetValue(otherFid, out var otherField);
-            return MatchesFieldToField(c.Operator, val, ReadValue(p, otherFid, otherField), isDate || IsDateType(EffectiveTypeCode(otherField)));
+            return MatchesFieldToField(c.Operator, val, ReadValue(p, otherFid, otherField), isDate || IsDateType(FilterValueTypeCode(otherField)));
         }
 
         // How the value reads on screen, for the text-style operators (a number without trailing zeros).
