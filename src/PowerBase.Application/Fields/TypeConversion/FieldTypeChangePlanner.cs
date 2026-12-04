@@ -110,6 +110,7 @@ public sealed class FieldTypeChangePlanner
         var context = new FieldValueConversionContext
         {
             AppFormatting = DisplayValueFormatter.ParseAppFormatting(app.Formatting),
+            TimeZone = PowerBase.Domain.ValueObjects.AppTimeZone.ResolveOrUtc(app.TimeZoneId),
             // A Lookup's / Report Link's values are read with its source field's settings (a Duration's unit, say), not its own.
             SourceSettingsJson = constraints.Role is RelationshipRole.Lookup or RelationshipRole.ReportLink
                 ? constraints.ValueSourceSettingsJson
@@ -228,7 +229,7 @@ public sealed class FieldTypeChangePlanner
             var identities = ids.Count == 0 ? new Dictionary<long, UserIdentity>() : await _userRepo.GetIdentitiesByIdsAsync(ids, ct);
             return new FieldValueConversionContext
             {
-                AppFormatting = context.AppFormatting, SourceSettingsJson = context.SourceSettingsJson, TargetSettingsJson = context.TargetSettingsJson,
+                AppFormatting = context.AppFormatting, TimeZone = context.TimeZone, SourceSettingsJson = context.SourceSettingsJson, TargetSettingsJson = context.TargetSettingsJson,
                 UserEmailsById = identities.ToDictionary(p => p.Key, p => p.Value.Email),
             };
         }
@@ -246,7 +247,7 @@ public sealed class FieldTypeChangePlanner
         }
         return new FieldValueConversionContext
         {
-            AppFormatting = context.AppFormatting, SourceSettingsJson = context.SourceSettingsJson, TargetSettingsJson = context.TargetSettingsJson,
+            AppFormatting = context.AppFormatting, TimeZone = context.TimeZone, SourceSettingsJson = context.SourceSettingsJson, TargetSettingsJson = context.TargetSettingsJson,
             UserIdsByEmail = idsByEmail,
             // So the preview shows a matched user by email rather than by internal id.
             UserEmailsById = idsByEmail.GroupBy(p => p.Value).ToDictionary(g => g.Key, g => g.First().Key),

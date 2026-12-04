@@ -45,8 +45,10 @@ public static class DisplayValueFormatter
     /// <param name="today">"Now" for Hide-year-if-current; injectable for tests.</param>
     /// <param name="userNames">Display names by user id (see <see cref="UserIds"/>), for User / MultiUser; an id
     /// with no name shows as itself.</param>
+    /// <param name="zone">The app's time zone: a Date &amp; Time value is an instant and reads as the wall clock of this zone, and "now" for
+    /// Hide-year-if-current is its date. A Date, Time of Day or range is never converted. UTC when none is given.</param>
     public static string? Format(object? raw, string typeCode, string? fieldSettingsJson, AppFormattingSettings app, DateTime? today = null,
-        IReadOnlyDictionary<long, string>? userNames = null)
+        IReadOnlyDictionary<long, string>? userNames = null, TimeZoneInfo? zone = null)
     {
         if (raw is null || raw is DBNull) return null;
         if (raw is string s && s.Length == 0) return null;
@@ -62,7 +64,7 @@ public static class DisplayValueFormatter
                 return Blank(StripMarkup(Convert.ToString(raw, Inv)!));
             case "DateRange":
             case "NumericRange":
-                return FormatRange(raw, typeCode == "DateRange", Parse<DateSettings>(fieldSettingsJson), app, today ?? DateTime.Today);
+                return FormatRange(raw, typeCode == "DateRange", Parse<DateSettings>(fieldSettingsJson), app, today ?? Today(zone));
             case "Reference":
                 // The parent's Record ID# — whole, though a Reference converted from a Number field is a DECIMAL column.
                 return TryDecimal(raw, out var recordId) ? recordId.ToString("0.############", Inv) : raw.ToString();
@@ -79,9 +81,12 @@ public static class DisplayValueFormatter
                 var ds = Parse<DurationSettings>(fieldSettingsJson);
                 return TryDecimal(raw, out var minutes) ? FormatDurationMinutes(minutes, ds?.Display, ds?.Decimals) : raw.ToString();
             case "Date":
-            case "DateTime":
                 return TryDate(raw, out var d)
-                    ? FormatDate(d, typeCode == "DateTime", Parse<DateSettings>(fieldSettingsJson), app, today ?? DateTime.Today)
+                    ? FormatDate(d, false, Parse<DateSettings>(fieldSettingsJson), app, today ?? Today(zone))
+                    : raw.ToString();
+            case "DateTime":
+                return TryInstant(raw, out var instant)
+                    ? FormatDate(AppTimeZone.ToLocal(instant, zone ?? TimeZoneInfo.Utc), true, Parse<DateSettings>(fieldSettingsJson), app, today ?? Today(zone))
                     : raw.ToString();
             case "Boolean":
                 return raw is true || (raw is not bool && Convert.ToString(raw, Inv) is "1" or "true" or "True") ? "Yes" : "No";
@@ -414,6 +419,24 @@ public static class DisplayValueFormatter
                 value = Convert.ToDecimal(raw, Inv); return true;
             default:
                 return decimal.TryParse(Convert.ToString(raw, Inv), NumberStyles.Number, Inv, out value);
+        }
+    }
+
+    /// <summary>Today's date in the app's zone (UTC when there is none).</summary>
+    private static DateTime Today(TimeZoneInfo? zone) => zone is null ? DateTime.UtcNow.Date : AppTimeZone.LocalToday(zone);
+
+    /// <summary>A Date &amp; Time value as the UTC instant it is: a stored value (no offset) is UTC, text with a Z or an offset is that instant.</summary>
+    internal static bool TryInstant(object raw, out DateTime utc)
+    {
+        switch (raw)
+        {
+            case DateTime dt: utc = dt.Kind == DateTimeKind.Local ? dt.ToUniversalTime() : DateTime.SpecifyKind(dt, DateTimeKind.Utc); return true;
+            case DateTimeOffset dto: utc = dto.UtcDateTime; return true;
+            case DateOnly d: utc = DateTime.SpecifyKind(d.ToDateTime(TimeOnly.MinValue), DateTimeKind.Utc); return true;
+            default:
+                var ok = DateTime.TryParse(Convert.ToString(raw, Inv), Inv, DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal, out utc);
+                if (ok) utc = DateTime.SpecifyKind(utc, DateTimeKind.Utc);
+                return ok;
         }
     }
 

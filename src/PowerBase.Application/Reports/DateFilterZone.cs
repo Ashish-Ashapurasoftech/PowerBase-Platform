@@ -40,10 +40,13 @@ public static class DateFilterZone
 
     /// <summary>True for a field whose value is an instant: Date &amp; Time, a Date &amp; Time formula, and Date Created / Date Modified.</summary>
     public static bool IsInstantField(AppField field) =>
-        field.TypeCode is { } t
+        IsInstantTypeCode(field.TypeCode) || (field.IsSystem && field.PhysicalColumnName is "CreatedOn" or "ModifiedOn");
+
+    /// <summary>True for the type codes whose value is an instant (Date &amp; Time and its formula).</summary>
+    public static bool IsInstantTypeCode(string? typeCode) =>
+        typeCode is { } t
         && (t.Equals("DateTime", StringComparison.OrdinalIgnoreCase) || t.Equals("Date_Time", StringComparison.OrdinalIgnoreCase)
-            || t.Equals("Timestamp", StringComparison.OrdinalIgnoreCase) || t.Equals("Formula_DateTime", StringComparison.OrdinalIgnoreCase)
-            || (field.IsSystem && field.PhysicalColumnName is "CreatedOn" or "ModifiedOn"));
+            || t.Equals("Timestamp", StringComparison.OrdinalIgnoreCase) || t.Equals("Formula_DateTime", StringComparison.OrdinalIgnoreCase));
 
     private static FilterGroup? Window(FilterCondition c, IReadOnlyDictionary<long, AppField> fields, TimeZoneInfo zone)
     {

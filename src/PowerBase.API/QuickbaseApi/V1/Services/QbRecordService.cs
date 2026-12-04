@@ -768,7 +768,7 @@ public sealed partial class QbRecordService
                     return (IReadOnlyDictionary<long, object?>)phoneFids.ToDictionary(f => f,
                         f => stored.GetValueOrDefault(f) is { } v && QbWhereParser.PhoneDigits(v.ToString()) is { Length: > 0 } d ? (object?)d : null);
                 }).ToList();
-                encryptedMatches.AddRange(Application.Relationships.EncryptedRowFilter.MatchingIds(rows, fields, filter, digits));
+                encryptedMatches.AddRange(Application.Relationships.EncryptedRowFilter.MatchingIds(rows, fields, filter, digits, QbTimeZone.ForApp(appRow)));
                 if (rows.Count < pageSize) break;
             }
         }

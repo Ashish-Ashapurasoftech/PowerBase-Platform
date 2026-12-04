@@ -481,6 +481,7 @@ public class GetParentOptionsQueryHandler
         var relational = await _relationalProjector.ProjectAsync(parent, parentFields, rows, ct);
         var computed = _formulaProjector.Project(parentFields, rows, relational, parent);
         var appFormatting = new AppFormattingSettings();
+        var appZone = await ZoneAsync(parent.AppId, ct);
 
         string? Compute(AppField field, IReadOnlyDictionary<long, object?> values)
         {
@@ -488,7 +489,7 @@ public class GetParentOptionsQueryHandler
                 ? field.TypeCode["Formula_".Length..] switch { "Bool" => "Boolean", var t => t }
                 : "Text";
             return values.TryGetValue(field.Fid!.Value, out var raw) && raw is not null
-                ? DisplayValueFormatter.Format(raw, typeCode, field.Settings, appFormatting)
+                ? DisplayValueFormatter.Format(raw, typeCode, field.Settings, appFormatting, zone: appZone)
                 : null;
         }
 

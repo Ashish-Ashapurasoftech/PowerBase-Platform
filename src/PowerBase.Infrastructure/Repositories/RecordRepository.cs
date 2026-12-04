@@ -778,8 +778,13 @@ public class RecordRepository : TenantRepositoryBase, IRecordRepository
         // decrypted row instead, the same way RunReport does for lists. Filters that touch no
         // encrypted field keep the SQL path below.
         bool appEncrypted;
+        TimeZoneInfo appZone;
         await using (var encConnection = await ConnectionFactory.CreateAsync(ct))
-            appEncrypted = (await GetEncryptionContextAsync(encConnection, table.AppId, null, ct)).IsAppEncrypted;
+        {
+            var encContext = await GetEncryptionContextAsync(encConnection, table.AppId, null, ct);
+            appEncrypted = encContext.IsAppEncrypted;
+            appZone = encContext.TimeZone;
+        }
 
         if (EncryptedRowFilter.TouchesEncrypted(viewFilter, fields, appEncrypted))
         {
@@ -795,7 +800,7 @@ public class RecordRepository : TenantRepositoryBase, IRecordRepository
             // The SQL path skips a condition on a computed (Formula/Lookup/Summary) field — it has no column —
             // so drop those here too, otherwise they'd read as "no value" and wrongly reject the record.
             var inMemoryFilter = PruneComputedConditions(viewFilter, fields);
-            return inMemoryFilter is null || EncryptedRowFilter.MatchingIds([row], fields, inMemoryFilter).Count > 0;
+            return inMemoryFilter is null || EncryptedRowFilter.MatchingIds([row], fields, inMemoryFilter, zone: appZone).Count > 0;
         }
 
         var parameters = new DynamicParameters();
@@ -1151,8 +1156,13 @@ public class RecordRepository : TenantRepositoryBase, IRecordRepository
     {
         if (filter is null) return null;
         bool appEncrypted;
+        TimeZoneInfo appZone;
         await using (var encConnection = await ConnectionFactory.CreateAsync(ct))
-            appEncrypted = (await GetEncryptionContextAsync(encConnection, table.AppId, null, ct)).IsAppEncrypted;
+        {
+            var encContext = await GetEncryptionContextAsync(encConnection, table.AppId, null, ct);
+            appEncrypted = encContext.IsAppEncrypted;
+            appZone = encContext.TimeZone;
+        }
         if (!EncryptedRowFilter.TouchesEncrypted(filter, fields, appEncrypted)) return null;
 
         // Read and judged in keyset batches of decrypted rows (no row cap, one batch in memory at a time); only the matching Ids are kept.
@@ -1171,7 +1181,7 @@ public class RecordRepository : TenantRepositoryBase, IRecordRepository
                 matching.AddRange(rows.Where(r => r.TryGetValue("Id", out var id) && id is not null)
                     .Select(r => Convert.ToInt64(r["Id"], System.Globalization.CultureInfo.InvariantCulture)));
             else
-                matching.AddRange(EncryptedRowFilter.MatchingIds(rows, fields, inMemoryFilter));
+                matching.AddRange(EncryptedRowFilter.MatchingIds(rows, fields, inMemoryFilter, zone: appZone));
 
             if (rows.Count < batchSize) break;
         }
@@ -1235,7 +1245,8 @@ public class RecordRepository : TenantRepositoryBase, IRecordRepository
         if (!filters.Any(f => f.Tree is not null)) return result;
 
         await using var connection = await ConnectionFactory.CreateAsync(ct);
-        var appEncrypted = (await GetEncryptionContextAsync(connection, parentTable.AppId, null, ct)).IsAppEncrypted;
+        var parentEncContext = await GetEncryptionContextAsync(connection, parentTable.AppId, null, ct);
+        var appEncrypted = parentEncContext.IsAppEncrypted;
 
         for (var i = 0; i < filters.Count; i++)
         {
@@ -1280,7 +1291,7 @@ public class RecordRepository : TenantRepositoryBase, IRecordRepository
                 var sourceRows = await ListAllRowsDecryptedAsync(sourceTable, sourceFields, ct);
                 (rows, fields) = EncryptedRowFilter.WithLookupValue(rows, fields, lookup, settings, source, sourceRows);
             }
-            result[i] = EncryptedRowFilter.MatchingIds(rows, fields, tree, computed);
+            result[i] = EncryptedRowFilter.MatchingIds(rows, fields, tree, computed, parentEncContext.TimeZone);
         }
         return result;
     }
@@ -2997,8 +3008,14 @@ public class RecordRepository : TenantRepositoryBase, IRecordRepository
         // legacy single-level Summary always pass a 1-element list here). Each level gets its own
         // GroupValue{i} SELECT/GROUP BY/ORDER BY slot, all evaluated together with the optional
         // crosstab/series dimension in one query.
+        // A Date & Time is an instant: its day / week / month ... bucket is the one in the app's zone (SQL Server's AT TIME ZONE, by the zone's
+        // Windows name). UTC (the default) and every other field type keep the plain expression.
+        string? sqlZone;
+        await using (var zoneConnection = await ConnectionFactory.CreateAsync(ct))
+            sqlZone = PowerBase.Domain.ValueObjects.AppTimeZone.SqlZoneName((await GetEncryptionContextAsync(zoneConnection, table.AppId, null, ct)).TimeZone);
+        string? ZoneOf(AppField f) => PowerBase.Application.Reports.DateFilterZone.IsInstantField(f) ? sqlZone : null;
         var groupCols = groupByFields.Select(g => ColumnOf(g.Field)).ToList();
-        var groupExprs = groupByFields.Select((g, i) => BuildGroupByExpr(groupCols[i], g.Mode, g.Field.TypeCode)).ToList();
+        var groupExprs = groupByFields.Select((g, i) => BuildGroupByExpr(groupCols[i], g.Mode, g.Field.TypeCode, ZoneOf(g.Field))).ToList();
         var fieldMap = allFields.GroupBy(f => (long)f.Fid!.Value).ToDictionary(g => g.Key, g => g.First());
 
         string? seriesExpr = null;
@@ -3006,7 +3023,7 @@ public class RecordRepository : TenantRepositoryBase, IRecordRepository
         if (seriesField is not null)
         {
             seriesCol = ColumnOf(seriesField);
-            seriesExpr = BuildGroupByExpr(seriesCol, seriesMode, seriesField.TypeCode);
+            seriesExpr = BuildGroupByExpr(seriesCol, seriesMode, seriesField.TypeCode, ZoneOf(seriesField));
         }
 
         var parameters = new DynamicParameters();
@@ -3062,8 +3079,8 @@ public class RecordRepository : TenantRepositoryBase, IRecordRepository
                 "DistinctCount" => $"COUNT(DISTINCT {col}) AS {alias}",
                 "StdDev" => $"STDEV(CAST({col} AS DECIMAL(18,4))) AS {alias}",
                 "Median" => BuildMedianClause(tableName, outerAlias, medianAlias, col, alias, ownerWhere, filterWhere,
-                    groupCols.Select((c, i) => (c, groupByFields[i].Mode, groupByFields[i].Field.TypeCode)).ToList(),
-                    seriesCol, seriesMode, seriesField?.TypeCode),
+                    groupCols.Select((c, i) => (c, groupByFields[i].Mode, groupByFields[i].Field.TypeCode, ZoneOf(groupByFields[i].Field))).ToList(),
+                    seriesCol, seriesMode, seriesField?.TypeCode, seriesField is null ? null : ZoneOf(seriesField)),
                 _ => null,
             };
             if (clause is not null) aggClauses.Add(clause);
@@ -3280,21 +3297,21 @@ public class RecordRepository : TenantRepositoryBase, IRecordRepository
     private static string BuildMedianClause(
         string tableName, string outerAlias, string medianAlias,
         string col, string alias, string ownerWhere, string filterWhere,
-        IReadOnlyList<(string Col, string Mode, string TypeCode)> groupLevels,
-        string? seriesCol, string? seriesMode, string? seriesTypeCode)
+        IReadOnlyList<(string Col, string Mode, string TypeCode, string? SqlZone)> groupLevels,
+        string? seriesCol, string? seriesMode, string? seriesTypeCode, string? seriesSqlZone = null)
     {
         var correlationParts = new List<string>();
-        foreach (var (groupCol, groupByMode, groupTypeCode) in groupLevels)
+        foreach (var (groupCol, groupByMode, groupTypeCode, groupZone) in groupLevels)
         {
-            var groupOuter = BuildGroupByExpr($"{outerAlias}.{groupCol}", groupByMode, groupTypeCode);
-            var groupInner = BuildGroupByExpr($"{medianAlias}.{groupCol}", groupByMode, groupTypeCode);
+            var groupOuter = BuildGroupByExpr($"{outerAlias}.{groupCol}", groupByMode, groupTypeCode, groupZone);
+            var groupInner = BuildGroupByExpr($"{medianAlias}.{groupCol}", groupByMode, groupTypeCode, groupZone);
             correlationParts.Add($"(({groupInner} = {groupOuter}) OR ({groupInner} IS NULL AND {groupOuter} IS NULL))");
         }
 
         if (seriesCol is not null)
         {
-            var seriesOuter = BuildGroupByExpr($"{outerAlias}.{seriesCol}", seriesMode ?? "EqualValues", seriesTypeCode ?? "Text");
-            var seriesInner = BuildGroupByExpr($"{medianAlias}.{seriesCol}", seriesMode ?? "EqualValues", seriesTypeCode ?? "Text");
+            var seriesOuter = BuildGroupByExpr($"{outerAlias}.{seriesCol}", seriesMode ?? "EqualValues", seriesTypeCode ?? "Text", seriesSqlZone);
+            var seriesInner = BuildGroupByExpr($"{medianAlias}.{seriesCol}", seriesMode ?? "EqualValues", seriesTypeCode ?? "Text", seriesSqlZone);
             correlationParts.Add($"(({seriesInner} = {seriesOuter}) OR ({seriesInner} IS NULL AND {seriesOuter} IS NULL))");
         }
 
@@ -3316,7 +3333,7 @@ public class RecordRepository : TenantRepositoryBase, IRecordRepository
     /// mode/family combinations (including every family's "EqualValues") fall through to the
     /// raw column — this must stay exactly `col` for EqualValues so existing saved reports'
     /// grouping behavior never changes.</summary>
-    private static string BuildGroupByExpr(string col, string mode, string typeCode)
+    private static string BuildGroupByExpr(string col, string mode, string typeCode, string? sqlZone = null)
     {
         var family = GroupByModeCategoryHelper.GetFamily(typeCode);
 
@@ -3332,14 +3349,17 @@ public class RecordRepository : TenantRepositoryBase, IRecordRepository
 
         if (family == GroupByModeCategoryHelper.GroupByFamily.DateFamily)
         {
+            // The instant as the app zone's wall clock (a DATETIME2 again, so the bucket arithmetic below is unchanged). sqlZone is one of
+            // AppTimeZone.SqlZoneName's names � letters, digits and a few marks, never user text.
+            var local = sqlZone is null ? col : $"CAST(({col} AT TIME ZONE 'UTC' AT TIME ZONE '{sqlZone}') AS DATETIME2)";
             return mode switch
             {
-                "Day" => $"CAST({col} AS DATE)",
-                "Week" => $"DATEADD(WEEK, DATEDIFF(WEEK, 0, {col}), 0)",
-                "Month" => $"DATEADD(MONTH, DATEDIFF(MONTH, 0, {col}), 0)",
-                "Quarter" => $"DATEADD(QUARTER, DATEDIFF(QUARTER, 0, {col}), 0)",
-                "Year" => $"DATEADD(YEAR, DATEDIFF(YEAR, 0, {col}), 0)",
-                "Decade" => $"DATEFROMPARTS((YEAR({col}) / 10) * 10, 1, 1)",
+                "Day" => $"CAST({local} AS DATE)",
+                "Week" => $"DATEADD(WEEK, DATEDIFF(WEEK, 0, {local}), 0)",
+                "Month" => $"DATEADD(MONTH, DATEDIFF(MONTH, 0, {local}), 0)",
+                "Quarter" => $"DATEADD(QUARTER, DATEDIFF(QUARTER, 0, {local}), 0)",
+                "Year" => $"DATEADD(YEAR, DATEDIFF(YEAR, 0, {local}), 0)",
+                "Decade" => $"DATEFROMPARTS((YEAR({local}) / 10) * 10, 1, 1)",
                 _ => col,
             };
         }

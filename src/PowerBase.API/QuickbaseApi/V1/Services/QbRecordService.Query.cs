@@ -150,7 +150,7 @@ public sealed partial class QbRecordService
                     }
                     computed.Add(values);
                 }
-                var matches = filterTree is null ? null : EncryptedRowFilter.MatchingIds(rows, fields, filterTree, computed).ToHashSet();
+                var matches = filterTree is null ? null : EncryptedRowFilter.MatchingIds(rows, fields, filterTree, computed, QbTimeZone.ForApp(appRow)).ToHashSet();
                 for (var i = 0; i < rows.Count; i++)
                 {
                     var key = RowKey(rows[i]);

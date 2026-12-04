@@ -112,6 +112,20 @@ public static class AppTimeZone
             : null;
     }
 
+    /// <summary>The name SQL Server's <c>AT TIME ZONE</c> knows <paramref name="zone"/> by (a Windows id such as "Eastern Standard Time"); null
+    /// for UTC (nothing to convert) or a zone with no such name. Only letters, digits, spaces and a few marks, so it is safe to write into SQL.</summary>
+    public static string? SqlZoneName(TimeZoneInfo zone)
+    {
+        if (zone.BaseUtcOffset == TimeSpan.Zero && !zone.SupportsDaylightSavingTime) return null;
+        string? name;
+        if (!zone.HasIanaId) name = zone.Id;
+        else if (TimeZoneInfo.TryConvertIanaIdToWindowsId(zone.Id, out var windowsId)) name = windowsId;
+        else name = IanaToWindows.GetValueOrDefault(zone.Id);
+        return name is { Length: > 0 and <= 80 } && name.All(c => char.IsLetterOrDigit(c) || c is ' ' or '(' or ')' or '+' or '-' or '.' or ',' or '&' or '/' or '_')
+            ? name
+            : null;
+    }
+
     /// <summary>True when <paramref name="id"/> names a known zone; <paramref name="normalized"/> is the id to store.</summary>
     public static bool TryNormalize(string? id, out string normalized)
     {

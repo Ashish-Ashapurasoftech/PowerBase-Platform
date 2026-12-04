@@ -1080,7 +1080,8 @@ public sealed class RelationalProjector : IRelationalProjector
             var ids = values.SelectMany(v => DisplayValueFormatter.UserIds(v, typeCode)).Distinct().ToList();
             if (ids.Count > 0) userNames = await _userRepo.GetNamesByIdsAsync(ids, ct);
         }
-        return v => DisplayValueFormatter.Format(v, typeCode, settings, appFormatting, userNames: userNames);
+        var zone = PowerBase.Domain.ValueObjects.AppTimeZone.ResolveOrUtc(app.TimeZoneId);
+        return v => DisplayValueFormatter.Format(v, typeCode, settings, appFormatting, userNames: userNames, zone: zone);
     }
 
     /// <summary>Decrypted child rows by (child table, reference Fid), loaded once per projector (scoped per request) so

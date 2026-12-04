@@ -16,7 +16,7 @@ public static class QbWhereParser
     /// <param name="typeOf">Quickbase field type per fid (timestamp / multitext / phone get Quickbase's own comparison rules).</param>
     public static FilterGroup Parse(string where, ISet<int> knownFids, Func<long, string?>? typeOf, TimeZoneInfo? zone)
     {
-        var tree = Parse(where, knownFids);
+        var tree = Parse(where, knownFids, zone);
         if (typeOf is null) return tree;
         ZoneTimestamps(tree, fid => typeOf(fid) == "timestamp", zone ?? TimeZoneInfo.Utc);
         TypedValues(tree, typeOf);
@@ -120,7 +120,8 @@ public static class QbWhereParser
         System.TimeZoneInfo.ConvertTimeToUtc(System.DateTime.SpecifyKind(wall, System.DateTimeKind.Unspecified), zone)
             .ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", System.Globalization.CultureInfo.InvariantCulture);
 
-    public static FilterGroup Parse(string where, ISet<int> knownFids)
+    /// <param name="zone">The app's zone: "today", "yesterday" and the relative periods are that zone's dates (UTC when none is given).</param>
+    public static FilterGroup Parse(string where, ISet<int> knownFids, TimeZoneInfo? zone = null)
     {
         // Relative periods (IR/XIR) are allowed in a Quickbase where; _ask_ prompts are not (no user to ask).
         where = QuickbaseOrder(QuickbaseEscapes(where));
@@ -128,7 +129,7 @@ public static class QbWhereParser
         if (!result.Succeeded)
             throw QbApiException.BadRequest($"Invalid query '{where}': {result.Problem}");
         // Resolve today / yesterday / IR periods to literal dates exactly like report runs do (existing helper, called not changed).
-        var tree = Application.Reports.Queries.RunReport.RunReportQueryHandler.ResolveDateValueModeConditions(Convert(result.Filter!))!;
+        var tree = Application.Reports.Queries.RunReport.RunReportQueryHandler.ResolveDateValueModeConditions(Convert(result.Filter!), zone)!;
         ModifiedFallsBackToCreated(tree);
         return tree;
     }
