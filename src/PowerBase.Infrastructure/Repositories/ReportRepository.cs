@@ -219,14 +219,8 @@ public class ReportRepository : TenantRepositoryBase, IReportRepository
 
     // Form-designer picker: same role-based predicate as the lists, plus Hidden (the point of the
     // picker is that a hidden report can still be chosen/embedded).
-    private const string ListPickerByTableSql = """
-        SELECT r.PublicId AS Id, r.Name, r.ReportType, r.Visibility, rel.PublicId AS RelationshipId
-        FROM meta.Report r
-        LEFT JOIN meta.Relationship rel ON rel.Id = r.RelationshipId
-        WHERE r.AppTableId = (SELECT Id FROM meta.AppTable WHERE PublicId = @tablePublicId AND IsDeleted = 0)
-          AND r.IsDeleted = 0
-          AND r.IsDefaultSettingsRecord = 0
-          AND (
+    private const string PickerVisibilityPredicate = """
+          (
               r.Visibility IN ('Shared', 'Hidden')
               OR (r.Visibility = 'Personal' AND r.OwnerId = @userId)
               OR (r.Visibility IN ('MyRole', 'SpecificRoles', 'Role') AND EXISTS (
@@ -235,7 +229,31 @@ public class ReportRepository : TenantRepositoryBase, IReportRepository
                   WHERE arr.ReportId = r.Id AND au.UserId = @userId AND au.IsDeleted = 0
               ))
           )
+        """;
+
+    private const string ListPickerByTableSql = $"""
+        SELECT r.PublicId AS Id, r.Name, r.ReportType, r.Visibility, rel.PublicId AS RelationshipId
+        FROM meta.Report r
+        LEFT JOIN meta.Relationship rel ON rel.Id = r.RelationshipId
+        WHERE r.AppTableId = (SELECT Id FROM meta.AppTable WHERE PublicId = @tablePublicId AND IsDeleted = 0)
+          AND r.IsDeleted = 0
+          AND r.IsDefaultSettingsRecord = 0
+          AND {PickerVisibilityPredicate}
         ORDER BY r.Name
+        """;
+
+    // Same rows the picker of each relationship's child table would give, for many relationships at once (one query
+    // instead of one picker call per relationship). r.AppTableId = rel.ChildTableId is the picker's "on this table".
+    private const string ListEmbeddedReportsSql = $"""
+        SELECT rel.PublicId AS RelationshipId, r.PublicId AS ReportId
+        FROM meta.Report r
+        JOIN meta.Relationship rel ON rel.Id = r.RelationshipId
+        WHERE rel.PublicId IN @relationshipPublicIds
+          AND r.AppTableId = rel.ChildTableId
+          AND r.IsDeleted = 0
+          AND r.IsDefaultSettingsRecord = 0
+          AND {PickerVisibilityPredicate}
+        ORDER BY r.Name, r.Id
         """;
 
     private const string ListPublicIdsByRelationshipSql = """
@@ -473,6 +491,24 @@ public class ReportRepository : TenantRepositoryBase, IReportRepository
         var rows = await connection.QueryAsync<ReportPickerItemDto>(
             new CommandDefinition(ListPickerByTableSql, new { tablePublicId, userId = QueryContext.UserId }, cancellationToken: ct));
         return rows.AsList();
+    }
+
+    private sealed class EmbeddedReportRow
+    {
+        public Guid RelationshipId { get; set; }
+        public Guid ReportId { get; set; }
+    }
+
+    public async Task<IReadOnlyDictionary<Guid, Guid>> ListEmbeddedReportIdsAsync(IReadOnlyCollection<Guid> relationshipPublicIds, CancellationToken ct = default)
+    {
+        var result = new Dictionary<Guid, Guid>();
+        if (relationshipPublicIds.Count == 0) return result;
+        await using var connection = await ConnectionFactory.CreateAsync(ct);
+        var rows = await connection.QueryAsync<EmbeddedReportRow>(
+            new CommandDefinition(ListEmbeddedReportsSql, new { relationshipPublicIds, userId = QueryContext.UserId }, cancellationToken: ct));
+        foreach (var row in rows)
+            result.TryAdd(row.RelationshipId, row.ReportId);   // rows come ordered like the picker: the first one wins
+        return result;
     }
 
     public async Task<IReadOnlyList<Guid>> ListPublicIdsByRelationshipAsync(Guid relationshipPublicId, CancellationToken ct = default)

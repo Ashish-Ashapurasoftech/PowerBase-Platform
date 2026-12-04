@@ -137,9 +137,10 @@ public class RelationshipsController : ControllerBase
     [HttpGet("tables/{tableId:guid}/relationships")]
     [RequireAppPermission(PermissionCodes.FieldsRead, AppAccessResolver.ByTableId)]
     [ProducesResponseType(typeof(ApiListResponse<RelationshipDto>), StatusCodes.Status200OK)]
-    public async Task<IActionResult> ListByTable(Guid tableId, CancellationToken ct)
+    public async Task<IActionResult> ListByTable(Guid tableId, [FromServices] EmbeddedReportIdsFiller embeddedReports, CancellationToken ct)
     {
         var items = await _queries.ByTableAsync(tableId, ct);
+        await embeddedReports.FillAsync(tableId, items, ct);
         return Ok(new ApiListResponse<RelationshipDto>(items, items.Count, 1, items.Count));
     }
 

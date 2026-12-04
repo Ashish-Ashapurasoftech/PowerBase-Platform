@@ -799,6 +799,7 @@ else
 builder.Services.Configure<PowerBase.API.Workers.MemoryTrimOptions>(builder.Configuration.GetSection(PowerBase.API.Workers.MemoryTrimOptions.SectionName));
 builder.Services.AddHostedService<PowerBase.API.Workers.MemoryTrimmer>();
 builder.Services.AddScoped<PowerBase.Application.Relationships.Queries.RelationshipQueriesHandler>();
+builder.Services.AddScoped<PowerBase.Application.Relationships.Queries.EmbeddedReportIdsFiller>();
 builder.Services.AddScoped<PowerBase.Application.Relationships.Queries.GetParentOptionsQueryHandler>();
 builder.Services.AddScoped<PowerBase.Application.Relationships.Queries.IsParentAllowedQueryHandler>();
 builder.Services.AddScoped<PowerBase.Application.Relationships.Queries.GetControllingFillQueryHandler>();
