@@ -1854,6 +1854,22 @@ public class RunReportQueryHandler
 
             var values = group.Select(rf => rf.Value).ToList();
 
+            // Dates: a value is one day ("2023-09-24") or, from a Summary group combined by Week/Month/Quarter/
+            // Year/Decade, a whole bucket ("2023-09-24..2023-09-30", both days inclusive) — so the drilldown opens
+            // every record in that period, not just its first day.
+            if (operatorName == "date_eq")
+            {
+                var dateNodes = values
+                    .Select(v => DateDrillNode(group.Key.FieldId, v, firstSubField))
+                    .OfType<FilterNode>()
+                    .ToList();
+                if (dateNodes.Count == 0) continue;
+                runtimeNodes.Add(dateNodes.Count == 1
+                    ? dateNodes[0]
+                    : new FilterNode { Group = new FilterGroup { Logic = "or", Nodes = dateNodes } });
+                continue;
+            }
+
             // Defensively filter out unparseable values for numeric/date fields to prevent SQL cast errors
             if (filterType is "Number" or "Currency" or "Percent" or "Formula_Number")
             {
@@ -1889,6 +1905,40 @@ public class RunReportQueryHandler
 
         if (runtimeNodes.Count == 0) return filterTree;
 
+        return MergeInto(filterTree, runtimeNodes);
+    }
+
+    /// <summary>One runtime date filter: "from..to" (inclusive days) → on-or-after AND on-or-before; a single date →
+    /// that day; anything unparsable → null (dropped, as before, so a bad value can't break the SQL).</summary>
+    private static FilterNode? DateDrillNode(long fieldId, string? value, string? subField)
+    {
+        if (string.IsNullOrWhiteSpace(value)) return null;
+        var sep = value.IndexOf("..", StringComparison.Ordinal);
+        if (sep > 0)
+        {
+            var from = value[..sep].Trim();
+            var to = value[(sep + 2)..].Trim();
+            if (!DateTime.TryParse(from, CultureInfo.InvariantCulture, DateTimeStyles.None, out _)
+                || !DateTime.TryParse(to, CultureInfo.InvariantCulture, DateTimeStyles.None, out _)) return null;
+            return new FilterNode
+            {
+                Group = new FilterGroup
+                {
+                    Logic = "and",
+                    Nodes =
+                    [
+                        new FilterNode { Condition = new FilterCondition { FieldId = fieldId, Operator = "date_gte", Value = from, SubField = subField } },
+                        new FilterNode { Condition = new FilterCondition { FieldId = fieldId, Operator = "date_lte", Value = to, SubField = subField } },
+                    ],
+                },
+            };
+        }
+        if (!DateTime.TryParse(value, out _)) return null;
+        return new FilterNode { Condition = new FilterCondition { FieldId = fieldId, Operator = "date_eq", Value = value, SubField = subField } };
+    }
+
+    private static FilterGroup MergeInto(FilterGroup? filterTree, List<FilterNode> runtimeNodes)
+    {
         return filterTree == null
             ? new FilterGroup { Logic = "and", Nodes = runtimeNodes }
             : new FilterGroup

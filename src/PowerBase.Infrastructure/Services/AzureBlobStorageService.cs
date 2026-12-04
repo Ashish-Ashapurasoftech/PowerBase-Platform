@@ -43,7 +43,9 @@ public sealed class AzureBlobStorageService : IFileStorageService, IFileStorageR
     {
         if (_containerClient != null)
         {
-            await _containerClient.CreateIfNotExistsAsync(PublicAccessType.Blob, cancellationToken: ct);
+            // Private: files are read only through PowerBase (GET apps/{app}/files/download), never by their storage URL, so a URL
+            // that leaks (logs, a forwarded link, a migrated record) can't be used to download a file without signing in.
+            await _containerClient.CreateIfNotExistsAsync(PublicAccessType.None, cancellationToken: ct);
         }
     }
 

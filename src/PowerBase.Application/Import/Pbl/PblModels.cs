@@ -452,6 +452,9 @@ public sealed class PblReport
     /// Null = PowerBase's default (the matching records).</summary>
     public string? DrilldownReportRef { get; set; }
 
+    /// <summary>Table reports: the source's row colour coding (Quickbase <c>ColorCoding</c>), or null for none.</summary>
+    public PblRowColor? RowColor { get; set; }
+
     /// <summary>Summary and Chart reports: the named aggregates summary formulas read (Quickbase's <c>SummaryVariables</c>).</summary>
     public List<PblSummaryVariable> SummaryVariables { get; set; } = [];
 
@@ -601,4 +604,19 @@ public sealed class PblSortSpec
 
     /// <summary>How values are combined when grouping ("EqualValues", "Month", …); null = equal values.</summary>
     public string? GroupMode { get; set; }
+}
+
+/// <summary>A report's row colouring. Quickbase colours rows with a formula that returns a colour. When that formula is a plain
+/// <c>Case([Choice field], "Value", "#rrggbb", …)</c>, <see cref="ChoiceFieldName"/> / <see cref="ChoiceColors"/> carry it as PowerBase's
+/// "colour by choice" setting (kept editable in the report builder) — if the field turns out to be a single-choice field. Otherwise the
+/// <see cref="Expression"/> becomes a hidden Text report formula the rows are coloured by.</summary>
+public sealed class PblRowColor
+{
+    /// <summary>The Quickbase colour formula, as the source had it.</summary>
+    public string Expression { get; set; } = string.Empty;
+
+    public string? ChoiceFieldName { get; set; }
+
+    /// <summary>Choice value → colour (#rrggbb, lower case).</summary>
+    public Dictionary<string, string>? ChoiceColors { get; set; }
 }

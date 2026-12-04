@@ -123,8 +123,6 @@ public static class QblUnmappedSettings
 
         if (report.Type == "QB::Report::Table" || report.Type == "QB::Report::GridEdit")
         {
-            if (Get(report, "ColorCoding.ColorBy") is { } by && (Is(by, "RowValue") || Is(by, "Formula")))
-                messages.Add($"Colour coding by {(Is(by, "Formula") ? "a formula" : "a field value")} is not carried; PowerBase reports have no colour coding.");
             if (Is(Get(report, "HideMainTable"), "true"))
                 messages.Add("'Hide the main table' is on in Quickbase; PowerBase has no such option.");
             if (Is(Get(report, "ShowSummaryTable"), "true"))

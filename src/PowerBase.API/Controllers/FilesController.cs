@@ -14,6 +14,12 @@ public class FilesController : ControllerBase
 {
     private readonly IFileStorageService _storage;
 
+    /// <summary>Largest file a File field takes. Without its own limit the upload got the server's 30,000,000-byte default
+    /// (~28.6 MB), below QuickBase's 100 MB attachment limit, so migrated files and large user files failed with a 502.
+    /// 256 MB leaves room above QuickBase's limit.</summary>
+    public const long MaxFileBytes = 256L * 1024 * 1024;
+    private const long RequestLimit = MaxFileBytes + 1024 * 1024; // the file, plus the form around it
+
     public FilesController(IFileStorageService storage)
     {
         _storage = storage;
@@ -22,6 +28,9 @@ public class FilesController : ControllerBase
     /// <summary>Upload a file for the app context.</summary>
     [HttpPost("upload")]
     [Consumes("multipart/form-data")]
+    [RequestSizeLimit(RequestLimit)]
+    [RequestFormLimits(MultipartBodyLengthLimit = RequestLimit)]
+    [ProducesResponseType(StatusCodes.Status413PayloadTooLarge)]
     [ProducesResponseType(typeof(ApiResponse<FileUploadResponse>), StatusCodes.Status200OK)]
     [ProducesResponseType(StatusCodes.Status400BadRequest)]
     [ProducesResponseType(StatusCodes.Status401Unauthorized)]
@@ -30,6 +39,10 @@ public class FilesController : ControllerBase
         if (file == null || file.Length == 0)
         {
             throw new BadRequestException("FILE_UPLOAD_ERROR", "No file was uploaded.");
+        }
+        if (file.Length > MaxFileBytes)
+        {
+            throw new BadRequestException("FILE_TOO_LARGE", $"A file can be at most {MaxFileBytes / (1024 * 1024)} MB.");
         }
 
         await using var stream = file.OpenReadStream();
@@ -73,6 +86,9 @@ public class FilesController : ControllerBase
             throw new InvalidOperationException("The configured file storage provider cannot download files.");
 
         var stream = await readableStorage.OpenReadAsync(path, ct);
+        // An uploaded file is never a page of PowerBase: no type sniffing, and sandboxed if a browser shows it anyway.
+        Response.Headers["X-Content-Type-Options"] = "nosniff";
+        Response.Headers["Content-Security-Policy"] = "sandbox";
         return File(stream, "application/octet-stream", safeFileName, enableRangeProcessing: true);
     }
 }

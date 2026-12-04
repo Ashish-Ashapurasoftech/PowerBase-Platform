@@ -258,7 +258,11 @@ public class PblPermissionsApplier
                     value = value == "1" ? "true" : "false";
 
                 var condition = new FilterCondition { FieldId = fid, Operator = c.Operator, Value = value };
-                if (c.ValueMode is "ask" or "today" or "yesterday" or "tomorrow" or "duringCurrent" or "duringPrevious" or "duringNext")
+                // pastDays / futureDays carry a day count in Value ("before 30 days from now" = futureDays 30); the runtime turns it into a
+                // real date on every read. Dropping the mode left that count as a literal date "30", which SQL Server cannot convert, so
+                // every record and report that calculated the summary failed.
+                if (c.ValueMode is "ask" or "today" or "yesterday" or "tomorrow" or "pastDays" or "futureDays"
+                    or "duringCurrent" or "duringPrevious" or "duringNext")
                 {
                     condition.ValueMode = c.ValueMode;
                 }
