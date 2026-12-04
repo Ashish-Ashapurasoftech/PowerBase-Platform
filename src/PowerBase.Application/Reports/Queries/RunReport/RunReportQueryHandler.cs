@@ -2542,12 +2542,12 @@ public class RunReportQueryHandler
         // Runtime field cache (P5b): a runtime field whose cache is Ready for this viewer is grouped, filtered and aggregated in SQL too.
         if (_runtimeCache is not null && await _runtimeCache.ReadyFieldsAsync(table.Id, _queryContext.UserId, ct) is { Count: > 0 } runtimeReady)
             sql = RuntimeCache.RuntimeCacheValues.ForSummary(sql, runtimeReady);
+        // A Date & Time group (day, week, month ...) is bucketed in the app's zone, as the SQL path does; a summary formula reads "today" in it too.
+        var summaryZone = _appRepo is null ? null : PowerBase.Domain.ValueObjects.AppTimeZone.ResolveOrUtc((await _appRepo.GetByIdAsync(table.AppId, ct)).TimeZoneId);
         var rows = InMemorySummarizer.IsRequired(sql.RowGroups, queryAggregations, sql.Series, sql.Fields, summaryFilterTree)
             ? await InMemorySummarizer.SummarizeAsync(
                 _recordRepo, _relationalProjector, _formulaProjector,
                 table, rowGroupSpecs, queryAggregations, allFields,
-        // A Date & Time group (day, week, month ...) is bucketed in the app's zone, as the SQL path does; a summary formula reads "today" in it too.
-        var summaryZone = _appRepo is null ? null : PowerBase.Domain.ValueObjects.AppTimeZone.ResolveOrUtc((await _appRepo.GetByIdAsync(table.AppId, ct)).TimeZoneId);
                 summaryFilterTree, access.RestrictToCreatedBy, seriesField, seriesMode, summarySort, ct,
                 new InMemorySummarizer.SummaryRunSettings(_logger, _summaryWorkers, _summaryOptions, Kind: "summary", Monitor: _summaryMonitor, TenantId: _queryContext.TenantId),
                 summaryZone)
