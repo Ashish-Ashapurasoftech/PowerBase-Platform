@@ -47,7 +47,7 @@ public sealed partial class QbRecordService
 
         // select: the fields to return. Quickbase returns the table's default columns when it is left out; here that is
         // every field the caller may see.
-        var asked = (request.Select ?? new()).Select(e => (long)QbIds.ParseFid(e.ValueKind == JsonValueKind.Number ? e.GetRawText() : e.GetString(), "select"))
+        var asked = (request.Select ?? new()).SelectMany(SelectFids)
             .Where(fid => byFid.ContainsKey(fid) || fid == QbIds.RECORD_ID_FID).ToList();
         // Live realm: a select id the table does not have is skipped (200), not an error — unless none is left.
         if (request.Select is { Count: > 0 } && asked.Count == 0)
@@ -226,6 +226,22 @@ public sealed partial class QbRecordService
         foreach (var (k, v) in computed) all[k] = v;
         all[QbIds.RECORD_ID_FID] = row.GetValueOrDefault("Id");
         return all;
+    }
+
+    /// <summary>
+    /// One select entry (live realm 2026-12-04): an integer is a fid; a negative number names no field (skipped); a decimal such
+    /// as 3.5 is read as the fids on each side of the point (3 and 5). Text must be digits.
+    /// </summary>
+    private static IEnumerable<long> SelectFids(JsonElement e)
+    {
+        if (e.ValueKind == JsonValueKind.Number)
+        {
+            var raw = e.GetRawText();
+            if (raw.StartsWith('-')) return Array.Empty<long>();
+            if (raw.Contains('.') && !raw.Contains('e') && !raw.Contains('E'))
+                return raw.Split('.').Where(p => p.Length > 0 && long.TryParse(p, out var x) && x > 0).Select(long.Parse);
+        }
+        return new[] { (long)QbIds.ParseFid(e.ValueKind == JsonValueKind.Number ? e.GetRawText() : e.GetString(), "select") };
     }
 
     /// <summary>sortBy: <c>[{fieldId, order: ASC|DESC|equal-values}]</c>, or <c>false</c> for no sort. groupBy fields sort first,

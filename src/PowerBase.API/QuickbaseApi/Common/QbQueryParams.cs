@@ -6,7 +6,9 @@ public static class QbQueryParams
     public static bool? ParseBool(string? value, string name)
     {
         if (string.IsNullOrWhiteSpace(value)) return null;
-        if (bool.TryParse(value.Trim(), out var b)) return b;
+        // Live realm 2026-12-04: only lower-case true / false pass the schema ("TRUE" → "must be boolean").
+        if (value.Trim() is "true") return true;
+        if (value.Trim() is "false") return false;
         throw QbApiException.BadRequest($"'{name}' must be boolean");
     }
 
