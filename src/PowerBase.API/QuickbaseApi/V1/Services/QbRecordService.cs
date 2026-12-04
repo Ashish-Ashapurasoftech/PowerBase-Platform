@@ -101,6 +101,8 @@ public sealed partial class QbRecordService
             QbIds.ParseFid(e.ValueKind == JsonValueKind.Number ? e.GetRawText() : e.GetString(), "fieldsToReturn")).Distinct().ToList();
         if (returnFids.Count > 0 && !returnFids.Contains(QbIds.RECORD_ID_FID)) returnFids.Insert(0, QbIds.RECORD_ID_FID);
 
+        var zone = QbTimeZone.ForApp(await _apps.GetByIdAsync(table.AppId, ct));   // typed dates and date-times are read in the app's zone
+
         var created = new List<long>();
         var updated = new List<long>();
         var unchanged = new List<long>();
@@ -112,7 +114,7 @@ public sealed partial class QbRecordService
             var line = (i + 1).ToString();
             try
             {
-                var values = await ParseRowAsync(request.Data[i], byFid, ct);
+                var values = await ParseRowAsync(request.Data[i], byFid, zone, ct);
                 // A row that carries Record ID# (fid 3) and no merge field updates that record, as in Quickbase.
                 var rowKey = mergeFid is null && values.ContainsKey(QbIds.RECORD_ID_FID) ? QbIds.RECORD_ID_FID : keyFid;
                 var existing = await FindExistingAsync(table, fields, rowKey, values, ct);
@@ -197,7 +199,7 @@ public sealed partial class QbRecordService
         table.KeyFieldId is { } keyId && fields.FirstOrDefault(f => f.Id == keyId)?.Fid is { } fid ? fid : QbIds.RECORD_ID_FID;
 
     /// <summary>Converts one Quickbase row <c>{"6": {"value": ...}}</c> into our fid → value map.</summary>
-    private async Task<Dictionary<long, object?>> ParseRowAsync(Dictionary<string, JsonElement> row, IReadOnlyDictionary<long, AppField> byFid, CancellationToken ct)
+    private async Task<Dictionary<long, object?>> ParseRowAsync(Dictionary<string, JsonElement> row, IReadOnlyDictionary<long, AppField> byFid, TimeZoneInfo zone, CancellationToken ct)
     {
         var values = new Dictionary<long, object?>();
         foreach (var (key, cell) in row)
@@ -208,7 +210,7 @@ public sealed partial class QbRecordService
             if (v.ValueKind == JsonValueKind.Null && fid != QbIds.RECORD_ID_FID) continue; // Quickbase: "value": null leaves the field as it is
             if (fid != QbIds.RECORD_ID_FID && ReadOnlyKind(field) is { } kind)
                 throw QbApiException.BadRequest($"Cannot change the value of the {kind} field with ID \"{fid}\".");
-            values[fid] = CheckValue(field, await ToOurValueAsync(v, field, ct));
+            values[fid] = CheckValue(field, await ToOurValueAsync(v, field, zone, ct));
         }
         return values;
     }
@@ -223,7 +225,7 @@ public sealed partial class QbRecordService
         };
     }
 
-    private async Task<object?> ToOurValueAsync(JsonElement v, AppField field, CancellationToken ct)
+    private async Task<object?> ToOurValueAsync(JsonElement v, AppField field, TimeZoneInfo zone, CancellationToken ct)
     {
         var isUser = field.TypeCode is "User" or "MultiUser";
         if (isUser)
@@ -241,7 +243,7 @@ public sealed partial class QbRecordService
             return field.TypeCode == "MultiUser" ? JsonSerializer.Serialize(ids.Distinct().ToList()) : ids[0];
         }
         if (field.TypeCode is "NumericRange" or "DateRange")
-            return RangeValue(v, field);
+            return RangeValue(v, field, zone);
         var qbType = QbFieldPropertiesBuilder.TypeOf(field).FieldType;
         if (qbType == "address" && v.ValueKind is JsonValueKind.Number or JsonValueKind.True or JsonValueKind.False or JsonValueKind.Array)
             throw QbApiException.BadRequest($"Incompatible value for field with ID \"{field.Fid}\".");
@@ -252,7 +254,7 @@ public sealed partial class QbRecordService
         if (qbType == "date" && v.ValueKind == JsonValueKind.String)
         {
             // REST dates: YYYY-MM-DD or a keyword ("today", "N days ago"); MM-DD-YYYY is rejected, as in Quickbase.
-            var d = QbInputValues.Date(v.GetString());
+            var d = QbInputValues.Date(v.GetString(), zone: zone);
             if (string.IsNullOrWhiteSpace(d)) return null;
             if (!System.Text.RegularExpressions.Regex.IsMatch(d, @"^\d{4}-\d{2}-\d{2}$")
                 || !DateTime.TryParseExact(d, "yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.None, out _))
@@ -265,7 +267,7 @@ public sealed partial class QbRecordService
             var raw = v.GetString()!.Trim();
             if (raw.Length == 0) return null;
             var keyword = raw.Equals("now", StringComparison.OrdinalIgnoreCase) || raw.Equals("today", StringComparison.OrdinalIgnoreCase);
-            var dt = QbInputValues.DateTime(raw);
+            var dt = QbInputValues.DateTime(raw, zone: zone);
             if (!keyword && (!raw.Contains('T') || dt is null || !System.Text.RegularExpressions.Regex.IsMatch(dt, @"^\d{4}-\d{2}-\d{2}T")))
                 throw Incompatible(field);
             return dt;
@@ -410,7 +412,7 @@ public sealed partial class QbRecordService
     /// Range fields (no Quickbase equivalent): <c>{"start": a, "end": b}</c> or the text "a - b" / "a to b".
     /// Anything else is a line error instead of reaching the record handler.
     /// </summary>
-    public static object? RangeValue(JsonElement v, AppField field)
+    public static object? RangeValue(JsonElement v, AppField field, TimeZoneInfo? zone = null)
     {
         if (v.ValueKind == JsonValueKind.Null) return null;
         string? start, end;
@@ -430,7 +432,7 @@ public sealed partial class QbRecordService
         {
             if (string.IsNullOrWhiteSpace(s)) return null;
             if (field.TypeCode == "DateRange")
-                return QbInputValues.Date(s) ?? throw QbApiException.BadRequest($"Field {field.Fid}: '{s}' is not a date");
+                return QbInputValues.Date(s, zone: zone) ?? throw QbApiException.BadRequest($"Field {field.Fid}: '{s}' is not a date");
             return decimal.TryParse(s, System.Globalization.NumberStyles.Number, System.Globalization.CultureInfo.InvariantCulture, out var d)
                 ? d : throw QbApiException.BadRequest($"Field {field.Fid}: '{s}' is not a number");
         }

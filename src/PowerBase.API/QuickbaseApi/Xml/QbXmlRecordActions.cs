@@ -145,7 +145,7 @@ public sealed class QbXmlRecordActions
             // Range text "a - b" / "a to b" (or JSON {"start","end"}); XML dates may use MM-DD-YYYY.
             var trimmed = text.Trim();
             using var doc = JsonDocument.Parse(trimmed.StartsWith('{') ? trimmed : JsonSerializer.Serialize(trimmed));
-            try { return QbRecordService.RangeValue(doc.RootElement, field); }
+            try { return QbRecordService.RangeValue(doc.RootElement, field, zone); }
             catch (QbApiException e) { throw new QbXmlException(QbXmlErrors.INVALID_INPUT, "Invalid input", e.Description); }
         }
         switch (type)
