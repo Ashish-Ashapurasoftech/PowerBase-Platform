@@ -368,7 +368,7 @@ public class PipelinesController : ControllerBase
                 PipelinePublicId = publicId,
                 ScheduleType = "hourly",
                 Interval = 1,
-                TimeZone = "UTC"
+                TimeZone = await handler.DefaultTimeZoneAsync(publicId, ct)
             };
         }
         return Ok(new ApiResponse<PipelineScheduleResult>(result));
@@ -395,7 +395,7 @@ public class PipelinesController : ControllerBase
             request.MonthOfYear,
             request.RelativeWeek,
             request.RelativeDay,
-            request.TimeZone,
+            request.TimeZone ?? string.Empty,
             request.CronExpression);
 
         await handler.HandleAsync(command, ct);

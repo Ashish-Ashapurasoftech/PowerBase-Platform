@@ -45,6 +45,7 @@ public sealed class ConnectExistingTableHandler(
     CreateFieldCommandHandler createField,
     IAppTableRepository appTables,
     IAppFieldRepository appFields,
+    IAppRepository apps,
     IAuditRepository audit,
     IQueryContext context,
     ILogger<ConnectExistingTableHandler> logger) : IExistingTableConnector
@@ -147,7 +148,8 @@ public sealed class ConnectExistingTableHandler(
 
         var filter = command.Filter is { Nodes.Count: > 0 } ? ConnectedFilters.Validate(command.Filter, source) : null;
         var schedule = command.Schedule is null ? null : ConnectedScheduling.Validate(command.Schedule, null);
-        const string timeZone = "UTC";
+        // The refresh schedule runs in the zone of the app the table is in.
+        var timeZone = PowerBase.Domain.ValueObjects.AppTimeZone.Normalize(await apps.GetTimeZoneIdByIdAsync(destination.AppId, ct)) ?? "UTC";
 
         var entity = new ConnectedTable
         {

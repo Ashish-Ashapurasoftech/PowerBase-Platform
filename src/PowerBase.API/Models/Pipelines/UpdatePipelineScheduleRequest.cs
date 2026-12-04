@@ -12,6 +12,7 @@ public class UpdatePipelineScheduleRequest
     public int? MonthOfYear { get; set; }
     public int? RelativeWeek { get; set; }
     public int? RelativeDay { get; set; }
-    public string TimeZone { get; set; } = "UTC";
+    /// <summary>The zone the schedule's times are in; the pipeline's app zone when omitted.</summary>
+    public string? TimeZone { get; set; }
     public string CronExpression { get; set; } = string.Empty;
 }

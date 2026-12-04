@@ -127,7 +127,7 @@ public sealed class ConnectedTableHandlers(
         if (keyFid != ConnectedSystemFids.RecordId) RequireKeyable(planned, keyFid);
         var filter = command.FilterEnabled ? ConnectedFilters.Validate(command.Filter, source) : null;
         var schedule = command.Schedule is null ? null : ConnectedScheduling.Validate(command.Schedule, null);
-        var timeZone = string.IsNullOrWhiteSpace(command.TimeZone) ? "UTC" : command.TimeZone.Trim();
+        var timeZone = string.IsNullOrWhiteSpace(command.TimeZone) ? PowerBase.Domain.ValueObjects.AppTimeZone.Normalize(app.TimeZoneId) ?? "UTC" : command.TimeZone.Trim();
 
         var created = await createTable.HandleAsync(new CreateTableCommand(app.PublicId, name, command.SingularLabel, command.PluralLabel,
             string.IsNullOrWhiteSpace(command.Description) ? $"Connected to {source.Table.Name} in {access.App.Name}." : command.Description, command.Icon), ct);
