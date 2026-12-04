@@ -941,6 +941,13 @@ public class RecordRepository : TenantRepositoryBase, IRecordRepository
         return await connection.ExecuteScalarAsync<int>(new CommandDefinition(sql, new { parentRecordId }, cancellationToken: ct));
     }
 
+    private const int InvalidQueryHintError = 10715; // "'X' is not a valid hint" (SQL Server that does not know the USE HINT name)
+
+    /// <summary>The query hint appended to a Reference picker page read: a parallel plan, only for a SEARCH that reads the first rows by
+    /// record number (a big parent table, no report sort of its own). Everything else keeps the plan the optimizer picks.</summary>
+    internal static string ParallelSearchHint(bool readsInRecordOrder, string? search) =>
+        readsInRecordOrder && !string.IsNullOrWhiteSpace(search) ? "\nOPTION (USE HINT('ENABLE_PARALLEL_PLAN_PREFERENCE'))" : "";
+
     public async Task<IReadOnlyList<ReferenceOption>> SearchForReferenceAsync(
         AppTable parentTable, IReadOnlyList<AppField> labelFields, string? search, int take,
         AppField? primaryLabelField = null, CancellationToken ct = default,
@@ -1102,7 +1109,19 @@ public class RecordRepository : TenantRepositoryBase, IRecordRepository
             ORDER BY {pageOrderBy}
             OFFSET @skip ROWS FETCH NEXT @take ROWS ONLY
             """;
-        var rows = await connection.QueryAsync<ReferenceOption>(new CommandDefinition(sql, parameters, commandTimeout: timeoutSeconds, cancellationToken: ct));
+        // A search on a big table with fewer than a page of matches reads every row: the scan (the substring compare on each label
+        // column), not a sort, is the cost — 14.7 s on the 1.66 M-row Client Weeks on UAT. Such a search asks for a parallel plan.
+        var parallelHint = ParallelSearchHint(unsorted && !hasReportSort, search);
+        IEnumerable<ReferenceOption> rows;
+        try
+        {
+            rows = await connection.QueryAsync<ReferenceOption>(new CommandDefinition(sql + parallelHint, parameters, commandTimeout: timeoutSeconds, cancellationToken: ct));
+        }
+        catch (SqlException ex) when (parallelHint.Length > 0 && ex.Number == InvalidQueryHintError)
+        {
+            // A SQL Server too old to know the hint (error 10715): the same query without it, as before.
+            rows = await connection.QueryAsync<ReferenceOption>(new CommandDefinition(sql, parameters, commandTimeout: timeoutSeconds, cancellationToken: ct));
+        }
         var list = rows.AsList();
         await DecryptOptionsAsync(list);
         return list;
