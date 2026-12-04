@@ -66,6 +66,8 @@ public interface IAppTableRepository
     /// <summary>Every live table (in a live app) whose stored Quickbase table id is <paramref name="qbTableId"/> — usually one,
     /// more when the same Quickbase app was imported more than once.</summary>
     Task<IReadOnlyList<QbSourceTableMatch>> ListByQbTableIdAsync(string qbTableId, CancellationToken ct = default);
+    /// <summary>Bytes the table's data rows use (data.t_X: used pages of its heap / clustered index); 0 when the table has no rows yet.</summary>
+    Task<long> GetDataSizeBytesAsync(long appTableId, CancellationToken ct = default);
 }
 
 /// <summary>A PowerBase table found by its Quickbase table id, with the app it belongs to.</summary>

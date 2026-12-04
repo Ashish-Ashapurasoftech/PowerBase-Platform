@@ -15,11 +15,42 @@ public sealed class QbRequireAuthAttribute : ActionFilterAttribute
 
     public override void OnActionExecuting(ActionExecutingContext context)
     {
-        var identity = context.HttpContext.RequestServices.GetRequiredService<IQueryContext>();
-        if (identity.UserId <= 0 || identity.TenantId <= 0)
-            context.Result = QbErrorBody.Result(401, "Unauthorized",
-                "Missing or invalid Authorization header. Use 'QB-USER-TOKEN <user token>'.");
+        var http = context.HttpContext;
+        var header = http.Request.Headers.Authorization.FirstOrDefault();
+        // Live realm 2026-12-04: no header → 400; an unknown scheme → 401 "Invalid Authorization."; QB-TEMP-TOKEN we cannot
+        // read → 400 "Invalid Authorization"; a user token that does not resolve → 401 "User token is invalid" (files: 400).
+        if (string.IsNullOrWhiteSpace(header))
+        {
+            context.Result = QbErrorBody.Result(400, "Bad Request", "Required header 'authorization' not found");
+            return;
+        }
+        var scheme = header.Trim().Split(' ', 2)[0];
+        var isUserToken = scheme.Equals("QB-USER-TOKEN", StringComparison.OrdinalIgnoreCase);
+        var isBearer = scheme.Equals("Bearer", StringComparison.OrdinalIgnoreCase);   // PowerBase's own JWT (extension)
+        var identity = http.RequestServices.GetRequiredService<IQueryContext>();
+        var known = identity.UserId > 0 && identity.TenantId > 0;
+        if (isBearer && known) return;                       // PowerBase's own sign-in token (extension)
+        if (!isUserToken)
+        {
+            // Live realm: apps / tables answer 403, files "Invalid usertoken", everything else 401 "Invalid Authorization.".
+            var path = http.Request.Path;
+            context.Result = scheme.Equals("QB-TEMP-TOKEN", StringComparison.OrdinalIgnoreCase)
+                ? QbErrorBody.Result(400, "Bad Request", "Invalid Authorization")
+                : path.StartsWithSegments("/v1/apps", StringComparison.OrdinalIgnoreCase) || path.StartsWithSegments("/v1/tables", StringComparison.OrdinalIgnoreCase)
+                    ? QbErrorBody.Result(403, "Insufficient permissions", "Not enough rights to execute this request.")
+                    : path.StartsWithSegments("/v1/files", StringComparison.OrdinalIgnoreCase)
+                        ? QbErrorBody.Result(400, "Invalid input", "Invalid usertoken")
+                        : QbErrorBody.Result(401, "Unauthorized", "Invalid Authorization.");
+            return;
+        }
+        if (!known) context.Result = TokenInvalid(http);
     }
+
+    /// <summary>Quickbase's answer for a token it does not accept (also a realm that is not the token's).</summary>
+    public static Microsoft.AspNetCore.Mvc.ObjectResult TokenInvalid(HttpContext http) =>
+        http.Request.Path.StartsWithSegments("/v1/files", StringComparison.OrdinalIgnoreCase)
+            ? QbErrorBody.Result(400, "Invalid input", "Invalid usertoken")
+            : QbErrorBody.Result(401, "Access denied", "User token is invalid");
 }
 
 /// <summary>
@@ -46,8 +77,7 @@ public sealed class QbRealmHostnameAttribute : ActionFilterAttribute
                 var tenant = await tenants.GetByIdAsync(identity.TenantId, context.HttpContext.RequestAborted);
                 if (!RealmMatches(realm, tenant.Slug))
                 {
-                    context.Result = QbErrorBody.Result(401, "Unauthorized",
-                        $"Realm '{realm.Trim()}' does not match the authenticated account.");
+                    context.Result = QbRequireAuthAttribute.TokenInvalid(context.HttpContext);   // live realm: same as a bad token
                     return;
                 }
             }

@@ -50,4 +50,4 @@ public sealed class QbFieldResponse
     public IReadOnlyList<QbFieldPermission>? Permissions { get; init; }
 }
 
-public sealed record QbFieldPermission(string Role, string PermissionType, string RoleId);
+public sealed record QbFieldPermission(string Role, string PermissionType, long RoleId);

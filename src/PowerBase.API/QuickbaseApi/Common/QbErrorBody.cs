@@ -17,7 +17,13 @@ public sealed record QbErrorBody(string Message, string Description)
     public static ObjectResult FromException(Exception ex) => ex switch
     {
         QbApiException e => Result(e.StatusCode, e.Message, e.Description, e.Details),
+        // Live realm (2026-12-04): an app or table id the token cannot reach (unknown included) is 401 "User token is invalid".
+        NotFoundException e when e.ErrorCode is "APP_NOT_FOUND" or "TABLE_NOT_FOUND" or "APPTABLE_NOT_FOUND"
+            => Result(401, "Access denied", "User token is invalid"),
         NotFoundException e => Result(404, "Item not found", e.Message),
+        // A token not assigned to the app: Quickbase answers as for an unknown dbid.
+        UnauthorizedActionException e when e.Message.Contains("user token does not have access to this application", StringComparison.OrdinalIgnoreCase)
+            => Result(401, "Access denied", "User token is invalid"),
         UnauthorizedActionException e => Result(403, "Access denied", e.Message),
         ValidationException e => Result(400, "Bad Request", e.Message),
         RecordConstraintViolationException e => Result(400, "Bad Request", e.Message),

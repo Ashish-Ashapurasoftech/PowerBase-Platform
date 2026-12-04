@@ -58,11 +58,11 @@ public static class QbValueFormatter
             case "timeofday":
                 return value switch
                 {
-                    TimeSpan ts => ts.ToString(@"hh\:mm\:ss", CultureInfo.InvariantCulture),
+                    TimeSpan ts => ts.ToString(ts.Milliseconds != 0 ? @"hh\:mm\:ss\.fff" : @"hh\:mm\:ss", CultureInfo.InvariantCulture),
                     TimeOnly to => to.ToString("HH:mm:ss", CultureInfo.InvariantCulture),
                     DateTime dt => dt.ToString("HH:mm:ss", CultureInfo.InvariantCulture),
                     string s when TimeSpan.TryParse(s, CultureInfo.InvariantCulture, out var p) && p >= TimeSpan.Zero && p < TimeSpan.FromDays(1)
-                        => p.ToString(@"hh\:mm\:ss", CultureInfo.InvariantCulture),
+                        => p.ToString(p.Milliseconds != 0 ? @"hh\:mm\:ss\.fff" : @"hh\:mm\:ss", CultureInfo.InvariantCulture),
                     _ => AsText(value),
                 };
             case "multitext":
@@ -151,7 +151,11 @@ public static class QbValueFormatter
                 foreach (var r in revs.EnumerateArray()) versions.Add(Version(r, ++i));
             }
             versions.Add(Version(root, versions.Count + 1));
-            var file = new Dictionary<string, object?> { ["url"] = Url(root) };
+            // A "/files/{table}/{rid}/{fid}" base gives Quickbase's REST url: that path + "/" + the current version number.
+            var url = downloadBase is not null && downloadBase.StartsWith("/files/", StringComparison.Ordinal)
+                ? $"{downloadBase}/{((Dictionary<string, object?>)versions[^1])["versionNumber"]}"
+                : Url(root);
+            var file = new Dictionary<string, object?> { ["url"] = url };
             // Quickbase adds reservedBy only while someone has the file reserved.
             if (root.TryGetProperty("reservation", out var res) && res.ValueKind == JsonValueKind.Object)
                 file["reservedBy"] = new Dictionary<string, object?>

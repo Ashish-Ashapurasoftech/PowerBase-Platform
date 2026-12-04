@@ -53,6 +53,26 @@ public class AppImportJobRepository : TenantRepositoryBase, IAppImportJobReposit
         return (await c.QueryAsync<AppImportJob>(new CommandDefinition(ListSql, new { userId }, cancellationToken: ct))).AsList();
     }
 
+    private const string UnappliedKeySql = @"
+        SELECT a.appPublicId AS AppPublicId, s.name AS TableName, s.reason AS Reason
+        FROM meta.AppImportJob j
+        CROSS APPLY OPENJSON(j.ResultJson, '$.apps') WITH (appPublicId UNIQUEIDENTIFIER, skipped NVARCHAR(MAX) AS JSON) a
+        CROSS APPLY OPENJSON(a.skipped) WITH (name NVARCHAR(400), reason NVARCHAR(2000)) s
+        WHERE j.Status = 'Completed' AND j.ResultJson IS NOT NULL AND ISJSON(j.ResultJson) = 1
+          AND s.reason LIKE N'Key field ''%'' not applied: The selected field type cannot be used as a key field%'";
+
+    public async Task<IReadOnlyList<(Guid AppPublicId, string TableName, string KeyFieldName)>> ListUnappliedKeyFieldsAsync(CancellationToken ct = default)
+    {
+        await using var c = await ConnectionFactory.CreateAsync(ct);
+        var rows = await c.QueryAsync<(Guid AppPublicId, string TableName, string Reason)>(new CommandDefinition(UnappliedKeySql, cancellationToken: ct, commandTimeout: 120));
+        const string PREFIX = "Key field '", SUFFIX = "' not applied:";
+        return rows
+            .Where(r => r.Reason.StartsWith(PREFIX, StringComparison.Ordinal) && r.Reason.IndexOf(SUFFIX, StringComparison.Ordinal) > PREFIX.Length)
+            .Select(r => (r.AppPublicId, r.TableName, r.Reason[PREFIX.Length..r.Reason.IndexOf(SUFFIX, StringComparison.Ordinal)]))
+            .Distinct()
+            .ToList();
+    }
+
     public Task MarkRunningAsync(long id, CancellationToken ct = default) => ExecAsync(
         "UPDATE meta.AppImportJob SET Status = 'Running', StartedOn = SYSUTCDATETIME(), Stage = N'Starting', PercentComplete = 1 WHERE Id = @id", new { id }, ct);
 
