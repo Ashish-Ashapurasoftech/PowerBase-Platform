@@ -10,6 +10,7 @@ public static class QbXmlErrors
     public const int INVALID_INPUT = 2;
     public const int INSUFFICIENT_PERMISSIONS = 3;
     public const int BAD_TICKET = 4;
+    public const int INVALID_APP_TOKEN = 24;
     public const int INVALID_CHOICE = 9;
     public const int XML_PARSE = 11;
     public const int BAD_DBID = 14;

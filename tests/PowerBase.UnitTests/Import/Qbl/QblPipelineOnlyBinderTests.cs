@@ -150,6 +150,32 @@ Resources:
         new(Guid.Parse("00000000-0000-0000-0000-000000000002"), 2, "Other", [new(20, "Customers", null, [.. Sys(), F(6, "Company"), F(7, "Email", "Email")], "bcustomer")], "bother001"),
     ];
 
+    /// <summary>A Reference and a Lookup of a Reference both name the parent table and its person, so the converter can read the
+    /// person through either; another Lookup names neither.</summary>
+    [Fact]
+    public void Bind_ReferenceAndLookedUpReference_NameTheirParentAndItsPerson()
+    {
+        var employee = Employee(10) with
+        {
+            Fields = [.. Employee(10).Fields,
+                new PipelineOnlyField(50, "Related", "Related", "Reference", false, null, 99, 6),
+                new PipelineOnlyField(51, "Client Related", "Client Related", "Lookup", false, "Reference", 99, 6),
+                new PipelineOnlyField(52, "Client Name", "Client Name", "Lookup", false, "Text")],
+        };
+        var apps = new List<PipelineOnlyApp> { Apps()[0] with { Tables = [employee, .. Apps()[0].Tables.Skip(1)] }, Apps()[1], Apps()[2] };
+        var content = QblPipelineOnlyBinder.Bind(File, apps).Content;
+        string Props(int id)
+        {
+            var at = content.IndexOf($"Id: {id}" + (content.Contains("\r\n") ? "\r\n" : "\n"), StringComparison.Ordinal);
+            at.Should().BeGreaterThan(0);
+            var end = content.IndexOf("Type: QB::Field", at, StringComparison.Ordinal);
+            return content[at..(end < 0 ? content.Length : end)];
+        }
+        Props(50).Should().Contain("PbParentTable: 99").And.Contain("PbParentPerson: 6");
+        Props(51).Should().Contain("PbParentTable: 99").And.Contain("PbParentPerson: 6");
+        Props(52).Should().NotContain("PbParentTable").And.NotContain("PbParentPerson");
+    }
+
     [Fact]
     public void IsPipelinesOnly_DetectsFileWithoutApplication()
     {

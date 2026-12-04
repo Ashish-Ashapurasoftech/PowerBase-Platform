@@ -15,7 +15,7 @@ namespace PowerBase.Application.Import.Services;
 public class PipelineOnlyImportService(
     IAppRepository appRepo, IAppTableRepository tableRepo, IAppFieldRepository fieldRepo,
     IAppAccessService accessService, IQueryContext queryContext, PblPipelinesImporter? pipelinesImporter = null,
-    Microsoft.Extensions.Logging.ILogger<PipelineOnlyImportService>? logger = null)
+    Microsoft.Extensions.Logging.ILogger<PipelineOnlyImportService>? logger = null, IAppImportJobRepository? importJobs = null)
 {
     private const string ADMINISTRATOR_ROLE = "Administrator";
 
@@ -160,6 +160,7 @@ public class PipelineOnlyImportService(
     private async Task<IReadOnlyList<PipelineOnlyApp>> CandidatesAsync(CancellationToken ct)
     {
         var result = new List<PipelineOnlyApp>();
+        var personOf = new Dictionary<long, int?>();
         var administered = new List<PowerBase.Domain.Entities.App>();
         foreach (var app in await appRepo.ListAllByUserAsync(queryContext.UserId, ct))
         {
@@ -172,6 +173,7 @@ public class PipelineOnlyImportService(
         var ids = await tableRepo.ListQuickbaseIdsAsync(administered.Select(a => a.Id).ToList(), ct);
         var qbAppIdOf = ids.GroupBy(r => r.AppId).ToDictionary(g => g.Key, g => g.Select(r => r.QbAppId).FirstOrDefault(x => !string.IsNullOrWhiteSpace(x)));
         var qbTableIdOf = ids.Where(r => r.TableId is not null).ToDictionary(r => r.TableId!.Value, r => r.QbTableId);
+        var fileKeys = await FileKeyFieldsAsync(ct);
         foreach (var app in administered)
         {
             // An app without a stored Quickbase app id was not imported from Quickbase: pipelines never go into it.
@@ -185,14 +187,76 @@ public class PipelineOnlyImportService(
                 var all = byTable[table.Id].ToList();
                 var fields = all
                     .Where(f => !f.IsDeleted && f.Fid is not null)
-                    .Select(f => new PipelineOnlyField(f.Fid!.Value, f.Name, f.Label ?? f.Name, f.TypeCode, f.IsSystem, ResultTypeOf(f.TypeCode, f.Settings)))
+                    .Select(f => new PipelineOnlyField(f.Fid!.Value, f.Name, f.Label ?? f.Name, f.TypeCode, f.IsSystem, ResultTypeOf(f.TypeCode, f.Settings), ParentTableOf(f.TypeCode, f.Settings)))
                     .ToList();
                 var keyFid = table.KeyFieldId is { } keyId ? all.FirstOrDefault(f => f.Id == keyId)?.Fid : null;
                 tables.Add(new PipelineOnlyTable(table.Id, table.Name, keyFid, fields, qbTableIdOf.GetValueOrDefault(table.Id)));
+                // The person of a User-keyed table: PowerBase cannot key a table by a User field, so the key the source file gave it
+                // (kept in the app import's report) says which of its User fields is the person.
+                personOf[table.Id] = PersonFid(keyFid ?? FileKeyFid(fileKeys.GetValueOrDefault((app.PublicId, table.Name)), fields), fields);
             }
+            // A Lookup whose value is a Reference (Quickbase's "Client - Related User Setting") holds a record of the same parent
+            // table as the Reference it looks up: it reads that parent's person the same way.
+            var settingsOf = byTable.SelectMany(g => g).Where(f => !f.IsDeleted && f.Fid is not null)
+                .GroupBy(f => (f.AppTableId, f.Fid!.Value)).ToDictionary(g => g.Key, g => (g.First().TypeCode, g.First().Settings));
+            tables = tables.Select(t => t with
+            {
+                Fields = t.Fields.Select(f => f.TypeCode == "Lookup" && f.ResultTypeCode == "Reference" && LookedUpParentTable(t.Id, f.Fid, settingsOf) is { } parent
+                    ? f with { ParentTableId = parent } : f).ToList(),
+            }).ToList();
             result.Add(new PipelineOnlyApp(app.PublicId, app.Id, app.Name, tables, qbAppIdOf.GetValueOrDefault(app.Id)));
         }
+        // A Reference to a table keyed by a person (Quickbase's User-keyed relation) reads that person through the parent record.
+        return result.Select(a => a with
+        {
+            Tables = a.Tables.Select(t => t with
+            {
+                Fields = t.Fields.Select(f => f.ParentTableId is { } parent && personOf.GetValueOrDefault(parent) is int person ? f with { ParentPersonFid = person } : f).ToList(),
+            }).ToList(),
+        }).ToList();
+    }
+
+    /// <summary>The key field the app's source file gave a table that the app import could not set (PowerBase allows no User
+    /// field as a key): (app, table name) → field name. Empty when the reports cannot be read.</summary>
+    private async Task<Dictionary<(Guid, string), string>> FileKeyFieldsAsync(CancellationToken ct)
+    {
+        var result = new Dictionary<(Guid, string), string>(TableKeyComparer.Instance);
+        if (importJobs is null) return result;
+        try
+        {
+            foreach (var (appId, table, field) in await importJobs.ListUnappliedKeyFieldsAsync(ct))
+                result.TryAdd((appId, table), field);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            Microsoft.Extensions.Logging.LoggerExtensions.LogWarning(logger ?? (Microsoft.Extensions.Logging.ILogger)Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance,
+                ex, "The app import reports could not be read for the tables' key fields.");
+        }
         return result;
+    }
+
+    /// <summary>The fid of the file's key field of a table, found by its name among the table's fields; null when not exactly one.</summary>
+    public static int? FileKeyFid(string? keyFieldName, IReadOnlyList<PipelineOnlyField> fields)
+    {
+        if (string.IsNullOrWhiteSpace(keyFieldName)) return null;
+        var byLabel = fields.Where(f => string.Equals(f.Label, keyFieldName, StringComparison.OrdinalIgnoreCase)).ToList();
+        if (byLabel.Count == 0) byLabel = fields.Where(f => string.Equals(f.Name, keyFieldName, StringComparison.OrdinalIgnoreCase)).ToList();
+        return byLabel is [var only] ? only.Fid : null;
+    }
+
+    private sealed class TableKeyComparer : IEqualityComparer<(Guid, string)>
+    {
+        public static readonly TableKeyComparer Instance = new();
+        public bool Equals((Guid, string) x, (Guid, string) y) => x.Item1 == y.Item1 && string.Equals(x.Item2, y.Item2, StringComparison.OrdinalIgnoreCase);
+        public int GetHashCode((Guid, string) obj) => HashCode.Combine(obj.Item1, StringComparer.OrdinalIgnoreCase.GetHashCode(obj.Item2));
+    }
+
+    /// <summary>The field that is a table's person: its key field when that is a User field, else its one User field that is not a
+    /// built-in (Record Owner, Last Modified By). Null when there is none, or more than one.</summary>
+    public static int? PersonFid(int? keyFid, IReadOnlyList<PipelineOnlyField> fields)
+    {
+        if (keyFid is int key && fields.FirstOrDefault(f => f.Fid == key) is { TypeCode: "User" }) return key;
+        return fields.Where(f => !f.IsSystem && f.TypeCode == "User" && f.Fid > 5).ToList() is [var only] ? only.Fid : null;
     }
 
     /// <summary>A Lookup / Summary field's result type (settings resultTypeCode); null for other fields.</summary>
@@ -207,6 +271,40 @@ public class PipelineOnlyImportService(
         catch (System.Text.Json.JsonException) { return null; }
     }
 
+    /// <summary>The parent table of the Reference a Lookup's value comes from, following lookups of lookups (at most a few steps,
+    /// within the app); null when the chain does not end in a Reference of the app.</summary>
+    public static long? LookedUpParentTable(long tableId, int fid, IReadOnlyDictionary<(long, int), (string TypeCode, string? Settings)> fields)
+    {
+        var at = (tableId, fid);
+        for (var hop = 0; hop < 6 && fields.TryGetValue(at, out var field); hop++)
+        {
+            if (field.TypeCode == "Reference") return ParentTableOf(field.TypeCode, field.Settings);
+            if (field.TypeCode != "Lookup" || string.IsNullOrWhiteSpace(field.Settings)) return null;
+            try
+            {
+                using var doc = System.Text.Json.JsonDocument.Parse(field.Settings);
+                var root = doc.RootElement;
+                if (!root.TryGetProperty("sourceTableId", out var t) || t.ValueKind != System.Text.Json.JsonValueKind.Number
+                    || !root.TryGetProperty("sourceFid", out var f) || f.ValueKind != System.Text.Json.JsonValueKind.Number) return null;
+                at = (t.GetInt64(), f.GetInt32());
+            }
+            catch (System.Text.Json.JsonException) { return null; }
+        }
+        return null;
+    }
+
+    /// <summary>A Reference field's parent table (settings parentTableId); null for other fields.</summary>
+    public static long? ParentTableOf(string typeCode, string? settings)
+    {
+        if (typeCode != "Reference" || string.IsNullOrWhiteSpace(settings)) return null;
+        try
+        {
+            using var doc = System.Text.Json.JsonDocument.Parse(settings);
+            return doc.RootElement.TryGetProperty("parentTableId", out var p) && p.ValueKind == System.Text.Json.JsonValueKind.Number ? p.GetInt64() : null;
+        }
+        catch (System.Text.Json.JsonException) { return null; }
+    }
+
     /// <summary>What the pipeline importer needs to find the existing tables and fields: each table and field under the refs the
     /// rewritten file uses, with the names they have in the app.</summary>
     private static PblDocument Document(string appRef, PipelineOnlyApp app) => new()
@@ -217,7 +315,7 @@ public class PipelineOnlyImportService(
             LogicalRef = $"$Table_PB_{t.Id}",
             Name = t.Name,
             Fields = t.Fields.Where(f => !f.IsSystem)
-                .Select(f => new PblField { LogicalRef = $"$Table_PB_{t.Id}::$Field_{f.Fid}", Name = f.Name, Label = f.Label, TypeCode = f.TypeCode })
+                .Select(f => new PblField { LogicalRef = $"$Table_PB_{t.Id}::{QblPipelineOnlyBinder.TableFieldRef(t, f.Fid)}", Name = f.Name, Label = f.Label, TypeCode = f.TypeCode })
                 .ToList(),
         }).ToList(),
     };

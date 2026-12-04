@@ -29,7 +29,7 @@ public sealed class QbFieldsController : ControllerBase
     {
         Guid id;
         try { id = await _ids.TableAsync(tableId, "tableId", ct); }
-        catch (QbApiException) when (QbIdResolver.Classify(tableId, out _, out _) == QbIdResolver.IdKind.QuickbaseId)
+        catch (QbApiException e) when (e.StatusCode == 401 && QbIdResolver.Classify(tableId, out _, out _) == QbIdResolver.IdKind.QuickbaseId)
         {
             // Live realm: getFields for a dbid the caller has no table for answers 401 "User token is invalid".
             throw new QbApiException(401, "Access denied", "User token is invalid");

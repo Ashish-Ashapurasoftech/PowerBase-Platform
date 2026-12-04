@@ -33,12 +33,18 @@ public class QbRecordsQueryTests
     }
 
     [Fact]
-    public void SortOf_GroupByFirstThenSortBy()
+    public void SortOf_GroupBy_IsRecordIdOrder_SortByIgnored()   // live realm 2026-12-04
     {
         var sort = QbRecordService.SortOf(Req("""{"sortBy":[{"fieldId":6,"order":"DESC"},{"fieldId":7,"order":"ASC"}],"groupBy":[{"fieldId":7}]}"""), Fields);
 
-        sort.Select(s => (s.FieldId, s.Desc)).Should().Equal((7L, false), (6L, true));
+        sort.Select(s => (s.FieldId, s.Desc)).Should().Equal((3L, false));
     }
+
+    [Fact]
+    public void SortOf_BadGrouping_IsQuickbaseError() =>
+        FluentActions.Invoking(() => QbRecordService.SortOf(Req("""{"groupBy":[{"fieldId":7,"grouping":"xx"}]}"""), Fields))
+            .Should().Throw<QbApiException>().Where(e => e.StatusCode == 400
+                && e.Description == "'groupBy[0].grouping' must be equal to one of the allowed values: ASC, DESC, equal-values");
 
     [Theory]
     [InlineData("""{"sortBy":false}""")]

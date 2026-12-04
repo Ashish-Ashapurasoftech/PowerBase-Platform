@@ -57,7 +57,7 @@ public class QbIdResolverTests
     }
 
     [Fact]
-    public async Task UnknownQuickbaseId_IsQuickbaseInvalidRequest()
+    public async Task UnknownQuickbaseId_IsUserTokenInvalid401()
     {
         var apps = Substitute.For<IAppRepository>();
         apps.FindPublicIdByQbAppIdAsync(Arg.Any<string>(), Arg.Any<CancellationToken>()).Returns((Guid?)null);
@@ -65,9 +65,9 @@ public class QbIdResolverTests
         tables.FindPublicIdByQbTableIdAsync(Arg.Any<string>(), Arg.Any<CancellationToken>()).Returns((Guid?)null);
         var r = Resolver(apps, tables);
         (await FluentActions.Awaiting(() => r.TableAsync("bzzzzzzzz", "tableId", default)).Should().ThrowAsync<QbApiException>())
-            .Which.StatusCode.Should().Be(400);
+            .Where(e => e.StatusCode == 401 && e.Description == "User token is invalid");
         (await FluentActions.Awaiting(() => r.AppAsync("bzzzzzzzz", "appId", default)).Should().ThrowAsync<QbApiException>())
-            .Which.StatusCode.Should().Be(400);
+            .Where(e => e.StatusCode == 401 && e.Message == "Access denied");
     }
 
     [Fact]

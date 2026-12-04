@@ -21,11 +21,13 @@ public sealed class QbSchemaService
     private readonly QbReferenceTypes _referenceTypes;
     private readonly IRecordRepository? _records;
     private readonly IReportRepository? _reports;
+    private readonly IConfiguration? _config;
 
     public QbSchemaService(IAppRepository apps, IAppTableRepository tables, IAppFieldRepository fields, IAppAccessService access,
         IRolePermissionEnforcer enforcer, IAppRoleRepository roles, IAppRolePermissionRepository rolePermissions, QbReferenceTypes referenceTypes,
-        IRecordRepository? records = null, IReportRepository? reports = null)
+        IRecordRepository? records = null, IReportRepository? reports = null, IConfiguration? config = null)
     {
+        _config = config;
         _reports = reports;
         _records = records;
         _referenceTypes = referenceTypes;
@@ -73,28 +75,44 @@ public sealed class QbSchemaService
 
         var defaultReport = _reports is null ? null : await _reports.GetDefaultByTableAsync(table.PublicId, ct);
         var defaultSort = defaultReport is null ? null : QbReportService.FirstSort(defaultReport);
+        var limit = SizeLimitBytes;
+        long? used;
+        try { used = await _tables.GetDataSizeBytesAsync(table.Id, ct); }
+        catch (Exception ex) when (ex is not OperationCanceledException) { used = null; }   // no VIEW DATABASE STATE: leave the sizes out
         return new QbTableResponse
         {
             Name = table.Name,
             Id = QbIds.Format(table.PublicId),
             Alias = QbReferenceTypes.TableTag(table),                // Quickbase always has one: "_DBID_TABLE_NAME"
-            Description = table.Description,
+            Description = table.Description ?? "",                  // Quickbase: "" when the table has no description
             Created = Iso(table.CreatedOn),
             Updated = Iso(table.ModifiedOn ?? table.CreatedOn),
             // Quickbase's record counter: deleted records still count.
             NextRecordId = _records is null ? null : await _records.GetNextRecordIdAsync(table, ct),
             NextFieldId = await _fields.GetNextFidAsync(table.Id, ct),
             // The table's default sort = the sort of its default report (as API_DoQuery's def_sort_fid).
-            DefaultSortFieldId = defaultSort?.FieldId,
-            DefaultSortOrder = defaultSort?.Order,
+            // No sort on the default report: Record ID# order, the same default API_DoQuery's def_sort_fid shows.
+            DefaultSortFieldId = (defaultSort ?? DEFAULT_SORT).FieldId,
+            DefaultSortOrder = (defaultSort ?? DEFAULT_SORT).Order,
             KeyFieldId = keyFid,
             SingleRecordName = table.SingularLabel,
             PluralRecordName = table.PluralLabel,
-            SizeLimit = null,
-            SpaceUsed = null,
-            SpaceRemaining = null,
+            SizeLimit = Size(limit),
+            SpaceUsed = used is null ? null : Size(used.Value),
+            SpaceRemaining = used is null ? null : Size(Math.Max(0, limit - used.Value)),
         };
     }
+
+    /// <summary>The record-id sort a table without a default-report sort gets (REST and XML alike).</summary>
+    public static readonly QbSortBy DEFAULT_SORT = new(QbIds.RECORD_ID_FID, "ASC");
+
+    /// <summary>Quickbase's per-table size limit, 500 MB unless QuickbaseApi:TableSizeLimitMb says otherwise.</summary>
+    private long SizeLimitBytes => (long.TryParse(_config?["QuickbaseApi:TableSizeLimitMb"], out var mb) && mb > 0 ? mb : 500) * 1024 * 1024;
+
+    /// <summary>Quickbase writes table sizes as "0 KB", "1 KB" … under a megabyte and "500 MB" above (rounded).</summary>
+    public static string Size(long bytes) => bytes < 1024 * 1024
+        ? $"{(bytes + 1023) / 1024} KB"
+        : $"{Math.Round(bytes / (1024.0 * 1024.0), MidpointRounding.AwayFromZero).ToString(CultureInfo.InvariantCulture)} MB";
 
     /// <summary>getFields: the fields of a table the caller's role can see.</summary>
     public async Task<IReadOnlyList<QbFieldResponse>> GetFieldsAsync(Guid tablePublicId, bool includeFieldPerms, CancellationToken ct)
@@ -151,18 +169,26 @@ public sealed class QbSchemaService
     {
         var result = fields.ToDictionary(f => f.Id, _ => new List<QbFieldPermission>());
         var roles = await _roles.ListDetailsByAppIdAsync(table.AppId, ct);
-        foreach (var role in roles.OrderBy(r => r.Name, StringComparer.OrdinalIgnoreCase))
+        var numbers = await QbRoleNumbers.ForAppAsync(_roles, table.AppId, ct);
+        // Quickbase lists roles by role id: its three default roles first (Viewer 10, Participant 11, Administrator 12), then the
+        // app's own roles in the order they were made.
+        foreach (var role in roles.OrderBy(r => numbers.GetValueOrDefault(r.PublicId, long.MaxValue)).ThenBy(r => r.Id))
         {
             var map = await _rolePermissions.GetFieldAccessMapAsync(role.Id, table.Id, ct);
             foreach (var field in fields)
             {
                 // No entry = default access (Modify) — see IAppRolePermissionRepository.GetFieldAccessMapAsync.
                 var access = map.TryGetValue(field.Id, out var a) ? a : FieldAccessLevels.Modify;
-                result[field.Id].Add(new QbFieldPermission(role.Name, access, QbIds.Format(role.PublicId)));
+                result[field.Id].Add(new QbFieldPermission(role.Name, access, numbers[role.PublicId]));
             }
         }
         return result;
     }
+
+    private static int DefaultRoleRank(string? name) => name?.Trim().ToLowerInvariant() switch
+    {
+        "viewer" => 0, "participant" => 1, "administrator" => 2, _ => 3,
+    };
 
     private static string Iso(DateTime value) =>
         DateTime.SpecifyKind(value, value.Kind == DateTimeKind.Unspecified ? DateTimeKind.Utc : value.Kind)

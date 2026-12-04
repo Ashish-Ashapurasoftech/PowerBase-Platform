@@ -2493,6 +2493,46 @@ public class PipelineEngineTests
         (end - start).TotalHours.Should().Be(24);
     }
 
+    [Theory]
+    [InlineData("between", "and", "date_gte", "date_lte", "MM-DD-YYYY", "01-10-2026", "01-20-2026")]
+    [InlineData("between", "and", "date_gte", "date_lte", "DD-MM-YYYY", "10-01-2026", "20-01-2026")]
+    [InlineData("not-between", "or", "date_lt", "date_gt", "MM-DD-YYYY", "01-10-2026", "01-20-2026")]
+    public void SearchRecords_Between_MapsBothEndsInTheAppFormat(string op, string logic, string startOp, string endOp, string format, string start, string end)
+    {
+        var fields = new List<AppField> { new() { Id = 22, Fid = 8, Name = "DOB", TypeCode = "Date" } };
+        var group = new TriggerFilterGroup { Rules = new List<TriggerFilterRule>
+        {
+            new() { Field = "fid_8", Operator = op, Value = start, ValueEnd = end, FormatString = format }
+        } };
+        var method = typeof(PipelineEngine).GetMethod("MapTriggerFilterGroupToDbFilterGroup", BindingFlags.NonPublic | BindingFlags.Instance);
+        var result = (FilterGroup)method!.Invoke(_engine, new object?[] { group, fields, "{}", "path", new List<PipelineStep>(), null })!;
+
+        var range = result.Nodes.Single().Group!;
+        range.Logic.Should().Be(logic);
+        var text = System.Text.Json.JsonSerializer.Serialize(range);
+        // Both ends are compared as 10 and 20 January 2026, whichever order the app writes dates in.
+        text.Should().Contain("2026-01-10").And.Contain("2026-01-20");
+        range.Nodes[0].Condition!.Operator.Should().Be(startOp);
+        range.Nodes[0].Condition!.Value.Should().Be("2026-01-10");
+        range.Nodes[1].Condition!.Operator.Should().Be(endOp);
+        range.Nodes[1].Condition!.Value.Should().Be("2026-01-20");
+        if (op == "not-between") range.Nodes[2].Condition!.Operator.Should().Be("isEmpty"); // a blank date is not in the range
+        else range.Nodes.Should().HaveCount(2);
+    }
+
+    [Theory]
+    [InlineData("is-after", "DD-MM-YYYY", "31-12-2020", "2020-12-31")]
+    [InlineData("is", "MM-DD-YYYY", "12-31-2020", "2020-12-31")]
+    [InlineData("is-on-or-before", "YYYY-MM-DD", "2020-12-31", "2020-12-31")]
+    public void SearchRecords_DateRule_ReadsATypedDateInTheAppFormat(string op, string format, string value, string expected)
+    {
+        var fields = new List<AppField> { new() { Id = 22, Fid = 8, Name = "DOB", TypeCode = "Date" } };
+        var group = new TriggerFilterGroup { Rules = new List<TriggerFilterRule> { new() { Field = "fid_8", Operator = op, Value = value, FormatString = format } } };
+        var method = typeof(PipelineEngine).GetMethod("MapTriggerFilterGroupToDbFilterGroup", BindingFlags.NonPublic | BindingFlags.Instance);
+        var result = (FilterGroup)method!.Invoke(_engine, new object?[] { group, fields, "{}", "path", new List<PipelineStep>(), null })!;
+        System.Text.Json.JsonSerializer.Serialize(result).Should().Contain(expected);
+    }
+
     [Fact]
     public void SearchRecords_AdvancedFilter_UsesStableFid()
     {
@@ -3359,6 +3399,55 @@ public class PipelineEngineTests
             Arg.Any<System.Data.IDbTransaction?>(),
             Arg.Any<CancellationToken>(),
             Arg.Any<Action<PowerBase.Application.Common.Models.SearchIndexMessage>?>());
+    }
+
+    [Theory]
+    [InlineData("DD-MM-YYYY", 1)] // 01-02-2021 = 1 Feb: only 15 Mar is after it
+    [InlineData("MM-DD-YYYY", 2)] // 01-02-2021 = 2 Jan: 15 Jan and 15 Mar are after it
+    public async Task ExecuteAsync_ConditionTypedDate_IsReadInAppDateFormat(string format, int expectedCreates)
+    {
+        var task = new PipelineExecutionTask { PipelineId = 201, TenantId = 1, TriggerEvent = "RecordAdded", TriggerPayloadJson = "{}" };
+        _pipelineRepo.CreateRunAsync(Arg.Any<PipelineRun>(), Arg.Any<CancellationToken>()).Returns((Guid.NewGuid(), 1L));
+        _pipelineRepo.GetByIdAsync(201, Arg.Any<CancellationToken>()).Returns(new Pipeline { Id = 201, IsActive = true, IsDeleted = false });
+
+        var searchTableId = Guid.NewGuid();
+        var targetTableId = Guid.NewGuid();
+        var steps = new List<PipelineStep>
+        {
+            new() { Id = 1, Type = "trigger", Subtype = "new-event", RefId = "trg_1" },
+            new() { Id = 2, RefId = "ref_search", Label = "Search Records", Type = "query", Subtype = "search-records",
+                ConfigJson = JsonSerializer.Serialize(new { TableId = searchTableId.ToString() }) },
+            new() { Id = 3, RefId = "ref_loop", Label = "Loop", Type = "loop", Subtype = "for-each",
+                ConfigJson = JsonSerializer.Serialize(new { LoopOverStepId = "ref_search" }) },
+            new() { Id = 4, ParentStepId = 3, ParentBranch = "children", RefId = "ref_cond", Label = "Date after", Type = "control", Subtype = "condition",
+                ConfigJson = JsonSerializer.Serialize(new { RuleGroups = new[] { new { LogicalOp = "AND", Rules = new[] {
+                    new { Left = "{{steps.ref_search.fid_7}}", Op = "after", Right = "01-02-2021", FormatString = format } } } } }) },
+            new() { Id = 5, ParentStepId = 4, ParentBranch = "children", RefId = "ref_act_true", Label = "Create", Type = "action", Subtype = "create-record",
+                ConfigJson = JsonSerializer.Serialize(new { TableId = targetTableId.ToString(), FieldMappings = new List<object>() }) }
+        };
+        _pipelineRepo.GetStepsByPipelineIdAsync(201, Arg.Any<CancellationToken>()).Returns(steps);
+
+        _tableRepo.GetByPublicIdAsync(searchTableId, Arg.Any<CancellationToken>()).Returns(new AppTable { Id = 10, PublicId = searchTableId, Name = "Source" });
+        _tableRepo.GetByPublicIdAsync(targetTableId, Arg.Any<CancellationToken>()).Returns(new AppTable { Id = 20, PublicId = targetTableId, Name = "Target" });
+        var dateField = new AppField { Id = 33, AppTableId = 10, Fid = 7, Name = "due", Label = "Due", TypeCode = "DATE", PhysicalColumnName = "f_7" };
+        _fieldRepo.ListByTableAsync(10, Arg.Any<CancellationToken>()).Returns(new List<AppField> { dateField });
+        _fieldRepo.ListByTableAsync(20, Arg.Any<CancellationToken>()).Returns(new List<AppField>());
+
+        _pipelineRecordSearchService.SearchAsync(Arg.Any<AppTable>(), Arg.Any<IReadOnlyList<AppField>>(), Arg.Any<int?>(), Arg.Any<FilterGroup?>(), Arg.Any<CancellationToken>())
+            .Returns(new List<IReadOnlyDictionary<string, object?>>
+            {
+                new Dictionary<string, object?> { ["Id"] = 1L, ["f_7"] = new DateTime(2020, 12, 31) },
+                new Dictionary<string, object?> { ["Id"] = 2L, ["f_7"] = new DateTime(2021, 1, 15) },
+                new Dictionary<string, object?> { ["Id"] = 3L, ["f_7"] = new DateTime(2021, 3, 15) }
+            });
+        _recordRepo.CreateAsync(Arg.Any<AppTable>(), Arg.Any<IReadOnlyList<AppField>>(), Arg.Any<IReadOnlyDictionary<long, object?>>(), Arg.Any<System.Data.IDbTransaction?>(), Arg.Any<CancellationToken>(), Arg.Any<Action<PowerBase.Application.Common.Models.SearchIndexMessage>?>())
+            .Returns(Guid.NewGuid());
+
+        await _engine.ExecuteAsync(task, CancellationToken.None);
+
+        await _recordRepo.Received(expectedCreates).CreateAsync(
+            Arg.Is<AppTable>(t => t.Id == 20), Arg.Any<IReadOnlyList<AppField>>(), Arg.Any<IReadOnlyDictionary<long, object?>>(),
+            Arg.Any<System.Data.IDbTransaction?>(), Arg.Any<CancellationToken>(), Arg.Any<Action<PowerBase.Application.Common.Models.SearchIndexMessage>?>());
     }
 
     [Fact]

@@ -173,6 +173,7 @@ public partial class PipelineEngine
                 var localContext = new Dictionary<string, object>(context) { ["steps"] = localSteps, ["_StepSequence"] = sequenceBase + i + 1 };
                 var payloadJson = JsonSerializer.Serialize(localContext);
                 var startedOn = DateTime.UtcNow;
+                await PrefetchReferenceParentDataAsync(create.ConfigJson, payloadJson, paths[i], allSteps, ct);
                 await PrefetchUserTokenDataAsync(create.ConfigJson, payloadJson, paths[i], allSteps, ct);
 
                 var values = new Dictionary<long, object?>();

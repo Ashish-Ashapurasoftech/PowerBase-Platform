@@ -34,6 +34,23 @@ public static class QbTimeZone
         return KNOWN.TryGetValue(label, out var iana) && TimeZoneInfo.TryFindSystemTimeZoneById(iana, out var known) ? known : null;
     }
 
+    /// <summary>
+    /// The app time zone as Quickbase getApp writes it: "(UTC-05:00) Eastern Time (US &amp; Canada)" — the zone's standard
+    /// offset, then its Windows-style name. A stored Quickbase label is returned as is.
+    /// </summary>
+    public static string QbLabel(string? formattingJson)
+    {
+        var id = AppFormattingSettings.GetTimeZone(formattingJson);
+        if (id.TrimStart().StartsWith('(')) return id.Trim();
+        var zone = Resolve(id) ?? TimeZoneInfo.Utc;
+        var known = KNOWN.FirstOrDefault(k => string.Equals(k.Value, zone.Id, StringComparison.OrdinalIgnoreCase)).Key;
+        var name = known
+            ?? (zone.DisplayName.StartsWith('(') && zone.DisplayName.IndexOf(')') is var c and > 0 ? zone.DisplayName[(c + 1)..].Trim() : zone.StandardName);
+        var off = zone.BaseUtcOffset;
+        var prefix = off == TimeSpan.Zero ? "(UTC)" : $"(UTC{(off < TimeSpan.Zero ? "-" : "+")}{off.Duration():hh\\:mm})";
+        return $"{prefix} {name}";
+    }
+
     /// <summary>Quickbase labels whose system display name differs between Windows and Linux.</summary>
     private static readonly Dictionary<string, string> KNOWN = new(StringComparer.OrdinalIgnoreCase)
     {

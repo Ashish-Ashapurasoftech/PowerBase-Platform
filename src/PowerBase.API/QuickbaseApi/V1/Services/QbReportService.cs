@@ -79,6 +79,16 @@ public sealed class QbReportService
         return list;
     }
 
+    /// <summary>
+    /// Quickbase writes the unfiltered List All / List Changes of a table made today as <c>{0.CT.''}</c> (live realm 2026-12-04:
+    /// every new table); tables from older Quickbase apps show "". A table of ours imported from Quickbase (it keeps its Quickbase
+    /// table id) keeps "".
+    /// </summary>
+    public static string DefaultFilter(string filter, string? reportName, AppTable table) =>
+        filter.Length == 0 && string.IsNullOrWhiteSpace(table.QBTableID)
+            && reportName?.Trim() is { } n && (n.Equals("List All", StringComparison.OrdinalIgnoreCase) || n.Equals("List Changes", StringComparison.OrdinalIgnoreCase))
+            ? "{0.CT.''}" : filter;
+
     public async Task<QbReportResponse> GetReportAsync(Guid reportId, Guid tableId, CancellationToken ct)
     {
         var (report, table) = await LoadAsync(reportId, tableId, PermissionCodes.ReportsRead, ct);
@@ -95,9 +105,12 @@ public sealed class QbReportService
         }
 
         var type = QbReportType(report.ReportType, def);
+        // Quickbase report ids are the table's query numbers ("1" List All, "2" List Changes, then 5, 6, ...); every report id
+        // input takes them too. A report without a number (the default-settings record) keeps its Guid.
+        var numbers = Xml.QbXmlQueryActions.QueryNumbers(await _reports.ListByTableIncludingDeletedAsync(table.Id, ct));
         return new QbReportResponse
         {
-            Id = QbIds.Format(report.PublicId),
+            Id = numbers.TryGetValue(report.PublicId, out var number) ? number.ToString(System.Globalization.CultureInfo.InvariantCulture) : QbIds.Format(report.PublicId),
             Name = report.Name,
             Type = type,
             Description = report.Description ?? "",
@@ -106,8 +119,8 @@ public sealed class QbReportService
             Query = new QbReportQuery
             {
                 TableId = QbIds.Format(table.PublicId),
-                Filter = QbQuerySerializer.Serialize(def.FilterTree,
-                    fid => byFid.TryGetValue(fid, out var f) && QbFieldPropertiesBuilder.TypeOf(f).FieldType is "date" or "timestamp") ?? "",
+                Filter = DefaultFilter(QbQuerySerializer.Serialize(def.FilterTree,
+                    fid => byFid.TryGetValue(fid, out var f) && QbFieldPropertiesBuilder.TypeOf(f).FieldType is "date" or "timestamp") ?? "", report.Name, table),
                 FormulaFields = def.ReportFormulas.Select(f => new QbFormulaField(
                     f.Id, f.Name, QbFieldTypeMap.Map(f.TypeCode).FieldType, QbFieldPropertiesBuilder.QbFormula(f.Expression) ?? "", null)).ToList(),
                 Fields = type != "table" ? null
@@ -119,7 +132,7 @@ public sealed class QbReportService
             Properties = Properties(type, def, type == "table" ? SortBy(report.ReportType, def) : null),
             ReportCaching = new Dictionary<string, object?> { ["behavior"] = "table" },
             UsedLast = null,
-            UsedCount = null,
+            UsedCount = 0,
         };
     }
 
@@ -324,7 +337,6 @@ public sealed class QbReportService
         var users = await _userValues.ResolveAsync(table, userFields, rows.Select(r => r.Id).ToList(), ct);
         var userFids = userFields.Select(f => (long)f.Fid!.Value).ToHashSet();
 
-        var fileBase = $"/apps/{await _apps.GetPublicIdByIdAsync(table.AppId, ct)}/files/download";
         var uniqueFieldIds = columns.GroupBy(c => c.FieldId).Where(g => g.Count() == 1).Select(g => g.Key).ToHashSet();
         var data = rows.Select(r =>
         {
@@ -344,7 +356,7 @@ public sealed class QbReportService
                 r.Fields.TryGetValue(col.Key, out var raw);
                 // Quickbase's Date Modified is never empty: a record never edited was last modified when it was created.
                 if (raw is null && isTable && col.FieldId == QbIds.DATE_MODIFIED_FID) raw = r.CreatedOn;
-                cells[key] = new QbCell(isTable ? QbValueFormatter.Format(raw, qbFields[i].Type, fileBase)
+                cells[key] = new QbCell(isTable ? QbValueFormatter.Format(raw, qbFields[i].Type, $"/files/{tableId}/{r.Id}/{col.FieldId}")
                     : qbFields[i].Type == "numeric" ? QbValueFormatter.Format(raw, "numeric") : GroupText(raw));
             }
             return cells;
