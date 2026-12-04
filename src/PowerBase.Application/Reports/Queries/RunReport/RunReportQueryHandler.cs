@@ -436,7 +436,11 @@ public class RunReportQueryHandler
         // future) must resolve to an actual date freshly EVERY time the report runs, not once at
         // save time — so this can't be done client-side when the filter is saved. See
         // ResolveDateValueModeConditions's doc comment for the "today" anchor caveat.
-        filterTree = ResolveDateValueModeConditions(filterTree);
+        // "Today" and "on this day" are the app's: its zone (UTC unless the app chose one) decides which day it is and where a day starts.
+        var appZone = _appRepo is null
+            ? TimeZoneInfo.Utc
+            : PowerBase.Domain.ValueObjects.AppTimeZone.ResolveOrUtc((await _appRepo.GetByIdAsync(table.AppId, ct)).TimeZoneId);
+        filterTree = ResolveDateValueModeConditions(filterTree, appZone, userFieldLookup);
 
         // Runtime filter tree (Advanced builder / per-column filters / the "ask the user"
         // prompt's answers — see table-report-view.component.ts's buildRuntimeFilterTree()),
@@ -455,7 +459,7 @@ public class RunReportQueryHandler
         if (query.RuntimeFilterTree is { Nodes.Count: > 0 })
         {
             var resolvedRuntimeTree = await ResolveUserFieldValuesAsync(query.RuntimeFilterTree, userFieldLookup, _queryContext.UserId, new Dictionary<Guid, long>(), _userRepo, ct, _appUserRepo, table.AppId, _queryContext.UserEmail, _queryContext.UserName);
-            resolvedRuntimeTree = ResolveDateValueModeConditions(resolvedRuntimeTree);
+            resolvedRuntimeTree = ResolveDateValueModeConditions(resolvedRuntimeTree, appZone, userFieldLookup);
             filterTree = filterTree == null
                 ? resolvedRuntimeTree
                 : new FilterGroup { Logic = "and", Nodes = [new FilterNode { Group = filterTree }, new FilterNode { Group = resolvedRuntimeTree }] };
@@ -1996,9 +2000,10 @@ public class RunReportQueryHandler
     /// <summary>Resolves the Date-group's relative value-mode tiers (today/yesterday/tomorrow/
     /// pastDays/futureDays — the "day(s) in the past/future" tiers carry the day count in
     /// cond.Value) into a literal date string, matching the same "resolve one layer above the SQL
-    /// builder" shape as the other resolvers in this file. Anchored to UTC "now" — a known
-    /// simplification, since no per-tenant/app timezone is tracked anywhere else in this codebase
-    /// either. Non-Date-group conditions and any other ValueMode pass through unchanged.
+    /// builder" shape as the other resolvers in this file. "Today" is today in <paramref name="zone"/>, the
+    /// app's time zone (UTC when none is given). With <paramref name="fieldsByFid"/> a whole-day condition on a
+    /// Date &amp; Time field then becomes the exact instants that bound that day in the zone (<see cref="DateFilterZone"/>);
+    /// without it, or for a UTC app, nothing else changes. Non-Date-group conditions and any other ValueMode pass through unchanged.
     ///
     /// during/notDuring conditions (duringCurrent/duringPrevious/duringNext, "count:unit" in
     /// Value — see the frontend's filter-condition-operators.ts) are a special case: unlike every
@@ -2007,18 +2012,20 @@ public class RunReportQueryHandler
     /// ResolveDuringCondition). This is transparent to every downstream consumer of the resolved
     /// tree (the SQL builder, ODataFilterBuilder) since by the time they see it, "during"/
     /// "notDuring" no longer exist — only the gt/gte/lt/lte operators they already support.</summary>
-    public static FilterGroup? ResolveDateValueModeConditions(FilterGroup? group)
+    public static FilterGroup? ResolveDateValueModeConditions(FilterGroup? group, TimeZoneInfo? zone = null,
+        IReadOnlyDictionary<long, AppField>? fieldsByFid = null)
     {
         if (group is null) return null;
-        var today = DateTime.UtcNow.Date;
-        return new FilterGroup
+        var today = zone is null ? DateTime.UtcNow.Date : PowerBase.Domain.ValueObjects.AppTimeZone.LocalToday(zone);
+        var resolved = new FilterGroup
         {
             Logic = group.Logic,
-            Nodes = group.Nodes.Select(n => ResolveDateNode(n, today)).ToList(),
+            Nodes = group.Nodes.Select(n => ResolveDateNode(n, today, zone, fieldsByFid)).ToList(),
         };
+        return DateFilterZone.ToInstants(resolved, fieldsByFid, zone);
     }
 
-    private static FilterNode ResolveDateNode(FilterNode n, DateTime today)
+    private static FilterNode ResolveDateNode(FilterNode n, DateTime today, TimeZoneInfo? zone, IReadOnlyDictionary<long, AppField>? fieldsByFid)
     {
         if (n.Condition is { } cond)
         {
@@ -2027,7 +2034,8 @@ public class RunReportQueryHandler
                 ? new FilterNode { Group = duringGroup }
                 : new FilterNode { Condition = ResolveDateCondition(cond, today) };
         }
-        return new FilterNode { Group = ResolveDateValueModeConditions(n.Group) };
+        // The nested group is resolved against the same anchor; the instants for the whole tree are worked out once, by the outermost call.
+        return new FilterNode { Group = ResolveDateValueModeConditions(n.Group, zone) };
     }
 
     private static FilterCondition ResolveDateCondition(FilterCondition cond, DateTime today)

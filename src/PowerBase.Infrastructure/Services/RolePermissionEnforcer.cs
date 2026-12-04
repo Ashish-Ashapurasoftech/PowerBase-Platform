@@ -16,14 +16,17 @@ public class RolePermissionEnforcer : IRolePermissionEnforcer
     private readonly IAppRolePermissionRepository _permRepo;
     private readonly IRecordRepository _recordRepo;
     private readonly IUserRepository _userRepo;
+    private readonly IAppRepository? _appRepo;
 
     public RolePermissionEnforcer(
         IQueryContext queryContext,
         IAppUserRepository appUserRepo,
         IAppRolePermissionRepository permRepo,
         IRecordRepository recordRepo,
-        IUserRepository userRepo)
+        IUserRepository userRepo,
+        IAppRepository? appRepo = null)
     {
+        _appRepo = appRepo;
         _queryContext = queryContext;
         _appUserRepo = appUserRepo;
         _permRepo = permRepo;
@@ -317,7 +320,9 @@ public class RolePermissionEnforcer : IRolePermissionEnforcer
         var pruned = PruneGroup(stored, byFieldId);
         if (pruned is null) return null;
 
-        var resolved = RunReportQueryHandler.ResolveDateValueModeConditions(pruned);
+        // A role's "today" and "on this day" are the app's: its zone says which day it is and where a day starts.
+        var zone = _appRepo is null ? TimeZoneInfo.Utc : PowerBase.Domain.ValueObjects.AppTimeZone.ResolveOrUtc((await _appRepo.GetByIdAsync(appId, ct)).TimeZoneId);
+        var resolved = RunReportQueryHandler.ResolveDateValueModeConditions(pruned, zone, byFieldId);
         return await RunReportQueryHandler.ResolveUserFieldValuesAsync(
             resolved, byFieldId, _queryContext.UserId, new Dictionary<Guid, long>(), _userRepo, ct,
             appUserRepo: _appUserRepo, appId: appId,

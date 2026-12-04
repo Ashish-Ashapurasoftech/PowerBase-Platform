@@ -691,7 +691,8 @@ public sealed class RelationalProjector : IRelationalProjector
                 inMemory = inMemory || keys.Sources.Values.Any(key => SummaryEncryptionGuard.IsEncrypted(app, key));
             }
             // A condition on a looked-up User field resolves its picked user like one on the child's own.
-            filter = await ResolveCriteriaValuesAsync(filter, SummaryLookupSources.WithSourceTypes(childFieldsByFid, criteriaLookupSources), ct);
+            filter = await ResolveCriteriaValuesAsync(filter, SummaryLookupSources.WithSourceTypes(childFieldsByFid, criteriaLookupSources),
+                PowerBase.Domain.ValueObjects.AppTimeZone.ResolveOrUtc(app?.TimeZoneId), ct);
             var parentScope = new ParentFieldScope(table.Id, refFid, tableFieldsByFid) { ComputedValues = computedParentValues };
             // A Formula / child Summary target — or a lookup of one ("Dept - Min of Salary") — has no column: it is
             // worked out per child record and its values aggregated in memory, as the type that field returns.
@@ -1440,13 +1441,13 @@ public sealed class RelationalProjector : IRelationalProjector
     /// read, so "this week" keeps moving. "is the current user" resolves to whoever is reading
     /// the summary (so two users can see different values); with no known user it matches nobody.</summary>
     private async Task<FilterGroup?> ResolveCriteriaValuesAsync(
-        FilterGroup? filter, IReadOnlyDictionary<long, AppField> childFieldsByFid, CancellationToken ct)
+        FilterGroup? filter, IReadOnlyDictionary<long, AppField> childFieldsByFid, TimeZoneInfo zone, CancellationToken ct)
     {
         if (filter is null) return null;
         var currentUserId = _queryContext.UserId > 0 ? _queryContext.UserId : -1;
         var resolved = await RunReportQueryHandler.ResolveUserFieldValuesAsync(
             filter, childFieldsByFid, currentUserId, _userIdsByPublicId, _userRepo, ct);
-        return RunReportQueryHandler.ResolveDateValueModeConditions(resolved);
+        return RunReportQueryHandler.ResolveDateValueModeConditions(resolved, zone, childFieldsByFid);
     }
 
     private static bool HasParentFieldCondition(FilterGroup? group) =>

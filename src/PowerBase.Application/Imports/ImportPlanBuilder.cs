@@ -233,7 +233,9 @@ public sealed class ImportPlanBuilder(
         if (cfg.Conditions is { Nodes.Count: > 0 }) combined.Nodes.Add(new() { Group = cfg.Conditions });
         if (sourceAccess?.ViewFilter is not null) combined.Nodes.Add(new() { Group = sourceAccess.ViewFilter });
         if (cfg.ChangedSinceUtc is { } since && file is null) combined.Nodes.Add(new() { Group = CreatedOrChangedAfter(since) });
-        var resolved = combined.Nodes.Count == 0 ? null : await ResolveAsync(combined, sourceFields, ct);
+        // "Today" and "on this day" in the source's filter are the source table's app's: its zone (the destination's for a file).
+        var sourceZone = file is null && source.AppId != destination.AppId ? await AppZoneAsync(source.AppId, zone, ct) : zone;
+        var resolved = combined.Nodes.Count == 0 ? null : await ResolveAsync(combined, sourceFields, sourceZone, ct);
         // A file's rows are never filtered by SQL: every condition on a file's columns is checked on each row as it is read.
         var rowFids = sourceFields.Where(f => f.Fid.HasValue && (file is not null || PhysicalNaming.IsComputedTypeCode(f.TypeCode) || f.IsEncrypted))
             .Select(f => (long)f.Fid!.Value).ToHashSet();
@@ -248,7 +250,7 @@ public sealed class ImportPlanBuilder(
         if (cfg.TableConditions is { Nodes.Count: > 0 })
         {
             ValidateConditions(cfg.TableConditions, visibleSource);
-            var own = await ResolveAsync(cfg.TableConditions, sourceFields, ct);
+            var own = await ResolveAsync(cfg.TableConditions, sourceFields, sourceZone, ct);
             tableFilter = new ImportRowFilter(own, sourceFields);
             CollectFids(own, tableFids);
         }
@@ -507,6 +509,13 @@ public sealed class ImportPlanBuilder(
         mappings.Where(m => m.Kind == ImportMappingSource.Dynamic && m.Source?.Fid is not null && (m.DateFormat is not null || m.TimeFormat is not null))
             .GroupBy(m => m.Source!.Fid!.Value)
             .ToDictionary(g => g.Key, g => new ImportColumnFormat(g.First().Destination.TypeCode, g.First().DateFormat, g.First().TimeFormat));
+
+    private async Task<TimeZoneInfo> AppZoneAsync(long appId, TimeZoneInfo fallback, CancellationToken ct)
+    {
+        if (apps is null) return fallback;
+        try { return PowerBase.Domain.ValueObjects.AppTimeZone.ResolveOrUtc(await apps.GetTimeZoneIdByIdAsync(appId, ct)); }
+        catch (NotFoundException) { return fallback; }
+    }
 
     /// <summary>The time zone of the app the destination table is in; UTC when it cannot be read.</summary>
     private async Task<TimeZoneInfo> DestinationZoneAsync(Guid destinationTableId, CancellationToken ct)
@@ -769,9 +778,10 @@ public sealed class ImportPlanBuilder(
 
     /// <summary>Turns run-relative values into literals: today/yesterday/past-N-days, "is during …" ranges, "is current
     /// user" and picked users (sent as public ids, stored as row ids).</summary>
-    private async Task<FilterGroup> ResolveAsync(FilterGroup group, IReadOnlyList<AppField> sourceFields, CancellationToken ct)
+    private async Task<FilterGroup> ResolveAsync(FilterGroup group, IReadOnlyList<AppField> sourceFields, TimeZoneInfo zone, CancellationToken ct)
     {
-        var dated = RunReportQueryHandler.ResolveDateValueModeConditions(group)!;
+        var dated = RunReportQueryHandler.ResolveDateValueModeConditions(group, zone,
+            sourceFields.Where(f => f.Fid.HasValue).GroupBy(f => (long)f.Fid!.Value).ToDictionary(g => g.Key, g => g.First()))!;
         var userFids = sourceFields.Where(f => f.Fid.HasValue && f.TypeCode is "User" or "MultiUser").Select(f => (long)f.Fid!.Value).ToHashSet();
         return await ResolveUsersAsync(dated, userFids, new Dictionary<Guid, long>(), ct);
     }

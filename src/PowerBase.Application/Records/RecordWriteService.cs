@@ -171,7 +171,7 @@ public sealed class RecordWriteService : IRecordWriteService
         // human key is resolved to the parent row Id here.
         var refOverrides = await ReferenceWriteValidator.ValidateAsync(
             fields, fieldValues, _tableRepo, _fieldRepo, _recordRepo, _relRepo, ct, existingByFid,
-            new ReferenceFilterUsers(_userRepo, _appUserRepo));
+            new ReferenceFilterUsers(_userRepo, _appUserRepo, TimeZone: appZone));
 
         var effectiveValues = new Dictionary<long, object?>(fieldValues);
         foreach (var kvp in refOverrides)
@@ -190,7 +190,7 @@ public sealed class RecordWriteService : IRecordWriteService
             foreach (var kvp in effectiveValues) recordAfterWrite[kvp.Key] = kvp.Value;
             foreach (var (fid, parentRecordId) in await CalculatedReferenceResolver.ResolveAsync(
                          table, fields, recordAfterWrite, effectiveValues.Keys.ToList(), _tableRepo, _fieldRepo, _recordRepo, _relRepo, _engine, ct,
-                         new ReferenceFilterUsers(_userRepo, _appUserRepo), appZone))
+                         new ReferenceFilterUsers(_userRepo, _appUserRepo, TimeZone: appZone), appZone))
                 effectiveValues[fid] = parentRecordId;
         }
 

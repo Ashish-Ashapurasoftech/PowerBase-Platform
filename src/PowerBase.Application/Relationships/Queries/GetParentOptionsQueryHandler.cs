@@ -37,6 +37,11 @@ public class GetParentOptionsQueryHandler
     private readonly IAppUserRepository? _appUserRepo;
     private readonly Compute.IMaterializedFieldState? _materialized;
     private readonly Records.IQueryPlanGuard? _queryGuard;
+    private readonly IAppRepository? _appRepo;
+
+    /// <summary>The app's time zone, which decides what "today" means in a dropdown's relative-date filter (UTC when unknown).</summary>
+    private async Task<TimeZoneInfo> ZoneAsync(long appId, CancellationToken ct) =>
+        _appRepo is null ? TimeZoneInfo.Utc : PowerBase.Domain.ValueObjects.AppTimeZone.ResolveOrUtc((await _appRepo.GetByIdAsync(appId, ct)).TimeZoneId);
 
     private async Task<IReadOnlySet<long>?> ReadyFieldIdsAsync(CancellationToken ct) =>
         _materialized is null ? null : await _materialized.ReadyFieldIdsAsync(ct);
@@ -60,8 +65,10 @@ public class GetParentOptionsQueryHandler
         IUserRepository? userRepo = null,
         IAppUserRepository? appUserRepo = null,
         Compute.IMaterializedFieldState? materialized = null,
-        Records.IQueryPlanGuard? queryGuard = null)
+        Records.IQueryPlanGuard? queryGuard = null,
+        IAppRepository? appRepo = null)
     {
+        _appRepo = appRepo;
         _queryGuard = queryGuard;
         _materialized = materialized;
         _queryContext = queryContext;
@@ -145,7 +152,7 @@ public class GetParentOptionsQueryHandler
         var filters = await ReferenceFilterResolver.BuildAsync(
             FormulaTypeMap.ParseReferenceSettings(referenceField?.Settings), childFields, parentFields,
             filterValues ?? new Dictionary<int, string?>(), _tableRepo, _fieldRepo, ct, _queryContext.UserId, _relRepo, _recordRepo,
-            _userRepo is null ? null : new ReferenceFilterUsers(_userRepo, _appUserRepo, _queryContext.UserEmail, _queryContext.UserName));
+            _userRepo is null ? null : new ReferenceFilterUsers(_userRepo, _appUserRepo, _queryContext.UserEmail, _queryContext.UserName, await ZoneAsync(parent.AppId, ct)));
 
         // Offer only the parent records the user's role may view: the picker must not reveal records hidden by
         // the parent table's Custom Rules / Own records scope (or any record of a table the role cannot view).
@@ -366,7 +373,8 @@ public class GetParentOptionsQueryHandler
                 tree, fieldLookup, _queryContext.UserId, new Dictionary<Guid, long>(), _userRepo, ct,
                 _appUserRepo, parent.AppId, _queryContext.UserEmail, _queryContext.UserName);
         }
-        tree = RunReportQueryHandler.ResolveDateValueModeConditions(tree);
+        tree = RunReportQueryHandler.ResolveDateValueModeConditions(tree, await ZoneAsync(parent.AppId, ct),
+            parentFields.Where(f => f.Fid.HasValue).GroupBy(f => (long)f.Fid!.Value).ToDictionary(g => g.Key, g => g.First()));
 
         // Conditions on physical fields run in SQL; conditions on Formula/Lookup/Summary fields have no column, so the rows
         // passing the whole tree are worked out in memory (the same path a role's Custom Rules take).
