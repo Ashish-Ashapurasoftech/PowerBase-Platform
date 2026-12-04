@@ -266,7 +266,7 @@ public static class QblPipelineConverter
 
     // ------------------------------------------------------------------------------------------------------------------------
 
-    private sealed record QblFieldInfo(string AppRef, string TableRef, string FieldRef, int? SourceId, string Label, string Type)
+    private sealed record QblFieldInfo(string AppRef, string TableRef, string FieldRef, int? SourceId, string Label, string Type, string? ParentTable = null, int? ParentPerson = null)
     {
         public bool IsBuiltIn => QblFieldTypeMap.SystemFieldTypes.Contains(Type);
         public bool IsAddressPart => QblFieldTypeMap.AddressSubComponentTypes.Contains(Type);
@@ -311,7 +311,8 @@ public static class QblPipelineConverter
                         var label = Scalar(fieldNode.Properties, "Label");
                         if (string.IsNullOrWhiteSpace(label))
                             label = (fieldRef.StartsWith("$Field_", StringComparison.Ordinal) ? fieldRef["$Field_".Length..] : fieldRef.TrimStart('$')).Replace('_', ' ');
-                        fields[fieldRef] = new QblFieldInfo(appRef, tableRef, fieldRef, fieldNode.SourceId, label, fieldNode.Type);
+                        fields[fieldRef] = new QblFieldInfo(appRef, tableRef, fieldRef, fieldNode.SourceId, label, fieldNode.Type, Scalar(fieldNode.Properties, "PbParentTable"),
+                            int.TryParse(Scalar(fieldNode.Properties, "PbParentPerson"), System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out var person) ? person : null);
 
                         if (fieldNode.Type == "QB::Field::Address")
                             foreach (var (property, key) in QblFieldTypeMap.AddressSubComponentPropertyToKey)
@@ -438,6 +439,44 @@ public static class QblPipelineConverter
         private readonly Dictionary<string, SourceStep> _byId = new(StringComparer.Ordinal);
         private readonly IReadOnlyDictionary<string, string> _accountChannels = accountChannels;
         private readonly IReadOnlyDictionary<string, string> _accountAliases = accountAliases;
+        private HashSet<string>? _mentionedKeys;
+
+        /// <summary>Every field key the pipeline names anywhere (filter fields, input names, {{step.key}} tokens), letters and
+        /// digits only. A field whose label gives one of them is claimed by that key.</summary>
+        public HashSet<string> MentionedKeys
+        {
+            get
+            {
+                if (_mentionedKeys is not null) return _mentionedKeys;
+                var keys = new HashSet<string>(StringComparer.Ordinal);
+                void AddKey(string key) => keys.Add(NormalizeKey(key).Replace("_", "", StringComparison.Ordinal));
+                void Walk(object? value)
+                {
+                    switch (value)
+                    {
+                        case string s:
+                            foreach (Match m in Regex.Matches(s, @"\b[A-Za-z][A-Za-z0-9]*\.([A-Za-z][A-Za-z0-9_]*)"))
+                                if (s.Contains("{{", StringComparison.Ordinal) || s.Contains("{%", StringComparison.Ordinal)) AddKey(m.Groups[1].Value);
+                            break;
+                        case IReadOnlyDictionary<string, object?> d:
+                            foreach (var (k, v) in d)
+                            {
+                                if (k == "Field" && v is string field && !field.Contains('.', StringComparison.Ordinal)) AddKey(field);
+                                if (k == "Inputs" && v is IReadOnlyDictionary<string, object?> inputs)
+                                    foreach (var name in inputs.Keys) AddKey(name);
+                                Walk(v);
+                            }
+                            break;
+                        case QblResourceNode n: Walk(n.Properties); break;
+                        case System.Collections.IEnumerable list:
+                            foreach (var item in list) Walk(item);
+                            break;
+                    }
+                }
+                foreach (var step in _all) Walk(step.Node.Properties);
+                return _mentionedKeys = keys;
+            }
+        }
 
         public PblPipeline Read()
         {
@@ -1046,7 +1085,7 @@ public static class QblPipelineConverter
 
             /// <summary>A field named by key (<c>Employee_Name</c>, <c>name</c>, <c>id</c>) in <paramref name="table"/>. Fields that
             /// <paramref name="owner"/> lists in its <paramref name="preferSource"/> data source win over other fields with the same key.</summary>
-            private QblFieldInfo? FieldByKey((string App, string Table) table, string key, SourceStep? owner = null, string? preferSource = null, bool writable = false)
+            private QblFieldInfo? FieldByKey((string App, string Table) table, string key, SourceStep? owner = null, string? preferSource = null, bool writable = false, string? detail = null)
             {
                 // A step that sets fields lists only fields it can write: Quickbase numbers the keys of those alone ("DSSWeek" formula
                 // and "DSS Week" text: the input Dss_Week is the text field). A calculated field is the answer only when no writable one is.
@@ -1054,13 +1093,13 @@ public static class QblPipelineConverter
                 {
                     var all = reader.Index.Fields(table.App, table.Table);
                     var writableFields = all.Where(f => !f.IsComputed).ToList();
-                    if (writableFields.Count < all.Count() && FieldByKeyIn(writableFields, key, owner, preferSource) is { } found)
+                    if (writableFields.Count < all.Count() && FieldByKeyIn(writableFields, key, owner, preferSource, detail) is { } found)
                         return found;
                 }
-                return FieldByKeyIn(reader.Index.Fields(table.App, table.Table), key, owner, preferSource);
+                return FieldByKeyIn(reader.Index.Fields(table.App, table.Table), key, owner, preferSource, detail);
             }
 
-            private QblFieldInfo? FieldByKeyIn(IEnumerable<QblFieldInfo> fields, string key, SourceStep? owner, string? preferSource)
+            private QblFieldInfo? FieldByKeyIn(IEnumerable<QblFieldInfo> fields, string key, SourceStep? owner, string? preferSource, string? detail = null)
             {
                 if (BuiltInKeys.TryGetValue(key, out var builtInType) && fields.Where(f => f.Type == builtInType).ToList() is [var builtIn])
                     return builtIn;
@@ -1072,6 +1111,9 @@ public static class QblPipelineConverter
                     // Quickbase keys drop the separators of some labels ("TCheckbox" → T_Checkbox): compare letters and digits only.
                     var compact = wanted.Replace("_", "", StringComparison.Ordinal);
                     candidates = fields.Where(f => !f.IsAddressPart && NormalizeKey(f.Label).Replace("_", "", StringComparison.Ordinal) == compact).ToList();
+                    // A key cannot start with a digit, so Quickbase puts "n" before one: "14DaysBeforeSession" → n14_days_before_session.
+                    if (candidates.Count == 0 && Regex.IsMatch(compact, @"^n\d"))
+                        candidates = fields.Where(f => !f.IsAddressPart && NormalizeKey(f.Label).Replace("_", "", StringComparison.Ordinal) == compact[1..]).ToList();
                 }
                 // Quickbase keys fields by label; when labels give the same key ("DSP Address" / "DSP - Address", "ID" next to the
                 // built-in id) the field with the lowest id gets the plain key and the next ones key_0, key_1, … (a built-in field
@@ -1083,6 +1125,10 @@ public static class QblPipelineConverter
                     var ordered = SameKeyInOrder(fields, stem);
                     var index = int.Parse(numbered.Groups[2].Value, System.Globalization.CultureInfo.InvariantCulture) + 1;
                     if (ordered.Count > index) candidates = [ordered[index]];
+                    // The other field that took the plain key is not in this app any more, so the numbering cannot be counted: the
+                    // field of that name the step selected in Quickbase (by id) is the one.
+                    else if (ListedFields(owner, preferSource) is { Count: > 0 } listedIds && ordered.Where(f => listedIds.Contains(f.FieldRef)).ToList() is [var selectedOne])
+                        candidates = [selectedOne];
                 }
                 // The plain key of labels that share it belongs to the first of them (built-in, then lowest field id).
                 if (candidates.Count >= 1 && SameKeyInOrder(fields, wanted) is { Count: > 1 } sameKey && sameKey.All(f => f.SourceId is not null || f.IsBuiltIn))
@@ -1098,7 +1144,74 @@ public static class QblPipelineConverter
                     var listed = refs.OfType<QblRef>().Select(r => r["Field"]).ToHashSet(StringComparer.Ordinal);
                     candidates = candidates.Where(c => listed.Contains(c.FieldRef)).ToList();
                 }
+                // The label names a field the step did not select in Quickbase, while one it did select is that key renamed: the
+                // selected field id wins (a label is a hint, the id is the field).
+                if (candidates.Count == 1 && ListedFields(owner, preferSource) is { Count: > 0 } selected && !selected.Contains(candidates[0].FieldRef)
+                    && RenamedListedField(fields, wanted, owner, preferSource) is { } byId)
+                {
+                    reader.Note(source, "PIPELINE_FIELD_MATCHED_BY_SELECTION", $"Key '{key}' matches the label of '{candidates[0].Label}', which the step did not select in Quickbase; it is the selected field '{byId.Label}'.", changesExecution: false);
+                    return byId;
+                }
+                if (candidates.Count == 0 && RenamedListedField(fields, wanted, owner, preferSource, detail) is { } renamed)
+                {
+                    reader.Note(source, "PIPELINE_FIELD_MATCHED_BY_SELECTION", $"Key '{key}' names no field by label; it is the field '{renamed.Label}' the step selected in Quickbase (the label was renamed after the PowerFlow was built).", changesExecution: false);
+                    return renamed;
+                }
                 return candidates.Count == 1 ? candidates[0] : null;
+            }
+
+            /// <summary>Quickbase keeps a step's field key when the field's label is renamed later ("Add New DSS" → "Add New DSP" still
+            /// reads <c>add_new_dss</c>), while the step's own field list keeps the field id. The key then belongs to the one field of
+            /// that list whose label is clearly the closest to it (a few letters apart, no other field as close).</summary>
+            private QblFieldInfo? RenamedListedField(IEnumerable<QblFieldInfo> fields, string wanted, SourceStep? owner, string? preferSource, string? detail = null)
+            {
+                if (ListedFields(owner, preferSource) is not { Count: > 0 } listed) return null;
+                var compact = wanted.Replace("_", "", StringComparison.Ordinal);
+                if (compact.Length < 4) return null;
+                // By field id: of the field ids the step selected in Quickbase, those whose label another key of the pipeline names
+                // are taken; when exactly one is left, the key is that field.
+                var mentioned = reader.MentionedKeys;
+                var free = fields.Where(f => !f.IsAddressPart && listed.Contains(f.FieldRef)
+                    && !mentioned.Contains(NormalizeKey(f.Label).Replace("_", "", StringComparison.Ordinal))).ToList();
+                if (wanted.Contains('.', StringComparison.Ordinal)) return null;
+                string Label(QblFieldInfo f) => NormalizeKey(f.Label).Replace("_", "", StringComparison.Ordinal);
+                var scored = free
+                    .Select(f => (Field: f, Distance: EditDistance(Label(f), compact)))
+                    .OrderBy(x => x.Distance).ToList();
+                var limit = Math.Max(1, Math.Min(3, compact.Length / 5));
+                if (scored.Count > 0 && scored[0].Distance <= limit && (scored.Count == 1 || scored[1].Distance > scored[0].Distance + 1))
+                    return scored[0].Field;
+                // A label lengthened after the key was made ("Transcript" → "Transcript (High School Diploma or BA)"): the one
+                // selected field whose label starts with the whole key.
+                if (compact.Length >= 6 && free.Where(f => Label(f).StartsWith(compact, StringComparison.Ordinal)).ToList() is [var longer])
+                    return longer;
+                // The key reads a file's or a person's detail (insurance_card.file_name): the one field of that kind the step
+                // selected. Another key may name the same field by its new label ({{aa.file_attachment.browser_url}} next to the
+                // filter's old insurance_card), so every selected field counts here.
+                var kind = detail is null ? null
+                    : FileDetails.Contains(detail) ? (Func<QblFieldInfo, bool>)(f => f.Type == "QB::Field::FileAttachment")
+                    : UserDetails.Contains(detail) ? f => UserFieldTypes.Contains(f.Type)
+                    : null;
+                if (kind is not null && fields.Where(f => !f.IsAddressPart && listed.Contains(f.FieldRef)).Where(kind).ToList() is [var ofKind])
+                    return ofKind;
+                return null;
+            }
+
+            private static int EditDistance(string a, string b)
+            {
+                var row = Enumerable.Range(0, b.Length + 1).ToArray();
+                for (var i = 1; i <= a.Length; i++)
+                {
+                    var prev = row[0];
+                    row[0] = i;
+                    for (var j = 1; j <= b.Length; j++)
+                    {
+                        var cur = row[j];
+                        row[j] = Math.Min(Math.Min(row[j] + 1, row[j - 1] + 1), prev + (a[i - 1] == b[j - 1] ? 0 : 1));
+                        prev = cur;
+                    }
+                }
+                return row[b.Length];
             }
 
             private static HashSet<string>? ListedFields(SourceStep? owner, string? source)
@@ -1246,6 +1359,19 @@ public static class QblPipelineConverter
             /// does: a checkbox is a boolean (False when empty), a date or date/time is a UTC datetime.</summary>
             private string? _lastFieldType;
 
+            /// <summary>The parent table of the Reference a value is being converted for (a write into it or a comparison with it):
+            /// a person read through a reference to that same parent is the reference itself.</summary>
+            private string? _sameParentReference;
+
+            private object TextForReference(object? raw, string where, string? parentTable)
+            {
+                // Only a value that is exactly one token ({{x.related.email}}) is the person; mixed text is not.
+                var whole = raw?.ToString()?.Trim() is { } t && TokenPattern.Matches(t) is { Count: 1 } m && m[0].Length == t.Length;
+                _sameParentReference = whole ? parentTable : null;
+                try { return Text(raw, where); }
+                finally { _sameParentReference = null; }
+            }
+
             private static string? JinjaKind(string? fieldType) => fieldType switch
             {
                 "QB::Field::Checkbox" or "QB::Field::Checkbox::Formula" => "bool",
@@ -1311,7 +1437,7 @@ public static class QblPipelineConverter
                     var mapped = keys switch
                     {
                         ["status"] => "_metadata.status_code",
-                        ["content"] => "_metadata.body.text",
+                        ["content"] or ["body"] => "_metadata.body.text",
                         ["headers", ..] => "_metadata.response_headers" + string.Concat(keys.Skip(1).Select(k => "." + k)),
                         ["json", .. var rest] when rest.Length > 0 => string.Join('.', rest),
                         _ => null,
@@ -1351,7 +1477,7 @@ public static class QblPipelineConverter
                 else
                     return $"reading '{string.Join('.', keys)}' from step '{target.Name}' ({target.Label}) has not been verified for import";
 
-                var field = FieldByKey(target.Table!.Value, key, target, "export_fields");
+                var field = FieldByKey(target.Table!.Value, key, target, "export_fields", detail: keys.Length == 2 ? keys[1] : null);
                 // One part of an address ({{ad.t_address_city}}) reads that part: {{steps.ref_ad.fid_N.city}}.
                 if (field is null && keys.Length == 1 && AddressPart(target.Table!.Value, key) is { } addressPart
                     && reader.Index.AddressOf(addressPart) is { } address && reader.Index.PartKey(addressPart) is { } partKey)
@@ -1371,6 +1497,26 @@ public static class QblPipelineConverter
                 if (keys.Length == 2 && UserFieldTypes.Contains(field.Type) && UserDetails.Contains(keys[1]))
                 {
                     parts = [prefix, Value(field), $".{keys[1]}}}}}"];
+                    return null;
+                }
+                // Quickbase relates a table to a User-keyed parent through a User field and reads the person ({{a.related_x.email}});
+                // PowerBase keeps that as a Reference to the parent's record. Where the value only goes into another Reference to the
+                // same parent (a write into it, or a comparison with one), the person and the record are the same thing: the
+                // reference itself is used.
+                if (keys.Length == 2 && keys[1] is "email" or "id" && field.ParentTable is { } parentTable && _sameParentReference == parentTable)
+                {
+                    reader.Note(source, "PIPELINE_REFERENCE_PERSON_AS_RECORD", $"'{string.Join('.', keys)}' of step '{target.Name}' ({target.Label}) is read as the reference '{field.Label}' itself: PowerBase keeps the related person as a reference to the same parent records.", changesExecution: false);
+                    parts = [prefix, Value(field), "}}"];
+                    return null;
+                }
+                // Anywhere else the person is read through the parent record: the parent table's person field (its User key), as
+                // {{steps.ref.fid_R.fid_P}} (the user, for .id) or {{steps.ref.fid_R.fid_P.email}}.
+                if (keys.Length == 2 && UserDetails.Contains(keys[1]) && field.ParentPerson is int person)
+                {
+                    reader.Note(source, "PIPELINE_REFERENCE_PERSON_THROUGH_PARENT", $"'{string.Join('.', keys)}' of step '{target.Name}' ({target.Label}) is read through the reference '{field.Label}': the person of its parent record.", changesExecution: false);
+                    var part = keys[1] == "id" ? $"fid_{person}" : $"fid_{person}.{keys[1]}";
+                    parts = [prefix, Value(field) with { Part = part }, "}}"];
+                    _lastFieldType = keys[1] == "id" ? "QB::Field::User" : "QB::Field::Text";
                     return null;
                 }
                 // A file field's File transfer handle, Browser url, File name or File size: {{steps.ref.fid_N.file_name}}.
@@ -1482,7 +1628,11 @@ public static class QblPipelineConverter
                         reader.Note(source, "PIPELINE_COMPUTED_FIELD_WRITE", $"Input '{key}' writes to '{field.Label}', a calculated field (formula, lookup or summary) that PowerFlows cannot set; the write was left out.", changesExecution: true);
                         continue;
                     }
-                    result.Add((Value(field), Text(raw, $"Value of '{key}'")));
+                    result.Add((Value(field), TextForReference(raw, $"Value of '{key}'", field.ParentTable)));
+                    // Quickbase's Update Record can set any field of the record it acts on; PowerFlows sets only fields that record's
+                    // step outputs, so a field written here is added to that step's fields (as for fields a later step reads).
+                    if (source.Subtype == "update-record" && owner is not null && !field.IsBuiltIn)
+                        reader.Referenced(owner, field);
                 }
                 return result;
             }
@@ -1598,13 +1748,13 @@ public static class QblPipelineConverter
                     return null;
                 }
                 var key = Scalar(expression, "Field");
-                var field = key is null || source.Table is null ? null : FieldByKey(source.Table.Value, key);
+                var field = key is null || source.Table is null ? null : FieldByKey(source.Table.Value, key, source, "export_fields");
                 string? detail = null;
                 // "user.email" / "user.id": a person detail of a User field, as the PowerFlows filter reads it (fid_N.email).
                 // "file.file_name": the file's name — a File field is filtered by the names of its files.
                 if (field is null && key is not null && source.Table is not null && key.LastIndexOf('.') is var dot and > 0)
                 {
-                    var owner = FieldByKey(source.Table.Value, key[..dot]);
+                    var owner = FieldByKey(source.Table.Value, key[..dot], source, "export_fields", detail: key[(dot + 1)..]);
                     var sub = key[(dot + 1)..];
                     if (owner is not null && UserFieldTypes.Contains(owner.Type) && UserDetails.Contains(sub)) { field = owner; detail = sub; }
                     else if (owner is not null && owner.Type == "QB::Field::FileAttachment" && sub == "file_name") field = owner;
@@ -1658,17 +1808,43 @@ public static class QblPipelineConverter
                 // "metadata.a.record.previous.status": the field before the change, which is its own token ({{metadata.a…}}), not a
                 // field of the tested step.
                 var isMetadata = key.StartsWith("metadata.", StringComparison.Ordinal);
-                var left = Text(isMetadata ? $"{{{{{key}}}}}" : $"{{{{{targetId}.{key}}}}}", "Condition field");
+                // related_x.email compared with another step's related_y.email, both References to the same parent: compare the
+                // references (see TokenProblem).
+                var personParent = isMetadata ? null : SamePersonParent(tested, key, expression);
+                var left = TextForReference(isMetadata ? $"{{{{{key}}}}}" : $"{{{{{targetId}.{key}}}}}", "Condition field", personParent);
                 if (left is string { Length: 0 })
                     return null;
                 var fieldKey = isMetadata && key.Split('.') is { Length: >= 5 } metaParts && metaParts[2] == "record" && metaParts[3] == "previous" ? metaParts[4] : key;
                 var field = tested.Table is null ? null : FieldByKey(tested.Table.Value, fieldKey, tested, "export_fields");
-                if (MapOperator(expression, FilterCategory(field?.Type, expression), forCondition: true, field?.Type) is not var (op, value))
+                (string Op, object Value)? mappedOp;
+                _sameParentReference = personParent;
+                try { mappedOp = MapOperator(expression, FilterCategory(field?.Type, expression), forCondition: true, field?.Type); }
+                finally { _sameParentReference = null; }
+                if (mappedOp is not var (op, value))
                     return null;
                 return new Dictionary<string, object?>(StringComparer.Ordinal)
                 {
                     ["type"] = "rule", ["left"] = left, ["op"] = op, ["right"] = value,
                 };
+            }
+
+            /// <summary>The parent table when a condition compares <c>tested.related_x.email|id</c> with exactly one token
+            /// <c>{{s.related_y.email|id}}</c> (same detail) and both fields are References to that same parent; otherwise null.</summary>
+            private string? SamePersonParent(SourceStep tested, string key, IReadOnlyDictionary<string, object?> expression)
+            {
+                var parts = key.Split('.');
+                if (parts.Length != 2 || parts[1] is not ("email" or "id") || tested.Table is null) return null;
+                var op = Scalar(expression, "Operator")?.TrimStart('!');
+                var leftField = FieldByKey(tested.Table.Value, parts[0], tested, "export_fields");
+                if (leftField?.ParentTable is not { } parent) return null;
+                // "the related person is set / empty" is "the reference is set / empty".
+                if (op is "set" or "exists" or "empty") return parent;
+                if (op is not ("equals" or "is")) return null;
+                var raw = Scalar(expression, "Value")?.Trim();
+                if (raw is null || PathToken.Match(raw.TrimStart('{').TrimEnd('}')) is not { Success: true } m || !raw.StartsWith("{{") || !raw.EndsWith("}}")) return null;
+                var rightKeys = m.Groups[2].Value.TrimStart('.').Split('.');
+                if (rightKeys.Length != 2 || rightKeys[1] != parts[1] || !reader._byId.TryGetValue(m.Groups[1].Value, out var other) || other.Table is null) return null;
+                return FieldByKey(other.Table.Value, rightKeys[0], other, "export_fields")?.ParentTable == parent ? parent : null;
             }
 
             /// <summary>Quickbase "Search returned records / returned none" → the Search's record count ({{steps.x.count}}, which the
@@ -1756,9 +1932,13 @@ public static class QblPipelineConverter
                 // with its exact opposite, so "!less" is "greater than or equal" and "!before" is "on or after".
                 var negated = op.StartsWith('!');
                 var name = negated ? op[1..] : op;
+                // "equals ''" is Quickbase's "is empty" (and "!equals ''" "is not empty").
+                var blankValue = raw is null || (raw is string rs && rs.Length == 0);
                 (string Op, bool Unary)? mapped = name switch
                 {
                     "is" when flag is { } value => ((value != negated) ? "is_true" : "is_false", true),
+                    "equals" or "is" when blankValue && category != "BOOLEAN" =>
+                        negated ? (Pick("is-not-empty", "is_not_blank"), true) : (Pick("is-empty", "is_blank"), true),
                     "equals" or "is" or "on_date" => negated ? (Pick("is-not", "not-equals"), false) : (Pick("is", "equals"), false),
                     "contains" => (negated ? "not-contains" : "contains", false),
                     "starts" => (negated ? "not-starts-with" : "starts-with", false),
@@ -2166,6 +2346,15 @@ public static class QblPipelineConverter
                         continue;
                     }
                     destinationFields.Add(destinationField);
+                }
+                // A destination pair no source field reached: the source table (or some of its fields) is not in the file, so its
+                // fields' names — which the pairs are named after — are unknown. Pairing by position would be a guess (Quickbase lists
+                // the pairs alphabetically, not in the source fields' order): the step already needs its source and fields chosen.
+                var unpaired = source.DataSources.Keys.Where(k => k.StartsWith("qb_field_for_", StringComparison.Ordinal) && !_usedSources.Contains(k)).ToList();
+                if (unpaired.Count > 0)
+                {
+                    foreach (var key in unpaired) _usedSources.Add(key);
+                    Incomplete("PIPELINE_COPY_PAIRS_UNREAD", $"The destination fields chosen for {string.Join(", ", unpaired.Select(k => $"'{k["qb_field_for_".Length..]}'"))} could not be paired: their source fields are not in the file. Choose the source fields and their destinations before turning the PowerFlow on.");
                 }
                 Config["sourceFields"] = sourceFields;
                 Config["destinationFields"] = destinationFields;

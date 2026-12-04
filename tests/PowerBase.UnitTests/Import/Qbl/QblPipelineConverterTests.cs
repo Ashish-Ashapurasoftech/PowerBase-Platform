@@ -544,6 +544,308 @@ public class QblPipelineConverterTests
         _ => value?.ToString() ?? "",
     };
 
+    private const string RenamedKeyCondition = """
+          $Pipeline_Renamed:
+            Type: QB::Pipeline
+            Properties:
+              Name: Renamed
+            Steps:
+              - Type: QB::PipelineStep::Quickbase
+                Properties:
+                  Id: a
+                  Type: pipe
+                  Name: On New Event
+                  SubType: trigger
+                  PipelineChannelAccount: !Ref
+                    PipelineChannelAccount: $PipelineChannelAccount_Quickbase
+                  Channel:
+                    Resource: record
+                    Id: quickbase
+                    Selector: on_new_event
+                InputsMeta:
+                  $PipelineStep_InputsMeta_a:
+                    Type: QB::PipelineStep::InputsMeta
+                    PipelineStep_DataSources:
+                      $PipelineStep_DataSource_1:
+                        Type: QB::PipelineStep::DataSource::Fields
+                        Properties:
+                          Fields:
+                            - !Ref
+                              App: $App_Docs
+                              Table: $Table_Employee
+                              Field: $Field_Name
+                          Name: export_fields
+                      $PipelineStep_DataSource_2:
+                        Type: QB::PipelineStep::DataSource::Table
+                        Properties:
+                          Table: !Ref
+                            App: $App_Docs
+                            Table: $Table_Employee
+                          Name: table
+              - Type: QB::PipelineStep::Condition
+                Properties:
+                  Type: branch
+                  Name: Condition
+                  Filters:
+                    Type: composite-expression
+                    Notation: postfix
+                    Expression:
+                      - Type: relational-expression
+                        Target: a
+                        Field: names
+                        Operator: equals
+                        Value: x
+                Then:
+                  - Type: QB::PipelineStep::Stop
+                    Properties:
+                      Id: b
+                      Type: stop
+                      Name: Stop
+        """;
+
+    /// <summary>Quickbase keeps a field key after the label is renamed ("Add New DSS" → "Add New DSP" still reads add_new_dss);
+    /// the field id the step selected names the field, so the condition keeps its rule.</summary>
+    [Fact]
+    public void ConvertAll_ConditionKeyOfARenamedField_UsesTheFieldTheStepSelected()
+    {
+        var pipeline = ConvertOne(RenamedKeyCondition);
+        var condition = pipeline.Steps.Single(s => s.Subtype == "if-else");
+        System.Text.Json.JsonSerializer.Serialize(condition.Config).Should().Contain("\"SourceId\":20");
+        pipeline.Issues.Should().Contain(i => i.Code == "PIPELINE_FIELD_MATCHED_BY_SELECTION");
+        pipeline.Issues.Should().NotContain(i => i.Code == "PIPELINE_REFERENCE_CLEARED");
+    }
+
+    /// <summary>Quickbase reads the person of a User-keyed relation ({{a.related.email}}); PowerBase keeps it as a Reference to the
+    /// parent records, so "the person is set" is "the reference is set".</summary>
+    [Fact]
+    public void ConvertAll_ConditionOnThePersonOfAReference_TestsTheReference()
+    {
+        var nl = App.Contains("\r\n") ? "\r\n" : "\n";
+        var app = App.Replace("          $Field_TAddress:", string.Join(nl,
+            "          $Field_Related:",
+            "            Type: QB::Field::Numeric",
+            "            Id: 40",
+            "            Properties:",
+            "              Label: Related",
+            "              PbParentTable: \"7\"",
+            "          $Field_TAddress:"));
+        var yaml = RenamedKeyCondition.Replace("Field: $Field_Name", "Field: $Field_Related")
+            .Replace("Field: names", "Field: related.email").Replace("Operator: equals", "Operator: set").Replace(nl + "                        Value: x", "");
+        var content = app + "\n" + yaml + "\n" + Account;
+        var pipeline = QblPipelineConverter.ConvertAll(QblSerializer.Deserialize(content), content).Should().ContainSingle().Subject;
+        var json = System.Text.Json.JsonSerializer.Serialize(pipeline.Steps.Single(s => s.Subtype == "if-else").Config);
+        json.Should().Contain("\"SourceId\":40").And.Contain("is_not_blank");
+        pipeline.Issues.Should().Contain(i => i.Code == "PIPELINE_REFERENCE_PERSON_AS_RECORD");
+    }
+
+    /// <summary>A Lookup of a Reference ("Client - Related User Setting") is that same parent's record: "the person is set" tests the
+    /// lookup itself, not the person read through it.</summary>
+    [Fact]
+    public void ConvertAll_ConditionOnThePersonOfALookedUpReference_TestsTheLookup()
+    {
+        var nl = App.Contains("\r\n") ? "\r\n" : "\n";
+        var app = App.Replace("          $Field_TAddress:", string.Join(nl,
+            "          $Field_Related:",
+            "            Type: QB::Field::Text::Lookup",
+            "            Id: 40",
+            "            Properties:",
+            "              Label: Client Related",
+            "              PbParentTable: \"7\"",
+            "              PbParentPerson: \"6\"",
+            "          $Field_TAddress:"));
+        var yaml = RenamedKeyCondition.Replace("Field: $Field_Name", "Field: $Field_Related")
+            .Replace("Field: names", "Field: client_related.email").Replace("Operator: equals", "Operator: set").Replace(nl + "                        Value: x", "");
+        var content = app + "\n" + yaml + "\n" + Account;
+        var pipeline = QblPipelineConverter.ConvertAll(QblSerializer.Deserialize(content), content).Should().ContainSingle().Subject;
+        var json = System.Text.Json.JsonSerializer.Serialize(pipeline.Steps.Single(s => s.Subtype == "if-else").Config);
+        json.Should().Contain("\"SourceId\":40").And.Contain("is_not_blank").And.NotContain("fid_6.email");
+        pipeline.Issues.Should().Contain(i => i.Code == "PIPELINE_REFERENCE_PERSON_AS_RECORD");
+    }
+
+    /// <summary><see cref="RenamedKeyCondition"/> with one more field on the table, which the trigger selects instead of Name.</summary>
+    private static PblPipeline ConvertWithSelectedField(string type, int id, string label, string conditionKey, string? triggerFilterKey = null)
+    {
+        var nl = App.Contains("\r\n") ? "\r\n" : "\n";
+        var app = App.Replace("          $Field_TAddress:", string.Join(nl,
+            "          $Field_Extra:",
+            $"            Type: {type}",
+            $"            Id: {id}",
+            "            Properties:",
+            $"              Label: {label}",
+            "          $Field_TAddress:"));
+        var yaml = RenamedKeyCondition.Replace("Field: $Field_Name", "Field: $Field_Extra").Replace("Field: names", "Field: " + conditionKey);
+        if (triggerFilterKey is not null)
+            yaml = yaml.Replace("                    Selector: on_new_event" + nl, string.Join(nl,
+                "                    Selector: on_new_event",
+                "                  Filters:",
+                "                    Type: composite-expression",
+                "                    Notation: postfix",
+                "                    Expression:",
+                "                      - Type: relational-expression",
+                $"                        Field: {triggerFilterKey}",
+                "                        Operator: set",
+                ""));
+        var content = app + "\n" + yaml + "\n" + Account;
+        return QblPipelineConverter.ConvertAll(QblSerializer.Deserialize(content), content).Should().ContainSingle().Subject;
+    }
+
+    /// <summary>A key cannot start with a digit: Quickbase keys "14DaysBeforeSession" as n14_days_before_session.</summary>
+    [Fact]
+    public void ConvertAll_KeyOfALabelStartingWithADigit_FindsTheField()
+    {
+        var pipeline = ConvertWithSelectedField("QB::Field::Date", 41, "14DaysBeforeSession", "n14_days_before_session");
+        System.Text.Json.JsonSerializer.Serialize(pipeline.Steps.Single(s => s.Subtype == "if-else").Config).Should().Contain("\"SourceId\":41");
+        pipeline.Issues.Should().NotContain(i => i.Code == "PIPELINE_FIELD_NOT_FOUND" || i.Code == "PIPELINE_REFERENCE_CLEARED");
+    }
+
+    /// <summary>A label lengthened after the key was made ("Transcript" → "Transcript (High School Diploma or BA)"): the selected
+    /// field whose label starts with the key.</summary>
+    [Fact]
+    public void ConvertAll_KeyOfALengthenedLabel_UsesTheSelectedField()
+    {
+        var pipeline = ConvertWithSelectedField("QB::Field::Text", 42, "Transcript (High School Diploma or BA)", "transcript");
+        System.Text.Json.JsonSerializer.Serialize(pipeline.Steps.Single(s => s.Subtype == "if-else").Config).Should().Contain("\"SourceId\":42");
+        pipeline.Issues.Should().Contain(i => i.Code == "PIPELINE_FIELD_MATCHED_BY_SELECTION");
+    }
+
+    /// <summary>"insurance_card.file_name" on a file field since renamed "File Attachment": the step's one selected file field.</summary>
+    [Fact]
+    public void ConvertAll_FileNameFilterOfARenamedFileField_UsesTheSelectedFileField()
+    {
+        // The condition names the same field by its new label (file_attachment), as the real pipeline's later step does.
+        var pipeline = ConvertWithSelectedField("QB::Field::FileAttachment", 43, "File Attachment", "file_attachment", triggerFilterKey: "insurance_card.file_name");
+        var trigger = System.Text.Json.JsonSerializer.Serialize(pipeline.Steps.Single(s => s.Subtype == "new-event").Config);
+        trigger.Should().Contain("\"SourceId\":43");
+        pipeline.Issues.Should().NotContain(i => i.Code == "PIPELINE_FIELD_NOT_FOUND" && i.Message.Contains("insurance_card"));
+    }
+
+    /// <summary>"related.email equals x": the person of a User-keyed relation, compared with text. PowerBase keeps the relation as a
+    /// Reference, so the person is read through it: the parent table's person field and its email ({{steps.ref_a.fid_40.fid_6.email}}).</summary>
+    [Fact]
+    public void ConvertAll_PersonOfAReferenceComparedWithText_IsReadThroughTheParentRecord()
+    {
+        var nl = App.Contains("\r\n") ? "\r\n" : "\n";
+        var app = App.Replace("          $Field_TAddress:", string.Join(nl,
+            "          $Field_Related:",
+            "            Type: QB::Field::Numeric",
+            "            Id: 40",
+            "            Properties:",
+            "              Label: Related",
+            "              PbParentTable: \"7\"",
+            "              PbParentPerson: \"6\"",
+            "          $Field_TAddress:"));
+        var yaml = RenamedKeyCondition.Replace("Field: $Field_Name", "Field: $Field_Related")
+            .Replace("Field: names", "Field: related.email").Replace("Value: x", "Value: someone@example.com");
+        var content = app + "\n" + yaml + "\n" + Account;
+        var pipeline = QblPipelineConverter.ConvertAll(QblSerializer.Deserialize(content), content).Should().ContainSingle().Subject;
+        var json = System.Text.Json.JsonSerializer.Serialize(pipeline.Steps.Single(s => s.Subtype == "if-else").Config);
+        json.Should().Contain("\"SourceId\":40").And.Contain("\"Part\":\"fid_6.email\"");
+        pipeline.Issues.Should().Contain(i => i.Code == "PIPELINE_REFERENCE_PERSON_THROUGH_PARENT");
+        pipeline.Issues.Should().NotContain(i => i.Code == "PIPELINE_REFERENCE_CLEARED");
+    }
+
+    /// <summary>Without a person field on the parent (none, or more than one User field) nothing is guessed: the value is cleared and
+    /// reported, as before.</summary>
+    [Fact]
+    public void ConvertAll_PersonOfAReferenceWithoutAParentPerson_IsNotGuessed()
+    {
+        var nl = App.Contains("\r\n") ? "\r\n" : "\n";
+        var app = App.Replace("          $Field_TAddress:", string.Join(nl,
+            "          $Field_Related:",
+            "            Type: QB::Field::Numeric",
+            "            Id: 40",
+            "            Properties:",
+            "              Label: Related",
+            "              PbParentTable: \"7\"",
+            "          $Field_TAddress:"));
+        var yaml = RenamedKeyCondition.Replace("Field: $Field_Name", "Field: $Field_Related")
+            .Replace("Field: names", "Field: related.email").Replace("Value: x", "Value: someone@example.com");
+        var content = app + "\n" + yaml + "\n" + Account;
+        var pipeline = QblPipelineConverter.ConvertAll(QblSerializer.Deserialize(content), content).Should().ContainSingle().Subject;
+        pipeline.Issues.Should().NotContain(i => i.Code == "PIPELINE_REFERENCE_PERSON_THROUGH_PARENT");
+    }
+
+    [Fact]
+    public void PersonFid_IsTheUserKey_OrTheOnlyUserField()
+    {
+        PipelineOnlyField F(int fid, string type, bool system = false) => new(fid, "f" + fid, "f" + fid, type, system);
+        PowerBase.Application.Import.Services.PipelineOnlyImportService.PersonFid(null, [F(4, "User", true), F(5, "User", true), F(6, "User"), F(8, "Formula_Email")]).Should().Be(6);
+        PowerBase.Application.Import.Services.PipelineOnlyImportService.PersonFid(7, [F(6, "User"), F(7, "User")]).Should().Be(7);
+        PowerBase.Application.Import.Services.PipelineOnlyImportService.PersonFid(null, [F(6, "User"), F(7, "User")]).Should().BeNull();
+        PowerBase.Application.Import.Services.PipelineOnlyImportService.PersonFid(null, [F(6, "Text")]).Should().BeNull();
+    }
+
+    /// <summary>Quickbase keys "User Settings" by its User field; PowerBase cannot, so the app import reports the key it could not
+    /// set. That key (found by its name) picks the person among two User fields; a missing or ambiguous name picks nothing.</summary>
+    [Fact]
+    public void FileKeyFid_PicksTheSourceFilesKeyAmongSeveralUserFields()
+    {
+        PipelineOnlyField F(int fid, string label, string type = "User") => new(fid, label.Replace(" ", ""), label, type, false);
+        var fields = new List<PipelineOnlyField> { F(6, "User"), F(84, "Auto Assign Next Session To"), F(7, "Name", "Text") };
+        var key = PowerBase.Application.Import.Services.PipelineOnlyImportService.FileKeyFid("User", fields);
+        key.Should().Be(6);
+        PowerBase.Application.Import.Services.PipelineOnlyImportService.PersonFid(key, fields).Should().Be(6);
+        PowerBase.Application.Import.Services.PipelineOnlyImportService.PersonFid(null, fields).Should().BeNull();
+        PowerBase.Application.Import.Services.PipelineOnlyImportService.FileKeyFid("user", fields).Should().Be(6);
+        PowerBase.Application.Import.Services.PipelineOnlyImportService.FileKeyFid("Missing", fields).Should().BeNull();
+        PowerBase.Application.Import.Services.PipelineOnlyImportService.FileKeyFid(null, fields).Should().BeNull();
+        // The file's key is a Text field: not a person, so the one-User-field rule does not apply either (two User fields).
+        PowerBase.Application.Import.Services.PipelineOnlyImportService.PersonFid(
+            PowerBase.Application.Import.Services.PipelineOnlyImportService.FileKeyFid("Name", fields), fields).Should().BeNull();
+    }
+
+    /// <summary>A Lookup whose value is a Reference ("Client - Related User Setting") holds a record of the Reference's parent table,
+    /// also through a lookup of a lookup; any other lookup, or a chain that ends outside the app, has none.</summary>
+    [Fact]
+    public void LookedUpParentTable_FollowsTheLookupToItsReference()
+    {
+        var fields = new Dictionary<(long, int), (string TypeCode, string? Settings)>
+        {
+            [(1, 67)] = ("Reference", "{\"relationshipId\":1,\"parentTableId\":9}"),
+            [(1, 68)] = ("Text", null),
+            [(2, 242)] = ("Lookup", "{\"referenceFid\":14,\"sourceTableId\":1,\"sourceFid\":67,\"sourceTypeCode\":\"Reference\",\"resultTypeCode\":\"Reference\"}"),
+            [(2, 243)] = ("Lookup", "{\"referenceFid\":14,\"sourceTableId\":1,\"sourceFid\":68,\"resultTypeCode\":\"Text\"}"),
+            [(3, 5)] = ("Lookup", "{\"referenceFid\":2,\"sourceTableId\":2,\"sourceFid\":242,\"resultTypeCode\":\"Reference\"}"),
+            [(3, 6)] = ("Lookup", "{\"referenceFid\":2,\"sourceTableId\":77,\"sourceFid\":1}"),
+        };
+        var parentOf = PowerBase.Application.Import.Services.PipelineOnlyImportService.LookedUpParentTable;
+        parentOf(2, 242, fields).Should().Be(9);
+        parentOf(3, 5, fields).Should().Be(9);
+        parentOf(2, 243, fields).Should().BeNull();
+        parentOf(3, 6, fields).Should().BeNull();
+        parentOf(1, 68, fields).Should().BeNull();
+    }
+
+    /// <summary>The same Quickbase read through a Lookup of a Reference (two hops in Quickbase: client → its coordinator's user
+    /// setting) reads the person of the looked-up parent record.</summary>
+    [Fact]
+    public void ConvertAll_PersonOfALookedUpReference_IsReadThroughTheParentRecord()
+    {
+        var nl = App.Contains("\r\n") ? "\r\n" : "\n";
+        var app = App.Replace("          $Field_TAddress:", string.Join(nl,
+            "          $Field_Related:",
+            "            Type: QB::Field::Text::Lookup",
+            "            Id: 40",
+            "            Properties:",
+            "              Label: Client Related",
+            "              PbParentPerson: \"6\"",
+            "          $Field_TAddress:"));
+        var yaml = RenamedKeyCondition.Replace("Field: $Field_Name", "Field: $Field_Related")
+            .Replace("Field: names", "Field: client_related.email").Replace("Value: x", "Value: someone@example.com");
+        var content = app + "\n" + yaml + "\n" + Account;
+        var pipeline = QblPipelineConverter.ConvertAll(QblSerializer.Deserialize(content), content).Should().ContainSingle().Subject;
+        var json = System.Text.Json.JsonSerializer.Serialize(pipeline.Steps.Single(s => s.Subtype == "if-else").Config);
+        json.Should().Contain("\"SourceId\":40").And.Contain("\"Part\":\"fid_6.email\"");
+        pipeline.Issues.Should().Contain(i => i.Code == "PIPELINE_REFERENCE_PERSON_THROUGH_PARENT");
+    }
+
+    [Fact]
+    public void ConvertAll_ConditionKeyOfAFieldTheStepDidNotSelect_IsNotGuessed()
+    {
+        var pipeline = ConvertOne(RenamedKeyCondition.Replace("Field: names", "Field: city_x"));
+        pipeline.Issues.Should().NotContain(i => i.Code == "PIPELINE_FIELD_MATCHED_BY_SELECTION");
+    }
+
     [Fact]
     public void ConvertAll_RealExportShape_ConvertsEveryStepInOrder()
     {

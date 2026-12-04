@@ -1640,6 +1640,7 @@ public partial class PipelineEngine : IPipelineEngine
         IPipelineRecordSearchService recordSearchService,
         CancellationToken ct)
     {
+        await PrefetchReferenceParentDataAsync(step.ConfigJson, payloadJson, executionPath, allSteps, ct);
         await PrefetchUserTokenDataAsync(step.ConfigJson, payloadJson, executionPath, allSteps, ct);
         var subtype = step.Subtype?.ToLowerInvariant();
         var executionPathHash = ComputeSha256Hash(executionPath);
@@ -4899,6 +4900,8 @@ public partial class PipelineEngine : IPipelineEngine
         CancellationToken ct)
     {
         if (string.IsNullOrWhiteSpace(token)) return ("TEXT", null);
+        // A field of the record a Reference points at ({{steps.ref.fid_R.fid_P}}) has the parent field's type.
+        if (ReferenceParentCategory(token) is { } referenceParent) return referenceParent;
         var userSub = token.Trim();
         if (UserSubTokenRegex.Match(userSub) is { Success: true } userSubMatch && userSubMatch.Length == userSub.Length)
             return (userSubMatch.Groups[2].Value.Equals("id", StringComparison.OrdinalIgnoreCase) ? "NUMBER" : "TEXT", null);
@@ -5243,6 +5246,7 @@ public partial class PipelineEngine : IPipelineEngine
         if (string.IsNullOrEmpty(payloadJson)) return input;
         if (input.Contains(".fid_", StringComparison.OrdinalIgnoreCase))
         {
+            input = ExpandReferenceParentTokens(input, payloadJson, executionPath, allSteps);
             input = ExpandUserSubTokens(input, payloadJson, executionPath, allSteps);
             input = ExpandAddressSubTokens(input, payloadJson, executionPath, allSteps);
             input = ExpandFileSubTokens(input, payloadJson, executionPath, allSteps);
