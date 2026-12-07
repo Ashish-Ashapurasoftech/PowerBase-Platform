@@ -1,3 +1,4 @@
+using PowerBase.Application.Common.Interfaces;
 namespace PowerBase.Application.Fields.TypeConversion;
 
 public sealed record PreviewFieldTypeChangeQuery(Guid TablePublicId, Guid FieldPublicId, string TargetTypeCode);
@@ -14,9 +15,12 @@ public sealed class PreviewFieldTypeChangeQueryHandler
     private readonly FieldTypeChangePlanner _planner;
     private readonly FieldTypeChangeAnalyzer _analyzer;
     private readonly IFieldColumnConversionService _columns;
+    private readonly IAppTableRepository? _tableRepo;
 
-    public PreviewFieldTypeChangeQueryHandler(FieldTypeChangePlanner planner, FieldTypeChangeAnalyzer analyzer, IFieldColumnConversionService columns)
+    public PreviewFieldTypeChangeQueryHandler(FieldTypeChangePlanner planner, FieldTypeChangeAnalyzer analyzer, IFieldColumnConversionService columns,
+        IAppTableRepository? tableRepo = null)
     {
+        _tableRepo = tableRepo;
         _planner = planner;
         _analyzer = analyzer;
         _columns = columns;
@@ -33,11 +37,15 @@ public sealed class PreviewFieldTypeChangeQueryHandler
             };
 
         var kind = plan.Check.Kind!.Value;
-        var impact = await _analyzer.AnalyzeAsync(plan.App, plan.Table, plan.Field, plan.TableFields, plan.TargetTypeCode,
-            FieldTypeChangeSettings.Build(plan.Field, plan.TargetTypeCode, kind), ct);
+        // A reference retype changes settings only and apply skips the analyzer, so the preview lists no dependents or analyzer blockers.
+        var impact = kind == ConversionKind.ReferenceRetype
+            ? new FieldTypeChangeImpact()
+            : await _analyzer.AnalyzeAsync(plan.App, plan.Table, plan.Field, plan.TableFields, plan.TargetTypeCode,
+                FieldTypeChangeSettings.Build(plan.Field, plan.TargetTypeCode, kind), ct);
 
         FieldTypeChangeDryRunResult? dryRun = null;
-        if (impact.Blockers.Count == 0)
+        // A reference retype changes settings only: there are no values to convert, so no dry run.
+        if (impact.Blockers.Count == 0 && kind != ConversionKind.ReferenceRetype)
             dryRun = await FieldTypeChangeDryRun.RunAsync(plan, _columns, SampleSize, ct);
         if (impact.IsUniqueLocked && dryRun is not null && FieldTypeChangeAnalyzer.KeyDuplicatesBlocker(plan.Field, dryRun.DuplicateValues) is { } keyBlocker)
             impact.Blockers.Add(keyBlocker);
@@ -50,7 +58,7 @@ public sealed class PreviewFieldTypeChangeQueryHandler
             DataLoss = plan.Check.Loss.ToString(),
             CanChange = impact.Blockers.Count == 0,
             Blockers = impact.Blockers,
-            Warnings = FieldTypeChangeWarnings.Build(plan, impact, dryRun),
+            Warnings = await BuildWarningsAsync(plan, impact, dryRun, ct),
             TotalRecords = dryRun?.TotalRows ?? 0,
             NonEmpty = dryRun?.NonEmpty ?? 0,
             WillBecomeBlank = dryRun?.WillBecomeBlank ?? 0,
@@ -64,6 +72,22 @@ public sealed class PreviewFieldTypeChangeQueryHandler
             SummariesUpdated = impact.SummaryUpdates.Select(u => new DependentFieldDto(u.TableName, Label(u.Field))).ToList(),
             Usage = impact.Usage,
         };
+    }
+
+    private async Task<IReadOnlyList<string>> BuildWarningsAsync(FieldTypeChangePlan plan, FieldTypeChangeImpact impact, FieldTypeChangeDryRunResult? dryRun, CancellationToken ct)
+    {
+        // A retype keeps every flag (Unique, Required, default) and every value, so none of the generic warnings apply.
+        if (plan.Check.Kind != ConversionKind.ReferenceRetype) return FieldTypeChangeWarnings.Build(plan, impact, dryRun);
+
+        var settings = PowerBase.Application.Formulas.FormulaTypeMap.ParseReferenceSettings(plan.Field.Settings);
+        string? parentName = null;
+        if (_tableRepo is not null && settings?.ParentTableId is long parentId)
+            parentName = (await _tableRepo.GetByIdAsync(parentId, ct))?.Name;
+        var result = new List<string>();
+        result.Add($"Records stay linked to {(string.IsNullOrWhiteSpace(parentName) ? "the parent table" : parentName)}.");
+        if (!string.IsNullOrWhiteSpace(settings?.FormulaExpression))
+            result.Add("The formula is removed. Each record keeps its current parent, and it can be picked by hand again.");
+        return result;
     }
 
     private static string Label(Domain.Entities.AppField f) => string.IsNullOrWhiteSpace(f.Label) ? f.Name : f.Label!;
