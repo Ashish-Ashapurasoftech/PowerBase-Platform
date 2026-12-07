@@ -36,6 +36,14 @@ public interface IMetadataCache
     Task<string?> VersionStampAsync(long tenantId) => Task.FromResult<string?>(null);
 
     /// <summary>
+    /// <see cref="VersionStampAsync(long)"/> plus the versions of <paramref name="alsoGroups"/>, which that stamp leaves out (Forms,
+    /// Ids, ConnectedTables: no cached report answer reads them, so a write there must not drop every report's pages). For an answer that
+    /// does read one of them, like the options of a form's record picker (Forms); a write to such a group then moves this stamp and,
+    /// while it is younger than the quarantine, withholds it. Null by default: an implementation that cannot say caches nothing.
+    /// </summary>
+    Task<string?> VersionStampAsync(long tenantId, IReadOnlyCollection<string> alsoGroups) => Task.FromResult<string?>(null);
+
+    /// <summary>
     /// False when nothing is stored anywhere (the cache is switched off, or neither the in-memory copy nor Redis is in use), so loading
     /// entries ahead of use would only add work.
     /// </summary>

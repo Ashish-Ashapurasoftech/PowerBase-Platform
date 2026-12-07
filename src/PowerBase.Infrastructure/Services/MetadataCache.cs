@@ -55,11 +55,17 @@ public sealed class MetadataCache : IMetadataCache
     /// <remarks>Access is out too, and <see cref="MetadataCacheGroups.AccessStamp"/> stands in for it: Access is bumped by every report
     /// definition write (create, edit, delete) to drop the cached copies of the report, and a report answer is keyed on its own report's
     /// last-modified time, so one report edit must not move the stamp of every other report. <see cref="Invalidate"/> bumps AccessStamp with
-    /// Access, so every other Access write (roles, permissions, field access, record rules) still moves the stamp as before.</remarks>
+    /// Access, so every other Access write (roles, permissions, field access, record rules) still moves the stamp as before.
+    /// Forms, Ids and ConnectedTables are out as well, because no cached REPORT answer reads them (checked against the run path: the run
+    /// handler, the formula and relational projectors and the repositories behind them): form, layout, rule and page writes (which also
+    /// bump Ids), report and form deletes, and connecting a table must not drop every report's pages. Ids holds public id → id maps that
+    /// only a delete changes; a deleted table or app also moves Tables / Apps (still in), a deleted report is refused by the visible-report
+    /// check before any lookup. The answers that DO read Forms (the record picker's element, see ReportResultCache.DataAnswers) ask for
+    /// it back with <see cref="VersionStampAsync(long, IReadOnlyCollection{string})"/>. Variables stays in: report formulas read them.</remarks>
     private static readonly HashSet<string> OutsideVersionStamp = new(StringComparer.Ordinal)
     {
         MetadataCacheGroups.ImportRuns, MetadataCacheGroups.Sessions, MetadataCacheGroups.UserTokens, MetadataCacheGroups.UserPreferences,
-        MetadataCacheGroups.Access,
+        MetadataCacheGroups.Access, MetadataCacheGroups.Forms, MetadataCacheGroups.Ids, MetadataCacheGroups.ConnectedTables,
     };
     private static readonly string[] GlobalGroups =
         [MetadataCacheGroups.UserPermissions, MetadataCacheGroups.Sessions, MetadataCacheGroups.Users, MetadataCacheGroups.Tenants,
@@ -393,11 +399,17 @@ public sealed class MetadataCache : IMetadataCache
             _l2BlockedUntilTicks[(tenantId, group)] = (DateTime.UtcNow + TimeSpan.FromHours(Math.Max(1, _options.TtlHours))).Ticks;
     }
 
-    public async Task<string?> VersionStampAsync(long tenantId)
+    public Task<string?> VersionStampAsync(long tenantId) => StampAsync(tenantId, null);
+
+    public Task<string?> VersionStampAsync(long tenantId, IReadOnlyCollection<string> alsoGroups) => StampAsync(tenantId, alsoGroups);
+
+    private async Task<string?> StampAsync(long tenantId, IReadOnlyCollection<string>? alsoGroups)
     {
         if (!_options.Enabled || _versions is null) return null;
         if (!await SyncAsync(tenantId) || !await SyncAsync(MetadataCacheGroups.GlobalTenant)) return null;
         var now = DateTime.UtcNow.Ticks;
+        // Left out of the stamp, unless this answer asked for the group back.
+        bool Outside(string group) => OutsideVersionStamp.Contains(group) && alsoGroups?.Contains(group) != true;
         string? Part(long t)
         {
             if (!_tenantVersions.TryGetValue(t, out var tv)) return null;
@@ -405,8 +417,8 @@ public sealed class MetadataCache : IMetadataCache
             {
                 if (!tv.Available) return null;
                 // A version younger than the quarantine (age unknown counts as "just moved") may announce a write still open.
-                if (tv.SettledAtTicks.Any(g => !OutsideVersionStamp.Contains(g.Key) && now < g.Value)) return null;
-                return string.Join(",", tv.Seen.Where(g => !OutsideVersionStamp.Contains(g.Key))
+                if (tv.SettledAtTicks.Any(g => !Outside(g.Key) && now < g.Value)) return null;
+                return string.Join(",", tv.Seen.Where(g => !Outside(g.Key))
                     .OrderBy(g => g.Key, StringComparer.Ordinal).Select(g => $"{g.Key}={g.Value}"));
             }
         }

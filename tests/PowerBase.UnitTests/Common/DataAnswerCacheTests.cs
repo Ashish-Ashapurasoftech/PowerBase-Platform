@@ -67,6 +67,8 @@ public class DataAnswerCacheTests : IDisposable
         qc.UserId.Returns(user);
         var metadata = Substitute.For<IMetadataCache>();
         metadata.VersionStampAsync(Arg.Any<long>()).Returns("fields=1");
+        // These answers read the form picker element, so they ask for the Forms group on top of the report stamp.
+        metadata.VersionStampAsync(Arg.Any<long>(), Arg.Is<IReadOnlyCollection<string>>(g => g.Contains(MetadataCacheGroups.Forms))).Returns("fields=1|forms=1");
         var config = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?> { ["ReadReplica:Enabled"] = "false" }).Build();
         return new ReportResultCache(new Tenant(), qc, metadata,
             new ResultCacheOptions { Enabled = enabled, Scope = scope, WriteQuarantineMs = 1500, TtlSeconds = ttlSeconds, StableTtlSeconds = stableTtlSeconds },

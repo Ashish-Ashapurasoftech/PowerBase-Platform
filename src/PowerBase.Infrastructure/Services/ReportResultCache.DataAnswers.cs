@@ -13,12 +13,23 @@ namespace PowerBase.Infrastructure.Services;
 /// </summary>
 public sealed partial class ReportResultCache : IDataAnswerCache
 {
+    /// <summary>What a record picker's options read that a report answer does not: the picker's form element (its mode decides whether the
+    /// options are the default ones), so a form write must still drop them. The report stamp leaves the Forms group out.</summary>
+    private static readonly string[] ReadsForms = [MetadataCacheGroups.Forms];
+
+    /// <summary>The kinds of answer known NOT to read the Forms group: the values behind a report filter's dropdown (<c>records/distinct</c>:
+    /// table, fields, records, access, relational and formula projections, no form). Every other kind, including one added later, is
+    /// stamped with Forms as well, so a missing entry here only costs cache hits, never a stale answer.</summary>
+    private static readonly HashSet<string> KindsWithoutForms = new(StringComparer.Ordinal) { "distinct" };
+
     public async Task<ReportResultLookup> LookupAsync(string kind, Guid subjectPublicId, string question, string shape, CancellationToken ct = default)
     {
         if (!On || QueryContext.TenantId <= 0 || QueryContext.UserId <= 0) return ReportResultLookup.None;
         if (DateTime.UtcNow.Ticks < Interlocked.Read(ref _downUntilTicks)) { CacheMetrics.ResultCache("skip-down"); return ReportResultLookup.None; }
 
-        var stamp = await _metadata.VersionStampAsync(QueryContext.TenantId);
+        var stamp = KindsWithoutForms.Contains(kind)
+            ? await _metadata.VersionStampAsync(QueryContext.TenantId)
+            : await _metadata.VersionStampAsync(QueryContext.TenantId, ReadsForms);
         if (stamp is null) { CacheMetrics.ResultCache("skip-versions"); return ReportResultLookup.None; }
 
         var subject = SubjectId(kind, subjectPublicId);

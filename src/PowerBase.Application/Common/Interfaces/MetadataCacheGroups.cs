@@ -18,7 +18,8 @@ public static class MetadataCacheGroups
     /// tenant. It has no entries of its own; <see cref="Access"/> itself is left out of the stamp (see MetadataCache.OutsideVersionStamp).</summary>
     public const string AccessStamp = "accessstamp";
 
-    /// <summary>The app id behind a table, report or app public id. A public id never moves to another app, so only a delete changes it.</summary>
+    /// <summary>The app id behind a table, report or app public id. A public id never moves to another app, so only a delete changes it.
+    /// Not part of the version stamp of the report result cache (see MetadataCache.OutsideVersionStamp).</summary>
     public const string Ids = "ids";
 
     /// <summary>A user's permission codes in a tenant (control database). Cached under <see cref="GlobalTenant"/>, because a role edit
@@ -30,13 +31,16 @@ public static class MetadataCacheGroups
     /// is refused before any answer is looked up; see MetadataCache.OutsideVersionStamp).</summary>
     public const string Sessions = "sessions";
 
-    /// <summary>Forms, their layouts and form rules of a tenant (also read by grid edit). Dropped by form, layout, rule and field writes.</summary>
+    /// <summary>Forms, their layouts and form rules of a tenant (also read by grid edit). Dropped by form, layout, rule and field writes.
+    /// Not part of the version stamp of cached report answers, which never read it; the record picker's cached options do and ask for it
+    /// back (see MetadataCache.OutsideVersionStamp).</summary>
     public const string Forms = "forms";
 
     /// <summary>App variables of a tenant.</summary>
     public const string Variables = "variables";
 
-    /// <summary>Which tables of a tenant are connected (read-only write filter). Dropped when a connected table is created or removed.</summary>
+    /// <summary>Which tables of a tenant are connected (read-only write filter). Dropped when a connected table is created or removed.
+    /// Not part of the version stamp of the report result cache (no cached answer reads it; see MetadataCache.OutsideVersionStamp).</summary>
     public const string ConnectedTables = "connected";
 
     /// <summary>A user's sign-in identity (control database: active, deleted, system role, name, email — never the password hash),
