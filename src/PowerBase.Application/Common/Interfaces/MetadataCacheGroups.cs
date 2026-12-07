@@ -26,7 +26,8 @@ public static class MetadataCacheGroups
     public const string UserPermissions = "userperms";
 
     /// <summary>"This session is not revoked" answers (control database), so a logout on any instance is honoured by every instance on
-    /// its next request. Cached under <see cref="GlobalTenant"/>.</summary>
+    /// its next request. Cached under <see cref="GlobalTenant"/>. Not part of the version stamp of the report result cache (a revoked session
+    /// is refused before any answer is looked up; see MetadataCache.OutsideVersionStamp).</summary>
     public const string Sessions = "sessions";
 
     /// <summary>Forms, their layouts and form rules of a tenant (also read by grid edit). Dropped by form, layout, rule and field writes.</summary>
@@ -42,11 +43,18 @@ public static class MetadataCacheGroups
     /// and the immutable id → public id map. Cached under <see cref="GlobalTenant"/>.</summary>
     public const string Users = "users";
 
+    /// <summary>A user's saved preferences (<c>core.[User].Preferences</c>: theme, sidebar, ...), asked on every page load. Cached under
+    /// <see cref="GlobalTenant"/>, in a group of their own and not in <see cref="Users"/>: the sidebar toggle saves them in the background, and a
+    /// write to <see cref="Users"/> moves the version stamp that every cached report answer of every tenant is keyed on. Not part of that
+    /// stamp (see MetadataCache.OutsideVersionStamp).</summary>
+    public const string UserPreferences = "userprefs";
+
     /// <summary>Tenant rows (control database: status, plan, Code Pages switch). Cached under <see cref="GlobalTenant"/>.</summary>
     public const string Tenants = "tenants";
 
     /// <summary>API user tokens (pb_ut_…) by hash and their allowed apps (control database). Cached under <see cref="GlobalTenant"/>;
-    /// dropped by every token write except the last-used stamp.</summary>
+    /// dropped by every token write except the last-used stamp. Not part of the version stamp of the report result cache (a revoked or
+    /// restricted token is refused before any answer is looked up; see MetadataCache.OutsideVersionStamp).</summary>
     public const string UserTokens = "usertokens";
 
     /// <summary>"This user has no active or recent import run" answers (<c>GET import-runs/mine</c>, asked on every page load). Dropped before a

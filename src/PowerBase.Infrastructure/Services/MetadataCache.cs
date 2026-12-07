@@ -48,18 +48,22 @@ public sealed class MetadataCache : IMetadataCache
 
     /// <summary>Groups that no report, form or permission answer depends on. Their writes must not move <see cref="VersionStampAsync"/>,
     /// which is part of every result-cache key: a scheduled import creating a run every few minutes would otherwise drop every cached
-    /// report answer of the tenant each time.</summary>
+    /// report answer of the tenant each time. The global ones (Sessions, UserTokens, UserPreferences) are worse: one logout, token write or
+    /// sidebar toggle by any user would drop the cached answers of EVERY tenant. Sessions and UserTokens only decide whether a request is
+    /// let in, which happens before any answer is looked up; preferences are not part of any answer. The groups themselves still have their
+    /// own versions, so their own cached values drop as before.</summary>
     /// <remarks>Access is out too, and <see cref="MetadataCacheGroups.AccessStamp"/> stands in for it: Access is bumped by every report
     /// definition write (create, edit, delete) to drop the cached copies of the report, and a report answer is keyed on its own report's
     /// last-modified time, so one report edit must not move the stamp of every other report. <see cref="Invalidate"/> bumps AccessStamp with
     /// Access, so every other Access write (roles, permissions, field access, record rules) still moves the stamp as before.</remarks>
     private static readonly HashSet<string> OutsideVersionStamp = new(StringComparer.Ordinal)
     {
-        MetadataCacheGroups.ImportRuns, MetadataCacheGroups.Access,
+        MetadataCacheGroups.ImportRuns, MetadataCacheGroups.Sessions, MetadataCacheGroups.UserTokens, MetadataCacheGroups.UserPreferences,
+        MetadataCacheGroups.Access,
     };
     private static readonly string[] GlobalGroups =
         [MetadataCacheGroups.UserPermissions, MetadataCacheGroups.Sessions, MetadataCacheGroups.Users, MetadataCacheGroups.Tenants,
-         MetadataCacheGroups.UserTokens];
+         MetadataCacheGroups.UserTokens, MetadataCacheGroups.UserPreferences];
     private static readonly JsonSerializerOptions RedisJsonOptions = new() { PropertyNameCaseInsensitive = true };
 
     private readonly IMemoryCache _cache;
@@ -100,7 +104,7 @@ public sealed class MetadataCache : IMetadataCache
         MetadataCacheGroups.Access, MetadataCacheGroups.UserPermissions, MetadataCacheGroups.Sessions,
         MetadataCacheGroups.Forms, MetadataCacheGroups.Variables,
         MetadataCacheGroups.Users, MetadataCacheGroups.Tenants, MetadataCacheGroups.UserTokens, MetadataCacheGroups.FieldTypes,
-        MetadataCacheGroups.ConnectedTables, MetadataCacheGroups.ImportRuns,
+        MetadataCacheGroups.ConnectedTables, MetadataCacheGroups.ImportRuns, MetadataCacheGroups.UserPreferences,
     };
 
     public MetadataCache(IMemoryCache cache, IOptions<MetadataCacheOptions> options, ILogger<MetadataCache> logger, ICacheVersionStore? versions = null,

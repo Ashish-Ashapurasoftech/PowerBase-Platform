@@ -187,6 +187,27 @@ public class RedisHotPathCacheTests
         (await WriteAsync(c => new AdminRepository(NoControlDb(), Context(), c).UpdateUserActiveStateAsync(Guid.NewGuid(), false)))
             .Invalidations.Should().Contain(i => i.Group == MetadataCacheGroups.Users);
 
+    // Saving preferences (the sidebar toggle does it in the background) must not move the Users version: that is part of the version stamp
+    // every cached report answer of every tenant is keyed on. They have a group of their own.
+
+    [Fact]
+    public async Task Preferences_AreCachedInTheirOwnGroup_NotInUsers()
+    {
+        var cache = new RecordingCache { Answer = new CachedValue<string?>("{\"theme\":\"dark\"}") };
+        var repo = new UserRepository(NoControlDb(), Context(), cache);
+
+        (await repo.GetPreferencesJsonAsync(User)).Should().Be("{\"theme\":\"dark\"}");
+        cache.Reads.Should().ContainSingle().Which.Should().Be((MetadataCacheGroups.GlobalTenant, MetadataCacheGroups.UserPreferences, "prefs:3"));
+    }
+
+    [Fact]
+    public async Task SavingPreferences_DropsThePreferencesGroup_First_AndLeavesUsersAlone()
+    {
+        var cache = await WriteAsync(c => new UserRepository(NoControlDb(), Context(), c).UpdatePreferencesAsync(User, "{}"));
+        cache.Invalidations.Should().Contain(i => i.Tenant == MetadataCacheGroups.GlobalTenant && i.Group == MetadataCacheGroups.UserPreferences);
+        cache.Invalidations.Should().NotContain(i => i.Group == MetadataCacheGroups.Users);
+    }
+
     [Fact]
     public async Task ChangingTheCodePagesSwitch_DropsTheTenantCache_First() =>
         (await WriteAsync(c => new AdminRepository(NoControlDb(), Context(), c).UpdateTenantCodePagesEnabledAsync(Tenant, true)))

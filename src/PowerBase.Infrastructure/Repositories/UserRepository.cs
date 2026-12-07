@@ -246,7 +246,8 @@ public class UserRepository : ControlRepositoryBase, IUserRepository
         // Asked on every page load by every signed-in user. "Never saved" (null) is a normal answer, so it is wrapped to be cached too;
         // a missing or deleted user throws and is never cached. The Preferences column is the only thing read: the cached sign-in
         // identity has no preferences, and this entry must never hold the password hash.
-        var cached = await _cache.GetOrAddAsync(MetadataCacheGroups.GlobalTenant, MetadataCacheGroups.Users, $"prefs:{userId}", async () =>
+        // Own group (not Users): saving preferences must not move the Users version, which every cached report answer is keyed on.
+        var cached = await _cache.GetOrAddAsync(MetadataCacheGroups.GlobalTenant, MetadataCacheGroups.UserPreferences, $"prefs:{userId}", async () =>
         {
             await using var connection = ConnectionFactory.Create();
             var row = await connection.QuerySingleOrDefaultAsync<PreferencesRow>(
@@ -258,7 +259,8 @@ public class UserRepository : ControlRepositoryBase, IUserRepository
 
     public async Task UpdatePreferencesAsync(long userId, string? preferences, CancellationToken ct = default)
     {
-        UsersChanging();
+        // Only the cached preferences hold this column (the cached sign-in identity has none), so only their group is dropped.
+        _cache.Invalidate(MetadataCacheGroups.GlobalTenant, MetadataCacheGroups.UserPreferences);
         await using var connection = ConnectionFactory.Create();
         await connection.ExecuteAsync(
             new CommandDefinition(UpdatePreferencesSql, new { userId, preferences }, cancellationToken: ct));
