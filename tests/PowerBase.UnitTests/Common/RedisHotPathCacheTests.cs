@@ -202,6 +202,35 @@ public class RedisHotPathCacheTests
         (await WriteAsync(c => new FormRepository(NoTenantDb(), Context(), c).DeleteAsync(Guid.NewGuid())))
             .Invalidations.Should().Contain((Tenant, MetadataCacheGroups.Forms, true));
 
+    // Clearing Quick Peek pins rewrites meta.Report.Definition; the per-user visible-report answers (Access group) carry that Definition,
+    // so every write that clears pins must drop Access first (Forms/Ids alone left stale pins for up to the cache lifetime).
+
+    [Fact]
+    public async Task DeletingAForm_DropsAccess_BecauseItClearsReportQuickPeekPins() =>
+        (await WriteAsync(c => new FormRepository(NoTenantDb(), Context(), c).DeleteAsync(Guid.NewGuid())))
+            .Invalidations.Should().Contain((Tenant, MetadataCacheGroups.Access, true));
+
+    [Fact]
+    public async Task SwitchingQuickPeekOff_DropsAccess_BecauseItClearsReportPins() =>
+        (await WriteAsync(c => new FormRepository(NoTenantDb(), Context(), c).SetQuickPeekFormAsync(Guid.NewGuid(), enabled: false)))
+            .Invalidations.Should().Contain((Tenant, MetadataCacheGroups.Access, true));
+
+    [Fact]
+    public async Task UnflaggingAQuickPeekForm_ThroughSettings_DropsAccess_BecauseItClearsReportPins() =>
+        (await WriteAsync(c => new FormRepository(NoTenantDb(), Context(), c).UpdateSettingsAsync(
+            Guid.NewGuid(), "Form", autoAddNewFields: false, showBuiltInFields: false, saveOptions: "{}", rowVersion: [1], isQuickPeekForm: false)))
+            .Invalidations.Should().Contain((Tenant, MetadataCacheGroups.Access, true));
+
+    [Fact]
+    public async Task SwitchingQuickPeekOn_AndPlainSettingsSaves_LeaveAccessAlone()
+    {
+        var on = await WriteAsync(c => new FormRepository(NoTenantDb(), Context(), c).SetQuickPeekFormAsync(Guid.NewGuid(), enabled: true));
+        var plain = await WriteAsync(c => new FormRepository(NoTenantDb(), Context(), c).UpdateSettingsAsync(
+            Guid.NewGuid(), "Form", autoAddNewFields: false, showBuiltInFields: false, saveOptions: "{}", rowVersion: [1]));
+        on.Invalidations.Should().NotContain(i => i.Group == MetadataCacheGroups.Access);
+        plain.Invalidations.Should().NotContain(i => i.Group == MetadataCacheGroups.Access);
+    }
+
     [Fact]
     public async Task DeletingPages_DropsAccess_BecauseTheNavListIsPerUser() =>
         (await WriteAsync(c => new PageRepository(NoTenantDb(), Context(), c).SoftDeleteManyAsync([Guid.NewGuid()])))

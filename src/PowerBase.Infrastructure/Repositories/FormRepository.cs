@@ -25,6 +25,13 @@ public class FormRepository : TenantRepositoryBase, IFormRepository
         _cache.Invalidate(QueryContext.TenantId, MetadataCacheGroups.Ids, inTransaction: true);
     }
 
+    /// <summary>Called BEFORE a write that clears Quick Peek pins (ClearReportQuickPeekPinsSql). That SQL rewrites meta.Report.Definition,
+    /// and the per-user visible-report answers (visiblereport2 / firstvisiblereport) are cached in the Access group together with the whole
+    /// Definition, so FormsChanging does not cover them: without this a report kept its Quick Peek icon and pin, for up to the cache
+    /// lifetime, after the form stopped being a Quick Peek form (or was deleted).</summary>
+    private void ReportPinsChanging() =>
+        _cache.Invalidate(QueryContext.TenantId, MetadataCacheGroups.Access, inTransaction: true);
+
     public async Task<RecordPickerElementDto?> GetRecordPickerElementAsync(Guid elementPublicId, CancellationToken ct = default)
     {
         const string sql = """
@@ -531,6 +538,7 @@ public class FormRepository : TenantRepositoryBase, IFormRepository
         bool? isQuickPeekDefault = null, CancellationToken ct = default)
     {
         FormsChanging();
+        if (isQuickPeekForm == false) ReportPinsChanging(); // un-flagging may clear the pins reports hold on this form
         await using var conn = await ConnectionFactory.CreateAsync(ct);
         await conn.OpenAsync(ct);
         await using var tx = await conn.BeginTransactionAsync(ct);
@@ -577,6 +585,7 @@ public class FormRepository : TenantRepositoryBase, IFormRepository
     public async Task<int> DeleteAsync(Guid publicId, CancellationToken ct = default)
     {
         FormsChanging();
+        ReportPinsChanging(); // deleting the form clears the pins reports hold on it
         await using var conn = await ConnectionFactory.CreateAsync(ct);
         var deleted = await conn.ExecuteAsync(
             new CommandDefinition(SoftDeleteSql, new { publicId, deletedBy = QueryContext.UserId }, cancellationToken: ct));
@@ -1077,6 +1086,7 @@ public class FormRepository : TenantRepositoryBase, IFormRepository
     public async Task SetQuickPeekFormAsync(Guid formPublicId, bool enabled, CancellationToken ct = default)
     {
         FormsChanging();
+        if (!enabled) ReportPinsChanging(); // switching Quick Peek off clears the pins reports hold on this form
         await using var conn = await ConnectionFactory.CreateAsync(ct);
         await conn.OpenAsync(ct);
         await using var tx = await conn.BeginTransactionAsync(ct);
