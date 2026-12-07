@@ -88,6 +88,24 @@ public class SearchFieldJobRepository : TenantRepositoryBase, ISearchFieldJobs
             new { jobId, fromAfterId }, cancellationToken: ct)) > 0;
     }
 
+    public async Task<IReadOnlyDictionary<long, long>?> GetPositionsAsync(IReadOnlyCollection<long> jobIds, CancellationToken ct = default)
+    {
+        var positions = new Dictionary<long, long>();
+        if (jobIds.Count == 0) return positions;
+
+        await using var connection = await ConnectionFactory.CreateAsync(ct);
+        await connection.OpenAsync(ct);
+        if (!await TableExistsAsync(connection, ct)) return null;
+
+        foreach (var chunk in jobIds.Distinct().Chunk(500))
+        {
+            var rows = await connection.QueryAsync<(long Id, long AfterId)>(new CommandDefinition(
+                "SELECT Id, AfterId FROM meta.SearchFieldJob WHERE Id IN @ids", new { ids = chunk }, cancellationToken: ct));
+            foreach (var (id, afterId) in rows) positions[id] = afterId;
+        }
+        return positions;
+    }
+
     public async Task<IReadOnlyList<SearchFieldJobEntry>> ClaimStalledAsync(int max, TimeSpan stalledAfter, int maxAttempts, CancellationToken ct = default)
     {
         await using var connection = await ConnectionFactory.CreateAsync(ct);

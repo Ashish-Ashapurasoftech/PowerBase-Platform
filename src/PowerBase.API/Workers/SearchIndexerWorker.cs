@@ -38,6 +38,9 @@ public class SearchIndexerWorker : BackgroundService
     private DateTime _lastMissingQueueLogUtc = DateTime.MinValue;
     /// <summary>Messages of the batch in hand that are settled already: lock renewal skips them (see <see cref="SettledMessages"/>).</summary>
     private readonly SettledMessages _settledMessages = new();
+    /// <summary>Whether a recorded field-job page whose job is gone or has moved on is dropped before it is read (see <see cref="StaleJobPages"/>).
+    /// On unless Search:Indexer:SkipStaleJobPages is "false": a switch to go back to running every copy, without a deploy.</summary>
+    private readonly bool _skipStaleJobPages;
 
     /// <summary>How long a table's slot map is trusted. Slots themselves never move once stored, and a field that was just added or
     /// switched on reloads the map as soon as a message or a database read names it, so this only bounds other metadata changes.
@@ -83,6 +86,7 @@ public class SearchIndexerWorker : BackgroundService
         // whose batches are quick); the standard worker passes its own, 0 unless configured.
         _prefetchCount = prefetchCount ?? maxBatchSize;
         _maxHeavyPagesPerBatch = IntSetting(configuration, "Search:Indexer:MaxHeavyPagesPerBatch", 5, 1, 500);
+        _skipStaleJobPages = !string.Equals(configuration["Search:Indexer:SkipStaleJobPages"], "false", StringComparison.OrdinalIgnoreCase);
 
         // Same limit as the publisher's retries and the broker's default; must not be higher than the queue's own maximum delivery count.
         _maxDeliveryAttempts = int.TryParse(configuration["AzureServiceBus:MaxDeliveryAttempts"], out var attempts) && attempts > 0
@@ -296,7 +300,11 @@ public class SearchIndexerWorker : BackgroundService
     private async Task ProcessMessageBatchAsync(IReadOnlyList<ServiceBusReceivedMessage> messages, CancellationToken stoppingToken)
     {
         var started = Stopwatch.StartNew();
-        var plan = SearchBatchPlanner.Split(messages, IsHeavyMessage, _maxHeavyPagesPerBatch);
+
+        // Copies of a field-job page that another copy already did: completed here, before they take one of the heavy slots of this batch.
+        var stale = _skipStaleJobPages ? await DropStaleJobPagesAsync(messages, stoppingToken) : new HashSet<ServiceBusReceivedMessage>();
+        var work = stale.Count == 0 ? messages : messages.Where(m => !stale.Contains(m)).ToList();
+        var plan = SearchBatchPlanner.Split(work, IsHeavyMessage, _maxHeavyPagesPerBatch);
 
         if (plan.Light.Count > 0)
             await ProcessBatchCoreAsync(plan.Light, stoppingToken);
@@ -313,10 +321,64 @@ public class SearchIndexerWorker : BackgroundService
         // Right after a batch that had to send heavy pages back, the queue is in a stretch of them: take a few at a time until it is over.
         _receiveMax = plan.Deferred.Count > 0 ? Math.Min(_maxBatchSize, Math.Max(10, _maxHeavyPagesPerBatch * 2)) : _maxBatchSize;
 
-        if (plan.Heavy.Count > 0 || plan.Deferred.Count > 0 || started.Elapsed > TimeSpan.FromSeconds(10))
+        if (plan.Heavy.Count > 0 || plan.Deferred.Count > 0 || stale.Count > 0 || started.Elapsed > TimeSpan.FromSeconds(10))
             _logger.LogInformation(
-                "{WorkerName} batch on {QueueName}: {Total} message(s) = {Light} record change(s), {Heavy} heavy page(s) done one by one, {Deferred} heavy page(s) sent back to the end of the queue; {Seconds:n1} s.",
-                GetType().Name, _queueName, messages.Count, plan.Light.Count, plan.Heavy.Count, plan.Deferred.Count, started.Elapsed.TotalSeconds);
+                "{WorkerName} batch on {QueueName}: {Total} message(s) = {Light} record change(s), {Heavy} heavy page(s) done one by one, {Deferred} heavy page(s) sent back to the end of the queue, {Stale} stale job page(s) dropped without being read; {Seconds:n1} s.",
+                GetType().Name, _queueName, messages.Count, plan.Light.Count, plan.Heavy.Count, plan.Deferred.Count, stale.Count, started.Elapsed.TotalSeconds);
+    }
+
+    /// <summary>
+    /// Completes the field-job pages of the batch that are not worth running (<see cref="StaleJobPages"/>) and returns them. One read of
+    /// the job table per tenant. It never fails the batch: if the check cannot be made, nothing is dropped and every page runs as before.
+    /// A page that cannot be completed here is not run either; it comes back when its lock runs out and is checked again.
+    /// </summary>
+    private async Task<HashSet<ServiceBusReceivedMessage>> DropStaleJobPagesAsync(IReadOnlyList<ServiceBusReceivedMessage> messages, CancellationToken ct)
+    {
+        var stale = new HashSet<ServiceBusReceivedMessage>();
+        try
+        {
+            var pages = new List<(ServiceBusReceivedMessage Message, SearchIndexMessage Page)>();
+            foreach (var message in messages)
+                if (StaleJobPages.AsJobPage(message) is { } page) pages.Add((message, page));
+            if (pages.Count == 0) return stale;
+
+            foreach (var tenant in pages.GroupBy(p => p.Page.TenantId))
+            {
+                using var scope = _serviceProvider.CreateScope();
+                scope.ServiceProvider.GetRequiredService<IQueryContext>().SetTenantId(tenant.Key);
+                if (scope.ServiceProvider.GetService<ISearchFieldJobs>() is not { } jobs) continue;
+
+                var positions = await jobs.GetPositionsAsync(tenant.Select(p => p.Page.JobId!.Value).ToList(), ct);
+                if (positions == null) continue;   // no job table in this tenant: nothing to compare with
+                foreach (var message in StaleJobPages.FindStale(tenant, positions)) stale.Add(message);
+            }
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger.LogWarning(ex, "Could not check which field-job pages of the batch are stale; every page runs.");
+            return new HashSet<ServiceBusReceivedMessage>();
+        }
+
+        if (stale.Count == 0) return stale;
+
+        await Parallel.ForEachAsync(stale, new ParallelOptions { MaxDegreeOfParallelism = 25, CancellationToken = ct }, async (message, token) =>
+        {
+            try
+            {
+                await _receiver.CompleteMessageAsync(message, token);
+                _settledMessages.Mark(message);
+            }
+            catch (ServiceBusException ex) when (ex.Reason == ServiceBusFailureReason.MessageLockLost)
+            {
+                _settledMessages.Mark(message);   // the lock is gone: nothing left to renew
+                _logger.LogWarning("Message lock lost for {MessageId} while dropping it as a stale job page; it is checked again when redelivered.", message.MessageId);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                _logger.LogWarning(ex, "Failed to complete stale job page {MessageId}; it is checked again when redelivered.", message.MessageId);
+            }
+        });
+        return stale;
     }
 
     /// <summary>A field job page or a table move page: it rewrites up to a page of records in full. A message that cannot be read is

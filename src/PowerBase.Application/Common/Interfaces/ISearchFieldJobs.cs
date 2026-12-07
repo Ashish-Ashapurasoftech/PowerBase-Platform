@@ -28,6 +28,10 @@ public interface ISearchFieldJobs
     /// <summary>Removes the job after its last page, if it is still at <paramref name="fromAfterId"/>. False when another run got there first.</summary>
     Task<bool> CompleteAsync(long jobId, long fromAfterId, CancellationToken ct = default);
 
+    /// <summary>Where each of the given jobs is now (job id to AfterId); a job that is not in the result is gone. Null when the job table
+    /// does not exist in this tenant's database, so nothing can be said. One query per few hundred jobs.</summary>
+    Task<IReadOnlyDictionary<long, long>?> GetPositionsAsync(IReadOnlyCollection<long> jobIds, CancellationToken ct = default);
+
     /// <summary>Takes up to <paramref name="max"/> jobs whose progress has not moved for <paramref name="stalledAfter"/>, under the attempt
     /// limit, and counts the attempt (so they are not taken again at once).</summary>
     Task<IReadOnlyList<SearchFieldJobEntry>> ClaimStalledAsync(int max, System.TimeSpan stalledAfter, int maxAttempts, CancellationToken ct = default);
