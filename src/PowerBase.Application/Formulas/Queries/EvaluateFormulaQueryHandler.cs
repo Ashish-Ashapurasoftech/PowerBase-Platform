@@ -163,12 +163,17 @@ public sealed class EvaluateFormulaQueryHandler
         private IReadOnlyDictionary<long, string>? _kinds;
         private IReadOnlyDictionary<long, FormulaType>? _fieldTypes;
         private Task<Guid>? _appPublicId;
+        private Task<string?>? _appTimeZoneId;
 
         public IReadOnlyDictionary<long, string> Kinds => _kinds ??= StructuredValueContext.KindsOf(Fields);
         public IReadOnlyDictionary<long, FormulaType> FieldTypes => _fieldTypes ??= FormulaTypeMap.FieldTypesByFid(Fields);
 
         /// <summary>Looked up when the first expression that compiles needs it, so a request whose expressions all fail to compile never asks.</summary>
         public Task<Guid> AppPublicIdAsync(IAppRepository appRepo, CancellationToken ct) => _appPublicId ??= appRepo.GetPublicIdByIdAsync(Table.AppId, ct);
+
+        /// <summary>The app's time zone, which the preview evaluates in so it shows what the saved formula will give.</summary>
+        public async Task<TimeZoneInfo> TimeZoneAsync(IAppRepository appRepo, CancellationToken ct) =>
+            PowerBase.Domain.ValueObjects.AppTimeZone.ResolveOrUtc(await (_appTimeZoneId ??= appRepo.GetTimeZoneIdByIdAsync(Table.AppId, ct)));
     }
 
     private async Task<TableToEvaluate> LoadAsync(Guid tablePublicId, CancellationToken ct)
@@ -206,6 +211,7 @@ public sealed class EvaluateFormulaQueryHandler
         var options = new EvaluationOptions
         {
             UtcNow = DateTime.UtcNow,
+            TimeZone = await t.TimeZoneAsync(_appRepo, ct),
             UserLookup = t.Users.Lookup,
             FieldTypes = t.FieldTypes,
             CurrentUser = _queryContext.UserId > 0

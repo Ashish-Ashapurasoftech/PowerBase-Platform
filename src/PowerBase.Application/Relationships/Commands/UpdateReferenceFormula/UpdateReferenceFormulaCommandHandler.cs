@@ -143,9 +143,11 @@ public class UpdateReferenceFormulaCommandHandler
         // Every record's parent, worked out before anything is saved: a formula that fails here leaves the field as it was.
         var rows = await _recordRepo.ListAllRowsDecryptedAsync(table, childFields, ct);
         var keyTexts = new Dictionary<long, string>();
+        // The formula's "today" is the app's: its zone goes with the filters the formula's lookups run.
+        var appZone = _appRepo is null ? null : PowerBase.Domain.ValueObjects.AppTimeZone.ResolveOrUtc((await _appRepo.GetByIdAsync(table.AppId, ct))?.TimeZoneId);
         var parentIdByRow = await CalculatedReferenceResolver.ResolveRowsAsync(
             table, childFields, settings, rows, _tableRepo, _fieldRepo, _recordRepo, _relRepo, _engine, ct,
-            _userRepo is null ? null : new ReferenceFilterUsers(_userRepo, _appUserRepo), keyTexts);
+            _userRepo is null ? null : new ReferenceFilterUsers(_userRepo, _appUserRepo, TimeZone: appZone), keyTexts);
 
         // The hidden "(original)" field keeps the formula's value while no parent has it (shown in the grid; the re-link job
         // links the record once such a parent is added). A Reference converted earlier may already have one.

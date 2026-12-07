@@ -256,4 +256,18 @@ public class FormulaFilterSorterTests
     {
         FormulaFilterSorter.EffectiveTypeCode(new AppField { TypeCode = typeCode, Settings = settings }).Should().Be(expected);
     }
+
+    // ── lookups / summaries: judged by the value they show ───────────────────────
+
+    [Fact]
+    public void A_date_time_lookup_compares_as_a_date_so_on_or_before_a_day_takes_that_whole_day()
+    {
+        var lookup = new AppField { Id = 30, Fid = 30, Name = "Parent Stamp", TypeCode = "Lookup", Settings = "{\"sourceTypeCode\":\"DateTime\"}" };
+        var rows = new[] { Row(30, "2026-10-05T15:00:00"), Row(30, "2026-10-06T08:00:00") };
+
+        var matched = FormulaFilterSorter.ApplyFormulaFilters(rows.Select(r => Pair(r)), Where(30, "lte", "2026-10-05"), [lookup])
+            .Select(p => p.Computed.GetValueOrDefault(30)).ToList();
+
+        matched.Should().ContainSingle().Which.Should().Be("2026-10-05T15:00:00");
+    }
 }

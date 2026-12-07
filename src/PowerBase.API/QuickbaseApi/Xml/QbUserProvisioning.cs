@@ -44,6 +44,7 @@ public sealed class QbUserProvisioning
         await _access.RequirePermissionByAppPublicIdAsync(appPublicId, PermissionCodes.UsersInvite, ct);
         var appId = await _apps.GetIdByPublicIdAsync(appPublicId, ct);
 
+        await EnsureNewUserAsync(email, ct);   // live realm 2026-12-04: checked before the role
         // Quickbase: "If roleid is omitted, the user's role is set to none" — so no role unless one is given.
         AppRoleDetail? role = null;
         if (rolePublicId is { } rid)
@@ -54,9 +55,6 @@ public sealed class QbUserProvisioning
         }
 
         var existing = await _users.GetByEmailAsync(email, ct);
-        // Quickbase provisions only people it does not know yet; an existing (or already provisioned) user is error 111.
-        if (existing is not null)
-            throw new QbXmlException(QbXmlErrors.USER_EXISTS, "A user already exists.", "User already exists");
 
         User user;
         if (existing is null)
@@ -132,5 +130,13 @@ public sealed class QbUserProvisioning
             throw new QbXmlException(QbXmlErrors.INSUFFICIENT_PERMISSIONS, "Insufficient permissions", "Your role is not allowed to manage or assign any roles.");
         if (actor.ManageableRolesType == "Manual" && !(await _roles.GetManageableRolePublicIdsAsync(actor.Id, ct)).Contains(target.PublicId))
             throw new QbXmlException(QbXmlErrors.INSUFFICIENT_PERMISSIONS, "Insufficient permissions", "Your role is not allowed to assign this role.");
+    }
+
+    /// <summary>Quickbase provisions only people it does not know yet; an existing (or already provisioned) user is error 111,
+    /// whatever the role (live realm 2026-12-04: a bad roleid still answers 111 for a known e-mail).</summary>
+    public async Task EnsureNewUserAsync(string email, CancellationToken ct)
+    {
+        if (await _users.GetByEmailAsync(email, ct) is not null)
+            throw new QbXmlException(QbXmlErrors.USER_EXISTS, "A user already exists.", "User already exists");
     }
 }

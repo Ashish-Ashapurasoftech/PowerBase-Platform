@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using Dapper;
 using PowerBase.Application.Common.Interfaces;
 using PowerBase.Application.Common.Models;
@@ -88,6 +89,21 @@ public class AppTableRepository : TenantRepositoryBase, IAppTableRepository
     // pure waste, and gets expensive on tables with hundreds/thousands of fields.
     private const string ListAliasesByAppSql = """
         SELECT t.PublicId, t.Alias
+        FROM meta.AppTable t
+        WHERE t.AppId = @appId
+          AND t.IsDeleted = 0
+        """;
+
+    // The manage-tables listing without its two moving numbers (see AppTableListRow): paging, search and sort happen in the handler.
+    private const string ListRowsByAppSql = """
+        SELECT t.Id, t.PublicId, t.Name, t.SingularLabel, t.Icon, t.IsShowInBar, t.CreatedOn
+        FROM meta.AppTable t
+        WHERE t.AppId = @appId
+          AND t.IsDeleted = 0
+        """;
+
+    private const string RecordCountsByAppSql = """
+        SELECT t.Id AS TableId, t.RecordCount AS [Count]
         FROM meta.AppTable t
         WHERE t.AppId = @appId
           AND t.IsDeleted = 0
@@ -381,6 +397,49 @@ public class AppTableRepository : TenantRepositoryBase, IAppTableRepository
         return rows.ToList();
     }
 
+    public async Task<IReadOnlyList<AppTableListRow>> ListRowsByAppAsync(long appId, CancellationToken ct = default)
+    {
+        // Asked on every app entry (the page title and the dashboard) and by the tables settings page. Every table write drops the
+        // Tables group first (TablesChanging), exactly as for the nav list; the rows are shared, the handler only reads them.
+        return await _cache.GetOrAddAsync<IReadOnlyList<AppTableListRow>>(QueryContext.TenantId, TablesCacheGroup, $"list:{appId}", async () =>
+        {
+            await using var connection = await ConnectionFactory.CreateAsync(ct);
+            var rows = await connection.QueryAsync<AppTableListRow>(
+                new CommandDefinition(ListRowsByAppSql, new { appId }, cancellationToken: ct));
+            return rows.ToList();
+        });
+    }
+
+    /// <summary>How long one instance reuses the record counters it read for an app. The counters change on every record written or
+    /// deleted and no write drops a cache for them, so a version-based entry would go stale; a few seconds is the same trade the
+    /// other fast-moving counters of this code base make (see MaterializedFieldStateRepository).</summary>
+    internal static readonly TimeSpan RecordCountReuse = TimeSpan.FromSeconds(5);
+
+    private sealed record RecordCountSnapshot(DateTime ReadAtUtc, IReadOnlyDictionary<long, int> Counts);
+
+    private static readonly ConcurrentDictionary<(long Tenant, long App), RecordCountSnapshot> RecordCountSnapshots = new();
+
+    private sealed class RecordCountRow { public long TableId { get; set; } public int Count { get; set; } }
+
+    public async Task<IReadOnlyDictionary<long, int>> GetRecordCountsByAppAsync(long appId, CancellationToken ct = default)
+    {
+        var key = (QueryContext.TenantId, appId);
+        if (RecordCountSnapshots.TryGetValue(key, out var snapshot) && DateTime.UtcNow - snapshot.ReadAtUtc < RecordCountReuse)
+            return snapshot.Counts;
+
+        await using var connection = await ConnectionFactory.CreateAsync(ct);
+        var rows = await connection.QueryAsync<RecordCountRow>(
+            new CommandDefinition(RecordCountsByAppSql, new { appId }, cancellationToken: ct));
+        var counts = rows.ToDictionary(r => r.TableId, r => r.Count);
+
+        var now = DateTime.UtcNow;
+        if (RecordCountSnapshots.Count > 2000)
+            foreach (var stale in RecordCountSnapshots.Where(kv => now - kv.Value.ReadAtUtc >= RecordCountReuse).Select(kv => kv.Key).ToList())
+                RecordCountSnapshots.TryRemove(stale, out _);
+        RecordCountSnapshots[key] = new RecordCountSnapshot(now, counts);
+        return counts;
+    }
+
     public async Task<IReadOnlyList<AppTableNavItemDto>> ListNavByAppAsync(long appId, CancellationToken ct = default)
     {
         // The app's table bar, asked on every app entry. Every table write here drops the Tables group first (TablesChanging).
@@ -618,5 +677,16 @@ public class AppTableRepository : TenantRepositoryBase, IAppTableRepository
         var rows = await connection.QueryAsync<QbSourceTableMatch>(
             new CommandDefinition(sql, new { qbTableId = new DbString { Value = qbTableId.Trim(), IsAnsi = false, Length = 20 } }, cancellationToken: ct));
         return rows.ToList();
+    }
+    public async Task<long> GetDataSizeBytesAsync(long appTableId, CancellationToken ct = default)
+    {
+        await using var connection = await ConnectionFactory.CreateAsync(ct);
+        // The data rows only (heap or clustered index); a table with no rows uses 0 bytes, as Quickbase shows "0 KB".
+        return await connection.ExecuteScalarAsync<long?>(new CommandDefinition(
+            """
+            SELECT CASE WHEN SUM(ps.row_count) = 0 THEN 0 ELSE SUM(CAST(ps.used_page_count AS BIGINT)) * 8192 END
+            FROM sys.dm_db_partition_stats ps
+            WHERE ps.object_id = OBJECT_ID(@name) AND ps.index_id IN (0, 1)
+            """, new { name = PowerBase.Domain.Constants.PhysicalNaming.FullTableName(appTableId) }, cancellationToken: ct)) ?? 0;
     }
 }

@@ -48,7 +48,7 @@ public class ReportResultCacheTests
     private static ReportResultCache Cache(string cs, IDistributedCache? l2, IMetadataCache? versions = null, bool enabled = true,
         bool replicas = false, long tenant = 45, long user = 7) =>
         new(new Tenant(cs), User(tenant, user), versions ?? Versions(), new ResultCacheOptions { Enabled = enabled }, Config(replicas),
-            NullLogger<ReportResultCache>.Instance, l2);
+            NullLogger<ReportResultCache>.Instance, Substitute.For<IReportRepository>(), l2);
 
     private static MemoryDistributedCache Redis() => new(Options.Create(new MemoryDistributedCacheOptions()));
 

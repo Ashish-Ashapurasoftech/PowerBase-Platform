@@ -64,7 +64,10 @@ public sealed class QbXmlRequest
             }
         }
 
-        var action = !string.IsNullOrWhiteSpace(actionHeader) ? actionHeader.Trim() : request.Get("a")?.Trim() ?? "";
+        // Quickbase also takes the legacy "act" parameter; a non-blank "a" wins over it (live realm, 2026-12-04).
+        var action = !string.IsNullOrWhiteSpace(actionHeader) ? actionHeader.Trim()
+            : !string.IsNullOrWhiteSpace(request.Get("a")) ? request.Get("a")!.Trim()
+            : request.Get("act")?.Trim() ?? "";
         return new QbXmlRequest { Action = action, DbId = dbid, Fields = fields }.WithParams(request._params);
     }
 

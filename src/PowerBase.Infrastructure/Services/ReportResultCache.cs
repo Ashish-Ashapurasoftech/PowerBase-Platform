@@ -22,12 +22,16 @@ public sealed class ResultCacheOptions
     public const string TableScope = "Table";
 
     public bool Enabled { get; set; }
-    /// <summary>How long an answer is kept; never more than 60 s (doc 23 §5). Bounds what no version can see: Today(), user renames.</summary>
+    /// <summary>
+    /// The short lifetime (seconds): for an answer that moves with the clock (<c>Now()</c>, <c>Today()</c>, a relative-date filter) and for every
+    /// answer under Tenant scope. Default 60. The app setting decides; the code only keeps it at 1 s or more.
+    /// </summary>
     public int TtlSeconds { get; set; } = 60;
     /// <summary>Larger answers are not stored (a summary with thousands of groups is cheap to send again, costly to keep).</summary>
     public int MaxBodyBytes { get; set; } = 1_000_000;
     /// <summary>
-    /// What makes a stored answer out of date. <c>Tenant</c> (default): any data write in the tenant database (its rowversion counter), which
+    /// What makes a Table report answer out of date. Summary and Chart always use tenant scope.
+    /// <c>Tenant</c>: any data write in the tenant database (its rowversion counter), which
     /// on a busy tenant is every few milliseconds. <c>Table</c>: only a write to a table the report actually reads — the report's table and
     /// the tables behind its references, lookups, summaries and formulas, learned from the SQL a run issues. Falls back to <c>Tenant</c>
     /// when the database will not tell per-table write times.
@@ -38,7 +42,15 @@ public sealed class ResultCacheOptions
     public int WriteQuarantineMs { get; set; } = 1500;
     /// <summary>Table scope: how long the learned table list of a report question is remembered (minutes).</summary>
     public int DependencyTtlMinutes { get; set; } = 10;
-    /// <summary>Next-page prefetch of Table reports ("ResultCache:Prefetch"), off by default. See <see cref="ReportPrefetchOptions"/>.</summary>
+    /// <summary>
+    /// Table scope: how long (seconds) an answer is kept when nothing in it moves with time. Default 60 (= <see cref="TtlSeconds"/>, no change).
+    /// The app setting decides (1 hour = 3600, 30 minutes = 1800); the code only keeps it at 1 s or more and ties it to nothing else. A write to
+    /// any table the answer reads makes it unreachable at once, whatever this says. What a longer time can show late is only what no version
+    /// sees: a renamed user, a permission edit. Answers that read the clock keep <see cref="TtlSeconds"/>, and no answer outlives the next UTC
+    /// midnight (the day <c>Today()</c> and the daily rebuild of stored and cached fields move on).
+    /// </summary>
+    public int StableTtlSeconds { get; set; } = 60;
+    /// <summary>Next-page prefetch of Table and paged Summary reports ("ResultCache:Prefetch"), off by default. See <see cref="ReportPrefetchOptions"/>.</summary>
     public ReportPrefetchOptions Prefetch { get; set; } = new();
 
     public bool IsTableScope => string.Equals(Scope, TableScope, StringComparison.OrdinalIgnoreCase);
@@ -62,7 +74,7 @@ internal readonly record struct TableVersions(string Stamp, long NewestWriteAgeM
 /// The rest — field definitions, relationships, role rules, user permissions — is covered by the metadata versions. Keys hold ids and
 /// hashes only.
 /// </summary>
-public sealed class ReportResultCache : TenantRepositoryBase, IReportResultCache
+public sealed partial class ReportResultCache : TenantRepositoryBase, IReportResultCache
 {
     private const string DataVersionSql = """
         SELECT CONVERT(BIGINT, @@DBTS) AS Dbts,
@@ -79,7 +91,7 @@ public sealed class ReportResultCache : TenantRepositoryBase, IReportResultCache
         FROM sys.objects o
         JOIN sys.schemas sc ON sc.schema_id = o.schema_id
         LEFT JOIN sys.dm_db_index_usage_stats s ON s.object_id = o.object_id AND s.database_id = DB_ID()
-        WHERE o.name IN @names AND sc.name IN (N'data', N'rt')
+        WHERE o.name IN @names AND sc.name = N'data'
         GROUP BY sc.name, o.name
         """;
 
@@ -94,6 +106,7 @@ public sealed class ReportResultCache : TenantRepositoryBase, IReportResultCache
 
     private readonly IDistributedCache? _l2;
     private readonly IMetadataCache _metadata;
+    private readonly IReportRepository _reports;
     private readonly ResultCacheOptions _options;
     private readonly bool _replicasOn;
     private readonly ILogger<ReportResultCache> _logger;
@@ -102,10 +115,12 @@ public sealed class ReportResultCache : TenantRepositoryBase, IReportResultCache
     internal Func<IReadOnlyList<string>, CancellationToken, Task<TableVersions?>>? TableVersionProbe { get; set; }
 
     public ReportResultCache(ITenantConnectionFactory connectionFactory, IQueryContext queryContext, IMetadataCache metadata,
-        ResultCacheOptions options, IConfiguration configuration, ILogger<ReportResultCache> logger, IDistributedCache? l2 = null)
+        ResultCacheOptions options, IConfiguration configuration, ILogger<ReportResultCache> logger,
+        IReportRepository reports, IDistributedCache? l2 = null)
         : base(connectionFactory, queryContext)
     {
         _metadata = metadata;
+        _reports = reports;
         _options = options;
         _l2 = l2;
         _logger = logger;
@@ -134,9 +149,14 @@ public sealed class ReportResultCache : TenantRepositoryBase, IReportResultCache
 
         if (shape is not null && TableScopeActive)
         {
-            var scoped = await LookupByTablesAsync(reportPublicId, question, shape, stamp, ct);
-            if (scoped is not null) return scoped;
-            // null: the database would not tell per-table write times — this question is answered by the tenant-wide version instead.
+            var report = await _reports.GetVisibleReportAsync(reportPublicId, ct);
+            if (report is null) return ReportResultLookup.None;
+            if (report.ReportType == "Table")
+            {
+                var scoped = await LookupByTablesAsync(reportPublicId, question, shape, stamp, ct);
+                if (scoped is not null) return scoped;
+                // Fall back to tenant scope if the database cannot report per-table write times.
+            }
         }
 
         (long Dbts, bool Quiet) version;
@@ -234,7 +254,7 @@ public sealed class ReportResultCache : TenantRepositoryBase, IReportResultCache
 
         if (lookup.Key is null || body.Length > _options.MaxBodyBytes) return;
         var key = lookup.Key;
-        var ttl = TimeSpan.FromSeconds(Math.Clamp(_options.TtlSeconds, 1, 60));
+        var ttl = TtlFor(ReportReadScope.Current, tableScope: lookup.DependencyKey is not null);
         _ = Task.Run(async () =>
         {
             try
@@ -246,6 +266,26 @@ public sealed class ReportResultCache : TenantRepositoryBase, IReportResultCache
             catch (Exception ex) { Down(ex); }
         });
     }
+
+    /// <summary>
+    /// How long a stored answer is kept. Tenant scope, and any answer that read the clock: <see cref="ResultCacheOptions.TtlSeconds"/>.
+    /// Table scope, nothing time-based: <see cref="ResultCacheOptions.StableTtlSeconds"/>, but never past the next UTC midnight — the day
+    /// <c>Today()</c> and relative-date filters move on, and the day stored and cached fields that use them are rebuilt. Both times are what
+    /// the app settings say (at least 1 s); there is no ceiling in code.
+    /// </summary>
+    internal TimeSpan TtlFor(ReportReadSet? read, bool tableScope)
+    {
+        var shortSeconds = Math.Max(1, _options.TtlSeconds);
+        if (!tableScope || read is null || read.ShortLived) return TimeSpan.FromSeconds(shortSeconds);
+
+        var stableSeconds = Math.Max(1, _options.StableTtlSeconds);
+        var now = Clock();
+        var untilMidnight = (long)Math.Ceiling((now.Date.AddDays(1) - now).TotalSeconds);
+        return TimeSpan.FromSeconds(Math.Max(1, Math.Min(stableSeconds, untilMidnight)));
+    }
+
+    /// <summary>The UTC clock; tests set it.</summary>
+    internal static Func<DateTime> Clock { get; set; } = () => DateTime.UtcNow;
 
     public void MarkNotCacheable(Guid reportPublicId)
     {
@@ -369,5 +409,6 @@ public sealed class ReportResultCache : TenantRepositoryBase, IReportResultCache
         Dependencies.Clear();
         Interlocked.Exchange(ref _downUntilTicks, 0);
         Interlocked.Exchange(ref _tableVersionsDownUntilTicks, 0);
+        Clock = () => DateTime.UtcNow;
     }
 }

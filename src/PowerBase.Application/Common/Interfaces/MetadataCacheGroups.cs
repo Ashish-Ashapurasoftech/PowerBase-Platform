@@ -43,6 +43,10 @@ public static class MetadataCacheGroups
     /// dropped by every token write except the last-used stamp.</summary>
     public const string UserTokens = "usertokens";
 
+    /// <summary>"This user has no active or recent import run" answers (<c>GET import-runs/mine</c>, asked on every page load). Dropped before a
+    /// run is created. Not part of the version stamp of the report result cache (see MetadataCache.OutsideVersionStamp).</summary>
+    public const string ImportRuns = "importruns";
+
     /// <summary>The field type catalogue (core.FieldType in each tenant database): seeded reference data, changed only by migrations.
     /// One entry per tenant; the TTL is the backstop.</summary>
     public const string FieldTypes = "fieldtypes";

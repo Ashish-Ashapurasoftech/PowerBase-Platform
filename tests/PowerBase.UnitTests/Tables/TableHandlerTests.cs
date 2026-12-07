@@ -287,24 +287,131 @@ public class TableHandlerTests
 
     // --- ListTablesQueryHandler ---
 
+    private static PowerBase.Application.Common.Models.AppTableListRow Row(long id, string name, string? singular = null, bool inBar = true, int createdDay = 1) =>
+        new() { Id = id, PublicId = Guid.NewGuid(), Name = name, SingularLabel = singular, IsShowInBar = inBar, CreatedOn = new DateTime(2026, 1, createdDay, 0, 0, 0, DateTimeKind.Utc) };
+
+    private ListTablesQueryHandler ListTablesSut(App app, IReadOnlyList<PowerBase.Application.Common.Models.AppTableListRow> rows,
+        Dictionary<long, int>? records = null, Dictionary<long, int>? fields = null)
+    {
+        _appRepo.GetByPublicIdAsync(app.PublicId).Returns(app);
+        _tableRepo.ListRowsByAppAsync(app.Id, Arg.Any<CancellationToken>()).Returns(rows);
+        _tableRepo.GetRecordCountsByAppAsync(app.Id, Arg.Any<CancellationToken>()).Returns((IReadOnlyDictionary<long, int>)(records ?? new Dictionary<long, int>()));
+        _fieldRepo.CountVisibleByTableAsync(app.Id, Arg.Any<CancellationToken>()).Returns((IReadOnlyDictionary<long, int>)(fields ?? new Dictionary<long, int>()));
+        return new ListTablesQueryHandler(_appRepo, _tableRepo, _fieldRepo);
+    }
+
     [Fact]
-    public async Task ListTables_ReturnsTablesForApp()
+    public async Task ListTables_DoesNotChangeTheSharedCachedRows()
     {
         var app = MakeApp();
-        var items = new List<PowerBase.Application.Common.Models.AppTableListItemDto>
+        var row = Row(1, "Contacts");
+        var sut = ListTablesSut(app, new[] { row }, records: new() { [1] = 5 });
+
+        var result = await sut.HandleAsync(new ListTablesQuery(app.PublicId));
+        result.Items[0].Name = "Changed by a caller";
+
+        row.Name.Should().Be("Contacts");
+    }
+
+    [Fact]
+    public async Task ListTables_Search_MatchesNameOrSingularLabel_IgnoringCase()
+    {
+        var app = MakeApp();
+        var sut = ListTablesSut(app, new[] { Row(1, "Clients"), Row(2, "Sessions", singular: "Client Session"), Row(3, "Notes") });
+
+        var result = await sut.HandleAsync(new ListTablesQuery(app.PublicId, Search: "  CLIENT "));
+
+        result.Total.Should().Be(2);
+        result.Items.Select(i => i.Name).Should().Equal("Clients", "Sessions");
+    }
+
+    [Fact]
+    public async Task ListTables_IsShowInBarFilter_KeepsOnlyMatchingTables()
+    {
+        var app = MakeApp();
+        var sut = ListTablesSut(app, new[] { Row(1, "Shown", inBar: true), Row(2, "Hidden", inBar: false) });
+
+        var shown = await sut.HandleAsync(new ListTablesQuery(app.PublicId, IsShowInBar: true));
+        var hidden = await sut.HandleAsync(new ListTablesQuery(app.PublicId, IsShowInBar: false));
+        var all = await sut.HandleAsync(new ListTablesQuery(app.PublicId));
+
+        shown.Items.Select(i => i.Name).Should().Equal("Shown");
+        hidden.Items.Select(i => i.Name).Should().Equal("Hidden");
+        all.Total.Should().Be(2);
+    }
+
+    [Fact]
+    public async Task ListTables_SortsByRecordCountAndFieldCount_BothDirections_TiesByInternalId()
+    {
+        var app = MakeApp();
+        var sut = ListTablesSut(app, new[] { Row(1, "A"), Row(2, "B"), Row(3, "C") },
+            records: new() { [1] = 10, [2] = 30, [3] = 10 }, fields: new() { [1] = 1, [2] = 2, [3] = 3 });
+
+        var byRecordsDesc = await sut.HandleAsync(new ListTablesQuery(app.PublicId, SortBy: "recordCount", SortDesc: true));
+        var byRecordsAsc = await sut.HandleAsync(new ListTablesQuery(app.PublicId, SortBy: "recordCount"));
+        var byFieldsDesc = await sut.HandleAsync(new ListTablesQuery(app.PublicId, SortBy: "fieldCount", SortDesc: true));
+
+        byRecordsDesc.Items.Select(i => i.Name).Should().Equal("B", "A", "C");
+        byRecordsAsc.Items.Select(i => i.Name).Should().Equal("A", "C", "B");
+        byFieldsDesc.Items.Select(i => i.Name).Should().Equal("C", "B", "A");
+    }
+
+    [Fact]
+    public async Task ListTables_SortsByCreatedOnAndSingularLabel_UnknownSortFallsBackToName()
+    {
+        var app = MakeApp();
+        var sut = ListTablesSut(app, new[]
         {
-            new() { PublicId = Guid.NewGuid(), Name = "Contacts" },
-            new() { PublicId = Guid.NewGuid(), Name = "Companies" },
-        };
-        _appRepo.GetByPublicIdAsync(app.PublicId).Returns(app);
-        _tableRepo.ListByAppPagedAsync(app.Id, 1, 20, null, "name", false, null, Arg.Any<CancellationToken>()).Returns(items);
-        _tableRepo.CountByAppAsync(app.Id, null, null, Arg.Any<CancellationToken>()).Returns(2);
-        var sut = new ListTablesQueryHandler(_appRepo, _tableRepo);
+            Row(1, "Zed", singular: "b", createdDay: 3), Row(2, "Amy", singular: null, createdDay: 1), Row(3, "Bob", singular: "a", createdDay: 2),
+        });
+
+        var byCreated = await sut.HandleAsync(new ListTablesQuery(app.PublicId, SortBy: "createdOn"));
+        var bySingular = await sut.HandleAsync(new ListTablesQuery(app.PublicId, SortBy: "singularLabel"));
+        var unknown = await sut.HandleAsync(new ListTablesQuery(app.PublicId, SortBy: "'; DROP TABLE x"));
+
+        byCreated.Items.Select(i => i.Name).Should().Equal("Amy", "Bob", "Zed");
+        bySingular.Items.Select(i => i.Name).Should().Equal("Amy", "Bob", "Zed"); // null label first, like SQL ascending
+        unknown.Items.Select(i => i.Name).Should().Equal("Amy", "Bob", "Zed");
+    }
+
+    [Fact]
+    public async Task ListTables_Paging_ReturnsTheRequestedSlice_AndTheTotalOfAllMatches()
+    {
+        var app = MakeApp();
+        var sut = ListTablesSut(app, Enumerable.Range(1, 25).Select(i => Row(i, $"T{i:00}")).ToList());
+
+        var second = await sut.HandleAsync(new ListTablesQuery(app.PublicId, Page: 2, PageSize: 10));
+        var last = await sut.HandleAsync(new ListTablesQuery(app.PublicId, Page: 3, PageSize: 10));
+        var beyond = await sut.HandleAsync(new ListTablesQuery(app.PublicId, Page: 9, PageSize: 10));
+        var huge = await sut.HandleAsync(new ListTablesQuery(app.PublicId, Page: int.MaxValue, PageSize: int.MaxValue));
+
+        second.Total.Should().Be(25);
+        second.Items.Select(i => i.Name).Should().Equal(Enumerable.Range(11, 10).Select(i => $"T{i:00}"));
+        last.Items.Should().HaveCount(5);
+        beyond.Items.Should().BeEmpty();
+        beyond.Total.Should().Be(25);
+        huge.Items.Should().BeEmpty();
+    }
+
+    [Fact]
+    public async Task ListTables_ReturnsTablesForApp_WithCountsFromTheirOwnReads()
+    {
+        var app = MakeApp();
+        var contacts = Row(1, "Contacts");
+        var companies = Row(2, "Companies");
+        var sut = ListTablesSut(app, new[] { contacts, companies },
+            records: new() { [1] = 40, [2] = 7 }, fields: new() { [1] = 12 });
 
         var result = await sut.HandleAsync(new ListTablesQuery(app.PublicId));
 
-        result.Items.Should().HaveCount(2);
         result.Total.Should().Be(2);
+        result.Items.Select(i => i.Name).Should().Equal("Companies", "Contacts"); // default order: name ascending
+        var shownContacts = result.Items.Single(i => i.PublicId == contacts.PublicId);
+        shownContacts.RecordCount.Should().Be(40);
+        shownContacts.FieldCount.Should().Be(12);
+        var shownCompanies = result.Items.Single(i => i.PublicId == companies.PublicId);
+        shownCompanies.RecordCount.Should().Be(7);
+        shownCompanies.FieldCount.Should().Be(0); // a table with no visible field has no entry
     }
 
     // --- ListTableNavItemsQueryHandler ---

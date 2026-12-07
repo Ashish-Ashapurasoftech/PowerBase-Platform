@@ -127,7 +127,7 @@ public sealed class ConnectedTableHandlers(
         if (keyFid != ConnectedSystemFids.RecordId) RequireKeyable(planned, keyFid);
         var filter = command.FilterEnabled ? ConnectedFilters.Validate(command.Filter, source) : null;
         var schedule = command.Schedule is null ? null : ConnectedScheduling.Validate(command.Schedule, null);
-        var timeZone = string.IsNullOrWhiteSpace(command.TimeZone) ? "UTC" : command.TimeZone.Trim();
+        var timeZone = string.IsNullOrWhiteSpace(command.TimeZone) ? PowerBase.Domain.ValueObjects.AppTimeZone.Normalize(app.TimeZoneId) ?? "UTC" : command.TimeZone.Trim();
 
         var created = await createTable.HandleAsync(new CreateTableCommand(app.PublicId, name, command.SingularLabel, command.PluralLabel,
             string.IsNullOrWhiteSpace(command.Description) ? $"Connected to {source.Table.Name} in {access.App.Name}." : command.Description, command.Icon), ct);
@@ -208,23 +208,8 @@ public sealed class ConnectedTableHandlers(
     {
         var app = await apps.GetByPublicIdAsync(appPublicId, ct);
         await permissions.RequireMemberAsync(app.Id, ct);
-        var list = await connectedTables.ListByAppAsync(app.Id, ct);
-        if (list.Count == 0) return new ConnectedMarkersResult([], [], []);
-        var destinations = (await appTables.ListByAppAsync(app.Id, ct)).ToDictionary(t => t.Id);
-        var tables = new List<Guid>();
-        var fields = new List<Guid>();
-        var tableFields = new List<ConnectedTableFidsResult>();
-        foreach (var t in list)
-        {
-            if (!destinations.TryGetValue(t.AppTableId, out var destination)) continue;
-            tables.Add(destination.PublicId);
-            var connectedIds = (await connectedTables.ListFieldsAsync(t.Id, ct)).Select(f => f.AppFieldId).ToHashSet();
-            var connected = (await appFields.ListByTableAsync(destination.Id, ct) ?? Array.Empty<AppField>())
-                .Where(f => connectedIds.Contains(f.Id) && !f.IsDeleted).ToList();
-            fields.AddRange(connected.Select(f => f.PublicId));
-            tableFields.Add(new ConnectedTableFidsResult(destination.PublicId, connected.Where(f => f.Fid.HasValue).Select(f => f.Fid!.Value).ToList()));
-        }
-        return new ConnectedMarkersResult(tables, fields, tableFields);
+        // Asked on every page load: built from cached reads only (see ConnectedMarkers).
+        return await ConnectedMarkers.BuildAsync(app.Id, connectedTables, appTables, appFields, ct);
     }
 
     /// <summary>The connected-table summary of an ordinary table, or null when it isn't connected.</summary>

@@ -1,3 +1,4 @@
+using PowerBase.Application.Common.Caching;
 using PowerBase.Application.Common.Interfaces;
 using PowerBase.Application.Formulas;
 using PowerBase.Application.Relationships;
@@ -21,6 +22,7 @@ public class GetDistinctFieldValuesQueryHandler
     private readonly IFormulaProjector _formulaProjector;
     private readonly PowerBase.Application.Compute.IMaterializedFieldState? _materialized;
     private readonly Records.IQueryPlanGuard? _queryGuard;
+    private readonly IAppRepository? _appRepo;
 
     public GetDistinctFieldValuesQueryHandler(
         IAppTableRepository tableRepo,
@@ -31,8 +33,10 @@ public class GetDistinctFieldValuesQueryHandler
         IRelationalProjector relationalProjector,
         IFormulaProjector formulaProjector,
         PowerBase.Application.Compute.IMaterializedFieldState? materialized = null,
-        Records.IQueryPlanGuard? queryGuard = null)
+        Records.IQueryPlanGuard? queryGuard = null,
+        IAppRepository? appRepo = null)
     {
+        _appRepo = appRepo;
         _queryGuard = queryGuard;
         _materialized = materialized;
         _tableRepo = tableRepo;
@@ -53,6 +57,7 @@ public class GetDistinctFieldValuesQueryHandler
         var field = fields.FirstOrDefault(f => f.Fid == query.FieldFid);
         if (field == null) return new DistinctValuesResponse(new List<string>(), false);
         var fieldForValues = field;
+        await KeepOutOfAnswerCacheWhenSensitiveAsync(table, field, ct);
 
         // Calculated fields have no f_ column. A Ready stored one (c_{fid}) lists its stored values — the ones the report filter compares;
         // any other returns empty (the frontend falls back to text input).
@@ -105,5 +110,20 @@ public class GetDistinctFieldValuesQueryHandler
         }
 
         return new DistinctValuesResponse(values, exceedsLimit);
+    }
+
+    /// <summary>
+    /// The list may be kept in the shared answer cache (<see cref="IDataAnswerCache"/>, Redis) — but not when it shows decrypted values: an
+    /// encrypted field's values never rest in plain text outside the database. The open read scope (null when no cache is learning from
+    /// this call) is marked incomplete, which keeps the answer out. A user's name is looked up in the user directory, which no table
+    /// version sees, so those lists only get the short lifetime.
+    /// </summary>
+    private async Task KeepOutOfAnswerCacheWhenSensitiveAsync(AppTable table, AppField field, CancellationToken ct)
+    {
+        if (ReportReadScope.Current is not { } read) return;
+        // Without the app there is no telling whether the whole app is encrypted: assume it is.
+        var appEncrypted = _appRepo is null || (await _appRepo.GetByIdAsync(table.AppId, ct)).IsEncrypted;
+        if (EncryptedRowFilter.IsEncrypted(field, appEncrypted)) read.MarkIncomplete();
+        if (field.TypeCode is "User" or "MultiUser") read.MarkShortLived();
     }
 }

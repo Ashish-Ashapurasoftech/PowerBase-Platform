@@ -6,7 +6,9 @@ using PowerBase.Application.Formulas;
 using PowerBase.Application.Records;
 using PowerBase.Application.Reports;
 using RunReport = PowerBase.Application.Reports.Queries.RunReport;
+using PowerBase.Application.Common.Formatting;
 using PowerBase.Domain.Entities;
+using PowerBase.Domain.ValueObjects;
 
 namespace PowerBase.Application.Reports.Queries.ExportReport;
 
@@ -28,6 +30,7 @@ public class ExportReportQueryHandler
     private readonly Common.Configurations.ReportSummaryOptions? _summaryOptions;
     private readonly Microsoft.Extensions.Logging.ILogger<ExportReportQueryHandler>? _logger;
     private readonly IQueryPlanGuard? _queryGuard;
+    private readonly IAppRepository? _appRepo;
 
     /// <summary>Rows per page when the whole export is plain SQL (no calculated filter or sort left): paged, never capped.</summary>
     public const int SqlExportPageSize = 5000;
@@ -48,8 +51,10 @@ public class ExportReportQueryHandler
         Microsoft.Extensions.Options.IOptions<Common.Configurations.ReportSummaryOptions>? summaryOptions = null,
         ISummaryResourceMonitor? summaryMonitor = null,
         Microsoft.Extensions.Logging.ILogger<ExportReportQueryHandler>? logger = null,
-        IQueryPlanGuard? queryGuard = null)
+        IQueryPlanGuard? queryGuard = null,
+        IAppRepository? appRepo = null)
     {
+        _appRepo = appRepo;
         _queryGuard = queryGuard;
         _summaryWorkers = summaryWorkers;
         _summaryOptions = summaryOptions?.Value;
@@ -253,8 +258,8 @@ public class ExportReportQueryHandler
         var userNames = await RunReport.RunReportQueryHandler.ResolveUserNamesAsync(pairs.Select(p => p.Row), allFields, _userRepo, ct, pairs.Select(p => p.Computed));
         var items = pairs.Select(p => RecordResult.FromRow(p.Row, selectedFields, userNames, p.Computed)).ToList();
 
-        var columns = selectedFields.Select(f => new ColumnInfo((f.Fid ?? f.Id).ToString(), string.IsNullOrWhiteSpace(f.Label) ? f.Name : f.Label, f.TypeCode)).ToList();
-        return BuildExport(columns, items.Select(r => r.Fields).ToList(), safeName, format);
+        var columns = selectedFields.Select(f => new ColumnInfo((f.Fid ?? f.Id).ToString(), string.IsNullOrWhiteSpace(f.Label) ? f.Name : f.Label, f.TypeCode, f.Settings)).ToList();
+        return BuildExport(columns, items.Select(r => r.Fields).ToList(), safeName, format, await ExportDisplayAsync(table.AppId, ct));
     }
 
     /// <summary>The sorts with Record ID# (Fid 3) appended when it isn't already a sort key: a total order, so OFFSET pages are stable.</summary>
@@ -327,17 +332,19 @@ public class ExportReportQueryHandler
         // Ready stored Lookup / Summary / Formula fields are grouped and aggregated in SQL through c_ (see RunReportQueryHandler).
         var ready = _materialized is null ? new HashSet<long>() : await _materialized.ReadyFieldIdsAsync(ct);
         var sql = Compute.SummarySqlFields.For(ready, allFields, rowGroupSpecs, seriesField);
+        var summaryZone = (await ExportDisplayAsync(table.AppId, ct))?.Zone;
         var rows = InMemorySummarizer.IsRequired(sql.RowGroups, queryAggregations, sql.Series, sql.Fields, summaryFilterTree)
             ? await InMemorySummarizer.SummarizeAsync(
                 _recordRepo, _relationalProjector, _formulaProjector,
                 table, rowGroupSpecs, queryAggregations, allFields,
                 summaryFilterTree, access.RestrictToCreatedBy, seriesField, seriesMode, summarySort, ct,
-                new InMemorySummarizer.SummaryRunSettings(_logger, _summaryWorkers, _summaryOptions, Kind: "export", Monitor: _summaryMonitor, TenantId: _queryContext.TenantId))
+                new InMemorySummarizer.SummaryRunSettings(_logger, _summaryWorkers, _summaryOptions, Kind: "export", Monitor: _summaryMonitor, TenantId: _queryContext.TenantId),
+                summaryZone)
             : await _recordRepo.SummarizeAsync(
                 table, sql.RowGroups, queryAggregations, sql.Fields,
                 filterTree: summaryFilterTree, restrictToCreatedBy: access.RestrictToCreatedBy,
                 seriesField: sql.Series, seriesMode: seriesMode, sort: summarySort, ct: ct);
-        rows = SummaryFormulaEvaluator.Apply(rows, summaryFormulaPlan);
+        rows = SummaryFormulaEvaluator.Apply(rows, summaryFormulaPlan, summaryZone);
         if (definition.SummarySortFields.Any(f => f.AggregationFieldId is { } id && SummaryFormulaFields.IsSummaryFormulaFid(id)))
             rows = SummaryFormulaEvaluator.Sort(rows, definition.SummarySortFields, rowGroupSpecs.Count, fieldMap);
 
@@ -420,31 +427,44 @@ public class ExportReportQueryHandler
             return fields;
         }).ToList();
 
-        return BuildExport(columns, dataRows, safeName, format);
+        return BuildExport(columns, dataRows, safeName, format, await ExportDisplayAsync(table.AppId, ct));
+    }
+
+    /// <summary>How the file shows a value: a Date &amp; Time is an instant, written as the wall clock of the app's zone in the app's date
+    /// format (what the grid shows); a Date and a Time of Day are written as they are.</summary>
+    private sealed record ExportDisplay(TimeZoneInfo Zone, AppFormattingSettings Formatting);
+
+    private async Task<ExportDisplay?> ExportDisplayAsync(long appId, CancellationToken ct)
+    {
+        if (_appRepo is null) return null;
+        var app = await _appRepo.GetByIdAsync(appId, ct);
+        return new ExportDisplay(AppTimeZone.ResolveOrUtc(app.TimeZoneId), DisplayValueFormatter.ParseAppFormatting(app.Formatting));
     }
 
     private static ExportResult BuildExport(
         List<ColumnInfo> columns,
         List<Dictionary<string, object?>> rows,
         string safeName,
-        string format)
+        string format,
+        ExportDisplay? display = null)
     {
         return format == "xlsx"
-            ? BuildXlsx(columns, rows, safeName)
-            : BuildCsv(columns, rows, safeName);
+            ? BuildXlsx(columns, rows, safeName, display)
+            : BuildCsv(columns, rows, safeName, display);
     }
 
     private static ExportResult BuildCsv(
         List<ColumnInfo> columns,
         List<Dictionary<string, object?>> rows,
-        string safeName)
+        string safeName,
+        ExportDisplay? display)
     {
         var sb = new StringBuilder();
         sb.AppendLine(string.Join(",", columns.Select(c => EscapeCsvField(c.Name))));
         foreach (var row in rows)
         {
             sb.AppendLine(string.Join(",", columns.Select(c =>
-                EscapeCsvField(FormatFieldValue(row.TryGetValue(c.Key, out var v) ? v : null, c.TypeCode)))));
+                EscapeCsvField(FormatFieldValue(row.TryGetValue(c.Key, out var v) ? v : null, c, display)))));
         }
         return new ExportResult
         {
@@ -457,7 +477,8 @@ public class ExportReportQueryHandler
     private static ExportResult BuildXlsx(
         List<ColumnInfo> columns,
         List<Dictionary<string, object?>> rows,
-        string safeName)
+        string safeName,
+        ExportDisplay? display)
     {
         using var wb = new XLWorkbook();
         var ws = wb.Worksheets.Add("Report");
@@ -474,7 +495,7 @@ public class ExportReportQueryHandler
             for (var ci = 0; ci < columns.Count; ci++)
             {
                 var raw = rows[ri].TryGetValue(columns[ci].Key, out var v) ? v : null;
-                var formatted = FormatFieldValue(raw, columns[ci].TypeCode);
+                var formatted = FormatFieldValue(raw, columns[ci], display);
                 ws.Cell(ri + 2, ci + 1).Value = formatted is null ? XLCellValue.FromObject(string.Empty) : XLCellValue.FromObject(formatted);
             }
         }
@@ -499,9 +520,13 @@ public class ExportReportQueryHandler
         return value;
     }
 
-    private static string? FormatFieldValue(object? value, string typeCode)
+    private static string? FormatFieldValue(object? value, ColumnInfo column, ExportDisplay? display)
     {
+        var typeCode = column.TypeCode;
         if (value is null) return null;
+
+        if (display is not null && typeCode is "DateTime" or "Formula_DateTime")
+            return DisplayValueFormatter.Format(value, "DateTime", column.Settings, display.Formatting, zone: display.Zone);
 
         if (typeCode is "DateRange" or "NumericRange")
         {
@@ -538,5 +563,5 @@ public class ExportReportQueryHandler
         return value.ToString();
     }
 
-    private record ColumnInfo(string Key, string Name, string TypeCode = "");
+    private record ColumnInfo(string Key, string Name, string TypeCode = "", string? Settings = null);
 }

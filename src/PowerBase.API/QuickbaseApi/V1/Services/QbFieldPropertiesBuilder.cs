@@ -68,6 +68,8 @@ public static class QbFieldPropertiesBuilder
         p["defaultValue"] = field.DefaultValue;
         p["blankIsZero"] = Bool(s, "TreatBlankAsZero");
         p["width"] = Int(s, "ColumnWidth");
+        p["sortAsGiven"] = Bool(s, "SortAsGiven");      // Quickbase field setting (QBL import / app API), when stored
+        p["numLines"] = Int(s, "NumLines");
         p["displayDayOfWeek"] = Bool(s, "ShowDayOfWeek");
         p["displayTime"] = Bool(s, "ShowTime");
         p["hours24"] = Bool(s, "Use24Hour");

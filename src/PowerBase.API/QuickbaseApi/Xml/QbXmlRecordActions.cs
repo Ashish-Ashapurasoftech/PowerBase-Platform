@@ -64,15 +64,22 @@ public sealed class QbXmlRecordActions
         public Guid PublicId => Table.PublicId;
     }
 
-    private async Task<TableContext> LoadTableAsync(string dbid, CancellationToken ct)
+    /// <param name="onApp">Each action's own answer when dbid is an app (live realm 2026-12-04): API_AddRecord → errcode 2 with no
+    /// detail, API_EditRecord / API_DeleteRecord → 30 "Missing \"rid\" parameter.", API_GetFieldProperties → 31.</param>
+    private async Task<TableContext> LoadTableAsync(string dbid, CancellationToken ct, Func<QbXmlException>? onApp = null)
     {
         // dbid: table Guid or numeric table id.
+        async Task<QbXmlException> NotATable()
+        {
+            var e = await QbXmlErrors.NotATableAsync(_ids, dbid, ct);
+            return e.Code == QbXmlErrors.WRONG_DBID_TYPE && onApp is not null ? onApp() : e;
+        }
         Guid tableId;
         try { tableId = await _ids.TableAsync(dbid, "dbid", ct); }
-        catch (QbApiException) { throw await QbXmlErrors.NotATableAsync(_ids, dbid, ct); }
+        catch (QbApiException) { throw await NotATable(); }
         AppTable table;
         try { table = await _tables.GetByPublicIdAsync(tableId, ct); }
-        catch (PowerBase.Domain.Exceptions.NotFoundException) { throw await QbXmlErrors.NotATableAsync(_ids, dbid, ct); }
+        catch (PowerBase.Domain.Exceptions.NotFoundException) { throw await NotATable(); }
         await _access.RequireMembershipByTablePublicIdAsync(tableId, ct);
         return new TableContext(table, await _fields.ListByTableAsync(table.Id, ct), await ZoneAsync(table, ct), await DayFirstAsync(table, ct));
     }
@@ -82,7 +89,7 @@ public sealed class QbXmlRecordActions
     {
         // Cached per request: API_ImportFromCSV asks once per row.
         if (!_zones.TryGetValue(table.AppId, out var zone))
-            _zones[table.AppId] = zone = QbTimeZone.OfApp((await _apps.GetByIdAsync(table.AppId, ct)).Formatting);
+            _zones[table.AppId] = zone = QbTimeZone.ForApp(await _apps.GetByIdAsync(table.AppId, ct));
         return zone;
     }
 
@@ -145,29 +152,46 @@ public sealed class QbXmlRecordActions
             // Range text "a - b" / "a to b" (or JSON {"start","end"}); XML dates may use MM-DD-YYYY.
             var trimmed = text.Trim();
             using var doc = JsonDocument.Parse(trimmed.StartsWith('{') ? trimmed : JsonSerializer.Serialize(trimmed));
-            try { return QbRecordService.RangeValue(doc.RootElement, field); }
+            try { return QbRecordService.RangeValue(doc.RootElement, field, zone); }
             catch (QbApiException e) { throw new QbXmlException(QbXmlErrors.INVALID_INPUT, "Invalid input", e.Description); }
         }
         switch (type)
         {
             case "checkbox":
-                return text.Trim().ToLowerInvariant() is "1" or "yes" or "true" or "on";
+                return text.Trim().ToLowerInvariant() is "1" or "yes" or "y" or "true" or "on";   // live realm: "Y" → 1
             case "date":
-                // a date has no zone; text Quickbase cannot read is stored as empty (live realm: no error)
+                // a date has no zone; text Quickbase cannot read is stored as empty (live realm: no error). "today" is the app's today.
+                if (text.Trim().Equals("today", StringComparison.OrdinalIgnoreCase))
+                    return TimeZoneInfo.ConvertTimeFromUtc(DateTime.UtcNow, zone ?? TimeZoneInfo.Utc).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
                 return ParseDate(text, dayFirst) is { } d ? d.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture) : null;
             case "timestamp":
+                // Live realm 2026-12-04: "now" is the current instant.
+                if (text.Trim().Equals("now", StringComparison.OrdinalIgnoreCase))
+                    return DateTime.UtcNow.ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'", CultureInfo.InvariantCulture);
                 // Live realm: milliseconds and wall-clock text are read in the app's time zone unless msInUTC=1 (ISO 'T…Z' is UTC).
                 return QbTimeZone.ParseToUtc(text, zone ?? TimeZoneInfo.Utc, msInUtc) is { } t
-                    ? t.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", CultureInfo.InvariantCulture) : null;
+                    ? t.ToString(t.Millisecond == 0 ? "yyyy-MM-dd'T'HH:mm:ss'Z'" : "yyyy-MM-dd'T'HH:mm:ss.fff'Z'", CultureInfo.InvariantCulture) : null;   // Quickbase keeps milliseconds
             case "timeofday":
                 // Quickbase XML reads "10:30 AM", "13:45", "1:05:09 pm" (live realm: 10:30 AM → 37800000 ms); stored as hh:mm:ss.
-                return ParseTimeOfDay(text) is { } tod ? tod.ToString(@"hh\:mm\:ss", CultureInfo.InvariantCulture) : null;
+                // Live realm 2026-12-04: anything else ("25:00", "abc", a number) fails the call with errcode 2.
+                return QbInputRules.TimeOfDay(text.Trim())
+                    ?? (ParseTimeOfDay(text) is { } tod ? tod.ToString(@"hh\:mm\:ss", CultureInfo.InvariantCulture) : null)
+                    ?? throw new QbXmlException(QbXmlErrors.INVALID_INPUT, "Invalid input",
+                        $"The Time of Day field named \"{(string.IsNullOrWhiteSpace(field.Label) ? field.Name : field.Label)}\" with field id {field.Fid} can only be formatted as HH:MM (AM|PM) or HH:MM:SS (AM|PM). Please enter a properly formatted value for the field.");
             case "numeric" or "currency" or "percent" or "rating":
-                return decimal.TryParse(text, NumberStyles.Any, CultureInfo.InvariantCulture, out var n) ? n : text;
+            {
+                // Live realm: XML numbers may carry a leading "$" and a trailing "%" ("$5" → 5, "50%" → 50).
+                var plain = text.Trim();
+                if (plain.StartsWith('$')) plain = plain[1..].Trim();
+                if (plain.EndsWith('%')) plain = plain[..^1].Trim();
+                return decimal.TryParse(plain, NumberStyles.Any, CultureInfo.InvariantCulture, out var n) ? n : text;
+            }
             case "duration":
                 // Quickbase XML: a bare number is days, or milliseconds with msAsDurationDefault=1. We store minutes.
                 if (!decimal.TryParse(text, NumberStyles.Any, CultureInfo.InvariantCulture, out var dur)) return text;
                 return msDuration ? dur / QbValueFormatter.MS_PER_MINUTE : dur * 1440m;
+            case "phone":
+                return QbInputValues.Phone(text) is { Length: > 0 } phone ? phone : null;
             case "multitext":
                 return JsonSerializer.Serialize(text.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries));
             case "user" or "multiuser":
@@ -200,7 +224,20 @@ public sealed class QbXmlRecordActions
         if (DateTime.TryParseExact(s, new[] { "MM-dd-yyyy", "M-d-yyyy", "MM/dd/yyyy", "M/d/yyyy", "MM-dd-yyyy HH:mm", "MM-dd-yyyy hh:mm tt" },
                 CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out var d)) return d;
         if (DateTime.TryParse(s, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out var iso)) return iso;
-        return null;
+        // Live realm 2026-12-04: a day past the month's end is clamped ("2026-02-30" → 02-28); "31-01-2026" is read day-first.
+        var m = System.Text.RegularExpressions.Regex.Match(s, @"^(\d{4})[-/](\d{1,2})[-/](\d{1,2})$");
+        int y, mo, dd;
+        if (m.Success) { y = int.Parse(m.Groups[1].Value); mo = int.Parse(m.Groups[2].Value); dd = int.Parse(m.Groups[3].Value); }
+        else
+        {
+            m = System.Text.RegularExpressions.Regex.Match(s, @"^(\d{1,2})[-/](\d{1,2})[-/](\d{4})$");
+            if (!m.Success) return null;
+            int a = int.Parse(m.Groups[1].Value), b = int.Parse(m.Groups[2].Value);
+            y = int.Parse(m.Groups[3].Value);
+            (mo, dd) = a > 12 && b <= 12 ? (b, a) : (a, b);
+        }
+        if (y < 1 || mo is < 1 or > 12 || dd < 1) return null;
+        return new DateTime(y, mo, Math.Min(dd, DateTime.DaysInMonth(y, mo)), 0, 0, 0, DateTimeKind.Utc);
     }
 
     private Task<(Dictionary<long, object?> Values, List<(AppField Field, QbXmlField Xml)> Files)> BuildValuesAsync(
@@ -274,12 +311,21 @@ public sealed class QbXmlRecordActions
             try
             {
                 return await _qbRecords.FindExistingAsync(t.Table, t.Fields, keyFid, values, ct)
-                    ?? throw new QbXmlException(QbXmlErrors.NO_SUCH_RECORD, "No such record", $"No record has key '{key}'");
+                    ?? throw NoKeyRecord();
             }
-            catch (QbApiException ex) { throw new QbXmlException(QbXmlErrors.NO_SUCH_RECORD, "No such record", ex.Description); }
+            catch (QbApiException) { throw NoKeyRecord(); }
         }
-        throw new QbXmlException(QbXmlErrors.NO_SUCH_RECORD, "No such record", "Missing \"rid\" parameter.");
+        throw MissingRid();
     }
+
+    private static QbXmlException MissingRid() => new(QbXmlErrors.NO_SUCH_RECORD, "No such record", "Missing \"rid\" parameter.");
+
+    private static QbXmlException NoField(string? fid) => new(QbXmlErrors.NO_SUCH_FIELD, "No such field",
+        $"Sorry, there is no field in this application table with the field identifier (fid)  of \"{(long.TryParse(fid?.Trim(), out var n) ? n : 0)}\".");
+
+    /// <summary>A key that matches no record: Quickbase reports rid 4294967295 (live realm 2026-12-04, any key value).</summary>
+    private static QbXmlException NoKeyRecord() => new(QbXmlErrors.NO_SUCH_RECORD, "No such record",
+        "Sorry, there is no record in this application table with the record identifier (rid)  of \"4294967295\".");
 
     private static QbXmlException NoRecord(string rid) => new(QbXmlErrors.NO_SUCH_RECORD, "No such record",
         // Quickbase reads a non-numeric rid as 0 in this message
@@ -289,7 +335,7 @@ public sealed class QbXmlRecordActions
 
     public async Task<QbXmlResponse> AddRecordAsync(QbXmlRequest req, CancellationToken ct)
     {
-        var t = await LoadTableAsync(req.DbId, ct);
+        var t = await LoadTableAsync(req.DbId, ct, () => new QbXmlException(QbXmlErrors.INVALID_INPUT, "Invalid input"));
         var (values, files) = await BuildValuesAsync(t, req, ct);
         ValidateFiles(files); // before the record exists, so a bad file never leaves a half-added record
         var created = await _create.HandleAsync(new CreateRecordCommand(t.PublicId, values), ct);
@@ -301,7 +347,7 @@ public sealed class QbXmlRecordActions
 
     public async Task<QbXmlResponse> EditRecordAsync(QbXmlRequest req, CancellationToken ct)
     {
-        var t = await LoadTableAsync(req.DbId, ct);
+        var t = await LoadTableAsync(req.DbId, ct, MissingRid);
         var (rid, publicId) = await FindRecordAsync(t, req, ct);
         var (currentUpdateId, current) = await UpdateIdAsync(t.PublicId, publicId, ct);
         if (req.Get("update_id") is { Length: > 0 } wanted && wanted.Trim() != currentUpdateId.ToString(CultureInfo.InvariantCulture))
@@ -366,7 +412,7 @@ public sealed class QbXmlRecordActions
 
     public async Task<QbXmlResponse> DeleteRecordAsync(QbXmlRequest req, CancellationToken ct)
     {
-        var t = await LoadTableAsync(req.DbId, ct);
+        var t = await LoadTableAsync(req.DbId, ct, MissingRid);
         var (rid, publicId) = await FindRecordAsync(t, req, ct);
         await _delete.HandleAsync(new DeleteRecordCommand(t.PublicId, publicId), ct);
         return new QbXmlResponse(req.Action).Add("rid", rid);
@@ -374,7 +420,7 @@ public sealed class QbXmlRecordActions
 
     public async Task<QbXmlResponse> GetFieldPropertiesAsync(QbXmlRequest req, CancellationToken ct)
     {
-        var t = await LoadTableAsync(req.DbId, ct);
+        var t = await LoadTableAsync(req.DbId, ct, () => NoField(req.Get("fid")));
         if (string.IsNullOrWhiteSpace(req.Get("fid")))
             throw new QbXmlException(QbXmlErrors.NO_SUCH_FIELD, "No such field", "The  \"fid\" parameter was not specified.");
         if (!int.TryParse(req.Get("fid"), out var fid)) fid = 0;  // Quickbase reads a non-numeric fid as 0
@@ -429,20 +475,28 @@ public sealed class QbXmlRecordActions
     public async Task<QbXmlResponse> UploadFileAsync(QbXmlRequest req, CancellationToken ct)
     {
         var t = await LoadTableAsync(req.DbId, ct);
-        var (_, publicId) = await FindRecordAsync(t, req, ct);
-        // Only file fields matter here; other <field> elements (e.g. an e-mail shown in the official sample) are ignored.
-        var (_, files) = await BuildValuesAsync(t, req.Fields.Where(f => !string.IsNullOrEmpty(f.FileName)
-            && TryMatchField(t.Fields, f) is { } ff && ff.TypeCode.Equals("File", StringComparison.OrdinalIgnoreCase)), true, ct);
+        long rid; Guid publicId;
+        try { (rid, publicId) = await FindRecordAsync(t, req, ct); }
+        // Live realm (2026-12-04): an unknown rid is errcode 30 with no errdetail here.
+        catch (QbXmlException e) when (e.Code == QbXmlErrors.NO_SUCH_RECORD && !string.IsNullOrWhiteSpace(req.Get("rid")))
+        { throw new QbXmlException(QbXmlErrors.NO_SUCH_RECORD, "No such record"); }
+        bool IsFile(QbXmlField f) => TryMatchField(t.Fields, f) is { } ff && ff.TypeCode.Equals("File", StringComparison.OrdinalIgnoreCase);
+        var (_, files) = await BuildValuesAsync(t, req.Fields.Where(f => !string.IsNullOrEmpty(f.FileName) && IsFile(f)), true, ct);
         if (files.Count == 0)
             throw new QbXmlException(QbXmlErrors.INVALID_INPUT, "Invalid input", "No fields supplied");
+        ValidateFiles(files);
+        // Live realm: plain <field> elements (no filename) are saved as well, as API_EditRecord would; a filename on a field
+        // that is not a file attachment is ignored.
+        var (values, _) = await BuildValuesAsync(t, req.Fields.Where(f => string.IsNullOrEmpty(f.FileName) && !IsFile(f)), true, ct);
+        if (values.Count > 0) await _update.HandleAsync(new UpdateRecordCommand(t.PublicId, publicId, values), ct);
         var stored = await SaveFilesAsync(t, publicId, files, ct);
-        var appPublicId = await _apps.GetPublicIdByIdAsync(t.Table.AppId, ct);
-        // Quickbase's own layout (live realm 2026-11-27): a blank line, each field block with 1/2-space indents and LF, then CRLF.
-        static string E(string s) => System.Security.SecurityElement.Escape(s)!.Replace("&apos;", "'");
+        // Quickbase's own layout (live realm 2026-11-27): a blank line, each field block with 1/2-space indents and LF, then CRLF;
+        // the url is the realm's file link /up/{dbid}/g/r{rid}/e{fid}/va/{name} (live realm 2026-12-04).
+        static string E(string s) => System.Security.SecurityElement.Escape(s)!.Replace("&apos;", "&#039;");
         var sb = new System.Text.StringBuilder(QbXmlQueryActions.Header(req.Action, req.Udata)).Append("\t<file_fields>\r\n\n");
         foreach (var (field, file) in stored)
             sb.Append($" <field id=\"{field.Fid!.Value}\">\n  {E(file.Name)}\n  <url>")
-              .Append(E($"{Origin()}/apps/{appPublicId}/files/download?path={Uri.EscapeDataString(file.Path)}&fileName={Uri.EscapeDataString(file.Name)}"))
+              .Append(E(Origin() + Common.QbFileUrl.Up(QbIds.Format(t.Table.PublicId), rid, field.Fid!.Value, file.Name)))
               .Append("</url>\n </field>\n");
         sb.Append("\r\n\t</file_fields>\r\n</qdbapi>\r\n");
         return new QbXmlResponse(req.Action) { Raw = sb.ToString() };

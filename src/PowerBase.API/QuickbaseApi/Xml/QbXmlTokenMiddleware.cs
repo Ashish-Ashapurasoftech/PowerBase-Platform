@@ -17,7 +17,7 @@ public sealed class QbXmlTokenMiddleware
     public async Task InvokeAsync(HttpContext context)
     {
         var path = context.Request.Path.Value ?? "";
-        if (path.StartsWith("/db/", StringComparison.OrdinalIgnoreCase)
+        if ((path.StartsWith("/db/", StringComparison.OrdinalIgnoreCase) || path.StartsWith("/up/", StringComparison.OrdinalIgnoreCase))
             && string.IsNullOrWhiteSpace(context.Request.Headers.Authorization))
         {
             var token = context.Request.Query["usertoken"].FirstOrDefault() ?? context.Request.Query["ticket"].FirstOrDefault();

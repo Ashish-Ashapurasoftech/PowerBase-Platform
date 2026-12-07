@@ -41,4 +41,8 @@ public class UpdatePipelineScheduleCommand
         TimeZone = timeZone;
         CronExpression = cronExpression;
     }
+
+    /// <summary>The same schedule in another time zone (the app's, when the caller named none).</summary>
+    public UpdatePipelineScheduleCommand WithTimeZone(string timeZone) => new(
+        PipelinePublicId, ScheduleType, Interval, TimeOfDay, Weekdays, MonthDay, MonthOfYear, RelativeWeek, RelativeDay, timeZone, CronExpression);
 }

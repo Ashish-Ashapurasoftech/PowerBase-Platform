@@ -319,10 +319,11 @@ public class ReportsController : ControllerBase
             IsExpressionMode = r.IsExpressionMode,
             ExpressionText = r.ExpressionText,
             ConditionLogic = r.ConditionLogic,
+            ConditionGroups = r.ConditionGroups,
             Conditions = r.Conditions.Select(c => new FormRuleConditionResponse
             {
                 ConditionKind = c.ConditionKind, AppFieldId = c.AppFieldId, Operator = c.Operator,
-                Value = c.Value, ValueType = c.ValueType, ValueFieldId = c.ValueFieldId, DisplayOrder = c.DisplayOrder,
+                Value = c.Value, ValueType = c.ValueType, ValueFieldId = c.ValueFieldId, DisplayOrder = c.DisplayOrder, GroupKey = c.GroupKey,
             }).ToList(),
             Actions = r.Actions.Select(a => new FormRuleActionResponse
             {
@@ -520,8 +521,7 @@ public class ReportsController : ControllerBase
     }
 
     /// <summary>
-    /// Runs the report, through the shared result cache when it is on (doc 23 §5 / doc 34): a Summary / Chart answer of an unencrypted
-    /// app, or any Table answer (the handler sets MayCacheResult), asked again by the same user with
+    /// Runs the report, through the shared result cache when it is on (doc 23 §5 / doc 34): a Summary, Chart, or Table answer (the handler sets MayCacheResult), asked again by the same user with
     /// nothing changed (no data write in the tenant database, no metadata or permission change),
     /// is sent back as the exact bytes sent the first time, for at most 60 s. Membership is checked by the attribute before this; the
     /// key holds the user and every permission version, so another user or a changed permission never gets this answer.
@@ -552,7 +552,7 @@ public class ReportsController : ControllerBase
         }
 
         // The run is made inside a read scope: with ResultCache:Scope = Table the cache learns from it which tables the answer depends on.
-        using var reads = cache is null ? null : ReportReadScope.Begin();
+        using var reads = lookup.DependencyKey is null ? null : ReportReadScope.Begin();
         var result = await _runHandler.HandleAsync(query, ct);
         // Runtime field cache (P7): the report's cached fields are still being built — "please wait", ask again (never cached).
         if (result.PreparingPercent is int preparing)
@@ -569,7 +569,7 @@ public class ReportsController : ControllerBase
                 {
                     var body = System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(response, json);
                     cache.Store(lookup, body);
-                    if (result.IsTableAnswer && !query.PageSummary)
+                    if (result.CanPrefetchPages)
                         prefetcher?.QueueAfterRun(query, result.Items.Count, result.TotalCount, result.TotalCountIsCapped, body.Length);
                 }
             }

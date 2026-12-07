@@ -7,7 +7,7 @@ namespace PowerBase.Application.Import.Qbl;
 /// <summary>A field of an existing PowerBase table, as the pipeline-only import sees it.</summary>
 /// <remarks><see cref="ResultTypeCode"/>: what a Lookup / Summary field holds (its settings' resultTypeCode), so filters on it get
 /// the operators of that type.</remarks>
-public sealed record PipelineOnlyField(int Fid, string Name, string Label, string TypeCode, bool IsSystem, string? ResultTypeCode = null);
+public sealed record PipelineOnlyField(int Fid, string Name, string Label, string TypeCode, bool IsSystem, string? ResultTypeCode = null, long? ParentTableId = null, int? ParentPersonFid = null);
 
 /// <summary>A table of an existing PowerBase app. <see cref="KeyFid"/> is its Set-Key field (null = Record ID#).</summary>
 public sealed record PipelineOnlyTable(long Id, string Name, int? KeyFid, IReadOnlyList<PipelineOnlyField> Fields, string? QbTableId = null);
@@ -462,9 +462,10 @@ public static class QblPipelineOnlyBinder
     /// <summary>The Quickbase ids of address parts. Quickbase gives an Address field's six parts the next six field ids
     /// (Address 37 → Street 1 38, Street 2 39, City 40, State 41, Postal Code 42, Country 43); PowerBase keeps them inside the
     /// Address field, so they have no Fid. An id is only taken when the table has no field of its own with it.</summary>
-    internal static Dictionary<int, (int Address, string Property)> PartIds(PipelineOnlyTable table)
+    public static Dictionary<int, (int Address, string Property)> PartIds(PipelineOnlyTable table)
     {
-        var taken = table.Fields.Select(f => f.Fid).ToHashSet();
+        var numbered = PowerBaseNumbered(table);
+        var taken = table.Fields.Select(f => f.Fid).Where(fid => !numbered.Contains(fid)).ToHashSet();
         var result = new Dictionary<int, (int, string)>();
         foreach (var address in table.Fields.Where(f => f.TypeCode == "Address"))
             for (var i = 0; i < AddressParts.Length; i++)
@@ -474,6 +475,26 @@ public static class QblPipelineOnlyBinder
             }
         return result;
     }
+
+    /// <summary>PowerBase fields that sit on an address part's Quickbase id. The app import keeps Quickbase field ids as Fids but
+    /// keeps an address's six parts inside the Address field, so their ids (address + 1 … + 6) are not reserved: a field PowerBase
+    /// numbers itself (e.g. "# of Clients" made during the import) takes the next free Fid, which is address + 1 when the address is
+    /// the table's last Quickbase field. Quickbase never gives address + 1 to anything but Street 1, so a field on address + 1 — and
+    /// the fields right after it with no gap — were numbered by PowerBase: in a pipeline file those ids are the address parts.</summary>
+    public static HashSet<int> PowerBaseNumbered(PipelineOnlyTable table)
+    {
+        var fids = table.Fields.Select(f => f.Fid).ToHashSet();
+        var result = new HashSet<int>();
+        foreach (var address in table.Fields.Where(f => f.TypeCode == "Address"))
+            for (var k = 1; k <= AddressParts.Length && fids.Contains(address.Fid + k); k++)
+                result.Add(address.Fid + k);
+        return result;
+    }
+
+    /// <summary>The ref of a PowerBase field in the rewritten file: <c>$Field_{Fid}</c>, or <c>$Field_PB{Fid}</c> for a field
+    /// PowerBase numbered onto an address part's Quickbase id (that id belongs to the part).</summary>
+    public static string TableFieldRef(PipelineOnlyTable table, int fid) =>
+        PowerBaseNumbered(table).Contains(fid) ? $"$Field_PB{fid}" : FieldRef(fid);
 
     /// <summary>A part with a known Quickbase id is <c>$Field_40</c> (what the rewritten field lists point at).</summary>
     private static string PartRef(int addressFid, string property, Dictionary<int, (int Address, string Property)> partIds) =>
@@ -500,17 +521,24 @@ public static class QblPipelineOnlyBinder
         var properties = new YamlMappingNode { { "Name", Plain(table.Name) } };
         if (!string.IsNullOrEmpty(qbTableIds)) properties.Add("QbTableIds", qbTableIds);
         if (table.KeyFid is { } key && table.Fields.Any(f => f.Fid == key))
-            properties.Add("KeyField", RefNode(("Field", FieldRef(key))));
+            properties.Add("KeyField", RefNode(("Field", TableFieldRef(table, key))));
         var fields = new YamlMappingNode();
         var partIds = PartIds(table);
         foreach (var field in table.Fields)
         {
             var type = QbType(field);
             var fieldProps = new YamlMappingNode { { "Label", Plain(string.IsNullOrWhiteSpace(field.Label) ? field.Name : field.Label) } };
+            // A Reference names its parent table, so two references can be known to point at the same records.
+            if (field.TypeCode is "Reference" or "Lookup" && field.ParentTableId is { } parent) fieldProps.Add("PbParentTable", parent.ToString(System.Globalization.CultureInfo.InvariantCulture));
+            if (field.TypeCode is "Reference" or "Lookup" && field.ParentPersonFid is { } person) fieldProps.Add("PbParentPerson", person.ToString(System.Globalization.CultureInfo.InvariantCulture));
             if (type == "QB::Field::Address")
                 foreach (var (property, _, _) in AddressParts)
                     fieldProps.Add(property, RefNode(("Field", PartRef(field.Fid, property, partIds))));
-            fields.Add(FieldRef(field.Fid), new YamlMappingNode { { "Type", type }, { "Id", field.Fid.ToString() }, { "Properties", fieldProps } });
+            // A field PowerBase numbered onto an address part's id has no Quickbase id: the id is the part's.
+            var fieldNode = new YamlMappingNode { { "Type", type } };
+            if (!PowerBaseNumbered(table).Contains(field.Fid)) fieldNode.Add("Id", field.Fid.ToString());
+            fieldNode.Add("Properties", fieldProps);
+            fields.Add(TableFieldRef(table, field.Fid), fieldNode);
             if (type == "QB::Field::Address")
                 foreach (var (property, partType, label) in AddressParts)
                 {

@@ -12,6 +12,10 @@ public interface IAppFieldRepository
     /// <summary>Every live field of every live table of the app, in one query (not cached; callers get their own objects).</summary>
     Task<IReadOnlyList<AppField>> ListByAppAsync(long appId, CancellationToken ct = default);
 
+    /// <summary>How many live, non-hidden fields each live table of the app has (table Id → count; a table without any has no entry).
+    /// From the metadata cache (Fields group, dropped by every field write): the dictionary is shared, never change it.</summary>
+    Task<IReadOnlyDictionary<long, int>> CountVisibleByTableAsync(long appId, CancellationToken ct = default);
+
     /// <summary>
     /// Gives every search-eligible field of the table that has no Azure AI Search slot one (see
     /// <see cref="PowerBase.Application.Search.SearchSlotResolver.AllocateMissingSlots"/>) and stores it. Safe to call

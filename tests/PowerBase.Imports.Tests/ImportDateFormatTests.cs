@@ -1,6 +1,7 @@
 using System.Text;
 using ClosedXML.Excel;
 using FluentAssertions;
+using NSubstitute;
 using PowerBase.Application.Imports;
 using PowerBase.Application.Imports.Files;
 using PowerBase.Domain.Entities;
@@ -378,23 +379,75 @@ public class ImportDateFormatTests
         h.Issues.Single().Message.Should().Contain("12/21/2005").And.Contain("DD-MM-YYYY");
     }
 
-    [Fact]
-    public async Task A_run_started_from_a_browser_uses_its_zone_for_a_date_and_time_whose_mapping_names_none()
+    private static PowerBase.Application.Common.Interfaces.IAppRepository AppInZone(string zoneId)
     {
-        var cfg = new ImportDefinitionConfig
-        {
-            Name = "f.csv", SourceKind = ImportSourceKinds.File, RunTimeZone = "Asia/Calcutta",
-            File = new ImportFileOptions { Format = "csv", HeaderRow = 1, ColumnBy = "name", Columns = ["Name", "When"] },
-            Mappings = [new() { DestFid = 6, SourceFid = 1001 }, new() { DestFid = 14, SourceFid = 1002, DateFormat = "DD-MM-YYYY", TimeFormat = "hh:mm AM/PM" }]
-        };
-        var h = ImportHarness.Create(cfg, new HarnessOptions
-        {
-            UploadedFile = Encoding.UTF8.GetBytes("Name,When\nPen,05/01/2024 07:15 AM\n"),
-            ConfigureDestination = d => d.Add(ImportHarness.Field(11, 14, "When", "DateTime"))
-        });
+        var apps = Substitute.For<PowerBase.Application.Common.Interfaces.IAppRepository>();
+        apps.GetTimeZoneIdByIdAsync(Arg.Any<long>(), Arg.Any<CancellationToken>()).Returns(zoneId);
+        apps.GetByIdAsync(Arg.Any<long>(), Arg.Any<CancellationToken>()).Returns(new App { TimeZoneId = zoneId });
+        return apps;
+    }
+
+    private static ImportDefinitionConfig WhenColumnImport(string? runTimeZone = null, string? mappingZone = null) => new()
+    {
+        Name = "f.csv", SourceKind = ImportSourceKinds.File, RunTimeZone = runTimeZone,
+        File = new ImportFileOptions { Format = "csv", HeaderRow = 1, ColumnBy = "name", Columns = ["Name", "When"] },
+        Mappings = [new() { DestFid = 6, SourceFid = 1001 }, new() { DestFid = 14, SourceFid = 1002, DateFormat = "DD-MM-YYYY", TimeFormat = "hh:mm AM/PM", TimeZone = mappingZone }]
+    };
+
+    private static HarnessOptions WhenColumnFile(PowerBase.Application.Common.Interfaces.IAppRepository? apps) => new()
+    {
+        UploadedFile = Encoding.UTF8.GetBytes("Name,When\nPen,05/01/2024 07:15 AM\n"),
+        ConfigureDestination = d => d.Add(ImportHarness.Field(11, 14, "When", "DateTime")),
+        Apps = apps
+    };
+
+    [Fact]
+    public async Task A_date_and_time_whose_mapping_names_no_zone_is_read_in_the_apps_zone()
+    {
+        var h = ImportHarness.Create(WhenColumnImport(), WhenColumnFile(AppInZone("Asia/Calcutta")));
 
         await h.RunAsync();
 
-        h.Store.Inserted.Single()[14].Should().Be(new DateTime(2024, 1, 5, 1, 45, 0, DateTimeKind.Utc), "it shows as 07:15 in the browser of the person who ran it");
+        h.Store.Inserted.Single()[14].Should().Be(new DateTime(2024, 1, 5, 1, 45, 0, DateTimeKind.Utc), "07:15 as the app shows it (India) is 01:45 UTC");
+    }
+
+    [Fact]
+    public async Task The_browser_of_the_person_who_ran_the_import_does_not_decide_the_zone()
+    {
+        var h = ImportHarness.Create(WhenColumnImport(runTimeZone: "America/New_York"), WhenColumnFile(AppInZone("Asia/Calcutta")));
+
+        await h.RunAsync();
+
+        h.Store.Inserted.Single()[14].Should().Be(new DateTime(2024, 1, 5, 1, 45, 0, DateTimeKind.Utc));
+    }
+
+    [Fact]
+    public async Task A_zone_the_mapping_names_wins_over_the_apps()
+    {
+        var h = ImportHarness.Create(WhenColumnImport(mappingZone: "America/New_York"), WhenColumnFile(AppInZone("Asia/Calcutta")));
+
+        await h.RunAsync();
+
+        h.Store.Inserted.Single()[14].Should().Be(new DateTime(2024, 1, 5, 12, 15, 0, DateTimeKind.Utc), "07:15 EST is 12:15 UTC");
+    }
+
+    [Fact]
+    public async Task An_app_in_utc_reads_the_clock_as_written()
+    {
+        var h = ImportHarness.Create(WhenColumnImport(), WhenColumnFile(AppInZone("UTC")));
+
+        await h.RunAsync();
+
+        h.Store.Inserted.Single()[14].Should().Be(new DateTime(2024, 1, 5, 7, 15, 0, DateTimeKind.Utc));
+    }
+
+    [Fact]
+    public void A_clock_reading_the_zone_skipped_reads_one_jump_earlier_like_everywhere_else()
+    {
+        var eastern = ImportDateFormats.ZoneOf("America/New_York");
+
+        // Eastern springs forward on 2027-03-14 at 02:00: 02:30 does not exist and reads as 01:30 EST = 06:30 UTC.
+        ImportDateFormats.TryParseDate("14-03-2027 02:30 AM", "DD-MM-YYYY", "hh:mm AM/PM", withTime: true, out var skipped, out _, eastern).Should().BeTrue();
+        skipped.Should().Be(new DateTime(2027, 3, 14, 6, 30, 0, DateTimeKind.Utc));
     }
 }

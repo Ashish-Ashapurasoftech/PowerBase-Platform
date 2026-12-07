@@ -244,7 +244,7 @@ public sealed class ImportDefinitionConfig
     /// <summary>For one run: the moment the records must have been created or changed after (set when the run is queued, from the last run that finished; null reads
     /// every record). Part of the run's own copy of the definition, never saved with the definition itself.</summary>
     public DateTime? ChangedSinceUtc { get; set; }
-    /// <summary>For one run: the time zone of the person who started it (from their browser), used for a Date and Time column whose mapping names no zone of its own, so the times show as written. Part of the run's own copy of the definition, never saved with it.</summary>
+    /// <summary>For one run: the time zone of the person who started it (from their browser). Only recorded: a Date and Time column whose mapping names no zone of its own is read in the destination app's zone, which is also what every viewer sees. Part of the run's own copy of the definition, never saved with it.</summary>
     public string? RunTimeZone { get; set; }
     /// <summary>The same as <see cref="ImportTargetConfig.SheetMappings"/>, for the import's own table.</summary>
     public List<ImportSheetMapping> SheetMappings { get => _sheetMappings; set => _sheetMappings = value ?? new(); }

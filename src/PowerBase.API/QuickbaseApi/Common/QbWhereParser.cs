@@ -16,7 +16,11 @@ public static class QbWhereParser
     /// <param name="typeOf">Quickbase field type per fid (timestamp / multitext / phone get Quickbase's own comparison rules).</param>
     public static FilterGroup Parse(string where, ISet<int> knownFids, Func<long, string?>? typeOf, TimeZoneInfo? zone)
     {
-        var tree = Parse(where, knownFids);
+        _types.Value = typeOf;
+        _zone.Value = zone;
+        FilterGroup tree;
+        try { tree = ParseCore(where, knownFids, typeOf, zone); }
+        finally { _types.Value = null; _zone.Value = null; }
         if (typeOf is null) return tree;
         ZoneTimestamps(tree, fid => typeOf(fid) == "timestamp", zone ?? TimeZoneInfo.Utc);
         TypedValues(tree, typeOf);
@@ -35,6 +39,18 @@ public static class QbWhereParser
     {
         foreach (var node in group.Nodes)
         {
+            // Phone XEX with a value without digits ('zz') = every non-blank phone (live realm); XEX arrives as (ne OR isEmpty).
+            if (node.Group is { Logic: "OR", Nodes.Count: 2 } pg
+                && pg.Nodes.Select(n => n.Condition).ToList() is [{ } c1, { } c2]
+                && c1.FieldId == c2.FieldId && typeOf(c1.FieldId) == "phone"
+                && new[] { c1, c2 }.FirstOrDefault(x => x.Operator == "ne") is { } neq
+                && new[] { c1, c2 }.Any(x => x.Operator == "isEmpty")
+                && (neq.Value ?? "").Trim().Trim('\'') is { Length: > 0 } nv && PhoneDigits(nv).Length == 0)
+            {
+                node.Group = null;
+                node.Condition = new FilterCondition { FieldId = c1.FieldId, Operator = "isNotEmpty" };
+                continue;
+            }
             if (node.Group is { } g) { TypedValues(g, typeOf); continue; }
             if (node.Condition is not { } c || c.ValueFieldId is not null || !string.IsNullOrEmpty(c.SubField) || c.Value is null) continue;
             var type = typeOf(c.FieldId);
@@ -58,7 +74,23 @@ public static class QbWhereParser
                 continue;
             }
             if (type == "phone" && c.Operator is "eq" or "ne" or "contains" or "notContains" or "startsWith" or "notStartsWith" or "endsWith" or "notEndsWith")
-                c.Value = PhoneDigits(c.Value);
+            {
+                var digits = PhoneDigits(c.Value);
+                // Live realm: a value without digits ('zz') matches nothing (EX/CT/SW/EW), everything (XCT/XSW), or every
+                // non-blank phone (XEX, read as the blank value).
+                if (digits.Length == 0 && raw.Length > 0 && c.Operator == "ne")
+                {
+                    node.Condition = new FilterCondition { FieldId = c.FieldId, Operator = "isNotEmpty" };
+                    continue;
+                }
+                if (digits.Length == 0 && raw.Length > 0)
+                {
+                    var all = c.Operator is "notContains" or "notStartsWith" or "notEndsWith";
+                    node.Condition = new FilterCondition { FieldId = QbIds.RECORD_ID_FID, Operator = all ? "isNotEmpty" : "isEmpty" };
+                    continue;
+                }
+                c.Value = digits;
+            }
             else if (type == "multitext" && c.Value.Contains(';'))
             {
                 var parts = c.Value.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
@@ -120,15 +152,22 @@ public static class QbWhereParser
         System.TimeZoneInfo.ConvertTimeToUtc(System.DateTime.SpecifyKind(wall, System.DateTimeKind.Unspecified), zone)
             .ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", System.Globalization.CultureInfo.InvariantCulture);
 
-    public static FilterGroup Parse(string where, ISet<int> knownFids)
+    /// <param name="zone">The app's zone: "today", "yesterday" and the relative periods are that zone's dates (UTC when none is given).</param>
+    public static FilterGroup Parse(string where, ISet<int> knownFids, TimeZoneInfo? zone = null) => Parse(where, knownFids, null, zone);
+
+    private static FilterGroup ParseCore(string where, ISet<int> knownFids, Func<long, string?>? typeOf, TimeZoneInfo? zone)
     {
         // Relative periods (IR/XIR) are allowed in a Quickbase where; _ask_ prompts are not (no user to ask).
-        where = QuickbaseOrder(QuickbaseEscapes(where));
+        // Field 0 ("any field") looks at the text-like fields only (a checkbox would read 'zz' as unchecked).
+        ISet<int>? anyField = typeOf is null ? null : knownFids.Where(f => typeOf(f) is "text" or "rich-text" or "text-multi-line"
+            or "text-multiple-choice" or "multitext" or "email" or "url" or "phone").ToHashSet();
+        where = QuickbaseOrder(QuickbaseEscapes(where), knownFids, anyField);
         var result = QblCriteriaTranslator.Translate(where, fid => knownFids.Contains(fid) ? fid.ToString() : null, allowPrompts: false, allowRelativeDates: true);
         if (!result.Succeeded)
             throw QbApiException.BadRequest($"Invalid query '{where}': {result.Problem}");
         // Resolve today / yesterday / IR periods to literal dates exactly like report runs do (existing helper, called not changed).
-        var tree = Application.Reports.Queries.RunReport.RunReportQueryHandler.ResolveDateValueModeConditions(Convert(result.Filter!))!;
+        var tree = Application.Reports.Queries.RunReport.RunReportQueryHandler.ResolveDateValueModeConditions(Convert(result.Filter!), zone)!;
+        EndsWith(tree);
         ModifiedFallsBackToCreated(tree);
         return tree;
     }
@@ -165,18 +204,18 @@ public static class QbWhereParser
     /// the first '.' ({11.EX.301.5} compares with 301); IR / XIR understand only today / yesterday / tomorrow — any other
     /// period matches nothing (IR) or everything (XIR).
     /// </summary>
-    public static string QuickbaseOrder(string where)
+    public static string QuickbaseOrder(string where, ISet<int>? knownFids = null, ISet<int>? anyFieldFids = null)
     {
         var pos = 0;
-        var result = Expr(where, ref pos, top: true);
+        var result = Expr(where, ref pos, top: true, knownFids, anyFieldFids);
         SkipWs(where, ref pos);
         if (pos < where.Length) throw QbApiException.BadRequest($"Invalid query '{where}'");
         return result;
     }
 
-    private static string Expr(string s, ref int i, bool top)
+    private static string Expr(string s, ref int i, bool top, ISet<int>? known = null, ISet<int>? any = null)
     {
-        var acc = Term(s, ref i);
+        var acc = Term(s, ref i, known, any);
         while (true)
         {
             SkipWs(s, ref i);
@@ -184,19 +223,19 @@ public static class QbWhereParser
             var op = s.Length - i >= 3 && s.Substring(i, 3) == "AND" ? "AND" : s.Length - i >= 2 && s.Substring(i, 2) == "OR" ? "OR" : null;
             if (op is null) throw QbApiException.BadRequest("Invalid query: expected AND or OR"); // lower case and/or is not Quickbase syntax
             i += op.Length;
-            var right = Term(s, ref i);
+            var right = Term(s, ref i, known, any);
             acc = $"({acc}){op}({right})";                         // left to right
         }
     }
 
-    private static string Term(string s, ref int i)
+    private static string Term(string s, ref int i, ISet<int>? known, ISet<int>? any)
     {
         SkipWs(s, ref i);
         if (i >= s.Length) throw QbApiException.BadRequest("Invalid query: missing condition");
         if (s[i] == '(')
         {
             i++;
-            var inner = Expr(s, ref i, top: false);
+            var inner = Expr(s, ref i, top: false, known, any);
             SkipWs(s, ref i);
             if (i >= s.Length || s[i] != ')') throw QbApiException.BadRequest("Invalid query: missing ')'");
             i++;
@@ -213,10 +252,59 @@ public static class QbWhereParser
         if (i >= s.Length) throw QbApiException.BadRequest("Invalid query: condition is not closed with '}'");
         var body = s[start..i];
         i++;
-        return "{" + Condition(body) + "}";
+        // Field 0 = any field (live realm: {0.CT.''} = every record, {0.EX.'zz'} = a record where some field is 'zz').
+        var d = body.IndexOf('.');
+        if (d > 0 && body[..d].Trim().Trim('\'') == "0" && known is not null)
+        {
+            var rest = body[(d + 1)..];
+            var d2 = rest.IndexOf('.');
+            if (d2 > 0 && rest[..d2].Trim().Equals("CT", StringComparison.OrdinalIgnoreCase) && rest[(d2 + 1)..].Trim() == "''") return "{" + ALWAYS + "}";
+            var parts = (any ?? known).Where(f => f > 0).OrderBy(f => f).Select(f => Condition(f + "." + rest, known) is var x && x.StartsWith('(') ? "(" + x + ")" : "{" + x + "}").ToList();
+            return parts.Count == 0 ? "{" + NEVER + "}" : parts.Aggregate((a, b) => $"({a})OR({b})");
+        }
+        var condition = Condition(body, known);
+        return condition.StartsWith('(') ? "(" + condition + ")" : "{" + condition + "}";
     }
 
-    private static string Condition(string body)
+    /// <summary>Quickbase's operators (any case). A condition with any other operator holds for every record (live realm:
+    /// {6.ZZ.'a'}AND{6.EX.'x'} = {6.EX.'x'}); one on a field the table does not have holds for none.</summary>
+    private static readonly HashSet<string> KnownOperators = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "EX", "XEX", "CT", "XCT", "SW", "XSW", "EW", "XEW", "GT", "GTE", "LT", "LTE", "BF", "AF", "OBF", "OAF",
+        "HAS", "XHAS", "TV", "XTV", "IR", "XIR",
+    };
+    private const string ALWAYS = "3.XEX.''", NEVER = "3.EX.''";
+    private static readonly AsyncLocal<Func<long, string?>?> _types = new();
+    private static readonly AsyncLocal<TimeZoneInfo?> _zone = new();
+    private static readonly System.Text.RegularExpressions.Regex LAST_NEXT_DAYS = new(@"^(last|next) (\d+) d$", System.Text.RegularExpressions.RegexOptions.Compiled);
+    private static readonly string[] IR_DAY_FORMATS = { "yyyy-MM-dd", "MM-dd-yyyy", "M-d-yyyy", "MM/dd/yyyy", "M/d/yyyy" };
+
+    /// <summary>
+    /// IR / XIR on a date or Date / Time field (live realm 2026-12-04): "last N d" is the N days before today, "next N d" the N days
+    /// after it, a date is that day; any other text matches nothing (IR) / everything (XIR). Null when not one of these.
+    /// </summary>
+    public static string? Period(string fid, string plain, bool negate, System.DateTime today)
+    {
+        System.DateTime from, to;
+        var m = LAST_NEXT_DAYS.Match(plain);
+        if (m.Success)
+        {
+            var n = int.Parse(m.Groups[2].Value, System.Globalization.CultureInfo.InvariantCulture);
+            if (n <= 0) return null;
+            (from, to) = m.Groups[1].Value == "last" ? (today.AddDays(-n), today.AddDays(-1)) : (today.AddDays(1), today.AddDays(n));
+        }
+        else if (System.DateTime.TryParseExact(plain, IR_DAY_FORMATS, System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.None, out var day))
+            (from, to) = (day.Date, day.Date);
+        else return null;
+        string D(System.DateTime d) => d.ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture);
+        return negate
+            ? $"(({{{fid}.BF.'{D(from)}'}})OR({{{fid}.AF.'{D(to)}'}}))OR({{{fid}.EX.''}})"
+            : $"({{{fid}.OAF.'{D(from)}'}})AND({{{fid}.OBF.'{D(to)}'}})";
+    }   // Record ID# is never blank
+    /// <summary>Marks an EW / XEW value sent through the translator as CT / XCT (it has no ends-with); <see cref="EndsWith"/> restores it.</summary>
+    private const char ENDS_WITH_MARK = '\u0001';
+
+    private static string Condition(string body, ISet<int>? known = null)
     {
         var d1 = body.IndexOf('.');
         var d2 = d1 < 0 ? -1 : body.IndexOf('.', d1 + 1);
@@ -224,6 +312,8 @@ public static class QbWhereParser
         var fid = body[..d1];
         var op = body[(d1 + 1)..d2];
         var value = body[(d2 + 1)..];
+        if (!KnownOperators.Contains(op.Trim())) return ALWAYS;
+        if (known is not null && int.TryParse(fid.Trim().Trim('\''), out var fidNumber) && !known.Contains(fidNumber)) return NEVER;
         if (!value.StartsWith('\'') && !value.StartsWith("_FID_", StringComparison.OrdinalIgnoreCase) && value.IndexOf('.') is var dot and >= 0)
             value = value[..dot];                                   // unquoted values stop at the first '.'
         if (op.Equals("IR", StringComparison.OrdinalIgnoreCase) || op.Equals("XIR", StringComparison.OrdinalIgnoreCase))
@@ -231,9 +321,50 @@ public static class QbWhereParser
             var plain = value.Trim('\'').Trim().ToLowerInvariant();
             var negate = op.Equals("XIR", StringComparison.OrdinalIgnoreCase);
             if (plain is "today" or "yesterday" or "tomorrow") return $"{fid}.{(negate ? "XEX" : "EX")}.'{plain}'";
+            var today = System.TimeZoneInfo.ConvertTimeFromUtc(System.DateTime.UtcNow, _zone.Value ?? System.TimeZoneInfo.Utc).Date;
+            if (Period(fid, plain, negate, today) is { } period) return period;
             return negate ? "3.XEX.''" : "3.EX.''";                 // an unknown period: nothing in range
         }
+        var bare = value.Trim().Trim('\'');
+        var type = int.TryParse(fid.Trim().Trim('\''), out var typedFid) ? _types.Value?.Invoke(typedFid) : null;
+        var opName = op.Trim().ToUpperInvariant();
+        // Live realm 2026-12-04: EX / XEX compare '_curuser_' as plain text (only TV means "the current user").
+        if (opName is "EX" or "XEX" && bare.Equals("_curuser_", StringComparison.OrdinalIgnoreCase) && type is "user" or "multiuser")
+            return opName == "EX" ? NEVER : ALWAYS;
+        // HAS / XHAS look into a list (multi-select text / users); on any other field HAS matches nothing, XHAS everything.
+        if (opName is "HAS" or "XHAS" && type is not null && type is not ("multitext" or "multiuser"))
+            return opName == "HAS" ? NEVER : ALWAYS;
+        // A checkbox reads true / yes / 1 and false / no / 0; any other value matches nothing (EX) / everything (XEX).
+        if (opName is "EX" or "XEX" && type == "checkbox" && bare.Length > 0)
+        {
+            var flag = bare.ToLowerInvariant() switch { "true" or "yes" or "1" => "1", "false" or "no" or "0" => "0", _ => null };
+            if (flag is null) return opName == "EX" ? NEVER : ALWAYS;
+            return $"{fid}.{op}.'{flag}'";
+        }
+        // TV / XTV (true value) on a plain value is EX / XEX, except that a blank value matches nothing (TV) / everything (XTV).
+        if (op.Trim() is var o && (o.Equals("TV", StringComparison.OrdinalIgnoreCase) || o.Equals("XTV", StringComparison.OrdinalIgnoreCase))
+            && !bare.Equals("_curuser_", StringComparison.OrdinalIgnoreCase))
+        {
+            var neg = o.Equals("XTV", StringComparison.OrdinalIgnoreCase);
+            if (bare.Length == 0) return neg ? ALWAYS : NEVER;
+            return $"{fid}.{(neg ? "XEX" : "EX")}.{value}";
+        }
+        if (op.Trim().Equals("EW", StringComparison.OrdinalIgnoreCase) || op.Trim().Equals("XEW", StringComparison.OrdinalIgnoreCase))
+            // Live realm (2026-12-04): XEW is NOT negated — {6.XEW.'son'} returns the same records as {6.EW.'son'}.
+            return $"{fid}.CT.'{ENDS_WITH_MARK}{bare}'";
         return $"{fid}.{op}.{value}";
+    }
+
+    /// <summary>Turns the marked CT / XCT conditions back into ends-with / does-not-end-with.</summary>
+    private static void EndsWith(FilterGroup group)
+    {
+        foreach (var node in group.Nodes)
+        {
+            if (node.Group is { } g) { EndsWith(g); continue; }
+            if (node.Condition is not { } c || c.Value is null || c.Value.Length == 0 || c.Value[0] != ENDS_WITH_MARK) continue;
+            c.Value = c.Value[1..];
+            c.Operator = c.Operator == "notContains" ? "notEndsWith" : "endsWith";
+        }
     }
 
     private static void SkipWs(string s, ref int i) { while (i < s.Length && char.IsWhiteSpace(s[i])) i++; }

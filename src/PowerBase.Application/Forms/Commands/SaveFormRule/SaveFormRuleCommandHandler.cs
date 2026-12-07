@@ -105,8 +105,15 @@ public class SaveFormRuleCommandHandler
         if (expressionActionErrors.Count > 0)
             throw new ValidationException(new Dictionary<string, string[]> { ["Actions"] = expressionActionErrors.ToArray() });
 
+        // Nested subsets (Quickbase's "and any of these conditions are true"): at most two levels
+        // below the top-level list. An expression-mode rule keeps no groups.
+        var groups = command.IsExpressionMode ? [] : (command.ConditionGroups ?? []);
+        if (FormRuleConditionTree.Validate(groups, command.IsExpressionMode ? [] : command.Conditions.Select(c => c.GroupKey)) is { } groupError)
+            throw new ValidationException(new Dictionary<string, string[]> { ["ConditionGroups"] = [groupError] });
+
         var conditions = command.Conditions.Select(c => new FormRuleCondition
         {
+            GroupKey     = groups.Count == 0 ? null : c.GroupKey,
             ConditionKind = c.ConditionKind,
             AppFieldId   = c.AppFieldId,
             Operator     = c.Operator,
@@ -159,6 +166,7 @@ public class SaveFormRuleCommandHandler
             conditions,
             actions,
             command.RowVersion,
+            FormRuleConditionTree.Serialize(groups),
             ct);
 
         await _auditRepo.LogActivityAsync(
@@ -171,7 +179,7 @@ public class SaveFormRuleCommandHandler
     /// TypeCode, or null when no single formula type matches (MultiSelect, File, Address, ranges,
     /// …) — those stay unconstrained. Mirrors the frontend's expectedTypeFor
     /// (rule-action-row.component.ts) so the live "Valid" badge and this save-time check agree.</summary>
-    private static FormulaType? ExpectedTypeForTarget(string? typeCode) => typeCode switch
+    internal static FormulaType? ExpectedTypeForTarget(string? typeCode) => typeCode switch
     {
         "Text" or "TextMultiLine" or "RichText" or "Email" or "Phone" or "Url" or "SingleSelect" => FormulaType.Text,
         "Number" or "Currency" or "Percent" or "Rating" => FormulaType.Number,

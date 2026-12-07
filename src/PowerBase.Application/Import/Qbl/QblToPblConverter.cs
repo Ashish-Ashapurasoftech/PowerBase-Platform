@@ -3,6 +3,7 @@ using PowerBase.Application.Apps.Commands;
 using PowerBase.Application.Common.Services;
 using PowerBase.Application.Import.Pbl;
 using PowerBase.Application.Reports;
+using PowerBase.Domain.Entities;
 
 namespace PowerBase.Application.Import.Qbl;
 
@@ -407,7 +408,8 @@ public static class QblToPblConverter
                 if (reportNode.Type.StartsWith("QB::Report::Formula::", StringComparison.Ordinal))
                     continue;
 
-                var report = ConvertReport(table.LogicalRef, reportRef, reportNode, reportFieldNameByRef, fieldNameBySourceId.GetValueOrDefault(table.LogicalRef) ?? [], tableReportsAndCharts, issues);
+                var report = ConvertReport(table.LogicalRef, reportRef, reportNode, reportFieldNameByRef, fieldNameBySourceId.GetValueOrDefault(table.LogicalRef) ?? [], tableReportsAndCharts, issues,
+                    TableDefaultColorCoding(tableNode));
                 if (report is null)
                     continue;
 
@@ -445,7 +447,9 @@ public static class QblToPblConverter
 
             foreach (var (formRef, formV2Node) in GetFormV2Nodes(tableNode))
             {
-                var convertedForm = ConvertForm(formRef, formV2Node, table.LogicalRef, formFieldNameByRef, roleNameByRef, FieldTypesByName(table, tables, relationships), FieldHelpByName(table), issues);
+                var formFieldTypes = FieldTypesByName(table, tables, relationships);
+                var convertedForm = ConvertForm(formRef, formV2Node, table.LogicalRef, formFieldNameByRef, roleNameByRef, formFieldTypes, FieldHelpByName(table), issues);
+                ApplyMinimumFieldWidths(convertedForm, formFieldTypes);
                 if (reportLinks.Count > 0)
                     foreach (var element in convertedForm.Sections.SelectMany(s => s.Blocks).SelectMany(b => b.Elements)
                                  .Where(e => e.ElementType == "Field" && e.FieldName is not null && reportLinks.ContainsKey(e.FieldName)))
@@ -455,6 +459,7 @@ public static class QblToPblConverter
                         element.ReportLinkChildTableRef = childTableRef;
                         element.ReportLinkReferenceFieldName = referenceFieldName;
                     }
+                ResolveEmbeddedReportLinks(convertedForm, table, relationships);
                 forms.Add(convertedForm);
             }
 
@@ -566,6 +571,12 @@ public static class QblToPblConverter
         return new QblConversionResult { AppRef = appRef, Document = document, Issues = issues };
     }
 
+    /// <summary>Whether Quickbase's automatic ("Default") record picker can show a field of this type.</summary>
+    private static bool IsDefaultRecordPickerCandidate(string type) =>
+        type is not ("QB::Field::RecordID" or "QB::Field::DateCreated" or "QB::Field::DateModified" or "QB::Field::RecordOwner"
+            or "QB::Field::LastModifiedBy" or "QB::Field::ReportLink" or "QB::Field::URL::Formula")
+        && !QblFieldTypeMap.AddressSubComponentTypes.Contains(type);
+
     /// <summary>Table settings that name fields — key field, record title, record picker, custom data rule. Resolved once every
     /// field name is known. A reference that does not resolve is reported and left at the PowerBase default.</summary>
     private static void ApplyTableFieldSettings(PblTable table, QblResourceNode tableNode, Dictionary<string, string> fieldNameByRef, List<PblIssue> issues)
@@ -592,6 +603,20 @@ public static class QblToPblConverter
             {
                 var pickerName = NameOf(item as QblRef);
                 if (pickerName is not null && table.RecordPickerFieldNames.Count < 3 && !table.RecordPickerFieldNames.Contains(pickerName))
+                    table.RecordPickerFieldNames.Add(pickerName);
+            }
+        }
+        else if (string.Equals(tableNode.PropertyString("DefaultRecordPicker")?.Trim(), "Default", StringComparison.OrdinalIgnoreCase))
+        {
+            // Quickbase's "Default" picker is not written out: Quickbase shows the table's first three ordinary fields by field id (built-in
+            // fields, report links and URL buttons are passed over; a reference field counts). Set the same three explicitly, so the picker
+            // does not depend on the order PowerBase happens to create fields in (references are created last).
+            foreach (var (fieldRef, _) in tableNode.ChildMap("Fields")
+                         .Where(f => f.Value.SourceId is not null && IsDefaultRecordPickerCandidate(f.Value.Type))
+                         .OrderBy(f => f.Value.SourceId))
+            {
+                if (table.RecordPickerFieldNames.Count == 3) break;
+                if (fieldNameByRef.TryGetValue(fieldRef, out var pickerName) && !table.RecordPickerFieldNames.Contains(pickerName))
                     table.RecordPickerFieldNames.Add(pickerName);
             }
         }
@@ -2102,7 +2127,8 @@ public static class QblToPblConverter
         Dictionary<string, string> fieldNameByRef,
         Dictionary<int, string> fieldNameBySourceId,
         IReadOnlyDictionary<string, QblResourceNode> tableReportsAndCharts,
-        List<PblIssue> issues)
+        List<PblIssue> issues,
+        IReadOnlyDictionary<string, object?>? tableDefaultColorCoding = null)
     {
         var reportType = reportNode.Type switch
         {
@@ -2193,9 +2219,80 @@ public static class QblToPblConverter
         }
 
         ApplyReportOptions(report, reportNode, fieldNameByRef, fieldNameBySourceId, tableReportsAndCharts, issues, reportRef);
+        if (reportType == "Table")
+            report.RowColor = ReadRowColor(reportNode, tableDefaultColorCoding);
         foreach (var message in QblUnmappedSettings.ForReport(reportNode))
             issues.Add(Warning("QBL_REPORT_SETTING_NOT_CARRIED", $"Report '{name}': {message}", report.LogicalRef));
         return report;
+    }
+
+    /// <summary>The table's default colour coding (<c>DefaultReportSettings.DefaultColorCoding</c>), which a report on "ColorBy: Default" uses.</summary>
+    private static IReadOnlyDictionary<string, object?>? TableDefaultColorCoding(QblResourceNode tableNode) =>
+        tableNode.Properties.TryGetValue("DefaultReportSettings", out var raw) && raw is IReadOnlyDictionary<string, object?> defaults
+            ? defaults.GetValueOrDefault("DefaultColorCoding") as IReadOnlyDictionary<string, object?>
+            : null;
+
+    /// <summary>A table report's row colours (Quickbase <c>ColorCoding</c>): "RowValue" and "Formula" both colour a row by the colour a formula
+    /// returns; "Default" takes the table's default colour coding; "None" colours nothing.</summary>
+    private static PblRowColor? ReadRowColor(QblResourceNode reportNode, IReadOnlyDictionary<string, object?>? tableDefault)
+    {
+        var coding = reportNode.Properties.TryGetValue("ColorCoding", out var raw) ? raw as IReadOnlyDictionary<string, object?> : null;
+        if (coding is null) return null;
+        if (string.Equals(coding.GetValueOrDefault("ColorBy")?.ToString(), "Default", StringComparison.OrdinalIgnoreCase))
+            coding = tableDefault;
+        var by = coding?.GetValueOrDefault("ColorBy")?.ToString();
+        if (!string.Equals(by, "RowValue", StringComparison.OrdinalIgnoreCase) && !string.Equals(by, "Formula", StringComparison.OrdinalIgnoreCase))
+            return null;
+        var expression = NullIfBlank(coding!.GetValueOrDefault("ColorFormula")?.ToString())?.Trim();
+        if (expression is null) return null;
+
+        var rowColor = new PblRowColor { Expression = expression };
+        if (ParseChoiceColorCase(expression) is { } choice)
+        {
+            rowColor.ChoiceFieldName = choice.FieldName;
+            rowColor.ChoiceColors = choice.Colors;
+        }
+        return rowColor;
+    }
+
+    private static readonly System.Text.RegularExpressions.Regex ChoiceCaseHead = new(
+        @"^Case\(\s*\[(?<field>[^\]]+)\]\s*,(?<rest>.*)\)$",
+        System.Text.RegularExpressions.RegexOptions.Singleline | System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.CultureInvariant);
+
+    private static readonly System.Text.RegularExpressions.Regex HexColor = new("^#[0-9a-fA-F]{6}$", System.Text.RegularExpressions.RegexOptions.CultureInvariant);
+
+    /// <summary><c>Case([Field], "Value", "#rrggbb", …)</c> with only text values and #rrggbb colours (no default colour) — a colour per
+    /// choice; anything else (a ToText(), a checkbox, a colour name, a default) is null and stays a formula.</summary>
+    internal static (string FieldName, Dictionary<string, string> Colors)? ParseChoiceColorCase(string expression)
+    {
+        var match = ChoiceCaseHead.Match(expression.Trim());
+        if (!match.Success) return null;
+
+        var args = new List<string>();
+        var rest = match.Groups["rest"].Value;
+        var i = 0;
+        while (true)
+        {
+            while (i < rest.Length && char.IsWhiteSpace(rest[i])) i++;
+            if (i >= rest.Length || rest[i] != '"') return null;
+            var end = rest.IndexOf('"', i + 1);
+            if (end < 0) return null;
+            args.Add(rest[(i + 1)..end]);
+            i = end + 1;
+            while (i < rest.Length && char.IsWhiteSpace(rest[i])) i++;
+            if (i >= rest.Length) break;
+            if (rest[i] != ',') return null;
+            i++;
+        }
+        if (args.Count == 0 || args.Count % 2 != 0) return null;
+
+        var colors = new Dictionary<string, string>(StringComparer.Ordinal);
+        for (var k = 0; k < args.Count; k += 2)
+        {
+            if (!HexColor.IsMatch(args[k + 1])) return null;
+            colors.TryAdd(args[k], args[k + 1].ToLowerInvariant());
+        }
+        return (match.Groups["field"].Value.Trim(), colors);
     }
 
     /// <summary>Quickbase "group by" value → PowerBase combine mode; anything else groups by equal values.</summary>
@@ -3200,6 +3297,41 @@ public static class QblToPblConverter
     /// (confirmed real shape: a Group carries no Properties of its own, only child Elements) —
     /// PowerBase has no grouping construct, so a Group's children are flattened into the
     /// containing block (every field still imports, only the visual grouping is lost).</summary>
+    /// <summary>Quickbase never draws a field's box narrower than about this; a smaller pixel width (Supervisor Initials at "25px" next to a
+    /// checkbox) shows as a box of this width there.</summary>
+    private const int MIN_FIELD_WIDTH_PX = 115;
+
+    /// <summary>Field elements with a pixel width below <see cref="MIN_FIELD_WIDTH_PX"/> get that width, as Quickbase shows them. A checkbox
+    /// keeps its own width (a box needs no room); percentages are left alone.</summary>
+    private static void ApplyMinimumFieldWidths(PblForm form, IReadOnlyDictionary<string, string> fieldTypeByName)
+    {
+        foreach (var element in form.Sections.SelectMany(s => s.Blocks).SelectMany(b => b.Elements)
+                     .Where(e => e.ElementType == "Field" && e.FieldName is not null && !IsBooleanFieldType(fieldTypeByName.GetValueOrDefault(e.FieldName))))
+        {
+            if (element.ContentWidthMode == "custom" && element.ContentWidthUnit == "px" && element.ContentWidthValue is < MIN_FIELD_WIDTH_PX)
+                element.ContentWidthValue = MIN_FIELD_WIDTH_PX;
+            if (element.WidthMode == "Fixed" && element.WidthValue is < MIN_FIELD_WIDTH_PX && element.ContentWidthUnit != "%")
+                element.WidthValue = MIN_FIELD_WIDTH_PX;
+        }
+    }
+
+    /// <summary>Embedded report elements: the report link they filter by, as that link's ref on the form's table and the name PowerBase
+    /// gives its field — a relationship's own link (when it has a name of its own) or a standalone one. A link whose name can't be told
+    /// stays without a name; the import then falls back on the relationship between the two tables.</summary>
+    private static void ResolveEmbeddedReportLinks(PblForm form, PblTable table, List<PblRelationship> relationships)
+    {
+        foreach (var element in form.Sections.SelectMany(s => s.Blocks).SelectMany(b => b.Elements)
+                     .Where(e => e.ElementType == "Report" && e.EmbeddedReportLinkRef is not null && !e.EmbeddedReportLinkRef.Contains("::")))
+        {
+            var linkRef = Qualify(table.LogicalRef, element.EmbeddedReportLinkRef!);
+            element.EmbeddedReportLinkRef = linkRef;
+            var standalone = table.ReportLinks.FirstOrDefault(l => l.LogicalRef == linkRef);
+            element.EmbeddedReportLinkName = standalone is not null
+                ? (standalone.Label ?? standalone.Name).Trim()
+                : NullIfBlank(relationships.FirstOrDefault(r => r.ReportLink?.LogicalRef == linkRef)?.ReportLink?.Label)?.Trim();
+        }
+    }
+
     private static List<PblFormElement> ConvertFormElements(string elementRef, QblResourceNode elementNode, string qualifiedParentRef, Dictionary<string, string> fieldNameByRef, List<PblIssue> issues, string? groupRef = null)
     {
         var qualifiedElementRef = Qualify(qualifiedParentRef, elementRef);
@@ -3226,7 +3358,7 @@ public static class QblToPblConverter
                     LogicalRef = qualifiedElementRef,
                     ElementType = "Field",
                     FieldName = fieldName,
-                    LabelMode = MapLabelMode(ResolveScalar(elementNode, "LabelMode")),
+                    LabelMode = ElementLabelMode(elementNode),
                     CustomLabel = NullIfBlank(ResolveScalar(elementNode, "LabelOverride")),
                     ShowOnAdd = showOnAdd,
                     ShowOnEdit = showOnEdit,
@@ -3293,13 +3425,20 @@ public static class QblToPblConverter
                 }
 
                 var (reportShowOnAdd, reportShowOnEdit, reportShowOnView) = ParseModesToShowIn(elementNode);
+                // The report link that picks the related records. With none — no ReportLinkField, or one Quickbase lost (!BadRef "Referenced
+                // field was deleted") — Quickbase shows "Do not filter for related records": every record of the report.
+                // The link's own ref is qualified with the form's table once the form is converted (ResolveEmbeddedReportLinks).
+                var linkFieldRef = elementNode.PropertyRef("ReportLinkField")?["Field"];
+                var unfiltered = linkFieldRef is null;
                 result.Add(new PblFormElement
                 {
                     LogicalRef = qualifiedElementRef,
                     ElementType = "Report",
                     EmbeddedReportRef = Qualify(reportTableRef, reportRef),
                     EmbeddedReportTableRef = reportTableRef,
-                    LabelMode = MapLabelMode(ResolveScalar(elementNode, "LabelMode")),
+                    EmbeddedReportLinkRef = linkFieldRef,
+                    EmbeddedReportUnfiltered = unfiltered,
+                    LabelMode = ElementLabelMode(elementNode),
                     CustomLabel = NullIfBlank(ResolveScalar(elementNode, "LabelOverride")),
                     ShowOnAdd = reportShowOnAdd,
                     ShowOnEdit = reportShowOnEdit,
@@ -3361,6 +3500,14 @@ public static class QblToPblConverter
 
     /// <summary>QBL's LabelMode value "Hidden" maps to PowerBase's "Hide" — the only name
     /// mismatch between the two vocabularies; Default/Custom match as-is.</summary>
+    /// <summary>An element's label mode. A custom label left empty shows no label in Quickbase, so it is hidden: PowerBase would show the
+    /// field's own name for a custom label with no text.</summary>
+    private static string ElementLabelMode(QblResourceNode elementNode)
+    {
+        var mode = MapLabelMode(ResolveScalar(elementNode, "LabelMode"));
+        return mode == "Custom" && string.IsNullOrWhiteSpace(ResolveScalar(elementNode, "LabelOverride")) ? "Hide" : mode;
+    }
+
     private static string MapLabelMode(string? qblLabelMode) => qblLabelMode switch
     {
         "Hidden" => "Hide",
@@ -3496,6 +3643,10 @@ public static class QblToPblConverter
                 return null;
             }
         }
+        else if (TryConvertNestedGroups(tree, rule, fieldNameByRef, roleNameByRef, fieldTypeByName, name, ruleRef, issues))
+        {
+            // Nested groups with their own All/Any, at most two levels below the top: kept as condition subsets.
+        }
         else
         {
             var expression = BuildRuleExpression(tree, fieldNameByRef, roleNameByRef, fieldTypeByName, out var problem);
@@ -3531,6 +3682,11 @@ public static class QblToPblConverter
             var action = ConvertFormRuleAction(actionNode, fieldNameByRef, fieldTypeByName, elementRefByFieldName, qualifiedSectionRefByRaw, qualifiedBlockRefByRaw, formElementRefs, actionOrder, name, ruleRef, issues);
             if (action is null)
                 continue;
+
+            // Quickbase's "Run change actions when a condition changes from false to true" is one tick for the whole rule; PowerBase
+            // keeps it on each Change value action.
+            if (action.ActionType == "ChangeValue")
+                action.RunOnceOnActivation = ruleNode.PropertyBool("FireOnlyOnChange");
 
             rule.Actions.Add(action);
             actionOrder++;
@@ -3589,6 +3745,94 @@ public static class QblToPblConverter
         return result;
     }
 
+    /// <summary>The same tree with every group that adds nothing merged into its parent: an empty group goes, a group with one
+    /// member or with its parent's All/Any is listed in the parent. A top level that is one group becomes that group.</summary>
+    private static RuleGroup SimplifyRuleGroup(RuleGroup group)
+    {
+        var result = new RuleGroup { Logic = group.Logic };
+        foreach (var item in group.Items) AddSimplified(result, item);
+        while (result.Items.Count == 1 && result.Items[0] is RuleGroup only)
+            result = only;
+        return result;
+
+        static void AddSimplified(RuleGroup into, object item)
+        {
+            if (item is not RuleGroup sub)
+            {
+                into.Items.Add(item);
+                return;
+            }
+            var simple = SimplifyRuleGroup(sub);
+            if (simple.Items.Count == 0) return;
+            if (simple.Items.Count == 1 || simple.Logic == into.Logic)
+            {
+                foreach (var inner in simple.Items) AddSimplified(into, inner);
+                return;
+            }
+            into.Items.Add(simple);
+        }
+    }
+
+    private static int RuleGroupDepth(RuleGroup group) =>
+        1 + group.Items.OfType<RuleGroup>().Select(RuleGroupDepth).DefaultIfEmpty(0).Max();
+
+    /// <summary>A mixed All/Any tree as condition subsets, like Quickbase's "and any of these conditions are true": at most two levels
+    /// below the top-level list, every condition one the list can hold (no formula condition). False leaves the rule untouched,
+    /// so the caller writes it as a formula instead.</summary>
+    private static bool TryConvertNestedGroups(
+        RuleGroup tree,
+        PblFormRule rule,
+        Dictionary<string, string> fieldNameByRef,
+        Dictionary<string, string> roleNameByRef,
+        IReadOnlyDictionary<string, string> fieldTypeByName,
+        string name,
+        string ruleRef,
+        List<PblIssue> issues)
+    {
+        var root = SimplifyRuleGroup(tree);
+        if (RuleGroupDepth(root) > FormRuleConditionTree.MaxDepth)
+            return false;
+
+        var conditions = new List<PblFormRuleCondition>();
+        var groups = new List<PblFormRuleConditionGroup>();
+        var scratch = new List<PblIssue>();
+        if (!AddGroupItems(root, null))
+            return false;
+
+        rule.ConditionLogic = root.Logic;
+        rule.Conditions.AddRange(conditions);
+        rule.ConditionGroups.AddRange(groups);
+        issues.AddRange(scratch);
+        return true;
+
+        bool AddGroupItems(RuleGroup group, string? key)
+        {
+            var order = 0;
+            foreach (var item in group.Items)
+            {
+                if (item is RuleGroup sub)
+                {
+                    var subKey = $"g{groups.Count + 1}";
+                    groups.Add(new PblFormRuleConditionGroup { Key = subKey, ParentKey = key, Logic = sub.Logic, DisplayOrder = order++ });
+                    if (!AddGroupItems(sub, subKey)) return false;
+                    continue;
+                }
+
+                var leaf = (QblResourceNode)item;
+                if (!IsType(leaf, FIELD_CONDITION) && !IsType(leaf, ROLE_CONDITION) && !IsType(leaf, DAYS_AGO_CONDITION)
+                    && !IsType(leaf, RELATIVE_CONDITION) && !IsType(leaf, RANGE_CONDITION))
+                    return false;
+                // A condition the list has no operator for makes the whole rule a formula, as for a flat list.
+                var condition = ConvertFormRuleCondition(leaf, fieldNameByRef, roleNameByRef, fieldTypeByName, order, name, ruleRef, scratch);
+                if (condition is null) return false;
+                condition.GroupKey = key;
+                conditions.Add(condition);
+                order++;
+            }
+            return true;
+        }
+    }
+
     /// <summary>True when every nested group can be merged into its parent (same All/Any, or a single member).</summary>
     private static bool TryFlatten(RuleGroup group, out List<QblResourceNode> leaves)
     {
@@ -3609,13 +3853,23 @@ public static class QblToPblConverter
     private static IReadOnlyDictionary<string, string> FieldHelpByName(PblTable table) =>
         table.Fields.Where(f => !string.IsNullOrWhiteSpace(f.HelpText)).ToDictionary(f => f.Name, f => f.HelpText!, StringComparer.OrdinalIgnoreCase);
 
+    /// <summary>The value type of each of PowerBase's built-in fields, which are not in a table's own field list.</summary>
+    private static readonly IReadOnlyDictionary<string, string> SystemFieldValueTypes = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+    {
+        ["Record ID#"] = "Number",
+        ["Date Created"] = "DateTime",
+        ["Date Modified"] = "DateTime",
+        ["Record Owner"] = "User",
+        ["Last Modified By"] = "User",
+    };
+
     private static IReadOnlyDictionary<string, string> FieldTypesByName(PblTable table, IReadOnlyList<PblTable> tables, IReadOnlyList<PblRelationship> relationships)
     {
-        var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        // Built-in fields first, so a rule on "Date Created" compares dates; the table's own fields come after.
+        var map = new Dictionary<string, string>(SystemFieldValueTypes, StringComparer.OrdinalIgnoreCase);
         foreach (var f in table.Fields)
         {
-            var type = string.Equals(f.TypeCode, "Formula", StringComparison.OrdinalIgnoreCase) ? f.ResultType ?? "Text" : f.TypeCode;
-            map[f.Name] = type;
+            map[f.Name] = RuleValueTypeOf(f);
         }
 
         // The reference, lookup and summary fields a relationship adds to this table: a rule's condition on one is written for the type it shows.
@@ -3641,6 +3895,14 @@ public static class QblToPblConverter
         return map;
     }
 
+    /// <summary>The type of value a field holds, as rule conditions compare it: a formula as its result type (a generic Formula's
+    /// ResultType, or the X of Formula_X — so a date formula is a "Date", not "Formula_Date"), anything else as its own type code.</summary>
+    private static string RuleValueTypeOf(PblField field)
+    {
+        if (string.Equals(field.TypeCode, "Formula", StringComparison.OrdinalIgnoreCase)) return field.ResultType ?? "Text";
+        return field.TypeCode.StartsWith("Formula_", StringComparison.OrdinalIgnoreCase) ? field.TypeCode["Formula_".Length..] : field.TypeCode;
+    }
+
     /// <summary>The type of a field on a table as a rule condition sees it, following lookups of lookups; null when unknown.</summary>
     private static string? TypeOfFieldIn(string tableRef, string fieldName, IReadOnlyList<PblTable> tables, IReadOnlyList<PblRelationship> relationships, int depth)
     {
@@ -3648,7 +3910,9 @@ public static class QblToPblConverter
         var table = tables.FirstOrDefault(t => t.LogicalRef == tableRef);
         if (table is null) return null;
         if (table.Fields.FirstOrDefault(f => string.Equals(f.Name, fieldName, StringComparison.OrdinalIgnoreCase)) is { } field)
-            return string.Equals(field.TypeCode, "Formula", StringComparison.OrdinalIgnoreCase) ? field.ResultType ?? "Text" : field.TypeCode;
+            return RuleValueTypeOf(field);
+        if (SystemFieldValueTypes.TryGetValue(fieldName, out var systemType))
+            return systemType;
         foreach (var rel in relationships)
         {
             if (rel.ChildTableRef == tableRef)
@@ -3737,6 +4001,9 @@ public static class QblToPblConverter
             "Number" or "Currency" or "Percent" or "Rating" => "number",
             "Boolean" or "Bool" => "bool",
             "Date" => "date",
+            // A Date & Time (a date-time field, formula or lookup) compared with a day is compared by its day, as Quickbase
+            // does: ToDate([f]) against ToDate("…") — never as text, which orders "10/1" before "9/30".
+            "DateTime" => "datetime",
             "Text" or "TextMultiLine" or "RichText" or "SingleSelect" or "Email" or "Phone" or "Url" => "text",
             _ => "other",
         };
@@ -3749,7 +4016,7 @@ public static class QblToPblConverter
                     return double.TryParse(value, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out _) ? value : null;
                 case "bool":
                     return value.ToLowerInvariant() switch { "true" or "1" or "checked" => "true", "false" or "0" or "unchecked" or "" => "false", _ => null };
-                case "date":
+                case "date" or "datetime":
                     return DateTime.TryParse(value, System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.None, out var d)
                         ? $"ToDate(\"{d:yyyy-MM-dd}\")"
                         : null;
@@ -3765,7 +4032,13 @@ public static class QblToPblConverter
 
         // Compared with another field: its value, not a literal.
         var otherFieldRef = node.PropertyRef("Value")?["Field"];
-        var otherField = otherFieldRef is not null && fieldNameByRef.TryGetValue(otherFieldRef, out var otherName) ? $"[{otherName}]" : null;
+        string? otherName = null;
+        var otherField = otherFieldRef is not null && fieldNameByRef.TryGetValue(otherFieldRef, out otherName) ? $"[{otherName}]" : null;
+        var otherType = otherName is not null ? fieldTypeByName.GetValueOrDefault(otherName) : null;
+
+        // A date-time against a day (a literal, or a Date field): both sides by their day. Two date-times stay as they are.
+        if (kind == "datetime" && (!comparesWithField || otherType == "Date")) lhs = $"ToDate({f})";
+        if (kind == "date" && otherField is not null && otherType == "DateTime") otherField = $"ToDate({otherField})";
 
         string Compare(string symbol)
         {
@@ -3940,9 +4213,37 @@ public static class QblToPblConverter
                 value = null;
             }
             op = MapComparisonOperator(qblComparison);
-            // Before / After / On or after… need a field to compare with here; against a literal date they are written as the rule's formula.
-            if (op is null && valueFieldName is not null)
-                op = DateComparisonOperators.GetValueOrDefault(qblComparison ?? "");
+            var fieldValueType = fieldTypeByName.GetValueOrDefault(fieldName);
+            if (op is null && DateComparisonOperators.TryGetValue(qblComparison ?? "", out var dateOp))
+            {
+                if (valueFieldName is not null)
+                    op = dateOp;
+                // Before / After / On or before a literal date (or time): PowerBase's own date comparison with "the date", so the rule stays
+                // in the visual builder instead of becoming a formula. A Date & Time is compared by its day, as Quickbase does.
+                else if (fieldValueType is "Date" or "DateTime"
+                         && DateTime.TryParse(value, System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.None, out var day))
+                {
+                    op = dateOp;
+                    valueType = "date";
+                    value = day.ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture);
+                }
+                else if (fieldValueType is "Time" && TimeRuleValue(value) is { } time && time != value)
+                {
+                    op = dateOp;
+                    valueType = "date";
+                    value = time;
+                }
+            }
+            // "has a true value": a checkbox that is checked, any other field that is not blank — "is checked" / "is not empty" in the
+            // list. Quickbase ignores a field attached to it, so does this.
+            if (op is null && qblComparison is "HasTrueValue" or "DoesNotHaveTrueValue")
+            {
+                var positive = qblComparison == "HasTrueValue";
+                valueFieldName = null;
+                valueType = null;
+                if (IsBooleanFieldType(fieldValueType)) { op = "eq"; value = positive ? "true" : "false"; }
+                else { op = positive ? "isNotEmpty" : "isEmpty"; value = null; }
+            }
         }
 
         if (op is null)
@@ -3950,6 +4251,10 @@ public static class QblToPblConverter
             issues.Add(Warning("QBL_UNSUPPORTED_FORM_RULE_OPERATOR", $"Form rule '{ruleName}' uses comparison '{qblComparison}', which has no PowerBase equivalent.", ruleRef));
             return null;
         }
+
+        // "is equal to" / "is not equal to" with nothing in the value stays as Quickbase shows it (an empty value, "<other>" with
+        // an empty box on a choice field): PowerBase's rule check compares a blank field with a blank value as equal, so it
+        // still means blank / not blank.
 
         // Quickbase writes a checked box as 1 (and Yes/No for a yes/no field); PowerBase's rule editor and form read true/false.
         if (valueType is null)
@@ -4040,7 +4345,7 @@ public static class QblToPblConverter
         var target = actionNode.PropertyRef(actionType == "ChangeValue" ? "Field" : "Target");
         if (target?["FormV2Page"] is not { } pageRef || !pageTargetByRaw.TryGetValue(pageRef, out var page)) return null;
 
-        var value = ResolveScalar(actionNode, "Value");
+        var value = ActionLiteral(actionNode, actionType);
         if (page.PageRef is not null)
             return [new PblFormRuleAction { ActionType = actionType, TargetType = "Page", TargetPageRef = page.PageRef, ActionValue = value }];
         return page.SectionRefs.Select(s => new PblFormRuleAction { ActionType = actionType, TargetType = "Section", TargetSectionRef = s, ActionValue = value }).ToList();
@@ -4053,6 +4358,15 @@ public static class QblToPblConverter
     /// Change case that can't be represented (its value pointing at another field, not a
     /// literal). The rest of PowerBase's <c>FormRuleActionType</c> enum is mapped defensively.</summary>
     private static string? MapActionType(string qblActionType) => ActionTypes.GetValueOrDefault(qblActionType);
+
+    /// <summary>The fixed text an action applies. Quickbase keeps a new label under <c>Label:</c> (and a colour under <c>Color:</c>);
+    /// a change of value, and anything else, under <c>Value:</c>.</summary>
+    private static string? ActionLiteral(QblResourceNode actionNode, string? actionType) => actionType switch
+    {
+        "ChangeLabel" => ResolveScalar(actionNode, "Label") ?? ResolveScalar(actionNode, "Value"),
+        "SetColor" => ResolveScalar(actionNode, "Color") ?? ResolveScalar(actionNode, "Value"),
+        _ => ResolveScalar(actionNode, "Value"),
+    };
 
     // Compared without regard to case: the file spells it "MakeReadonly", the documentation "MakeReadOnly".
     private static readonly Dictionary<string, string> ActionTypes = new(StringComparer.OrdinalIgnoreCase)
@@ -4212,10 +4526,32 @@ public static class QblToPblConverter
             return null;
         }
 
+        // "Change value to …" can also be a formula (Value: { Formula: … }) or "the current user / date / date & time"
+        // (Value: { Current: true }). Both become a formula value — the current one as User() / Today() / Now() for the target's
+        // type. Read as a plain value they used to show as "System.Collections.Generic.Dictionary…" in a static value box.
+        string? formulaValue = null;
+        if (isChangeValue && actionNode.Properties.TryGetValue("Value", out var rawValueMap) && rawValueMap is IReadOnlyDictionary<string, object?> valueMap)
+        {
+            var targetValueType = targetFieldName is null ? null : fieldTypeByName.GetValueOrDefault(targetFieldName);
+            if (valueMap.GetValueOrDefault("Formula")?.ToString() is { } formulaText && !string.IsNullOrWhiteSpace(formulaText))
+                formulaValue = formulaText.Trim();
+            else if (string.Equals(valueMap.GetValueOrDefault("Current")?.ToString(), "true", StringComparison.OrdinalIgnoreCase))
+                formulaValue = CurrentValueFormula(targetValueType);
+            if (formulaValue is null)
+            {
+                issues.Add(Warning("QBL_FORM_RULE_ACTION_VALUE_UNSUPPORTED", $"Form rule '{ruleName}' action sets a value PowerBase can't represent ({string.Join(", ", valueMap.Keys)} for a {targetValueType ?? "non-field"} target); skipped.", ruleRef));
+                return null;
+            }
+        }
+
         // Setting a checkbox: Quickbase says 1 / 0, PowerBase's rule editor and server read true / false (anything else cannot be saved).
-        var literalValue = ResolveScalar(actionNode, "Value");
-        if (isChangeValue && targetFieldName is not null)
+        var literalValue = formulaValue is null ? ActionLiteral(actionNode, actionType) : null;
+        if (isChangeValue && targetFieldName is not null && formulaValue is null)
             literalValue = RuleLiteralFor(fieldTypeByName.GetValueOrDefault(targetFieldName), literalValue);
+
+        // "Change value … to clear value in the field": Quickbase writes it as an empty Value:. PowerBase has its own "Clear value";
+        // read as a static value it was an empty box ("no value set").
+        var clears = isChangeValue && sourceFieldName is null && formulaValue is null && string.IsNullOrWhiteSpace(literalValue);
 
         return new PblFormRuleAction
         {
@@ -4225,12 +4561,22 @@ public static class QblToPblConverter
             TargetFieldName = targetType == "Field" ? targetFieldName : null,
             TargetSectionRef = targetSectionRef,
             TargetBlockRef = targetBlockRef,
-            ActionValue = sourceFieldName is null ? literalValue : null,
-            ValueSource = sourceFieldName is null ? null : "field",
+            ActionValue = sourceFieldName is not null || clears ? null : formulaValue ?? literalValue,
+            ValueSource = sourceFieldName is not null ? "field" : formulaValue is not null ? "formula" : clears ? "clear" : null,
             SourceFieldName = sourceFieldName,
             DisplayOrder = order,
         };
     }
+
+    /// <summary>Quickbase's "the current user" / "today" / "now" for a Change value action, as the formula that gives it for a
+    /// target of that type; null for any other type.</summary>
+    public static string? CurrentValueFormula(string? targetValueType) => targetValueType switch
+    {
+        "User" => "User()",
+        "Date" => "Today()",
+        "DateTime" => "Now()",
+        _ => null,
+    };
 
     // ── Shared helpers ────────────────────────────────────────────────────
 

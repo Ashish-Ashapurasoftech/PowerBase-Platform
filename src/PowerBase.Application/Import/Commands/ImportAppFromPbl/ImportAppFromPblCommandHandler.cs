@@ -2644,34 +2644,14 @@ public class ImportAppFromPblCommandHandler
         if (element.EmbeddedReportTableRef is null || !tableNameByRef.TryGetValue(element.EmbeddedReportTableRef, out var childName) || !tableByName.TryGetValue(childName, out var childTable))
             return null;
 
-        var relationship = relationships.FirstOrDefault(r => r.ParentTableRef == form.TableRef && r.ChildTableRef == element.EmbeddedReportTableRef);
-        if (relationship is null)
-            return null;
-
-        var parentFields = await _fieldRepo.ListByTableAsync(parentTable.Id, ct);
-        var childFields = await _fieldRepo.ListByTableAsync(childTable.Id, ct);
-        var referenceLabel = (relationship.ReferenceFieldLabel ?? relationship.ReferenceFieldName).Trim();
-        var referenceField = childFields.FirstOrDefault(f => string.Equals(f.TypeCode, "Reference", StringComparison.OrdinalIgnoreCase)
-            && string.Equals(f.Label?.Trim(), referenceLabel, StringComparison.OrdinalIgnoreCase));
-        if (referenceField?.Fid is not { } referenceFid)
-            return null;
-
-        var reportLink = parentFields.FirstOrDefault(f => string.Equals(f.TypeCode, "ReportLink", StringComparison.OrdinalIgnoreCase)
-            && !string.IsNullOrEmpty(f.Settings)
-            && JsonSerializer.Deserialize<ReportLinkSettings>(f.Settings!, new JsonSerializerOptions { PropertyNameCaseInsensitive = true }) is { } rl
-            && string.Equals(rl.TargetTablePublicId, childTable.PublicId.ToString(), StringComparison.OrdinalIgnoreCase)
-            && rl.TargetFid == referenceFid);
-        if (reportLink?.Fid is not { } reportLinkFid)
-            return null;
-
         var appPublicId = await _appRepo.GetPublicIdByIdAsync(parentTable.AppId, ct);
-        return JsonSerializer.Serialize(new Dictionary<string, object?>
+        string Content(string filterMode, long? reportLinkFid) => JsonSerializer.Serialize(new Dictionary<string, object?>
         {
             ["reportId"] = report.PublicId.ToString(),
             ["reportName"] = report.Name,
             ["reportAppPublicId"] = appPublicId.ToString(),
             ["reportTablePublicId"] = report.TablePublicId.ToString(),
-            ["filterMode"] = "reportLink",
+            ["filterMode"] = filterMode,
             ["reportLinkFid"] = reportLinkFid,
             ["heightMode"] = "auto",
             ["heightPx"] = null,
@@ -2681,6 +2661,44 @@ public class ImportAppFromPblCommandHandler
             ["subFormId"] = null,
             ["embeddedForFid"] = null,
         });
+
+        // Quickbase shows the report's records unfiltered ("Do not filter for related records").
+        if (element.EmbeddedReportUnfiltered)
+            return Content("none", null);
+
+        var parentFields = await _fieldRepo.ListByTableAsync(parentTable.Id, ct);
+        var reportLinks = parentFields.Where(f => string.Equals(f.TypeCode, "ReportLink", StringComparison.OrdinalIgnoreCase) && f.Fid is not null)
+            .Select(f => (Field: f, Settings: string.IsNullOrEmpty(f.Settings) ? null
+                : JsonSerializer.Deserialize<ReportLinkSettings>(f.Settings!, new JsonSerializerOptions { PropertyNameCaseInsensitive = true })))
+            .ToList();
+        var linksToChild = reportLinks.Where(l => string.Equals(l.Settings?.TargetTablePublicId, childTable.PublicId.ToString(), StringComparison.OrdinalIgnoreCase))
+            .Select(l => l.Field).ToList();
+
+        // The report link Quickbase filters by, found by its name: a relationship's own link or a standalone one (Client ID = a text
+        // "Related Client" on a connected table, with no relationship between the two tables). A link whose target Quickbase never chose
+        // ("Select Target…") is kept too, as Quickbase has it selected; with no target field it filters nothing, as in Quickbase.
+        if (element.EmbeddedReportLinkName is { } linkName
+            && reportLinks.FirstOrDefault(l => string.Equals((l.Field.Label ?? l.Field.Name)?.Trim(), linkName, StringComparison.OrdinalIgnoreCase)
+                    && (string.IsNullOrEmpty(l.Settings?.TargetTablePublicId) || l.Settings?.TargetFid is null
+                        || string.Equals(l.Settings.TargetTablePublicId, childTable.PublicId.ToString(), StringComparison.OrdinalIgnoreCase)))
+                .Field is { Fid: { } namedFid })
+            return Content("reportLink", namedFid);
+
+        var relationship = relationships.FirstOrDefault(r => r.ParentTableRef == form.TableRef && r.ChildTableRef == element.EmbeddedReportTableRef);
+        if (relationship is null)
+            return null;
+
+        var childFields = await _fieldRepo.ListByTableAsync(childTable.Id, ct);
+        var referenceLabel = (relationship.ReferenceFieldLabel ?? relationship.ReferenceFieldName).Trim();
+        var referenceField = childFields.FirstOrDefault(f => string.Equals(f.TypeCode, "Reference", StringComparison.OrdinalIgnoreCase)
+            && string.Equals(f.Label?.Trim(), referenceLabel, StringComparison.OrdinalIgnoreCase));
+        if (referenceField?.Fid is not { } referenceFid)
+            return null;
+
+        var reportLink = linksToChild.FirstOrDefault(f =>
+            JsonSerializer.Deserialize<ReportLinkSettings>(f.Settings!, new JsonSerializerOptions { PropertyNameCaseInsensitive = true }) is { } rl
+            && rl.TargetFid == referenceFid);
+        return reportLink?.Fid is { } reportLinkFid ? Content("reportLink", reportLinkFid) : null;
     }
 
     private sealed record CreatedReport(Guid PublicId, string Name, Guid TablePublicId);
@@ -2814,7 +2832,7 @@ public class ImportAppFromPblCommandHandler
                             if (elementContent is null)
                             {
                                 skipped.Add(new ImportSkippedItem { LogicalRef = element.LogicalRef, Name = element.EmbeddedReportRef ?? element.LogicalRef,
-                                    Reason = "Embedded report not added: the report, or the relationship it hangs off, was not created." });
+                                    Reason = "Embedded report not added: the report, or the report link / relationship that picks its records, was not created." });
                                 continue;
                             }
                         }
@@ -3045,7 +3063,7 @@ public class ImportAppFromPblCommandHandler
                     {
                         if (string.Equals(condition.Kind, "role", StringComparison.OrdinalIgnoreCase))
                         {
-                            conditionSpecs.Add(new FormRuleConditionSpec(null, condition.Operator, condition.Value, null, null, condition.DisplayOrder, ConditionKind: "role"));
+                            conditionSpecs.Add(new FormRuleConditionSpec(null, condition.Operator, condition.Value, null, null, condition.DisplayOrder, ConditionKind: "role", GroupKey: condition.GroupKey));
                             continue;
                         }
 
@@ -3064,7 +3082,7 @@ public class ImportAppFromPblCommandHandler
                             }
                             valueFieldId = otherFid;
                         }
-                        conditionSpecs.Add(new FormRuleConditionSpec(fid, condition.Operator, condition.Value, condition.ValueType, valueFieldId, condition.DisplayOrder));
+                        conditionSpecs.Add(new FormRuleConditionSpec(fid, condition.Operator, condition.Value, condition.ValueType, valueFieldId, condition.DisplayOrder, GroupKey: condition.GroupKey));
                     }
                 }
 
@@ -3076,6 +3094,7 @@ public class ImportAppFromPblCommandHandler
 
                 var actionSpecs = new List<FormRuleActionSpec>();
                 var unresolvedAction = false;
+                string? unresolvedFormula = null;
 
                 foreach (var action in rule.Actions)
                 {
@@ -3154,12 +3173,39 @@ public class ImportAppFromPblCommandHandler
                         sourceFieldId = sourceFid; // like a condition's field, a rule action refers to the source field by Fid
                     }
 
+                    // A formula value ("Change value to" a formula, or the current user / date) is Quickbase text: bridged to PowerBase's
+                    // dialect like a field formula, for the target field's type, so what is saved passes the rule's own check.
+                    var actionValue = action.ActionValue;
+                    var isFormulaValue = action.ValueSource == "formula";
+                    if (isFormulaValue && !string.IsNullOrWhiteSpace(actionValue))
+                    {
+                        var targetField = targetFieldId is { } tf ? tableFields.FirstOrDefault(f => f.Fid.HasValue && (long)f.Fid.Value == tf) : null;
+                        var translation = _formulaTranslator.Translate(SaveFormRuleCommandHandler.ExpectedTypeForTarget(targetField?.TypeCode)?.ToString(), actionValue, tableFields);
+                        if (translation.Status == FormulaTranslationStatus.NeedsManualReview)
+                        {
+                            unresolvedFormula = $"Form rule action formula needs manual review: {string.Join("; ", translation.Diagnostics)}";
+                            break;
+                        }
+                        if (translation.SettingsJson is not null
+                            && JsonSerializer.Deserialize<Dictionary<string, string>>(translation.SettingsJson) is { } actionSettings
+                            && actionSettings.TryGetValue("expression", out var translatedAction))
+                            actionValue = translatedAction;
+                    }
+
                     actionSpecs.Add(new FormRuleActionSpec(
-                        action.ActionType, action.TargetType, targetElementId, targetSectionId, targetBlockId, action.ActionValue, action.DisplayOrder,
+                        action.ActionType, action.TargetType, targetElementId, targetSectionId, targetBlockId, actionValue, action.DisplayOrder,
+                        RunOnceOnActivation: action.RunOnceOnActivation,
+                        IsExpressionValue: isFormulaValue,
                         TargetElementPublicId: missingTargetPublicId,
                         TargetPagePublicId: targetPagePublicId,
                         ValueSource: action.ValueSource, SourceFieldId: sourceFieldId, MessageType: action.MessageType, MessageSeverity: action.MessageSeverity,
                         TargetFieldId: targetFieldId));
+                }
+
+                if (unresolvedFormula is not null)
+                {
+                    skipped.Add(new ImportSkippedItem { LogicalRef = rule.LogicalRef, Name = rule.Name, Reason = unresolvedFormula });
+                    continue;
                 }
 
                 if (unresolvedAction || actionSpecs.Count == 0)
@@ -3190,7 +3236,9 @@ public class ImportAppFromPblCommandHandler
                     var createdRule = await _createFormRuleHandler.HandleAsync(new CreateFormRuleCommand(layout.FormPublicId, Fit(rule.Name, FormTextMaxLength)!), ct);
                     await _saveFormRuleHandler.HandleAsync(new SaveFormRuleCommand(
                         createdRule.Id, Fit(rule.Name, FormTextMaxLength)!, rule.Description, Tags: null, rule.IsActive, rule.RunTrigger, rule.ConditionLogic,
-                        rule.IsExpressionMode, expressionText, conditionSpecs, actionSpecs, createdRule.RowVersion), ct);
+                        rule.IsExpressionMode, expressionText, conditionSpecs, actionSpecs, createdRule.RowVersion,
+                        rule.IsExpressionMode ? null : rule.ConditionGroups
+                            .Select(g => new FormRuleConditionGroup(g.Key, g.ParentKey, g.Logic, g.DisplayOrder)).ToList()), ct);
 
                     created++;
                 }

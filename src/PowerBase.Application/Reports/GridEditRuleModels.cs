@@ -25,6 +25,7 @@ public class GridEditRuntimeRule
     public bool IsExpressionMode { get; init; }
     public string? ExpressionText { get; init; }
     public string ConditionLogic { get; init; } = "all";
+    public List<FormRuleConditionGroup> ConditionGroups { get; init; } = [];
     public List<FormRuleCondition> Conditions { get; init; } = [];
     public List<FormRuleAction> Actions { get; init; } = [];
     public Dictionary<long, long> ElementFieldMap { get; init; } = [];

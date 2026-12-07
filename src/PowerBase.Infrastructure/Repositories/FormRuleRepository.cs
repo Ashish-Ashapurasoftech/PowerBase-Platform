@@ -26,7 +26,7 @@ public class FormRuleRepository : TenantRepositoryBase, IFormRuleRepository
 
     private const string RuleSelectColumns = """
         Id, PublicId, FormId, Name, Description, Tags, IsActive,
-        IsExpressionMode, ExpressionText, RunTrigger, ConditionLogic, DisplayOrder,
+        IsExpressionMode, ExpressionText, RunTrigger, ConditionLogic, ConditionGroupsJson, DisplayOrder,
         IsDeleted, CreatedOn, CreatedBy, ModifiedOn, ModifiedBy, RowVersion
         """;
 
@@ -54,7 +54,7 @@ public class FormRuleRepository : TenantRepositoryBase, IFormRuleRepository
 
     private const string ListActiveByTableIdRulesSql = """
         SELECT r.Id, r.PublicId, r.FormId, r.Name, r.Description, r.Tags, r.IsActive,
-               r.IsExpressionMode, r.ExpressionText, r.RunTrigger, r.ConditionLogic, r.DisplayOrder,
+               r.IsExpressionMode, r.ExpressionText, r.RunTrigger, r.ConditionLogic, r.ConditionGroupsJson, r.DisplayOrder,
                r.IsDeleted, r.CreatedOn, r.CreatedBy, r.ModifiedOn, r.ModifiedBy, r.RowVersion
         FROM meta.FormRule r
         JOIN meta.Form f ON f.Id = r.FormId
@@ -63,7 +63,7 @@ public class FormRuleRepository : TenantRepositoryBase, IFormRuleRepository
         """;
 
     private const string ListActiveByTableIdConditionsSql = """
-        SELECT c.Id, c.FormRuleId, c.ConditionKind, c.AppFieldId, c.Operator, c.Value, c.ValueType, c.ValueFieldId, c.DisplayOrder,
+        SELECT c.Id, c.FormRuleId, c.ConditionKind, c.AppFieldId, c.Operator, c.Value, c.ValueType, c.ValueFieldId, c.DisplayOrder, c.GroupKey,
                c.ChangeFromOperator, c.ChangeFromValue, c.ChangeFromValueType, c.ChangeFromValueFieldId,
                c.ChangeToOperator, c.ChangeToValue, c.ChangeToValueType, c.ChangeToValueFieldId
         FROM meta.FormRuleCondition c
@@ -86,7 +86,7 @@ public class FormRuleRepository : TenantRepositoryBase, IFormRuleRepository
         """;
 
     private const string ListConditionsSql = """
-        SELECT c.Id, c.FormRuleId, c.ConditionKind, c.AppFieldId, c.Operator, c.Value, c.ValueType, c.ValueFieldId, c.DisplayOrder,
+        SELECT c.Id, c.FormRuleId, c.ConditionKind, c.AppFieldId, c.Operator, c.Value, c.ValueType, c.ValueFieldId, c.DisplayOrder, c.GroupKey,
                c.ChangeFromOperator, c.ChangeFromValue, c.ChangeFromValueType, c.ChangeFromValueFieldId,
                c.ChangeToOperator, c.ChangeToValue, c.ChangeToValueType, c.ChangeToValueFieldId
         FROM meta.FormRuleCondition c
@@ -109,12 +109,12 @@ public class FormRuleRepository : TenantRepositoryBase, IFormRuleRepository
     private const string InsertRuleSql = """
         INSERT INTO meta.FormRule
             (FormId, Name, Description, Tags, IsActive, IsExpressionMode,
-             ExpressionText, RunTrigger, ConditionLogic, DisplayOrder, IsDeleted,
+             ExpressionText, RunTrigger, ConditionLogic, ConditionGroupsJson, DisplayOrder, IsDeleted,
              CreatedOn, CreatedBy)
         OUTPUT INSERTED.Id, INSERTED.PublicId
         VALUES
             (@formId, @name, @description, @tags, @isActive, @isExpressionMode,
-             @expressionText, @runTrigger, @conditionLogic, @displayOrder, 0,
+             @expressionText, @runTrigger, @conditionLogic, @conditionGroupsJson, @displayOrder, 0,
              SYSUTCDATETIME(), @createdBy)
         """;
 
@@ -128,6 +128,7 @@ public class FormRuleRepository : TenantRepositoryBase, IFormRuleRepository
             ExpressionText   = @expressionText,
             RunTrigger       = @runTrigger,
             ConditionLogic   = @conditionLogic,
+            ConditionGroupsJson = @conditionGroupsJson,
             ModifiedOn       = SYSUTCDATETIME(),
             ModifiedBy       = @modifiedBy
         WHERE PublicId = @publicId AND IsDeleted = 0 AND RowVersion = @rowVersion
@@ -137,10 +138,10 @@ public class FormRuleRepository : TenantRepositoryBase, IFormRuleRepository
     private const string DeleteActionsSql    = "DELETE FROM meta.FormRuleAction    WHERE FormRuleId = @formRuleId";
 
     private const string InsertConditionSql = """
-        INSERT INTO meta.FormRuleCondition (FormRuleId, ConditionKind, AppFieldId, Operator, Value, ValueType, ValueFieldId, DisplayOrder,
+        INSERT INTO meta.FormRuleCondition (FormRuleId, ConditionKind, AppFieldId, Operator, Value, ValueType, ValueFieldId, DisplayOrder, GroupKey,
                                              ChangeFromOperator, ChangeFromValue, ChangeFromValueType, ChangeFromValueFieldId,
                                              ChangeToOperator, ChangeToValue, ChangeToValueType, ChangeToValueFieldId)
-        VALUES (@formRuleId, @conditionKind, @appFieldId, @operator, @value, @valueType, @valueFieldId, @displayOrder,
+        VALUES (@formRuleId, @conditionKind, @appFieldId, @operator, @value, @valueType, @valueFieldId, @displayOrder, @groupKey,
                 @changeFromOperator, @changeFromValue, @changeFromValueType, @changeFromValueFieldId,
                 @changeToOperator, @changeToValue, @changeToValueType, @changeToValueFieldId)
         """;
@@ -188,7 +189,7 @@ public class FormRuleRepository : TenantRepositoryBase, IFormRuleRepository
         if (rule is null) throw new NotFoundException("FormRule", publicId);
 
         var conditions = await conn.QueryAsync<FormRuleCondition>(
-            new CommandDefinition("SELECT Id, FormRuleId, ConditionKind, AppFieldId, Operator, Value, ValueType, ValueFieldId, DisplayOrder, ChangeFromOperator, ChangeFromValue, ChangeFromValueType, ChangeFromValueFieldId, ChangeToOperator, ChangeToValue, ChangeToValueType, ChangeToValueFieldId FROM meta.FormRuleCondition WHERE FormRuleId = @ruleId ORDER BY DisplayOrder",
+            new CommandDefinition("SELECT Id, FormRuleId, ConditionKind, AppFieldId, Operator, Value, ValueType, ValueFieldId, DisplayOrder, GroupKey, ChangeFromOperator, ChangeFromValue, ChangeFromValueType, ChangeFromValueFieldId, ChangeToOperator, ChangeToValue, ChangeToValueType, ChangeToValueFieldId FROM meta.FormRuleCondition WHERE FormRuleId = @ruleId ORDER BY DisplayOrder",
                 new { ruleId = rule.Id }, cancellationToken: ct));
         rule.Conditions = conditions.ToList();
 
@@ -285,6 +286,7 @@ public class FormRuleRepository : TenantRepositoryBase, IFormRuleRepository
                 expressionText   = rule.ExpressionText,
                 runTrigger       = rule.RunTrigger,
                 conditionLogic   = rule.ConditionLogic,
+                conditionGroupsJson = rule.ConditionGroupsJson,
                 displayOrder     = maxOrder + 1,
                 createdBy        = rule.CreatedBy,
             }, cancellationToken: ct));
@@ -294,7 +296,7 @@ public class FormRuleRepository : TenantRepositoryBase, IFormRuleRepository
     public async Task SaveRuleBodyAsync(Guid publicId, string name, string? description, string? tags,
         bool isActive, string runTrigger, string conditionLogic, bool isExpressionMode,
         string? expressionText, IReadOnlyList<FormRuleCondition> conditions,
-        IReadOnlyList<FormRuleAction> actions, byte[] rowVersion, CancellationToken ct = default)
+        IReadOnlyList<FormRuleAction> actions, byte[] rowVersion, string? conditionGroupsJson = null, CancellationToken ct = default)
     {
         FormsChanging();
         await using var conn = await ConnectionFactory.CreateAsync(ct);
@@ -305,7 +307,7 @@ public class FormRuleRepository : TenantRepositoryBase, IFormRuleRepository
             new CommandDefinition(UpdateRuleHeaderSql, new
             {
                 publicId, name, description, tags, isActive, isExpressionMode,
-                expressionText, runTrigger, conditionLogic,
+                expressionText, runTrigger, conditionLogic, conditionGroupsJson,
                 modifiedBy = QueryContext.UserId, rowVersion,
             }, tx, cancellationToken: ct));
 
@@ -318,7 +320,7 @@ public class FormRuleRepository : TenantRepositoryBase, IFormRuleRepository
         await conn.ExecuteAsync(new CommandDefinition(DeleteActionsSql,    new { formRuleId = ruleId }, tx, cancellationToken: ct));
 
         foreach (var c in conditions)
-            await conn.ExecuteAsync(new CommandDefinition(InsertConditionSql, new { formRuleId = ruleId, conditionKind = c.ConditionKind, appFieldId = c.AppFieldId, @operator = c.Operator, value = c.Value, valueType = c.ValueType, valueFieldId = c.ValueFieldId, displayOrder = c.DisplayOrder,
+            await conn.ExecuteAsync(new CommandDefinition(InsertConditionSql, new { formRuleId = ruleId, conditionKind = c.ConditionKind, appFieldId = c.AppFieldId, @operator = c.Operator, value = c.Value, valueType = c.ValueType, valueFieldId = c.ValueFieldId, displayOrder = c.DisplayOrder, groupKey = c.GroupKey,
                 changeFromOperator = c.ChangeFromOperator, changeFromValue = c.ChangeFromValue, changeFromValueType = c.ChangeFromValueType, changeFromValueFieldId = c.ChangeFromValueFieldId,
                 changeToOperator = c.ChangeToOperator, changeToValue = c.ChangeToValue, changeToValueType = c.ChangeToValueType, changeToValueFieldId = c.ChangeToValueFieldId }, tx, cancellationToken: ct));
 
@@ -371,6 +373,7 @@ public class FormRuleRepository : TenantRepositoryBase, IFormRuleRepository
             ExpressionText   = source.ExpressionText,
             RunTrigger       = source.RunTrigger,
             ConditionLogic   = source.ConditionLogic,
+            ConditionGroupsJson = source.ConditionGroupsJson,
             CreatedBy        = userId,
         };
 
@@ -382,7 +385,7 @@ public class FormRuleRepository : TenantRepositoryBase, IFormRuleRepository
             await conn.OpenAsync(ct);
             await using var tx = await conn.BeginTransactionAsync(ct);
             foreach (var c in source.Conditions)
-                await conn.ExecuteAsync(new CommandDefinition(InsertConditionSql, new { formRuleId = newId, conditionKind = c.ConditionKind, appFieldId = c.AppFieldId, @operator = c.Operator, value = c.Value, valueType = c.ValueType, valueFieldId = c.ValueFieldId, displayOrder = c.DisplayOrder,
+                await conn.ExecuteAsync(new CommandDefinition(InsertConditionSql, new { formRuleId = newId, conditionKind = c.ConditionKind, appFieldId = c.AppFieldId, @operator = c.Operator, value = c.Value, valueType = c.ValueType, valueFieldId = c.ValueFieldId, displayOrder = c.DisplayOrder, groupKey = c.GroupKey,
                 changeFromOperator = c.ChangeFromOperator, changeFromValue = c.ChangeFromValue, changeFromValueType = c.ChangeFromValueType, changeFromValueFieldId = c.ChangeFromValueFieldId,
                 changeToOperator = c.ChangeToOperator, changeToValue = c.ChangeToValue, changeToValueType = c.ChangeToValueType, changeToValueFieldId = c.ChangeToValueFieldId }, tx, cancellationToken: ct));
             foreach (var a in source.Actions)

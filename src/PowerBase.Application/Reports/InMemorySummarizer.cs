@@ -83,7 +83,8 @@ internal static class InMemorySummarizer
         string seriesMode,
         IReadOnlyList<SummarizeSortSpec>? sort,
         CancellationToken ct,
-        SummaryRunSettings? settings = null)
+        SummaryRunSettings? settings = null,
+        TimeZoneInfo? zone = null)
     {
         if (groupByFields.Count == 0) return [];
 
@@ -98,8 +99,8 @@ internal static class InMemorySummarizer
         var (physicalFilter, memoryFilter) = FormulaFilterSorter.SplitFilterTree(filterTree, inMemoryFids);
 
         var dimensions = new List<Dimension>(groupByFields.Count + 1);
-        foreach (var (field, mode) in groupByFields) dimensions.Add(new Dimension(field, mode));
-        if (seriesField is not null) dimensions.Add(new Dimension(seriesField, seriesMode));
+        foreach (var (field, mode) in groupByFields) dimensions.Add(new Dimension(field, mode, zone));
+        if (seriesField is not null) dimensions.Add(new Dimension(seriesField, seriesMode, zone));
         var levelCount = groupByFields.Count;
 
         // Parallel to `aggregations`; null = unknown field, skipped exactly as the SQL path skips it.
@@ -432,9 +433,12 @@ internal static class InMemorySummarizer
         private readonly Func<Row, Computed, object?> _read;
         private readonly GroupByModeCategoryHelper.GroupByFamily _family;
         private readonly string _mode;
+        /// <summary>The app's zone when the field is a Date &amp; Time: a day, week, month ... bucket is the one in that zone, as in SQL.</summary>
+        private readonly TimeZoneInfo? _zone;
 
-        public Dimension(AppField field, string mode)
+        public Dimension(AppField field, string mode, TimeZoneInfo? zone = null)
         {
+            _zone = zone is not null && DateFilterZone.IsInstantField(field) ? zone : null;
             _read = ReaderFor(field);
             _family = GroupByModeCategoryHelper.GetFamilyForSummaryOrChart(field);
             _mode = string.IsNullOrWhiteSpace(mode) ? "EqualValues" : mode;
@@ -460,12 +464,15 @@ internal static class InMemorySummarizer
                 case GroupByModeCategoryHelper.GroupByFamily.DateFamily:
                 {
                     if (ToDate(v) is not { } date) return v;
+                    if (_zone is not null && _mode != "EqualValues" && Common.Formatting.DisplayValueFormatter.TryInstant(v, out var instant))
+                        date = PowerBase.Domain.ValueObjects.AppTimeZone.ToLocal(instant, _zone);
                     return _mode switch
                     {
                         "Day" => date.Date,
                         // DATEADD(WEEK, DATEDIFF(WEEK, 0, col), 0): week boundaries are Sundays (SQL's default
                         // DATEFIRST), counted from 1900-01-01.
-                        "Week" => WeekEpoch.AddDays(7 * FloorDiv((date.Date - WeekEpoch).Days + 1, 7)),
+                        // Named by the week's Sunday (one day before that Monday-based floor), same as the SQL.
+                        "Week" => WeekEpoch.AddDays(7 * FloorDiv((date.Date - WeekEpoch).Days + 1, 7) - 1),
                         "Month" => new DateTime(date.Year, date.Month, 1),
                         "Quarter" => new DateTime(date.Year, ((date.Month - 1) / 3) * 3 + 1, 1),
                         "Year" => new DateTime(date.Year, 1, 1),

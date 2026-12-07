@@ -1,3 +1,5 @@
+using PowerBase.Domain.Entities;
+
 namespace PowerBase.Application.Forms.Commands.SaveFormRule;
 
 public record SaveFormRuleCommand(
@@ -12,13 +14,15 @@ public record SaveFormRuleCommand(
     string? ExpressionText,
     IReadOnlyList<FormRuleConditionSpec> Conditions,
     IReadOnlyList<FormRuleActionSpec> Actions,
-    byte[] RowVersion);
+    byte[] RowVersion,
+    IReadOnlyList<FormRuleConditionGroup>? ConditionGroups = null);
 
 public record FormRuleConditionSpec(
     long? AppFieldId, string Operator, string? Value, string? ValueType, long? ValueFieldId, int DisplayOrder,
     string ConditionKind = "field",
     string? ChangeFromOperator = null, string? ChangeFromValue = null, string? ChangeFromValueType = null, long? ChangeFromValueFieldId = null,
-    string? ChangeToOperator = null, string? ChangeToValue = null, string? ChangeToValueType = null, long? ChangeToValueFieldId = null);
+    string? ChangeToOperator = null, string? ChangeToValue = null, string? ChangeToValueType = null, long? ChangeToValueFieldId = null,
+    string? GroupKey = null);
 
 public record FormRuleActionSpec(
     string ActionType,

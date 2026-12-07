@@ -3,7 +3,9 @@ using PowerBase.Domain.Entities;
 
 namespace PowerBase.Application.Forms.Queries.ResolveForm;
 
-public record ResolveFormQuery(Guid TableId, string Mode, Guid? ReportId);
+/// <param name="FormId">Explicit form (the record page's <c>?dfid=</c>, as in Quickbase): wins over the report and
+/// role forms when it is a form of this table; otherwise ignored and the normal resolution applies.</param>
+public record ResolveFormQuery(Guid TableId, string Mode, Guid? ReportId, Guid? FormId = null);
 
 public class ResolveFormQueryHandler
 {
@@ -24,6 +26,13 @@ public class ResolveFormQueryHandler
     {
         var forms = await _formRepo.ListByTableAsync(request.TableId, ct);
         if (!forms.Any()) return null;
+
+        // 0. Explicit form (?dfid=) — only a form of this table counts.
+        if (request.FormId.HasValue)
+        {
+            var explicitForm = forms.FirstOrDefault(f => f.PublicId == request.FormId.Value);
+            if (explicitForm != null) return MapToDetail(explicitForm);
+        }
 
         // 1. Report override
         if (request.ReportId.HasValue)

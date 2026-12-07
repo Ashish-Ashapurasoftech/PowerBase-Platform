@@ -24,4 +24,8 @@ public interface IUserRepository
     Task UpdateProfileAsync(long userId, string firstName, string lastName, CancellationToken ct = default);
     Task UpdatePasswordAsync(long userId, string hashedPassword, CancellationToken ct = default);
     Task UpdatePreferencesAsync(long userId, string? preferences, CancellationToken ct = default);
+    /// <summary>The user's personal-preferences JSON (null = never saved). From the metadata cache (Users group, dropped before every
+    /// write to core.User including <see cref="UpdatePreferencesAsync"/>); only this column, never the password hash. Throws
+    /// <see cref="PowerBase.Domain.Exceptions.NotFoundException"/> for a missing or deleted user.</summary>
+    Task<string?> GetPreferencesJsonAsync(long userId, CancellationToken ct = default);
 }

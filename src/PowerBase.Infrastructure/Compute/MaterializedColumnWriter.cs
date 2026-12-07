@@ -402,7 +402,7 @@ public static class MaterializedColumnWriter
         await ParentKeyValues.ApplyAsync(connection, null, plan.ParentKeys, mutable,
             decryptor is null ? null : (read, parentRows, c) => decryptor.DecryptRowsAsync(connection, read.DecryptAppId!.Value, parentRows, [read.KeyField], c), ct);
         var rows = mutable.Select(r => (IReadOnlyDictionary<string, object?>)(Dictionary<string, object?>)r).ToList();
-        var values = Formulas.Evaluate(plan, tableFields, rows);
+        var values = Formulas.Evaluate(plan, tableFields, rows, schema.TimeZoneOf(plan.TableId));
 
         var data = new DataTable();
         data.Columns.Add("Id", typeof(long));

@@ -52,7 +52,10 @@ public interface IRecordRepository
     /// <paramref name="roleFilter"/>; <paramref name="orderBy"/> (the report's sort) replaces the default order by the first
     /// label column — sort levels on computed fields are skipped, and when none remain the default order applies.
     /// <paramref name="keyField"/> (the parent's Set Key / Display Key field, a stored field) is projected as
-    /// <see cref="ReferenceOption.KeyValue"/>, never as a column.</summary>
+    /// <see cref="ReferenceOption.KeyValue"/>, never as a column.
+    /// <paramref name="unsorted"/> (big parent tables): the page is the first records by record number (Id) instead of A–Z by the
+    /// first label column, so the database does not have to sort the whole table to find the first rows; the search still filters,
+    /// and its matches also come in record-number order. A report-based picker's own sort (<paramref name="orderBy"/>) is kept.</summary>
     Task<IReadOnlyList<ReferenceOption>> SearchForReferenceAsync(
         AppTable parentTable, IReadOnlyList<AppField> labelFields, string? search, int take,
         AppField? primaryLabelField = null, CancellationToken ct = default,
@@ -66,7 +69,8 @@ public interface IRecordRepository
         IReadOnlyList<SortSpec>? orderBy = null,
         AppField? keyField = null,
         IReadOnlyList<AppField>? filterFields = null,
-        int skip = 0);
+        int skip = 0,
+        bool unsorted = false);
 
     /// <summary>Fast lookup of matching row Ids only (1 column, bounded, with timeout) for security filtering.</summary>
     Task<IReadOnlyList<long>> ListMatchingRowIdsAsync(

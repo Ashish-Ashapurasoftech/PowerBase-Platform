@@ -516,19 +516,27 @@ public sealed class MaterializeBuilder : TenantRepositoryBase
     }
 
     /// <summary>
-    /// After midnight UTC (the date Today() and relative-date criteria use on the read path): every Ready field whose value moves with the
-    /// date and was last worked out before today is worked out again, inputs first. Its changed rows are propagated, so whatever reads it
-    /// follows. MaterializedOn records when the values were last made current.
+    /// After midnight in the app's time zone (the date Today() and relative-date criteria use on the read path; UTC for an app that never
+    /// chose a zone): every Ready field whose value moves with the date and was last worked out before its app's today began is worked out
+    /// again, inputs first. Its changed rows are propagated, so whatever reads it follows. MaterializedOn records when the values were last
+    /// made current.
     /// </summary>
     public async Task<IReadOnlyList<FieldOutcome>> RefreshDailyAsync(ComputeOptions options, CancellationToken ct)
     {
-        var today = DateTime.UtcNow.Date;
+        var now = DateTime.UtcNow;
         var model = await _models.GetAsync(QueryContext.TenantId, Repo, fresh: true, ct);
+        // The instant today began in the field's app zone; a field worked out before it is a day behind. Apps in different zones roll over
+        // at different UTC times, so this is looked at per field.
+        DateTime TodayStartUtc(long tableId)
+        {
+            var zone = model.Schema.TimeZoneOf(tableId);
+            return PowerBase.Domain.ValueObjects.AppTimeZone.StartOfDayUtc(PowerBase.Domain.ValueObjects.AppTimeZone.LocalToday(zone, now), zone);
+        }
         var order = model.Graph.TopologicalOrder.Select((k, i) => (k, i)).ToDictionary(x => x.k, x => x.i);
         var outcomes = new List<FieldOutcome>();
         foreach (var (field, plan) in model.Live()
                      .Where(l => l.Plan is ProjectedPlan { Daily: true } && l.Field.MaterializeState == MaterializeStates.Ready
-                                 && (l.Field.MaterializedOn ?? DateTime.MinValue) < today)
+                                 && (l.Field.MaterializedOn ?? DateTime.MinValue) < TodayStartUtc(l.Plan.TableId))
                      .OrderBy(l => order.TryGetValue(l.Plan.Key, out var i) ? i : int.MaxValue))
         {
             var sw = Stopwatch.StartNew();

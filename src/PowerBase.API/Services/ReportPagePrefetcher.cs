@@ -15,11 +15,11 @@ using PowerBase.Domain.Exceptions;
 namespace PowerBase.API.Services;
 
 /// <summary>
-/// Next-page prefetch of Table reports (<c>ResultCache:Prefetch</c>, <see cref="ReportPrefetchOptions"/>). After page N was answered, the
+/// Next-page prefetch of Table and paged Summary reports (<c>ResultCache:Prefetch</c>, <see cref="ReportPrefetchOptions"/>). After page N was answered, the
 /// next pages are read in the background, as the same user and tenant (the request's scoped services end with the request, so only plain
 /// values are carried over), with the page size the user asked for, and stored in the report result cache under exactly the key the
 /// browser's request for them will have — the question the web app sends for a later page of the same list is the same question with
-/// only the page changed and the counts / totals skipped ("paging only").
+/// the page changed. Table paging requests skip counts and totals.
 /// <para>Best effort and bounded: a few jobs at a time (per instance and per tenant), each stopped after a time budget, pages one after
 /// the other. A page that is already cached is not read again; a job stops when a data write is open, the cache is off or down, the answer
 /// is masked, preparing or too big to store, or the last page is reached. Nothing here can fail or delay the request that triggers it.</para>
@@ -38,8 +38,8 @@ public sealed class ReportPagePrefetcher(
     private const int MaxKinds = 50_000;
 
     private static readonly ConcurrentDictionary<string, Task<byte[]?>> Reading = new();
-    /// <summary>Whether a report is a Table report (the only kind read ahead), so a cache hit on a Summary / Chart report costs nothing here.</summary>
-    private static readonly ConcurrentDictionary<Guid, (bool IsTable, long Until)> Kinds = new();
+    /// <summary>Whether the report supports the requested paging mode.</summary>
+    private static readonly ConcurrentDictionary<(Guid ReportId, bool PageSummary), (bool CanPrefetch, long Until)> Kinds = new();
     private static readonly object Gate = new();
     private static readonly Dictionary<long, int> RunningPerTenant = new();
     private static int _running;
@@ -51,17 +51,17 @@ public sealed class ReportPagePrefetcher(
     {
         var ahead = options.EffectivePagesAhead;
         // An answer that is too big to store is not read ahead either: the next pages would not be kept.
-        if (ahead < 1 || served.PageSummary || bodyBytes > requestCache.MaxBodyBytes) return;
-        RememberKind(served.ReportPublicId, isTable: true);
-        var pages = ReportPrefetchPlan.PagesAfter(served.Page, served.PageSize, rowsOnPage, totalCount, totalIsCapped, ahead);
+        if (ahead < 1 || bodyBytes > requestCache.MaxBodyBytes) return;
+        RememberKind(served, canPrefetch: true);
+        var pages = PagesAfter(served, rowsOnPage, totalCount, totalIsCapped, ahead);
         if (pages.Count > 0) Start(served, pages, answer: null, ahead);
     }
 
     public void QueueAfterHit(RunReportQuery served, byte[] answer)
     {
         var ahead = options.EffectivePagesAhead;
-        if (ahead < 1 || served.PageSummary) return;
-        if (Kinds.TryGetValue(served.ReportPublicId, out var kind) && Environment.TickCount64 < kind.Until && !kind.IsTable) return;
+        if (ahead < 1 || answer.Length > requestCache.MaxBodyBytes) return;
+        if (Kinds.TryGetValue((served.ReportPublicId, served.PageSummary), out var kind) && Environment.TickCount64 < kind.Until && !kind.CanPrefetch) return;
         // Which pages follow is worked out in the job (it has to read the answer's rows), off the request.
         Start(served, pages: null, answer, ahead);
     }
@@ -111,10 +111,10 @@ public sealed class ReportPagePrefetcher(
 
             if (pages is null)
             {
-                if (!await IsTableReportAsync(services, served.ReportPublicId, budget.Token)) return;
+                if (!await CanPrefetchAsync(services, served, budget.Token)) return;
                 var read = answer is null ? null : ReportPrefetchPlan.ReadAnswer(answer);
                 if (read is null) return;
-                pages = ReportPrefetchPlan.PagesAfter(served.Page, served.PageSize, read.Value.Rows, read.Value.TotalCount, read.Value.TotalIsCapped, ahead);
+                pages = PagesAfter(served, read.Value.Rows, read.Value.TotalCount, read.Value.TotalIsCapped, ahead);
             }
             await ReadPagesAsync(services, served, pages, budget.Token);
         }
@@ -149,8 +149,8 @@ public sealed class ReportPagePrefetcher(
         foreach (var page in pages)
         {
             ct.ThrowIfCancellationRequested();
-            // What the web app asks for a later page of the same list: only the page changes, and the counts / totals it already has are skipped.
-            var next = served with { Page = page, SkipCount = true, SkipTotals = true };
+            // Match the viewer: Summary pages include totals. Table paging requests skip them.
+            var next = served with { Page = page, SkipCount = !served.PageSummary, SkipTotals = !served.PageSummary };
             var lookup = await cache.LookupAsync(next.ReportPublicId, ReportsController.ResultQuestion(next), ReportsController.ResultShape(next), ct);
             if (lookup.Key is null) return;        // cache off or down, a write is open or just made, tables not learned: nothing can be stored now
             if (lookup.Body is not null) continue; // already ready
@@ -161,15 +161,16 @@ public sealed class ReportPagePrefetcher(
             byte[]? body = null;
             var lastPage = false;
             // The tables this read touches are checked against the ones the key was built from (ResultCache:Scope = Table).
-            using var reads = ReportReadScope.Begin();
+            using var reads = lookup.DependencyKey is null ? null : ReportReadScope.Begin();
             try
             {
                 var result = await handler.HandleAsync(next, ct);
-                if (!result.IsTableAnswer || !result.MayCacheResult || result.PreparingPercent is not null) return;
+                if (!result.CanPrefetchPages || !result.MayCacheResult || result.PreparingPercent is not null) return;
                 body = JsonSerializer.SerializeToUtf8Bytes(new ApiResponse<ReportRunResponse>(ReportsController.ToRunResponse(result)), json);
                 cache.Store(lookup, body);
                 CacheMetrics.ResultCache("prefetch-stored");
-                lastPage = result.Items.Count < next.PageSize || body.Length > cache.MaxBodyBytes;
+                lastPage = PagesAfter(next, result.Items.Count, result.TotalCount, result.TotalCountIsCapped, 1).Count == 0
+                    || body.Length > cache.MaxBodyBytes;
             }
             finally
             {
@@ -180,21 +181,33 @@ public sealed class ReportPagePrefetcher(
         }
     }
 
-    private static async Task<bool> IsTableReportAsync(IServiceProvider services, Guid reportId, CancellationToken ct)
+    private static IReadOnlyList<int> PagesAfter(RunReportQuery served, int rows, int total, bool capped, int ahead)
     {
-        if (Kinds.TryGetValue(reportId, out var kind) && Environment.TickCount64 < kind.Until) return kind.IsTable;
-        // Per-user visibility, read through the metadata cache (the report run does the same read).
-        var report = await services.GetRequiredService<IReportRepository>().GetVisibleReportAsync(reportId, ct);
-        if (report is null) return false;
-        var isTable = report.ReportType == "Table";
-        RememberKind(reportId, isTable);
-        return isTable;
+        // Crosstabs can return multiple flat rows per group. Use the exact group count for Summary pages.
+        if (served.PageSummary)
+        {
+            if (total < 0 || capped) return [];
+            rows = served.PageSize;
+        }
+
+        return ReportPrefetchPlan.PagesAfter(served.Page, served.PageSize, rows, total, capped, ahead);
     }
 
-    private static void RememberKind(Guid reportId, bool isTable)
+    private static async Task<bool> CanPrefetchAsync(IServiceProvider services, RunReportQuery served, CancellationToken ct)
+    {
+        if (Kinds.TryGetValue((served.ReportPublicId, served.PageSummary), out var kind) && Environment.TickCount64 < kind.Until) return kind.CanPrefetch;
+        // Per-user visibility, read through the metadata cache (the report run does the same read).
+        var report = await services.GetRequiredService<IReportRepository>().GetVisibleReportAsync(served.ReportPublicId, ct);
+        if (report is null) return false;
+        var canPrefetch = served.PageSummary ? report.ReportType == "Summary" : report.ReportType == "Table";
+        RememberKind(served, canPrefetch);
+        return canPrefetch;
+    }
+
+    private static void RememberKind(RunReportQuery served, bool canPrefetch)
     {
         if (Kinds.Count > MaxKinds) Kinds.Clear();
-        Kinds[reportId] = (isTable, Environment.TickCount64 + KindTtlMs);
+        Kinds[(served.ReportPublicId, served.PageSummary)] = (canPrefetch, Environment.TickCount64 + KindTtlMs);
     }
 
     private static void Forget(string key, Task<byte[]?> reading) =>

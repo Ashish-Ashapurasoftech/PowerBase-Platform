@@ -71,10 +71,10 @@ public class AuthController : ControllerBase
     [ProducesResponseType(StatusCodes.Status401Unauthorized)]
     public async Task<IActionResult> GetMyPreferences(CancellationToken ct)
     {
-        var user = await _getMyPreferencesHandler.HandleAsync(new GetMyPreferencesQuery(), ct);
-        var preferences = string.IsNullOrEmpty(user.Preferences)
+        var json = await _getMyPreferencesHandler.HandleAsync(new GetMyPreferencesQuery(), ct);
+        var preferences = string.IsNullOrEmpty(json)
             ? new UserPreferencesSettings()
-            : JsonSerializer.Deserialize<UserPreferencesSettings>(user.Preferences, PreferencesJsonOptions) ?? new UserPreferencesSettings();
+            : JsonSerializer.Deserialize<UserPreferencesSettings>(json, PreferencesJsonOptions) ?? new UserPreferencesSettings();
         return Ok(new ApiResponse<UserPreferencesSettings>(preferences));
     }
 

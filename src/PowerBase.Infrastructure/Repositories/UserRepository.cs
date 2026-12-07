@@ -232,8 +232,33 @@ public class UserRepository : ControlRepositoryBase, IUserRepository
             new CommandDefinition(UpdatePasswordSql, new { userId, hashedPassword }, cancellationToken: ct));
     }
 
+    private const string GetPreferencesSql = """
+        SELECT u.Preferences
+        FROM core.[User] u
+        WHERE u.Id = @id
+          AND u.IsDeleted = 0
+        """;
+
+    private sealed class PreferencesRow { public string? Preferences { get; set; } }
+
+    public async Task<string?> GetPreferencesJsonAsync(long userId, CancellationToken ct = default)
+    {
+        // Asked on every page load by every signed-in user. "Never saved" (null) is a normal answer, so it is wrapped to be cached too;
+        // a missing or deleted user throws and is never cached. The Preferences column is the only thing read: the cached sign-in
+        // identity has no preferences, and this entry must never hold the password hash.
+        var cached = await _cache.GetOrAddAsync(MetadataCacheGroups.GlobalTenant, MetadataCacheGroups.Users, $"prefs:{userId}", async () =>
+        {
+            await using var connection = ConnectionFactory.Create();
+            var row = await connection.QuerySingleOrDefaultAsync<PreferencesRow>(
+                new CommandDefinition(GetPreferencesSql, new { id = userId }, cancellationToken: ct));
+            return new CachedValue<string?>((row ?? throw new NotFoundException("User", userId)).Preferences);
+        });
+        return cached.Value;
+    }
+
     public async Task UpdatePreferencesAsync(long userId, string? preferences, CancellationToken ct = default)
     {
+        UsersChanging();
         await using var connection = ConnectionFactory.Create();
         await connection.ExecuteAsync(
             new CommandDefinition(UpdatePreferencesSql, new { userId, preferences }, cancellationToken: ct));

@@ -6,6 +6,7 @@ using PowerBase.Application.Common.Interfaces;
 using PowerBase.Domain.Constants;
 using PowerBase.Domain.Entities;
 using PowerBase.Domain.FieldSettings;
+using PowerBase.Domain.ValueObjects;
 using PowerBase.Formula;
 using PowerBase.Formula.Binding;
 using PowerBase.Formula.Evaluation;
@@ -42,6 +43,9 @@ public sealed class FormulaProjector : IFormulaProjector
     /// <summary>App id → public id. Immutable, so kept for this projector's lifetime (one request or job scope): a report run reads it
     /// once instead of once per batch.</summary>
     private readonly System.Collections.Concurrent.ConcurrentDictionary<long, Guid> _appPublicIds = new();
+    // An app's time zone, kept like its public id for this projector's lifetime (the request or job scope). A zone change is a write that
+    // starts a new request, so a stale zone cannot outlive the scope that read it.
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<long, TimeZoneInfo> _appZones = new();
     private PreloadedVariables? _preloadedVariables;
     private int _crossTableBudgetExhausted;
     private int _crossTableRowCapHit;
@@ -332,6 +336,8 @@ public sealed class FormulaProjector : IFormulaProjector
         // An app's public id never changes, so once read it is kept for this projector's lifetime (the request or job scope).
         if (table is not null && !_appPublicIds.ContainsKey(table.AppId))
             _appPublicIds[table.AppId] = await StageProfile.TimeAsync("formula.p1 prefetch app public id", () => _appRepo.GetPublicIdByIdAsync(table.AppId, ct));
+        if (table is not null && !_appZones.ContainsKey(table.AppId))
+            _appZones[table.AppId] = AppTimeZone.ResolveOrUtc(await StageProfile.TimeAsync("formula.p1 prefetch app time zone", () => _appRepo.GetTimeZoneIdByIdAsync(table.AppId, ct)));
 
         // Variables can change while a scope lives (a pipeline sets one, then re-reads), so they are handed to the very next Project
         // call only, never kept.
@@ -496,6 +502,7 @@ public sealed class FormulaProjector : IFormulaProjector
     private EvaluationOptions BuildOptions(AppTable? table, IReadOnlyList<AppField> fields) => new()
     {
         UtcNow = DateTime.UtcNow,
+        TimeZone = table is null ? TimeZoneInfo.Utc : AppZone(table.AppId),
         UserLookup = _users is null ? null : _users.Lookup,
         FieldTypes = FormulaTypeMap.FieldTypesByFid(fields),
         CurrentUserRoles = RolesOf(table, _queryContext.UserId),
@@ -535,6 +542,12 @@ public sealed class FormulaProjector : IFormulaProjector
     {
         if (_appPublicIds.TryGetValue(appId, out var cached)) return cached;
         return _appPublicIds[appId] = Block(_appRepo.GetPublicIdByIdAsync(appId));
+    }
+
+    private TimeZoneInfo AppZone(long appId)
+    {
+        if (_appZones.TryGetValue(appId, out var cached)) return cached;
+        return _appZones[appId] = AppTimeZone.ResolveOrUtc(Block(_appRepo.GetTimeZoneIdByIdAsync(appId)));
     }
 
     private static T Block<T>(Task<T> task) => task.GetAwaiter().GetResult();

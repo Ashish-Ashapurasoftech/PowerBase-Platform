@@ -25,14 +25,14 @@ public sealed class ImportDataRuleGate
     /// <summary>Null when the table has no active (and valid) rule — nothing to enforce.</summary>
     public static async Task<ImportDataRuleGate?> CreateAsync(
         AppTable table, IReadOnlyList<AppField> fields, IAppTableRepository tables, IAppFieldRepository fieldRepo,
-        IRecordRepository records, FormulaEngine engine, CancellationToken ct)
+        IRecordRepository records, FormulaEngine engine, CancellationToken ct, TimeZoneInfo? timeZone = null)
     {
         if (!table.IsCustomDataRuleEnabled || string.IsNullOrWhiteSpace(table.CustomDataRule)) return null;
         var aliases = await AppTableAliasSchema.BuildAsync(tables, table.AppId, ct);
         var compiled = engine.Compile(table.CustomDataRule, new AppFieldSchema(fields), FormulaType.Text, aliases);
         if (compiled.HasErrors) return null; // stale rule: same fail-safe as CustomDataRuleValidator
         return new ImportDataRuleGate(engine, compiled, new CrossTableQueryContext(tables, fieldRepo, records, table),
-            new EvaluationOptions { TableId = table.PublicId.ToString() });
+            new EvaluationOptions { TableId = table.PublicId.ToString(), TimeZone = timeZone ?? TimeZoneInfo.Utc });
     }
 
     /// <summary>The rule's violation message, or null when the row passes.</summary>

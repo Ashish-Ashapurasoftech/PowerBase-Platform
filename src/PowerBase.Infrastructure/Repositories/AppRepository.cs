@@ -13,7 +13,7 @@ namespace PowerBase.Infrastructure.Repositories;
 
 public class AppRepository : TenantRepositoryBase, IAppRepository
 {
-    private const string SelectColumns = "Id, PublicId, OwnerId, OwnerName, Name, Description, Icon, Color, Status, Formatting, SecurityOptions, IsEncrypted, Branding, LayoutSettings, IsDeleted, CreatedOn, CreatedBy, ModifiedOn, ModifiedBy, DeletedOn, DeletedBy, RowVersion";
+    private const string SelectColumns = "Id, PublicId, OwnerId, OwnerName, Name, Description, Icon, Color, Status, Formatting, TimeZoneId, SecurityOptions, IsEncrypted, Branding, LayoutSettings, IsDeleted, CreatedOn, CreatedBy, ModifiedOn, ModifiedBy, DeletedOn, DeletedBy, RowVersion";
 
     private const string GetByPublicIdSql = $"""
         SELECT {SelectColumns}
@@ -118,7 +118,7 @@ public class AppRepository : TenantRepositoryBase, IAppRepository
 
     private const string ListAllByUserSql = """
         SELECT DISTINCT a.Id, a.PublicId, a.OwnerId, a.OwnerName, a.Name, a.Description, a.Icon, a.Color,
-               a.Status, a.Formatting, a.SecurityOptions, a.IsEncrypted, a.IsDeleted, a.CreatedOn, a.CreatedBy, a.ModifiedOn, a.ModifiedBy,
+               a.Status, a.Formatting, a.TimeZoneId, a.SecurityOptions, a.IsEncrypted, a.IsDeleted, a.CreatedOn, a.CreatedBy, a.ModifiedOn, a.ModifiedBy,
                a.DeletedOn, a.DeletedBy, a.RowVersion
         FROM meta.App a
         WHERE a.IsDeleted = 0
@@ -157,10 +157,15 @@ public class AppRepository : TenantRepositoryBase, IAppRepository
         WHERE Id = @appId AND IsDeleted = 0
         """;
 
+    private const string GetTimeZoneIdByIdSql = """
+        SELECT TimeZoneId FROM meta.App
+        WHERE Id = @appId AND IsDeleted = 0
+        """;
+
     private const string InsertSql = """
-        INSERT INTO meta.App (OwnerId, OwnerName, Name, Description, Icon, Color, Status, Formatting, SecurityOptions, IsEncrypted, IsDeleted, CreatedOn, CreatedBy)
+        INSERT INTO meta.App (OwnerId, OwnerName, Name, Description, Icon, Color, Status, Formatting, TimeZoneId, SecurityOptions, IsEncrypted, IsDeleted, CreatedOn, CreatedBy)
         OUTPUT INSERTED.PublicId, INSERTED.Id
-        VALUES (@ownerId, @ownerName, @name, @description, @icon, @color, @status, @formatting, @securityOptions, @isEncrypted, 0, SYSUTCDATETIME(), @createdBy)
+        VALUES (@ownerId, @ownerName, @name, @description, @icon, @color, @status, @formatting, @timeZoneId, @securityOptions, @isEncrypted, 0, SYSUTCDATETIME(), @createdBy)
         """;
 
     private const string SetDefaultRoleSql = """
@@ -196,6 +201,21 @@ public class AppRepository : TenantRepositoryBase, IAppRepository
             ModifiedOn     = SYSUTCDATETIME(),
             ModifiedBy     = @modifiedBy
         WHERE PublicId  = @publicId
+          AND IsDeleted = 0
+        """;
+
+    /// <summary>Sets the zone and keeps the Formatting JSON's Date.TimeZone in step with it, merging into the JSON that is there
+    /// (every other formatting setting is left alone, a missing or unreadable JSON starts a new one).</summary>
+    private const string UpdateTimeZoneSql = """
+        UPDATE meta.App
+        SET TimeZoneId = @timeZoneId,
+            Formatting = JSON_MODIFY(
+                CASE WHEN ISJSON(Formatting) = 1 THEN Formatting ELSE N'{}' END,
+                '$.Date',
+                JSON_MODIFY(COALESCE(JSON_QUERY(CASE WHEN ISJSON(Formatting) = 1 THEN Formatting END, '$.Date'), N'{}'), '$.TimeZone', @timeZoneId)),
+            ModifiedOn = SYSUTCDATETIME(),
+            ModifiedBy = @modifiedBy
+        WHERE PublicId = @publicId
           AND IsDeleted = 0
         """;
 
@@ -297,6 +317,13 @@ public class AppRepository : TenantRepositoryBase, IAppRepository
         return publicId ?? throw new NotFoundException("App", appId);
     }
 
+    public async Task<string?> GetTimeZoneIdByIdAsync(long appId, CancellationToken ct = default)
+    {
+        await using var connection = await ConnectionFactory.CreateAsync(ct);
+        return await connection.ExecuteScalarAsync<string?>(
+            new CommandDefinition(GetTimeZoneIdByIdSql, new { appId }, cancellationToken: ct));
+    }
+
     public async Task<Guid?> FindPublicIdByQbAppIdAsync(string qbAppId, CancellationToken ct = default)
     {
         await using var connection = await ConnectionFactory.CreateAsync(ct);
@@ -318,6 +345,7 @@ public class AppRepository : TenantRepositoryBase, IAppRepository
             color = app.Color,
             status = app.Status,
             formatting = app.Formatting,
+            timeZoneId = string.IsNullOrWhiteSpace(app.TimeZoneId) ? AppTimeZone.DefaultId : app.TimeZoneId,
             securityOptions = app.SecurityOptions,
             isEncrypted = app.IsEncrypted,
             createdBy = QueryContext.UserId,
@@ -443,6 +471,14 @@ public class AppRepository : TenantRepositoryBase, IAppRepository
                 publicId, branding, layoutSettings,
                 modifiedBy = QueryContext.UserId,
             }, cancellationToken: ct));
+    }
+
+    public async Task<int> UpdateTimeZoneAsync(Guid publicId, string timeZoneId, CancellationToken ct = default)
+    {
+        AppsChanging();
+        await using var connection = await ConnectionFactory.CreateAsync(ct);
+        return await connection.ExecuteAsync(
+            new CommandDefinition(UpdateTimeZoneSql, new { publicId, timeZoneId, modifiedBy = QueryContext.UserId }, cancellationToken: ct));
     }
 
     public async Task<long> GetDatabaseSizeBytesAsync(CancellationToken ct = default)

@@ -137,9 +137,10 @@ public class RelationshipsController : ControllerBase
     [HttpGet("tables/{tableId:guid}/relationships")]
     [RequireAppPermission(PermissionCodes.FieldsRead, AppAccessResolver.ByTableId)]
     [ProducesResponseType(typeof(ApiListResponse<RelationshipDto>), StatusCodes.Status200OK)]
-    public async Task<IActionResult> ListByTable(Guid tableId, CancellationToken ct)
+    public async Task<IActionResult> ListByTable(Guid tableId, [FromServices] EmbeddedReportIdsFiller embeddedReports, CancellationToken ct)
     {
         var items = await _queries.ByTableAsync(tableId, ct);
+        await embeddedReports.FillAsync(tableId, items, ct);
         return Ok(new ApiListResponse<RelationshipDto>(items, items.Count, 1, items.Count));
     }
 
@@ -369,8 +370,22 @@ public class RelationshipsController : ControllerBase
     {
         if (!TryParseFilterValues(filterValues, out var values))
             return InvalidFilterValues();
-        var result = await _parentOptions.HandleAsync(relId, search, take, values, selectedRecordId, elementId, ct, skip);
-        return Ok(new ApiResponse<ParentOptionsResponse>(new ParentOptionsResponse(result.Headers, result.Options, result.HasMore)));
+        async Task<object> Run()
+        {
+            var result = await _parentOptions.HandleAsync(relId, search, take, values, selectedRecordId, elementId, ct, skip);
+            return new ApiResponse<ParentOptionsResponse>(new ParentOptionsResponse(result.Headers, result.Options, result.HasMore));
+        }
+
+        // Only the list as it opens (no text typed yet) is kept: every typed search is a different question and would fill the cache
+        // with answers nobody asks twice. Pickers on a report or a lookup choice keep out of it themselves (see the handler).
+        if (!string.IsNullOrWhiteSpace(search)) return Ok(await Run());
+        var question = System.Text.Json.JsonSerializer.Serialize(new object?[]
+        {
+            relId, elementId, take, skip, selectedRecordId, search ?? "",
+            values?.OrderBy(kv => kv.Key).Select(kv => new object?[] { kv.Key, kv.Value }),
+        });
+        // Without the page, the selected record and the form's values: every call for this list reads the same tables.
+        return await PowerBase.API.Services.DataAnswerCaching.OkAsync(this, "parent-options", relId, question, $"{relId:N}|{elementId:N}", Run, ct);
     }
 
     /// <summary>Whether one parent record passes the Reference field's dropdown filter (i.e. the picker

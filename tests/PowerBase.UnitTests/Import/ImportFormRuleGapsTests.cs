@@ -71,6 +71,10 @@ public class ImportFormRuleGapsTests
                     Type: QB::Field::TimeOfDay
                     Properties:
                       Label: Opens
+                  $Field_Created:
+                    Type: QB::Field::DateCreated
+                    Properties:
+                      Label: Date Created
                 Forms:
                   Resources:
                     $FormV2_Main_Form:
@@ -130,6 +134,51 @@ public class ImportFormRuleGapsTests
         return (result.Document.Forms[0].Rules.Single(), result.Document, result.Issues);
     }
 
+    /// <summary>A formula condition beside the others makes the whole rule a formula (subsets cannot hold one).</summary>
+    private const string FormulaTrue = """
+        - Type: QB::FormV2::Rule::Condition::FormulaIsTrue
+          Properties:
+            Formula: 'true'
+        """;
+
+    [Fact]
+    public void ChangeLabel_TakesItsTextFromLabel()
+    {
+        const string setLabel = """
+            - Type: QB::FormV2::Rule::Action::SetLabel
+              Properties:
+                Label: DSS Signature
+                Target: !Ref
+                  Field: $Field_Name
+            """;
+
+        var (rule, _, _) = Convert(1, Rule(Group("All", Field("Field_Active", "IsNotEqualTo", "Value: 1")), setLabel));
+
+        var action = rule.Actions.Should().ContainSingle().Subject;
+        (action.ActionType, action.ActionValue).Should().Be(("ChangeLabel", "DSS Signature"));
+    }
+
+    [Fact]
+    public void DateCreatedComparedWithADay_IsADateCondition_NotText()
+    {
+        var (rule, _, _) = Convert(1, Rule(Group("All", Field("Field_Created", "OnOrAfter", "Value: 02-27-2024"))));
+
+        rule.IsExpressionMode.Should().BeFalse();
+        var created = rule.Conditions.Should().ContainSingle().Subject;
+        (created.FieldName, created.Operator, created.ValueType, created.Value).Should().Be(("Date Created", "gte", "date", "2024-02-27"));
+    }
+
+    [Fact]
+    public void EqualToNothing_StaysEqualToABlankValue_AsQuickbaseShowsIt()
+    {
+        var (rule, _, _) = Convert(1, Rule(Group("All",
+            Field("Field_Created", "IsEqualTo", "Value: "), Field("Field_Name", "IsNotEqualTo", "Value: "), Field("Field_Start", "IsEqualTo"))));
+
+        rule.IsExpressionMode.Should().BeFalse();
+        rule.Conditions.Select(c => (c.FieldName, c.Operator, string.IsNullOrEmpty(c.Value))).Should().Equal(
+            ("Date Created", "eq", true), ("Company Name", "ne", true), ("Start", "eq", true));
+    }
+
     private const string RoleClerk = """
         - Type: QB::FormV2::Rule::Condition::Role
           Properties:
@@ -184,9 +233,34 @@ public class ImportFormRuleGapsTests
     }
 
     [Fact]
-    public void RoleNextToADateComparisonOnALiteral_BecomesAFormulaWithTheRoleTest()
+    public void RoleNextToADateComparisonOnALiteral_StaysAListWithADateCondition()
     {
-        var (rule, _, issues) = Convert(1, Rule(Group("All", RoleClerk, Field("Field_Start", "OnOrAfter", "Value: 09-01-2024"))));
+        var (listed, _, _) = Convert(1, Rule(Group("All", RoleClerk, Field("Field_Start", "OnOrAfter", "Value: 09-01-2024"))));
+
+        listed.IsExpressionMode.Should().BeFalse();
+        var date = listed.Conditions.Should().ContainSingle(c => c.FieldName == "Start").Subject;
+        (date.Operator, date.ValueType, date.Value).Should().Be(("gte", "date", "2024-09-01"));
+        listed.Conditions.Should().Contain(c => c.Kind == "role");
+    }
+
+    [Fact]
+    public void RoleNextToADateComparisonOnALiteral_InANestedGroup_IsASubset()
+    {
+        var (listed, _, _) = Convert(1, Rule(Group("Any", RoleClerk, Group("All", Field("Field_Name", "IsEqualTo", "Value: x"), Field("Field_Start", "OnOrAfter", "Value: 09-01-2024")))));
+
+        listed.IsExpressionMode.Should().BeFalse();
+        listed.ConditionLogic.Should().Be("any");
+        var subset = listed.ConditionGroups.Should().ContainSingle().Subject;
+        (subset.ParentKey, subset.Logic).Should().Be(((string?)null, "all"));
+        listed.Conditions.Should().ContainSingle(c => c.Kind == "role").Which.GroupKey.Should().BeNull();
+        var date = listed.Conditions.Should().ContainSingle(c => c.FieldName == "Start").Subject;
+        (date.Operator, date.ValueType, date.Value, date.GroupKey).Should().Be(("gte", "date", "2024-09-01", subset.Key));
+    }
+
+    [Fact]
+    public void RoleNextToADateComparisonOnALiteral_WithAFormulaCondition_BecomesAFormulaWithTheRoleTest()
+    {
+        var (rule, _, issues) = Convert(1, Rule(Group("Any", RoleClerk, FormulaTrue, Group("All", Field("Field_Name", "IsEqualTo", "Value: x"), Field("Field_Start", "OnOrAfter", "Value: 09-01-2024")))));
 
         rule.IsExpressionMode.Should().BeTrue();
         rule.ExpressionText.Should().Contain("UserRoles(\"Name\")").And.Contain(";Clerk;").And.Contain("[Start] >= ToDate(\"2024-09-01\")");
@@ -196,7 +270,7 @@ public class ImportFormRuleGapsTests
     [Fact]
     public void RoleInAMixedTree_IsPartOfTheFormula()
     {
-        var (rule, _, _) = Convert(1, Rule(Group("Any", RoleClerk, Group("All", Field("Field_Name", "IsEqualTo", "Value: x"), Field("Field_Active", "HasTrueValue")))));
+        var (rule, _, _) = Convert(1, Rule(Group("Any", RoleClerk, FormulaTrue, Group("All", Field("Field_Name", "IsEqualTo", "Value: x"), Field("Field_Active", "HasTrueValue")))));
 
         rule.IsExpressionMode.Should().BeTrue();
         rule.ExpressionText.Should().Contain(" or ").And.Contain(";Clerk;");
@@ -207,7 +281,8 @@ public class ImportFormRuleGapsTests
     {
         var (rule, _, _) = Convert(1, Rule(Group("Any", RoleClerk, Field("Field_Name", "HasTrueValue"))));
 
-        rule.ExpressionText.Should().Contain("ToText([Company Name]) <> \"\"");
+        rule.IsExpressionMode.Should().BeFalse();
+        rule.Conditions.Should().ContainSingle(c => c.FieldName == "Company Name").Which.Operator.Should().Be("isNotEmpty");
     }
 
     [Fact]
@@ -350,7 +425,7 @@ public class ImportFormRuleGapsTests
     public void EmptyComparisonValueOnADate_MeansTheDateIsBlank()
     {
         // an IsEqualTo / IsNotEqualTo with no value, next to a role test so the rule is written as a formula
-        var (rule, _, _) = Convert(1, Rule(Group("All", RoleClerk, Field("Field_Start", "IsNotEqualTo"), Field("Field_End", "OnOrAfter", "Value: 09-01-2024"))));
+        var (rule, _, _) = Convert(1, Rule(Group("Any", RoleClerk, FormulaTrue, Group("All", Field("Field_Start", "IsNotEqualTo"), Field("Field_End", "OnOrAfter", "Value: 09-01-2024")))));
 
         rule.ExpressionText.Should().Contain("ToText([Start]) <> \"\"");
     }
@@ -358,7 +433,7 @@ public class ImportFormRuleGapsTests
     [Fact]
     public void DateFieldComparedWithAnotherDateField_IsComparedAsDates()
     {
-        var (rule, _, _) = Convert(1, Rule(Group("All", RoleClerk, Field("Field_Start", "OnOrBefore", "Value: !Ref\n  Field: $Field_End"), Field("Field_End", "OnOrAfter", "Value: 09-01-2024"))));
+        var (rule, _, _) = Convert(1, Rule(Group("Any", RoleClerk, FormulaTrue, Group("All", Field("Field_Start", "OnOrBefore", "Value: !Ref\n  Field: $Field_End"), Field("Field_End", "OnOrAfter", "Value: 09-01-2024")))));
 
         rule.ExpressionText.Should().Contain("[Start] <= [End]").And.NotContain("ToText([Start])");
     }
@@ -422,4 +497,74 @@ public class ImportFormRuleGapsTests
 
         rule.Actions.Should().ContainSingle().Which.ActionValue.Should().Be(expected);
     }
+
+    [Theory]
+    [InlineData("true", true)]
+    [InlineData("false", false)]
+    public void FireOnlyOnChange_IsRunOnceOnEachChangeValueAction(string fireOnlyOnChange, bool expected)
+    {
+        // Quickbase's "Run change actions when a condition changes from false to true" is one tick for the rule; PowerBase keeps it on
+        // each Change value action ("Run this action when the condition changes from false to true"). It was never imported.
+        var actions = FieldAction + "\n" + """
+            - Type: QB::FormV2::Rule::Action::Change
+              Properties:
+                Field: !Ref
+                  Field: $Field_Name
+                Value: x
+            """;
+        var yaml = App(1, Rule(Group("All", Field("Field_Name", "IsEqualTo", "Value: y")), actions))
+            .Replace("RunOn: RecordSave", $"FireOnlyOnChange: {fireOnlyOnChange}\n{new string(' ', 20)}RunOn: RecordSave");
+        var rule = QblToPblConverter.Convert(QblSerializer.Deserialize(yaml)).Document.Forms[0].Rules.Single();
+
+        rule.Actions.Select(a => (a.ActionType, a.RunOnceOnActivation)).Should().Equal(("Disable", false), ("ChangeValue", expected));
+    }
+
+    [Theory]
+    [InlineData("", "clear", null)]
+    [InlineData("1", null, "true")]
+    public void ChangeActionWithNoValue_IsClearValue(string quickbaseValue, string? expectedSource, string? expectedValue)
+    {
+        // "Change value … to clear value in the field" is exported as an empty Value:. It used to be a static value with nothing in it.
+        var action = $"""
+            - Type: QB::FormV2::Rule::Action::Change
+              Properties:
+                Field: !Ref
+                  Field: $Field_Active
+                Value: {quickbaseValue}
+            """;
+        var yaml = App(1, Rule(Group("All", Field("Field_Name", "IsEqualTo", "Value: x")), action)).Replace("Field: $Field_Name", "Field: $Field_Active");
+        var rule = QblToPblConverter.Convert(QblSerializer.Deserialize(yaml)).Document.Forms[0].Rules.Single();
+
+        var change = rule.Actions.Should().ContainSingle().Subject;
+        (change.ActionType, change.ValueSource, change.ActionValue).Should().Be(("ChangeValue", expectedSource, expectedValue));
+    }
+
+    [Theory]
+    [InlineData("Field_Start", "Current: true", "Today()")]
+    [InlineData("Field_Name", "Formula: '[Name] & \"!\"'", "[Name] & \"!\"")]
+    public void ChangeActionToTheCurrentDateOrAFormula_IsAFormulaValue(string target, string valueMap, string expected)
+    {
+        // "Change value to the current date" / "to a formula": Value is a mapping, not a literal. It used to land in a static value
+        // box as "System.Collections.Generic.Dictionary…".
+        var action = $"""
+            - Type: QB::FormV2::Rule::Action::Change
+              Properties:
+                Field: !Ref
+                  Field: ${target}
+                Value:
+                  {valueMap}
+            """;
+        var (rule, _, _) = Convert(1, Rule(Group("All", Field("Field_Name", "IsEqualTo", "Value: x")), action));
+
+        var changed = rule.Actions.Should().ContainSingle().Subject;
+        (changed.ValueSource, changed.ActionValue).Should().Be(("formula", expected));
+    }
+
+    [Theory]
+    [InlineData("User", "User()")]
+    [InlineData("Date", "Today()")]
+    [InlineData("DateTime", "Now()")]
+    [InlineData("Text", null)]
+    public void TheCurrentValue_IsTheFormulaForTheTargetsType(string targetType, string? expected) =>
+        QblToPblConverter.CurrentValueFormula(targetType).Should().Be(expected);
 }

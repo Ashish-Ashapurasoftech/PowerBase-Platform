@@ -45,7 +45,7 @@ public class ReferenceFormulaValueTests
         var parents = new Dictionary<long, AppTable> { [Status] = new() { Id = Status, AppId = 1, KeyFieldId = parentKeyFieldId } };
         var parentFields = new Dictionary<long, IReadOnlyList<AppField>> { [Status] = new List<AppField> { RecordId, Code } };
         return new ComputeSchema(fields, new Dictionary<long, long> { [Status] = 1, [Session] = 1 }, encrypted ? new HashSet<long> { 1 } : new HashSet<long>(),
-            ReferenceFormulaValue.Sources(fields, rels, parents, parentFields));
+            referenceSources: ReferenceFormulaValue.Sources(fields, rels, parents, parentFields));
     }
 
     [Fact]
