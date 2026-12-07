@@ -678,4 +678,15 @@ public class AppTableRepository : TenantRepositoryBase, IAppTableRepository
             new CommandDefinition(sql, new { qbTableId = new DbString { Value = qbTableId.Trim(), IsAnsi = false, Length = 20 } }, cancellationToken: ct));
         return rows.ToList();
     }
+    public async Task<long> GetDataSizeBytesAsync(long appTableId, CancellationToken ct = default)
+    {
+        await using var connection = await ConnectionFactory.CreateAsync(ct);
+        // The data rows only (heap or clustered index); a table with no rows uses 0 bytes, as Quickbase shows "0 KB".
+        return await connection.ExecuteScalarAsync<long?>(new CommandDefinition(
+            """
+            SELECT CASE WHEN SUM(ps.row_count) = 0 THEN 0 ELSE SUM(CAST(ps.used_page_count AS BIGINT)) * 8192 END
+            FROM sys.dm_db_partition_stats ps
+            WHERE ps.object_id = OBJECT_ID(@name) AND ps.index_id IN (0, 1)
+            """, new { name = PowerBase.Domain.Constants.PhysicalNaming.FullTableName(appTableId) }, cancellationToken: ct)) ?? 0;
+    }
 }

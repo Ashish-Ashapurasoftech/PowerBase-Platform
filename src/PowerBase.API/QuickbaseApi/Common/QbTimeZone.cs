@@ -25,6 +25,28 @@ public static class QbTimeZone
     /// <summary>IANA id, Windows id, or a Quickbase display name such as "(UTC-05:00) Eastern Time (US &amp; Canada)"; null when unknown.</summary>
     public static TimeZoneInfo? Resolve(string? id) => AppTimeZone.Resolve(id);
 
+    /// <summary>
+    /// The app time zone as Quickbase getApp writes it: "(UTC-05:00) Eastern Time (US &amp; Canada)" — the zone's standard
+    /// offset, then its Windows-style name. A stored Quickbase label is returned as is.
+    /// </summary>
+    public static string QbLabel(App app) => LabelOf(app.TimeZoneId);
+
+    /// <summary>The same label for a zone named in a raw Formatting JSON (<c>Date.TimeZone</c>), for callers that hold only the JSON.</summary>
+    public static string QbLabel(string? formattingJson) => LabelOf(AppFormattingSettings.GetTimeZone(formattingJson));
+
+    private static string LabelOf(string? zoneId)
+    {
+        var id = string.IsNullOrWhiteSpace(zoneId) ? "UTC" : zoneId;
+        if (id.TrimStart().StartsWith('(')) return id.Trim();
+        var zone = Resolve(id) ?? TimeZoneInfo.Utc;
+        var known = AppTimeZone.KnownLabelOf(zone.Id);
+        var name = known
+            ?? (zone.DisplayName.StartsWith('(') && zone.DisplayName.IndexOf(')') is var c and > 0 ? zone.DisplayName[(c + 1)..].Trim() : zone.StandardName);
+        var off = zone.BaseUtcOffset;
+        var prefix = off == TimeSpan.Zero ? "(UTC)" : $"(UTC{(off < TimeSpan.Zero ? "-" : "+")}{off.Duration():hh\\:mm})";
+        return $"{prefix} {name}";
+    }
+
     private static readonly string[] WALL_FORMATS =
     {
         "MM-dd-yyyy", "M-d-yyyy", "MM/dd/yyyy", "M/d/yyyy",

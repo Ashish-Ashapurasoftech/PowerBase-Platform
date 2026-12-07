@@ -36,6 +36,10 @@ public class ImportCompletionRuleTests
                     Type: QB::Field::Date
                     Properties:
                       Label: Due
+                  $Field_Stamp:
+                    Type: QB::Field::DateTime
+                    Properties:
+                      Label: Stamp
                 Forms:
                   Resources:
                     $FormV2_Main_Form:
@@ -136,13 +140,57 @@ public class ImportCompletionRuleTests
     }
 
     [Fact]
-    public void MixedAndOrTree_BecomesExpressionMode()
+    public void MixedAndOrTree_BecomesAConditionSubset()
     {
         var rule = ConvertRule(Group("All", NameIsX, Group("Any", QtyOver3, ActiveIsTrue)), out _);
 
+        rule.IsExpressionMode.Should().BeFalse();
+        rule.ConditionLogic.Should().Be("all");
+        var subset = rule.ConditionGroups.Should().ContainSingle().Subject;
+        (subset.ParentKey, subset.Logic, subset.DisplayOrder).Should().Be(((string?)null, "any", 1));
+        rule.Conditions.Select(c => (c.FieldName, c.GroupKey, c.DisplayOrder)).Should().Equal(
+            ("Company Name", (string?)null, 0), ("Qty", subset.Key, 0), ("Active", subset.Key, 1));
+    }
+
+    [Fact]
+    public void ThreeLevelTree_IsTwoNestedSubsets_AndFourLevelsBecomeAFormula()
+    {
+        // Name = x and (Qty > 3 or (Active and Name = x))
+        var three = ConvertRule(Group("All", NameIsX, Group("Any", QtyOver3, Group("All", ActiveIsTrue, NameIsX))), out _);
+
+        three.IsExpressionMode.Should().BeFalse();
+        three.ConditionGroups.Should().HaveCount(2);
+        var outer = three.ConditionGroups.Single(g => g.ParentKey == null);
+        var inner = three.ConditionGroups.Single(g => g.ParentKey == outer.Key);
+        (outer.Logic, inner.Logic).Should().Be(("any", "all"));
+        three.Conditions.Count(c => c.GroupKey == inner.Key).Should().Be(2);
+
+        // One more level is deeper than a rule's subsets go: the rule is written as a formula.
+        var four = ConvertRule(Group("All", NameIsX, Group("Any", QtyOver3, Group("All", ActiveIsTrue, Group("Any", NameIsX, QtyOver3)))), out _);
+
+        four.IsExpressionMode.Should().BeTrue();
+        four.ConditionGroups.Should().BeEmpty();
+    }
+
+    [Fact]
+    public void GroupsThatAddNothing_AreMergedIntoTheirParent()
+    {
+        // The inner "Any" has one member and the "All" inside it matches the top level: a flat list.
+        var rule = ConvertRule(Group("All", NameIsX, Group("Any", Group("All", QtyOver3, ActiveIsTrue))), out _);
+
+        rule.IsExpressionMode.Should().BeFalse();
+        rule.ConditionGroups.Should().BeEmpty();
+        rule.Conditions.Select(c => c.FieldName).Should().Equal("Company Name", "Qty", "Active");
+    }
+
+    [Fact]
+    public void MixedAndOrTreeWithAFormulaCondition_BecomesExpressionMode()
+    {
+        var rule = ConvertRule(Group("All", NameIsX, FormulaTrue, Group("Any", QtyOver3, ActiveIsTrue)), out _);
+
         rule.IsExpressionMode.Should().BeTrue();
         rule.Conditions.Should().BeEmpty();
-        rule.ExpressionText.Should().Be("([Company Name] = \"x\") and (([Qty] > 3) or ([Active] = true))");
+        rule.ExpressionText.Should().Contain("(([Qty] > 3) or ([Active] = true))");
     }
 
     [Fact]
@@ -197,12 +245,62 @@ public class ImportCompletionRuleTests
         """;
 
     [Fact]
-    public void ComparisonWithNoConditionOperator_BeforeADate_BecomesTheRuleFormula()
+    public void BeforeALiteralDate_StaysAConditionOnTheDate()
     {
-        var rule = ConvertRule(Group("All", NameIsX, DueBefore), out var issues);
+        var listed = ConvertRule(Group("All", NameIsX, DueBefore), out _);
+        listed.IsExpressionMode.Should().BeFalse();
+        var due = listed.Conditions.Should().ContainSingle(c => c.FieldName == "Due").Subject;
+        (due.Operator, due.ValueType, due.Value).Should().Be(("lt", "date", "2025-01-01"));
+
+        // In a rule written as a formula, the comparison is written there.
+        var rule = ConvertRule(Group("Any", NameIsX, FormulaTrue, Group("All", NameIsX, DueBefore)), out var issues);
 
         rule.IsExpressionMode.Should().BeTrue();
         rule.ExpressionText.Should().Contain("[Due] < ToDate(\"2025-01-01\")").And.Contain("[Company Name]");
         issues.Should().NotContain(i => i.Code == "QBL_UNSUPPORTED_FORM_RULE_OPERATOR");
+    }
+
+    private const string StampOnOrBefore = """
+        - Type: QB::FormV2::Rule::Condition::Field
+          Properties:
+            Field: !Ref
+              Field: $Field_Stamp
+            Comparison: OnOrBefore
+            Value: '2025-01-01'
+        """;
+
+    private const string StampAfterDue = """
+        - Type: QB::FormV2::Rule::Condition::Field
+          Properties:
+            Field: !Ref
+              Field: $Field_Stamp
+            Comparison: After
+            Value: !Ref
+              Field: $Field_Due
+        """;
+
+    [Fact]
+    public void DateTimeComparedWithADay_IsComparedByItsDay_NotAsText()
+    {
+        // In the list: "on or before the date" (the form compares a date & time by its day).
+        var listed = ConvertRule(Group("All", NameIsX, StampOnOrBefore), out _);
+        var stamp = listed.Conditions.Should().ContainSingle(c => c.FieldName == "Stamp").Subject;
+        (stamp.Operator, stamp.ValueType, stamp.Value).Should().Be(("lte", "date", "2025-01-01"));
+
+        // In a formula: ToDate on both sides, never text.
+        var rule = ConvertRule(Group("Any", NameIsX, FormulaTrue, Group("All", NameIsX, StampOnOrBefore)), out _);
+
+        rule.IsExpressionMode.Should().BeTrue();
+        rule.ExpressionText.Should().Contain("ToDate([Stamp]) <= ToDate(\"2025-01-01\")").And.NotContain("ToText([Stamp])");
+    }
+
+    [Fact]
+    public void DateTimeComparedWithADateField_IsComparedByItsDay()
+    {
+        // In a rule written as a formula, the field-to-field part is written there too.
+        var rule = ConvertRule(Group("Any", NameIsX, FormulaTrue, Group("All", StampOnOrBefore, StampAfterDue)), out _);
+
+        rule.IsExpressionMode.Should().BeTrue();
+        rule.ExpressionText.Should().Contain("ToDate([Stamp]) > [Due]");
     }
 }

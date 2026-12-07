@@ -167,9 +167,9 @@ public class FormsController : ControllerBase
     [HttpGet("tables/{tableId:guid}/forms/resolve")]
     [RequireAppMember(AppAccessResolver.ByTableId)]
     [ProducesResponseType(typeof(ApiResponse<FormDetailResponse>), StatusCodes.Status200OK)]
-    public async Task<IActionResult> ResolveForm(Guid tableId, [FromQuery] string mode, [FromQuery] Guid? reportId, CancellationToken ct)
+    public async Task<IActionResult> ResolveForm(Guid tableId, [FromQuery] string mode, [FromQuery] Guid? reportId, [FromQuery] Guid? formId, CancellationToken ct)
     {
-        var form = await _resolveFormHandler.HandleAsync(new ResolveFormQuery(tableId, mode, reportId), ct);
+        var form = await _resolveFormHandler.HandleAsync(new ResolveFormQuery(tableId, mode, reportId, formId), ct);
         if (form == null) return NotFound();
         return Ok(new ApiResponse<FormDetailResponse>(MapToDetail(form)));
     }
@@ -422,7 +422,7 @@ public class FormsController : ControllerBase
         var conditions = request.Conditions.Select(c =>
             new FormRuleConditionSpec(c.AppFieldId, c.Operator, c.Value, c.ValueType, c.ValueFieldId, c.DisplayOrder, c.ConditionKind,
                 c.ChangeFromOperator, c.ChangeFromValue, c.ChangeFromValueType, c.ChangeFromValueFieldId,
-                c.ChangeToOperator, c.ChangeToValue, c.ChangeToValueType, c.ChangeToValueFieldId)).ToList();
+                c.ChangeToOperator, c.ChangeToValue, c.ChangeToValueType, c.ChangeToValueFieldId, c.GroupKey)).ToList();
         var actions = request.Actions.Select(a =>
             new FormRuleActionSpec(a.ActionType, a.TargetType, a.TargetElementId, a.TargetSectionId, a.TargetBlockId, a.ActionValue, a.DisplayOrder, a.RunOnceOnActivation, a.IsExpressionValue,
                 a.TargetElementPublicId, a.TargetSectionPublicId, a.TargetBlockPublicId, a.TargetPagePublicId,
@@ -431,7 +431,7 @@ public class FormsController : ControllerBase
         await _saveRuleHandler.HandleAsync(new SaveFormRuleCommand(
             ruleId, request.Name, request.Description, request.Tags, request.IsActive,
             request.RunTrigger, request.ConditionLogic, request.IsExpressionMode,
-            request.ExpressionText, conditions, actions, rowVersion), ct);
+            request.ExpressionText, conditions, actions, rowVersion, request.ConditionGroups), ct);
         return NoContent();
     }
 
@@ -626,6 +626,7 @@ public class FormsController : ControllerBase
         IsActive         = r.IsActive,
         RunTrigger       = r.RunTrigger,
         ConditionLogic   = r.ConditionLogic,
+        ConditionGroups  = r.ConditionGroups,
         IsExpressionMode = r.IsExpressionMode,
         ExpressionText   = r.ExpressionText,
         DisplayOrder     = r.DisplayOrder,
@@ -640,6 +641,7 @@ public class FormsController : ControllerBase
             ValueType    = c.ValueType,
             ValueFieldId = c.ValueFieldId,
             DisplayOrder = c.DisplayOrder,
+            GroupKey     = c.GroupKey,
             ChangeFromOperator = c.ChangeFromOperator,
             ChangeFromValue = c.ChangeFromValue,
             ChangeFromValueType = c.ChangeFromValueType,

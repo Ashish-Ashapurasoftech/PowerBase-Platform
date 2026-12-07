@@ -87,6 +87,21 @@ public class AppRoleRepository : TenantRepositoryBase, IAppRoleRepository
     /// <summary>Drops everything cached about who the user is and what their roles allow. Called BEFORE each write below.</summary>
     private void AccessChanging(bool inTransaction = false) => _cache.Invalidate(QueryContext.TenantId, MetadataCacheGroups.Access, inTransaction);
 
+    private const string ListIdsIncludingDeletedSql = """
+        SELECT Id, PublicId, IsSystem
+        FROM meta.AppRole
+        WHERE AppId = @appId
+        ORDER BY Id
+        """;
+
+    public async Task<IReadOnlyList<(long Id, Guid PublicId, bool IsSystem)>> ListIdsIncludingDeletedAsync(long appId, CancellationToken ct = default)
+    {
+        await using var connection = await ConnectionFactory.CreateAsync(ct);
+        var rows = await connection.QueryAsync<(long Id, Guid PublicId, bool IsSystem)>(
+            new CommandDefinition(ListIdsIncludingDeletedSql, new { appId }, cancellationToken: ct));
+        return rows.ToList();
+    }
+
     public async Task<IReadOnlyList<AppRoleDetail>> ListDetailsByAppIdAsync(long appId, CancellationToken ct = default)
     {
         // Read on every app entry (home page resolution), by formulas that call UserRoles() and by every Roles / role-assignment screen.

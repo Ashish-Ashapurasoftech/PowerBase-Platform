@@ -43,6 +43,8 @@ public interface IPipelineRepository
     Task<int> CountByUserAsync(long userId, string? search, bool? isActive, CancellationToken ct = default, Guid? appPublicId = null);
     /// <summary>Every non-deleted pipeline's id/name for this app, unpaged — for filter dropdowns only.</summary>
     Task<IReadOnlyList<(Guid PublicId, string Name)>> ListNamesByAppIdAsync(long appId, CancellationToken ct = default);
+    /// <summary>Every non-deleted pipeline of this app, oldest first (Quickbase getAppEvents).</summary>
+    Task<IReadOnlyList<Pipeline>> ListByAppIdAsync(long appId, CancellationToken ct = default);
     Task<IReadOnlyList<Pipeline>> ListAllActiveAsync(CancellationToken ct = default);
     Task<IReadOnlyList<Pipeline>> FindCallablePipelinesAsync(long ownerId, string callDefinition, CancellationToken ct = default);
     Task<(Guid PublicId, long Id)> CreateAsync(Pipeline pipeline, IDbTransaction? transaction = null, CancellationToken ct = default);

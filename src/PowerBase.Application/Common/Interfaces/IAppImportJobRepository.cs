@@ -15,6 +15,11 @@ public interface IAppImportJobRepository
     /// <summary>The caller's jobs that are not dismissed, newest first, without content.</summary>
     Task<IReadOnlyList<AppImportJob>> ListForUserAsync(long userId, CancellationToken ct = default);
 
+    /// <summary>The key fields the source file gave tables that the app import could not set because PowerBase does not allow
+    /// that field type as a key (e.g. Quickbase's User-keyed "User Settings"): app, table name, key field name — read from the
+    /// completed jobs' reports.</summary>
+    Task<IReadOnlyList<(Guid AppPublicId, string TableName, string KeyFieldName)>> ListUnappliedKeyFieldsAsync(CancellationToken ct = default);
+
     Task MarkRunningAsync(long id, CancellationToken ct = default);
     Task UpdateProgressAsync(long id, string stage, int percent, CancellationToken ct = default);
     /// <summary>Marks the job done. <paramref name="appPublicId"/>/<paramref name="appName"/> describe the first app created

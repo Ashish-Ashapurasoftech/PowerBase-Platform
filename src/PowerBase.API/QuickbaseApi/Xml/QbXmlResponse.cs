@@ -79,14 +79,15 @@ public sealed class QbXmlResponse
         var sb = new StringBuilder("<?xml version=\"1.0\" ?>\n");
         var settings = new System.Xml.XmlWriterSettings { OmitXmlDeclaration = true, Indent = true, IndentChars = "\t", NewLineChars = "\n" };
         using (var writer = System.Xml.XmlWriter.Create(sb, settings)) root.Save(writer);
-        return QUOTE_IN_TEXT.Replace(sb.ToString(), m => m.Value.Replace("\"", "&quot;")) + "\n";
+        // Apostrophes only occur in text and attribute values here: Quickbase writes them as &#039; (live realm).
+        return QUOTE_IN_TEXT.Replace(sb.ToString(), m => m.Value.Replace("\"", "&quot;")).Replace("'", "&#039;") + "\n";
     }
 
     /// <summary>Quickbase ends every line with CRLF except the one holding &lt;qdbapi&gt; (live realm, every XML answer seen).</summary>
     public static string Crlf(string xml) => xml.Replace("\r\n", "\n").Replace("\n", CRLF).Replace("<qdbapi>" + CRLF, "<qdbapi>\n");
 
     private static string T(string? text) =>
-        System.Security.SecurityElement.Escape(Clean(text ?? ""))!.Replace("&apos;", "'");
+        System.Security.SecurityElement.Escape(Clean(text ?? ""))!.Replace("&apos;", "&#039;");   // live realm: ' → &#039;
 
     private static string Attrs(XElement e) =>
         string.Concat(e.Attributes().Select(a => $" {a.Name.LocalName}=\"{T(a.Value)}\""));
@@ -101,6 +102,8 @@ public sealed class QbXmlResponse
     /// API_GetFieldProperties as Quickbase writes it (live realm 2026-11-27): &lt;field&gt; at column 0 ending CRLF, children
     /// indented 10 spaces ending LF, nested children +2 spaces, &lt;compositeFields&gt; block at column 0, &lt;/field&gt; CRLF.
     /// </summary>
+    private static readonly System.Text.RegularExpressions.Regex LINE_BREAK = new("\r\n|\n|\r", System.Text.RegularExpressions.RegexOptions.Compiled);
+
     private static string? FieldLayout(IReadOnlyList<XNode> body)
     {
         var f = body.OfType<XElement>().FirstOrDefault(e => e.Name.LocalName == "field");
@@ -118,6 +121,12 @@ public sealed class QbXmlResponse
                 return;
             }
             // Quickbase quirk: these two numeric children are indented with two tabs and two spaces.
+            // A formula's line breaks are written as "<BR/>" + LF (live realm).
+            if (e.Name.LocalName == "formula" && !e.HasElements)
+            {
+                sb.Append(pad).Append("<formula>").Append(LINE_BREAK.Replace(T(e.Value), "<BR/>\n")).Append("</formula>\n");
+                return;
+            }
             if (!e.HasElements) { sb.Append(e.Name.LocalName is "comma_start" or "numberfmt" ? "\t\t  " : pad).Append(Leaf(e)).Append('\n'); return; }
             sb.Append(pad).Append($"<{e.Name.LocalName}{Attrs(e)}>\n");
             foreach (var c in e.Elements()) Write(c, pad + "  ");
@@ -148,7 +157,12 @@ public sealed class QbXmlResponse
         static void Role(StringBuilder sb, XElement role, string open, string inner, string close)
         {
             sb.Append(open).Append($"<role{Attrs(role)}>\n");
-            foreach (var c in role.Elements()) sb.Append(inner).Append(Leaf(c)).Append('\n');
+            foreach (var c in role.Elements())
+            {
+                // Live realm (2026-12-04, inclgrps=1): <member> starts its own line with no indent and </role> follows on that line.
+                if (c.Name.LocalName == "member") { sb.Append(Leaf(c)); continue; }
+                sb.Append(inner).Append(Leaf(c)).Append('\n');
+            }
             sb.Append(close).Append("</role>\n");
         }
         if (a == "API_GETUSERROLE")

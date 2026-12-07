@@ -5,7 +5,7 @@ using PowerBase.Domain.ValueObjects;
 namespace PowerBase.Application.AppLogs;
 
 /// <summary><paramref name="From"/> and <paramref name="To"/> are calendar days (the date part is used): the log is read from the start of
-/// the first day to the end of the last, as those days run in the app's time zone — the zone its times are shown in.</summary>
+/// the first day to the end of the last, as those days run in the app's time zone â€” the zone its times are shown in.</summary>
 public sealed record ListAppLogsQuery(
     Guid AppPublicId,
     DateTime? From,

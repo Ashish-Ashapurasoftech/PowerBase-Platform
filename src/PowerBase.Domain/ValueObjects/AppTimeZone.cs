@@ -88,6 +88,9 @@ public static class AppTimeZone
     /// <summary>The zone an id names, or UTC when it is blank or unknown (what a reader that must not fail uses).</summary>
     public static TimeZoneInfo ResolveOrUtc(string? id) => Resolve(id) ?? TimeZoneInfo.Utc;
 
+    /// <summary>The Quickbase display name ("Eastern Time (US &amp; Canada)") of a zone id the label table lists, or null when it lists none.</summary>
+    public static string? KnownLabelOf(string zoneId) => KnownLabels.FirstOrDefault(k => string.Equals(k.Value, zoneId, StringComparison.OrdinalIgnoreCase)).Key;
+
     /// <summary>
     /// The IANA id to store for what the user, an import or an older row named: an IANA id stays as written (so "America/Detroit"
     /// is not rewritten to "America/New_York"), a Windows id or Quickbase label becomes its IANA id. Null when it names no known zone.

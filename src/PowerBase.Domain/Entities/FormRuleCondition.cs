@@ -13,6 +13,8 @@ public class FormRuleCondition
     public string? ValueType { get; set; }
     public long? ValueFieldId { get; set; }
     public int DisplayOrder { get; set; }
+    /// <summary>The subset (FormRuleConditionGroup.Key) this condition is in; null = the top-level list.</summary>
+    public string? GroupKey { get; set; }
 
     /// <summary>Optional refinement of 'changed'/'notChanged': also require the OLD value to match
     /// this operator/value (same vocabulary as a normal field condition — eq/ne/gt/lt/during/…).

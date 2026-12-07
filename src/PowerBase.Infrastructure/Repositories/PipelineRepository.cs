@@ -419,6 +419,18 @@ public class PipelineRepository : TenantRepositoryBase, IPipelineRepository
         return results.AsList();
     }
 
+    public async Task<IReadOnlyList<Pipeline>> ListByAppIdAsync(long appId, CancellationToken ct = default)
+    {
+        await using var connection = await ConnectionFactory.CreateAsync(ct);
+        var results = await connection.QueryAsync<Pipeline>(new CommandDefinition("""
+            SELECT Id, PublicId, AppId, Name, Description, IsActive, IsDeleted, CreatedOn, CreatedBy, ModifiedOn, ModifiedBy
+            FROM meta.Pipeline
+            WHERE AppId = @appId AND IsDeleted = 0
+            ORDER BY Id
+            """, new { appId }, cancellationToken: ct));
+        return results.AsList();
+    }
+
     public async Task<IReadOnlyList<Pipeline>> FindCallablePipelinesAsync(long ownerId, string callDefinition, CancellationToken ct = default)
     {
         await using var connection = await ConnectionFactory.CreateAsync(ct);

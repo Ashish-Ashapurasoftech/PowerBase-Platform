@@ -114,10 +114,13 @@ public sealed class QbXmlUserActions
         return result.Items;
     }
 
-    private static XElement RoleElement(Guid roleId, string roleName, AppRoleDetail? detail, string? memberType = null, string? memberName = null)
+    private static XElement RoleElement(Guid roleId, string roleName, AppRoleDetail? detail, string? memberType = null, string? memberName = null,
+        IReadOnlyDictionary<Guid, long>? numbers = null)
     {
         var (accessId, accessName) = AccessLevel(detail);
-        var role = new XElement("role", new XAttribute("id", roleId),
+        // Quickbase role number (see QbRoleNumbers); the Guid only when the role's app list was not at hand.
+        object id = numbers is not null && numbers.TryGetValue(roleId, out var number) ? number : roleId;
+        var role = new XElement("role", new XAttribute("id", id),
             new XElement("name", roleName),
             new XElement("access", new XAttribute("id", accessId), accessName));
         if (memberType != null) role.Add(new XElement("member", new XAttribute("type", memberType), memberName ?? ""));
@@ -171,11 +174,12 @@ public sealed class QbXmlUserActions
         var inclGroups = req.Flag("inclgrps");
         var rows = (await AllAppUsersAsync(appId, ct)).Where(r => r.UserPublicId == userId && (inclGroups || !r.IsFromGroup)).ToList();
         var details = (await _roles.ListDetailsByAppIdAsync(await _apps.GetIdByPublicIdAsync(appId, ct), ct)).ToDictionary(r => r.PublicId);
+        var numbers = await Common.QbRoleNumbers.ForAppAsync(_roles, await _apps.GetIdByPublicIdAsync(appId, ct), ct);
 
         var roles = new XElement("roles");
         foreach (var r in rows)
             roles.Add(RoleElement(r.RolePublicId, r.RoleName, details.GetValueOrDefault(r.RolePublicId),
-                inclGroups ? (r.IsFromGroup ? "group" : "user") : null, r.IsFromGroup ? r.GroupName : target.Name));
+                inclGroups ? (r.IsFromGroup ? "group" : "user") : null, r.IsFromGroup ? r.GroupName : target.Name, numbers));
         return new QbXmlResponse(req.Action).Add(new XElement("user", new XAttribute("id", target.PublicId),
             new XElement("name", target.Name), roles));
     }
@@ -188,17 +192,21 @@ public sealed class QbXmlUserActions
         await _access.RequirePermissionByAppPublicIdAsync(appId, PermissionCodes.UsersManage, ct);
         var rows = await AllAppUsersAsync(appId, ct);
         var details = (await _roles.ListDetailsByAppIdAsync(await _apps.GetIdByPublicIdAsync(appId, ct), ct)).ToDictionary(r => r.PublicId);
+        var numbers = await Common.QbRoleNumbers.ForAppAsync(_roles, await _apps.GetIdByPublicIdAsync(appId, ct), ct);
 
+        var zone = Common.QbTimeZone.ForApp(await _apps.GetByPublicIdAsync(appId, ct));
         var users = new XElement("users");
         foreach (var group in rows.Where(r => !r.IsFromGroup).GroupBy(r => r.UserPublicId))
         {
             var user = await UserByPublicIdAsync(group.Key, ct);
             var roles = new XElement("roles");
-            foreach (var r in group) roles.Add(RoleElement(r.RolePublicId, r.RoleName, details.GetValueOrDefault(r.RolePublicId)));
+            foreach (var r in group) roles.Add(RoleElement(r.RolePublicId, r.RoleName, details.GetValueOrDefault(r.RolePublicId), numbers: numbers));
             users.Add(new XElement("user", new XAttribute("type", "user"), new XAttribute("id", user.PublicId),
                 new XElement("name", user.Name),
                 new XElement("lastAccess", user.LastLoginOn is { } last ? new DateTimeOffset(DateTime.SpecifyKind(last, DateTimeKind.Utc)).ToUnixTimeMilliseconds().ToString(CultureInfo.InvariantCulture) : ""),
-                new XElement("lastAccessAppLocal", user.LastLoginOn?.ToString("MM-dd-yyyy hh:mm tt", CultureInfo.InvariantCulture) ?? ""),
+                // "App local" = the app's time zone (live realm).
+                new XElement("lastAccessAppLocal", user.LastLoginOn is { } la
+                    ? TimeZoneInfo.ConvertTimeFromUtc(DateTime.SpecifyKind(la, DateTimeKind.Utc), zone).ToString("MM-dd-yyyy hh:mm tt", CultureInfo.InvariantCulture) : ""),
                 new XElement("firstName", user.FirstName ?? ""),
                 new XElement("lastName", user.LastName ?? ""),
                 roles));
@@ -206,7 +214,7 @@ public sealed class QbXmlUserActions
         foreach (var group in rows.Where(r => r.IsFromGroup && !string.IsNullOrEmpty(r.GroupName)).GroupBy(r => r.GroupName!))
         {
             var roles = new XElement("roles");
-            foreach (var r in group.DistinctBy(r => r.RolePublicId)) roles.Add(RoleElement(r.RolePublicId, r.RoleName, details.GetValueOrDefault(r.RolePublicId)));
+            foreach (var r in group.DistinctBy(r => r.RolePublicId)) roles.Add(RoleElement(r.RolePublicId, r.RoleName, details.GetValueOrDefault(r.RolePublicId), numbers: numbers));
             users.Add(new XElement("user", new XAttribute("type", "group"), new XAttribute("id", ""), new XElement("name", group.Key), roles));
         }
         return new QbXmlResponse(req.Action).Add(users);
@@ -218,6 +226,8 @@ public sealed class QbXmlUserActions
     {
         var appId = await AppIdAsync(req, ct);
         await _access.RequireMembershipByAppPublicIdAsync(appId, ct); // also enforces an app-scoped user token
+        // Live realm (2026-12-04): no userid at all is errcode 2 "Missing userid." (an unknown one is 21 Unknown user).
+        if (string.IsNullOrWhiteSpace(req.Get("userid"))) throw new QbXmlException(QbXmlErrors.INVALID_INPUT, "Invalid input", "Missing userid.");
         var user = await UserByPublicIdAsync(await UserIdParamAsync(req, required: true, ct), ct);
         var roleId = (await RoleIdParamAsync(req, appId, required: true, ct))!.Value;
         try { await _addUser.HandleAsync(new AddAppUserCommand(appId, user.Email, roleId), ct); }
@@ -241,6 +251,7 @@ public sealed class QbXmlUserActions
             throw new QbXmlException(QbXmlErrors.INVALID_INPUT, "Invalid input", "Missing or invalid email address.");
         if (string.IsNullOrWhiteSpace(req.Get("fname")) || string.IsNullOrWhiteSpace(req.Get("lname")))
             throw new QbXmlException(QbXmlErrors.INVALID_INPUT, "Invalid input", "Missing 'fname' or 'lname' parameter");
+        await _provisioning.EnsureNewUserAsync(email, ct);   // before the role (live realm)
         var roleId = await RoleIdParamAsync(req, appId, required: false, ct);
         var userId = await _provisioning.ProvisionAsync(appId, email, req.Get("fname")!.Trim(), req.Get("lname")!.Trim(), roleId, ct);
         return new QbXmlResponse(req.Action).Add("userid", userId);

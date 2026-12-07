@@ -471,7 +471,8 @@ internal static class InMemorySummarizer
                         "Day" => date.Date,
                         // DATEADD(WEEK, DATEDIFF(WEEK, 0, col), 0): week boundaries are Sundays (SQL's default
                         // DATEFIRST), counted from 1900-01-01.
-                        "Week" => WeekEpoch.AddDays(7 * FloorDiv((date.Date - WeekEpoch).Days + 1, 7)),
+                        // Named by the week's Sunday (one day before that Monday-based floor), same as the SQL.
+                        "Week" => WeekEpoch.AddDays(7 * FloorDiv((date.Date - WeekEpoch).Days + 1, 7) - 1),
                         "Month" => new DateTime(date.Year, date.Month, 1),
                         "Quarter" => new DateTime(date.Year, ((date.Month - 1) / 3) * 3 + 1, 1),
                         "Year" => new DateTime(date.Year, 1, 1),

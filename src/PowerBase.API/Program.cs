@@ -844,6 +844,7 @@ builder.Services.AddScoped<RunReportQueryHandler>();
 builder.Services.AddScoped<ExportReportQueryHandler>();
 // Quickbase-compatible API v1 (QuickbaseApi/V1) — new services only; existing registrations unchanged.
 builder.Services.AddScoped<PowerBase.API.QuickbaseApi.V1.Services.QbSchemaService>();
+builder.Services.AddScoped<PowerBase.API.QuickbaseApi.V1.Services.QbAppService>();
 builder.Services.AddScoped<PowerBase.API.QuickbaseApi.Common.QbIdResolver>();
 builder.Services.AddScoped<PowerBase.API.QuickbaseApi.V1.Services.QbReferenceTypes>();
 builder.Services.AddScoped<PowerBase.API.QuickbaseApi.V1.Services.QbReportService>();
@@ -980,6 +981,8 @@ app.UseStaticFiles(new StaticFileOptions
     RequestPath = "/files"
 });
 
+// Quickbase REST (/v1/*): 415 for non-JSON bodies, 404 "Path not found" for unknown paths / methods. Other paths untouched.
+app.UseMiddleware<PowerBase.API.QuickbaseApi.Common.QbRestShellMiddleware>();
 app.UseMiddleware<QueryContextMiddleware>();
 app.UseMiddleware<PowerBase.API.Middleware.CacheVersionScopeMiddleware>();
 // Quickbase XML API (/db/*): copies a usertoken/ticket request parameter into the Authorization header. Other paths untouched.

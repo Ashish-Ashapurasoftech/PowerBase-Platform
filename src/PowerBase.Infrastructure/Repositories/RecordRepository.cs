@@ -3350,12 +3350,15 @@ public class RecordRepository : TenantRepositoryBase, IRecordRepository
         if (family == GroupByModeCategoryHelper.GroupByFamily.DateFamily)
         {
             // The instant as the app zone's wall clock (a DATETIME2 again, so the bucket arithmetic below is unchanged). sqlZone is one of
-            // AppTimeZone.SqlZoneName's names � letters, digits and a few marks, never user text.
+            // AppTimeZone.SqlZoneName's names — letters, digits and a few marks, never user text.
             var local = sqlZone is null ? col : $"CAST(({col} AT TIME ZONE 'UTC' AT TIME ZONE '{sqlZone}') AS DATETIME2)";
             return mode switch
             {
                 "Day" => $"CAST({local} AS DATE)",
-                "Week" => $"DATEADD(WEEK, DATEDIFF(WEEK, 0, {local}), 0)",
+                // DATEDIFF(WEEK) counts Sunday boundaries, so the bucket is Sunday–Saturday; DATEADD(WEEK, n, 0) lands on
+                // the Monday after (day 0, 1900-01-01, is a Monday), so step back a day to name it by its Sunday —
+                // Quickbase's "Week of {Sunday}". Membership is unchanged.
+                "Week" => $"DATEADD(DAY, -1, DATEADD(WEEK, DATEDIFF(WEEK, 0, {local}), 0))",
                 "Month" => $"DATEADD(MONTH, DATEDIFF(MONTH, 0, {local}), 0)",
                 "Quarter" => $"DATEADD(QUARTER, DATEDIFF(QUARTER, 0, {local}), 0)",
                 "Year" => $"DATEADD(YEAR, DATEDIFF(YEAR, 0, {local}), 0)",
@@ -3667,6 +3670,11 @@ public class RecordRepository : TenantRepositoryBase, IRecordRepository
 
     /// <summary>True for a Date &amp; Time column (a DateTime field, or the system Date Created /
     /// Date Modified), whose values carry a time of day.</summary>
+    /// <summary>A column holding a date or date-and-time value: the system dates, a Date / DateTime field, or a Lookup / Summary that shows one.</summary>
+    private static bool IsDateValueColumn(string col, AppField? field) =>
+        col is "CreatedOn" or "ModifiedOn"
+        || (field is not null && (PowerBase.Application.Relationships.FieldValueTypes.Of(field) ?? field.TypeCode) is "Date" or "DateTime");
+
     private static bool IsDateTimeColumn(string col, AppField? field) =>
         col is "CreatedOn" or "ModifiedOn"
         || (field is not null && field.TypeCode.Equals("DateTime", StringComparison.OrdinalIgnoreCase));
@@ -3936,6 +3944,17 @@ public class RecordRepository : TenantRepositoryBase, IRecordRepository
             var anyName = $"(EXISTS (SELECT 1 FROM OPENJSON(CASE WHEN ISJSON({colExpr}) = 1 THEN {colExpr} END) WITH (name NVARCHAR(MAX) '$.name') fn "
                         + $"WHERE LOWER(fn.name) {compare}) OR (ISJSON({colExpr}) = 0 AND LOWER({colExpr}) {compare}))";
             return fileCheck.Negated ? $"({colExpr} IS NOT NULL AND NOT {anyName})" : anyName;
+        }
+
+        // A date column against a value that is not a date at all (a bare "30" left by a relative date that lost its mode, "true"…):
+        // SQL Server would fail the WHOLE query converting it — taking down every record view and report that runs it. No row can
+        // equal or be before/after such a value, so the condition simply matches nothing ("is not equal to" matches every row).
+        if (IsDateValueColumn(col, resolvedField) && string.IsNullOrWhiteSpace(cond.SubField)
+            && cond.Operator is "eq" or "ne" or "gt" or "gte" or "lt" or "lte"
+            && !string.IsNullOrWhiteSpace(cond.Value)
+            && !DateTime.TryParse(cond.Value, System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.AllowWhiteSpaces, out _))
+        {
+            return cond.Operator == "ne" ? "1 = 1" : "1 = 0";
         }
 
         // A Date & Time column against a plain date ("is after 09-28-2026", "today", "during the

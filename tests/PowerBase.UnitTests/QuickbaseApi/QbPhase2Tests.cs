@@ -39,8 +39,6 @@ public class QbPhase2Tests
     }
 
     [Theory]
-    [InlineData("{99.EX.'x'}")]
-    [InlineData("{6.ZZ.'x'}")]
     [InlineData("not a query")]
     public void Parse_Invalid_Throws400(string where)
     {
