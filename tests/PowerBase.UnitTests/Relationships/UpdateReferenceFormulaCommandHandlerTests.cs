@@ -88,7 +88,8 @@ public class UpdateReferenceFormulaCommandHandlerTests
             .Returns(ci => { _linked = ci.Arg<IReadOnlyDictionary<long, long?>>(); return 2; });
     }
 
-    private UpdateReferenceFormulaCommand Command(string? expression) => new(_child.PublicId, _reference.PublicId, expression);
+    private UpdateReferenceFormulaCommand Command(string? expression, string? targetTypeCode = null) =>
+        new(_child.PublicId, _reference.PublicId, expression, TargetTypeCode: targetTypeCode);
 
     private ReferenceSettings Saved() =>
         JsonSerializer.Deserialize<ReferenceSettings>(_savedSettings!, new JsonSerializerOptions { PropertyNameCaseInsensitive = true })!;
@@ -164,30 +165,51 @@ public class UpdateReferenceFormulaCommandHandlerTests
         await _recordRepo.DidNotReceive().SetReferenceColumnAsync(Arg.Any<AppTable>(), Arg.Any<AppField>(), Arg.Any<IReadOnlyDictionary<long, long?>>(), Arg.Any<CancellationToken>());
     }
 
-    // ── Back to a normal Reference ──
+    // ── No target sent (the field page, not a Change Type hand-off) ──
 
     [Fact]
-    public async Task ToNormal_RemovesTheFormula_AndLeavesEveryRecordsParentAlone()
+    public async Task NullTarget_KeepsSavedFittingType()
     {
-        _reference.Settings = ReferenceSettingsJson("[fid_11|Code]", "Text");
+        _parentFields[0].TypeCode = "Date";
+        _childFields.Insert(0, new AppField { Id = 130, Fid = 13, AppTableId = ChildTableId, Name = "When", TypeCode = "DateTime", PhysicalColumnName = "f_13" });
+        _reference.Settings = ReferenceSettingsJson("[fid_11|Code]", "DateTime");
+        _recordRepo.ListAllRowsDecryptedAsync(_child, Arg.Any<IReadOnlyList<AppField>>(), Arg.Any<CancellationToken>())
+            .Returns(new List<IReadOnlyDictionary<string, object?>>());
 
-        var result = await _handler.HandleAsync(Command("   "));
+        await _handler.HandleAsync(Command("[When]"));
 
-        result.IsCalculated.Should().BeFalse();
-        var saved = Saved();
-        saved.FormulaExpression.Should().BeNull();
-        saved.FormulaResultType.Should().BeNull();
-        saved.RelationshipId.Should().Be(RelId);
-        await _recordRepo.DidNotReceive().SetReferenceColumnAsync(Arg.Any<AppTable>(), Arg.Any<AppField>(), Arg.Any<IReadOnlyDictionary<long, long?>>(), Arg.Any<CancellationToken>());
+        Saved().FormulaResultType.Should().Be("DateTime");   // Date key: DateTime still fits, so it is kept
     }
 
     [Fact]
-    public async Task ToNormal_OnAReferenceThatIsAlreadyNormal_ChangesNothing()
+    public async Task NullTarget_SavedTypeNoLongerFits_UsesKeyType()
     {
-        var result = await _handler.HandleAsync(Command(null));
+        _parentFields[0].TypeCode = "Number";
+        _childFields.Insert(0, new AppField { Id = 130, Fid = 13, AppTableId = ChildTableId, Name = "Amount", TypeCode = "Number", PhysicalColumnName = "f_13" });
+        _reference.Settings = ReferenceSettingsJson("[fid_11|Code]", "Text");   // saved while the key was Text
+        _recordRepo.ListAllRowsDecryptedAsync(_child, Arg.Any<IReadOnlyList<AppField>>(), Arg.Any<CancellationToken>())
+            .Returns(new List<IReadOnlyDictionary<string, object?>>());
 
-        result.IsCalculated.Should().BeFalse();
+        await _handler.HandleAsync(Command("[Amount]"));
+
+        Saved().FormulaResultType.Should().Be("Number");
+    }
+
+    // ── A blank formula ──
+
+    [Theory]
+    [InlineData("   ")]
+    [InlineData(null)]
+    public async Task BlankExpression_IsRejected_WithChangeTypeHint(string? expression)
+    {
+        _reference.Settings = ReferenceSettingsJson("[fid_11|Code]", "Text");
+
+        var act = () => _handler.HandleAsync(Command(expression));
+
+        (await act.Should().ThrowAsync<ValidationException>()).Which.Errors["expression"].Single().Should().Be(
+            "Write a formula. To pick the parent by hand again, change the field to a regular type with Change Type.");
         _savedSettings.Should().BeNull();
+        await _recordRepo.DidNotReceive().SetReferenceColumnAsync(Arg.Any<AppTable>(), Arg.Any<AppField>(), Arg.Any<IReadOnlyDictionary<long, long?>>(), Arg.Any<CancellationToken>());
     }
 
     // ── Which field ──

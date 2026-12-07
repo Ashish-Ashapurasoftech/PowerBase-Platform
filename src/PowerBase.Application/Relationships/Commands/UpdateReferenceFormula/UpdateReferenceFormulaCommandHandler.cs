@@ -1,7 +1,9 @@
 using PowerBase.Application.Common.Interfaces;
 using PowerBase.Application.FieldReferences;
+using PowerBase.Application.Fields.TypeConversion;
 using PowerBase.Application.Fields.Versioning;
 using PowerBase.Application.Formulas;
+using PowerBase.Application.Relationships;
 using PowerBase.Domain.Constants;
 using PowerBase.Domain.Entities;
 using PowerBase.Domain.Exceptions;
@@ -11,27 +13,23 @@ using PowerBase.Formula.Types;
 
 namespace PowerBase.Application.Relationships.Commands.UpdateReferenceFormula;
 
-/// <summary>Switch a Reference between "chosen by the user" and "calculated by a formula". A blank
-/// <paramref name="Expression"/> makes it a normal Reference; a formula makes it calculated.</summary>
-public record UpdateReferenceFormulaCommand(Guid TablePublicId, Guid FieldPublicId, string? Expression, string? CommitMessage = null);
+/// <summary>Make a Reference calculated by a formula. <paramref name="TargetTypeCode"/> is the chosen formula type
+/// (Formula_Number / Formula_Text / Formula_Date / Formula_DateTime); null keeps the saved type while it still fits the parent key, else uses the key's own type.</summary>
+public record UpdateReferenceFormulaCommand(Guid TablePublicId, Guid FieldPublicId, string? Expression, string? CommitMessage = null, string? TargetTypeCode = null);
 
 /// <summary>What the switch did: whether the Reference is calculated now, and how many records had their parent changed by it.</summary>
 public sealed record UpdateReferenceFormulaResult(bool IsCalculated, int RecordsChanged);
 
 /// <summary>
-/// Turns a Reference calculated, or back into a normal one.
-/// <list type="bullet">
-/// <item><b>To a formula</b>: the formula is checked (it must compile to the type of the parent's key and read only the
-/// record's own stored fields), saved on the Reference, and every record gets the parent its formula points at — replacing
-/// what was picked, which is why the screen asks first. A record whose formula finds no parent is left with none.</item>
-/// <item><b>To normal</b>: the formula is removed and every record keeps the parent it has; the field can be picked by hand again.</item>
-/// </list>
+/// Turns a Reference calculated by a formula: the formula is checked (it must compile to the chosen type, which must fit
+/// the parent's key, and read only the record's own stored fields), saved on the Reference, and every record gets the
+/// parent its formula points at — replacing what was picked, which is why the screen asks first. A record whose formula
+/// finds no parent is left with none. Going back to a normal Reference is Change Type to a regular type, not this.
 /// Recorded as a field version. A second run with the same formula changes nothing.
 /// </summary>
 public class UpdateReferenceFormulaCommandHandler
 {
     private const string ToFormulaMessage = "Reference is now calculated by a formula";
-    private const string ToNormalMessage = "Reference is now chosen by the user";
 
     private readonly IRelationshipRepository _relRepo;
     private readonly IAppTableRepository _tableRepo;
@@ -104,20 +102,9 @@ public class UpdateReferenceFormulaCommandHandler
 
         var wasCalculated = !string.IsNullOrWhiteSpace(settings.FormulaExpression);
         var expression = command.Expression?.Trim();
-
-        // ── To a normal Reference ───────────────────────────────────────────────
         if (string.IsNullOrWhiteSpace(expression))
-        {
-            if (!wasCalculated) return new UpdateReferenceFormulaResult(false, 0);
-            settings.FormulaExpression = null;
-            settings.FormulaResultType = null;
-            await SaveAsync(table, field, settings, command.CommitMessage ?? ToNormalMessage, ct);
-            await ReindexAsync(field, rel, ct);
-            await AuditAsync(table, field, "is now chosen by the user", ct);
-            return new UpdateReferenceFormulaResult(false, 0);
-        }
+            throw Invalid("expression", "Write a formula. To pick the parent by hand again, change the field to a regular type with Change Type.");
 
-        // ── To a calculated Reference ───────────────────────────────────────────
         var childFields = await _fieldRepo.ListByTableAsync(table.Id, ct);
         var parent = await _tableRepo.GetByIdAsync(rel.ParentTableId, ct);
         var parentFields = await _fieldRepo.ListByTableAsync(parent.Id, ct);
@@ -125,6 +112,27 @@ public class UpdateReferenceFormulaCommandHandler
         var expected = key is null || key.Fid == 3
             ? FormulaType.Number
             : FormulaTypeMap.FieldType(key.TypeCode, key.Settings) ?? FormulaType.Text;
+
+        var keyType = key is null || key.Fid == 3 ? "Number" : FieldValueTypes.Of(key) ?? key.TypeCode;
+        if (string.IsNullOrWhiteSpace(command.TargetTypeCode))
+        {
+            // No type chosen: keep the type saved earlier while it still fits the key (the key may have changed since).
+            if (settings.FormulaResultType is { Length: > 0 } saved
+                && ReferenceTypeFit.Fits(keyType == "RecordId" ? "Number" : keyType, "Formula_" + saved)
+                && Enum.TryParse<FormulaType>(saved, out var kept)
+                && kept is (FormulaType.Number or FormulaType.Text or FormulaType.Date or FormulaType.DateTime))
+                expected = kept;
+        }
+        else
+        {
+            var target = command.TargetTypeCode;
+            if (!target.StartsWith("Formula_", StringComparison.Ordinal)
+                || !ReferenceTypeFit.Fits(keyType == "RecordId" ? "Number" : keyType, target)
+                || !Enum.TryParse<FormulaType>(target["Formula_".Length..], out var chosen)
+                || chosen is not (FormulaType.Number or FormulaType.Text or FormulaType.Date or FormulaType.DateTime))
+                throw Invalid("targetTypeCode", "This formula type doesn't fit the parent's key.");
+            expected = chosen;
+        }
 
         // Stored by field id, so a later rename of a field it reads can't break it (see FormulaCanonicalizer).
         var stored = new FormulaCanonicalizer(childFields).ToStored(expression);

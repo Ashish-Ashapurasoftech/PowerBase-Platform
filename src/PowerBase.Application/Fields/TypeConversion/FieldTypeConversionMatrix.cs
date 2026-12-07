@@ -138,24 +138,24 @@ public static class FieldTypeConversionMatrix
         return ConversionCheck.Allowed(sourceTypeCode, targetTypeCode, kind, LossFor(sourceTypeCode, targetTypeCode));
     }
 
-    /// <summary>The formula types a Reference may become: those returning its parent key's value
-    /// (Record ID# counts as Number; other text-like keys as Text).</summary>
-    public static IReadOnlyList<string> ReferenceFormulaTargets(string keyTypeCode) => keyTypeCode switch
-    {
-        "Number" or "Currency" or "Percent" or "Rating" or "RecordId" => ["Formula_Number"],
-        "Date" or "DateTime" => ["Formula_Date", "Formula_DateTime"],
-        _ => ["Formula_Text"],
-    };
-
     private static ConversionCheck CheckRelationshipRole(string source, string target, FieldConversionConstraints c)
     {
         if (c.RoleBlockedReason is { } reason) return ConversionCheck.Blocked(source, target, reason);
 
         if (c.Role == RelationshipRole.Reference)
         {
-            if (!ReferenceFormulaTargets(c.ReferenceKeyTypeCode ?? "Text").Contains(target, StringComparer.Ordinal))
-                return ConversionCheck.Blocked(source, target, "A reference can only become a formula that returns its parent's key.");
-            return ConversionCheck.Allowed(source, target, ConversionKind.ReferenceToFormula, DataLossLevel.None);
+            var keyType = c.ReferenceKeyTypeCode ?? "Text";
+            if (target == ReportLinkTypeCode)
+                return ConversionCheck.Blocked(source, target,
+                    "A relationship's reference field can't become a Report Link. Delete the relationship first.");
+            if (target == "MultiSelect")
+                return ConversionCheck.Blocked(source, target,
+                    "A relationship's reference field can't become Multi-select Text: it couldn't be changed back, so its records could never link again.");
+            if (!ReferenceTypeFit.Fits(keyType, target))
+                return ConversionCheck.Blocked(source, target,
+                    $"This type doesn't fit the parent's key ({keyType}), so records would stop linking. This isn't available yet.");
+            return ConversionCheck.Allowed(source, target,
+                IsFormula(target) ? ConversionKind.ReferenceToFormula : ConversionKind.ReferenceRetype, DataLossLevel.None);
         }
 
         if (target == ReportLinkTypeCode && c.Role == RelationshipRole.ReportLink)

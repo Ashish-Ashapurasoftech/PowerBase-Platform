@@ -19,7 +19,7 @@ by Phase 1), and the tests that pin them are in `tests/PowerBase.UnitTests/Field
 | Scalar | Text, TextMultiLine, RichText, SingleSelect, Number, Currency, Percent, Rating, Date, DateTime, Time, Duration, Boolean, Email, Phone, Url, File, User |
 | Target only | MultiSelect: a field can become one, but a Multi-select field can't change type |
 | Formula | Formula_Text, Formula_Number, Formula_Date, Formula_DateTime, Formula_Duration, Formula_Bool, Formula_User, Formula_Url, Formula_Time, Formula_Phone, Formula_Email, Formula_RichText |
-| Relationship (Dec 2026, see below) | Lookup, Summary, ReportLink (→ any supported type); Reference (→ its key's formula only); ReportLink also as a target |
+| Relationship (Dec 2026, see below) | Lookup, Summary, ReportLink (→ any supported type); Reference (→ the full list: types that fit its parent's key can be chosen, the rest are listed but blocked with a reason); ReportLink also as a target |
 | **Not supported** (Change Type hidden or refused) | ActionButton_* (File, Signature, Prompt, Data), MultiSelect as a source, Address, MultiUser, Formula_ListUser, Formula_MultiSelect, DateRange, NumericRange, system fields (Record ID#, Date Created/Modified, Record Owner, Last Modified By); lookups/summaries/report links whose values are multi-value or compound (MultiSelect, MultiUser, Address, ranges), Combined Text summaries, lookups whose source is encrypted or whose value type is unknown |
 
 Restrictions:
@@ -42,13 +42,15 @@ Restrictions:
 | Computed → Scalar (Lookup, Summary, Report Link) | Every live record's **current** value, exactly as the record read shows it, is stored in a new column and converted from the field's value type (`ResultTypeCode`; a lookup uses its root source field's settings) by the value rules. The field leaves the relationship and no longer updates. A Report Link stores the value it matched on: the `SourceFid` field's value, or the record's Record ID#. Soft-deleted records are not converted. Same all-or-nothing path as Formula → Scalar. |
 | Computed → Formula | No values kept (destructive); the formula starts empty. |
 | → Report Link | Any field except a Reference or a Report Link. Values discarded (destructive). The request carries the target (`reportLinkTarget`: table in the same app, matching field, optional field in this table); the settings get `targetAppPublicId` and `linkText` = the field's label. Refused while lookups or summaries read the field. |
-| Reference → Formula | Only the formula type that fits the parent key (relationship display key, else table key; Record ID# = Number): Text-like → Formula_Text; Number/Currency → Formula_Number; Date/DateTime → Formula_Date, Formula_DateTime. Change Type hands over to the field page ("Parent record: Calculated by a formula", `?referenceFormula=1`, used once); the calculated-reference feature applies it. |
+| Reference → a regular type that fits the key | Fitting = `ReferenceTypeFit.Fits(keyType, target)` (Number-like key: Number, Currency, Percent, Rating; Date-like: Date, DateTime; text-like: Text, Single choice). A relabel: the relationship, parents and stored ids are kept and only the type label changes. A calculated Reference drops its formula and keeps the parents it resolved. |
+| Reference → Formula | Only the formula type that fits the parent key (relationship display key, else table key; Record ID# = Number): Text-like → Formula_Text; Number/Currency → Formula_Number; Date/DateTime → Formula_Date, Formula_DateTime. Change Type hands over to the field page with `?referenceFormula=<Formula_*>` (used once); the formula box shows there and the formula is saved together with the chosen type. |
+| Reference → a type that doesn't fit the key | Listed in the dropdown but disabled, with the reason ("This type doesn't fit the parent's key (…), so records would stop linking. This isn't available yet."). Phase 2 (pending) will convert the parent's key and the stored links. |
+| Reference → Report Link / Multi-select | Listed but blocked with their reasons (a relationship's reference field can't become a Report Link; it can't become Multi-select Text because it couldn't be changed back). |
 
 ## Relationship fields (Quickbase parity, Dec 2026)
 Design: `docs/field-type-conversion-quickbase-parity-design.md`. Quickbase behaviour was verified live in YSL Dev Docs
 (`C:\PB-Frontend\QB_Change_Type_Findings.md`). Blocked with a reason: Lookup/Summary/Report Link → File; computed
-fields whose value type is unsupported or target-only; a Reference with a missing relationship; a Reference → any
-regular type (it stores the parent's row id, its type follows the key). The proxy lookup hands its role to the next
+fields whose value type is unsupported or target-only; a Reference with a missing relationship; a Reference → Report Link or Multi-select, and (until Phase 2) a Reference → a type that doesn't fit its key. The proxy lookup hands its role to the next
 lookup when converted. Live-checked 2 Dec 2026 in "ZZ Change Type Test" (lookup → Text frozen, Sum → Currency,
 Count → Number incl. 0, Report Link → Text = Record ID#, Text → Multi-select, Text → Report Link with target,
 Reference hand-off, blocked cases).

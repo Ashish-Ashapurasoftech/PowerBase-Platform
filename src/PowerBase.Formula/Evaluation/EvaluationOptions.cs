@@ -33,7 +33,7 @@ public sealed class EvaluationOptions
     /// <summary>Identifier of the table the formula runs in, surfaced by <c>Dbid()</c>. Empty when unknown.</summary>
     public string TableId { get; init; } = string.Empty;
 
-    /// <summary>Base URL of the app frontend (no trailing slash), surfaced by <c>URLRoot()</c>. Empty when unknown.</summary>
+    /// <summary>Base URL of the app frontend, surfaced by <c>URLRoot()</c> with one trailing slash (as Quickbase does). Empty when unknown.</summary>
     public string UrlRoot { get; init; } = string.Empty;
 
     /// <summary>The page that triggered this evaluation, surfaced by <c>Rurl()</c> for "return here" links. Empty when unknown.</summary>
