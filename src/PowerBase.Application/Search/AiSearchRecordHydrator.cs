@@ -199,7 +199,12 @@ public static class AiSearchRecordHydrator
         {
             var dto = raw is DateTimeOffset d ? d : SearchSlotResolver.ParseDateTimeOffset(raw);
             if (!dto.HasValue) return null;
-            return effectiveType is "Date" or "Formula_Date" ? dto.Value.UtcDateTime.Date : dto.Value.UtcDateTime;
+            // A Date is a zone-less calendar day, like the DATE column the SQL path reads (kind Unspecified, so it serialises as
+            // "2026-12-07T00:00:00"). Keeping the Utc kind of UtcDateTime made it "2026-12-07T00:00:00Z", which the UI reads as an
+            // instant and shows as the previous day in a zone west of UTC. A Date & Time stays an instant (kind Utc, "...Z").
+            return effectiveType is "Date" or "Formula_Date"
+                ? DateTime.SpecifyKind(dto.Value.UtcDateTime.Date, DateTimeKind.Unspecified)
+                : dto.Value.UtcDateTime;
         }
 
         if (SearchSlotResolver.IsNumeric(effectiveType))
