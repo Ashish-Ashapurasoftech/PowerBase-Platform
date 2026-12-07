@@ -21,7 +21,10 @@ internal static class SystemFunctions
         r.Add(Fn.RangeCtx("Dbid", FormulaType.Text, System.Array.Empty<Param>(), new[] { P.Text },
             (a, opt, ctx) => FormulaValue.Text(a.Count == 0 ? opt.TableId : ctx.ResolveTableId(a[0].AsText()))));
 
-        r.Add(Fn.Nullary("URLRoot", FormulaType.Text, opt => FormulaValue.Text(opt.UrlRoot)));
+        // URLRoot() ends with "/" as in Quickbase, so imported formulas such as URLRoot() & "up/" & Dbid() & ... and
+        // URLRoot() & "db/" & ... build a proper address. Empty stays empty.
+        r.Add(Fn.Nullary("URLRoot", FormulaType.Text, opt => FormulaValue.Text(
+            string.IsNullOrEmpty(opt.UrlRoot) ? string.Empty : opt.UrlRoot.TrimEnd('/') + "/")));
         r.Add(Fn.Nullary("Rurl", FormulaType.Text, opt => FormulaValue.Text(opt.ReturnUrl)));
     }
 }

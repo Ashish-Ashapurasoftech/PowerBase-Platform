@@ -152,6 +152,8 @@ builder.Services.AddCors(options =>
         policy.AllowAnyHeader()
               .AllowAnyMethod()
               .AllowCredentials()
+              // Lets the frontend read a download's file name (the attachment link page saves it under its real name).
+              .WithExposedHeaders("Content-Disposition")
               // Every API call carries an Authorization header, so the browser sends an OPTIONS preflight first. Without a
               // max age it re-asks within seconds, doubling the round trips; 2 hours is the most Chromium honours.
               .SetPreflightMaxAge(TimeSpan.FromHours(2));
@@ -331,6 +333,7 @@ builder.Services.AddScoped<PowerBase.Application.Records.FileRecordWriteService>
 builder.Services.AddScoped<PowerBase.Application.Records.IRecordWriteService>(sp => sp.GetRequiredService<PowerBase.Application.Records.FileRecordWriteService>());
 builder.Services.AddScoped<PowerBase.Application.Records.IFileRecordWriteService>(sp => sp.GetRequiredService<PowerBase.Application.Records.FileRecordWriteService>());
 builder.Services.AddScoped<PowerBase.Application.Records.FileReservationService>();
+builder.Services.AddScoped<PowerBase.Application.Records.RecordFileDownloadService>();
 builder.Services.AddScoped<IAppSeeder, AppSeeder>();
 builder.Services.AddScoped<PowerBase.Application.Common.Interfaces.IPipelineTriggerInterceptor, PowerBase.Infrastructure.Pipelines.PipelineTriggerInterceptor>();
 builder.Services.AddScoped<PowerBase.Application.Pipelines.IPipelineWriteTimeRelationalProjector, PowerBase.Infrastructure.Pipelines.PipelineWriteTimeRelationalProjector>();
