@@ -27,18 +27,22 @@ public sealed partial class ReportResultCache : IDataAnswerCache
         if (!On || QueryContext.TenantId <= 0 || QueryContext.UserId <= 0) return ReportResultLookup.None;
         if (DateTime.UtcNow.Ticks < Interlocked.Read(ref _downUntilTicks)) { CacheMetrics.ResultCache("skip-down"); return ReportResultLookup.None; }
 
-        var stamp = KindsWithoutForms.Contains(kind)
-            ? await _metadata.VersionStampAsync(QueryContext.TenantId)
-            : await _metadata.VersionStampAsync(QueryContext.TenantId, ReadsForms);
-        if (stamp is null) { CacheMetrics.ResultCache("skip-versions"); return ReportResultLookup.None; }
-
+        var alsoGroups = KindsWithoutForms.Contains(kind) ? null : ReadsForms;
         var subject = SubjectId(kind, subjectPublicId);
         if (TableScopeActive)
         {
-            var scoped = await LookupByTablesAsync(subject, question, shape, stamp, ct);
+            // Keyed on the tables the answer read, like a Table report: the stamp holds only what a write to one table or app does not move.
+            var tableStamp = await _metadata.TableScopedStampAsync(QueryContext.TenantId, alsoGroups);
+            if (tableStamp is null) { CacheMetrics.ResultCache("skip-versions"); return ReportResultLookup.None; }
+            var scoped = await LookupByTablesAsync(subject, question, shape, tableStamp, ct);
             if (scoped is not null) return scoped;
             // Fall back to tenant scope if the database cannot report per-table write times (as the reports do).
         }
+
+        var stamp = alsoGroups is null
+            ? await _metadata.VersionStampAsync(QueryContext.TenantId)
+            : await _metadata.VersionStampAsync(QueryContext.TenantId, alsoGroups);
+        if (stamp is null) { CacheMetrics.ResultCache("skip-versions"); return ReportResultLookup.None; }
 
         (long Dbts, bool Quiet) version;
         await using (var connection = await OpenConnectionAsync(ct))

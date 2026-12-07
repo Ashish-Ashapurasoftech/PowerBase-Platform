@@ -93,6 +93,55 @@ public class SqlCacheVersionStoreTests
     }
 
     [Fact]
+    public async Task Scoped_rows_are_created_by_a_bump_counted_up_by_the_next_and_left_out_of_the_general_read()
+    {
+        var server = Environment.GetEnvironmentVariable("POWERBASE_TEST_SQL_CONNECTION");
+        if (string.IsNullOrWhiteSpace(server)) return;
+
+        var dbName = "PbCacheVersionScoped_" + Guid.NewGuid().ToString("N")[..8];
+        await using (var master = new SqlConnection(server))
+            await master.ExecuteAsync($"CREATE DATABASE [{dbName}]");
+        var cs = new SqlConnectionStringBuilder(server) { InitialCatalog = dbName }.ConnectionString;
+        try
+        {
+            await using (var db = new SqlConnection(cs))
+            {
+                await db.ExecuteAsync("CREATE SCHEMA meta");
+                var script = await File.ReadAllTextAsync(FindMigration("tenant", "104_create_cache_version.sql"));
+                foreach (var batch in script.Split("\nGO", StringSplitOptions.RemoveEmptyEntries).Where(b => b.Trim().Length > 0))
+                    await db.ExecuteAsync(batch);
+            }
+
+            var writer = Instance(cs);
+            writer.Invalidate(Tenant, MetadataCacheGroups.Fields, CacheScope.Tables(7, 8));
+            writer.Invalidate(Tenant, MetadataCacheGroups.Fields, CacheScope.Tables(7));
+            writer.Invalidate(Tenant, MetadataCacheGroups.Variables, CacheScope.App(3));
+
+            await using var check = new SqlConnection(cs);
+            var rows = (await check.QueryAsync<(string Grp, long V)>("SELECT Grp, V FROM meta.CacheVersion")).ToDictionary(r => r.Grp, r => r.V);
+            rows["fl@t7"].Should().Be(2);
+            rows["fl@t8"].Should().Be(1);
+            rows["vr@a3"].Should().Be(1);
+            rows["fields"].Should().Be(2, "the group moves once per scoped write, for the answers keyed on the whole stamp");
+            rows.Should().NotContainKey(MetadataCacheGroups.FieldsStamp);
+            rows.Should().NotContainKey(MetadataCacheGroups.VariablesStamp);
+
+            var store = new SqlCacheVersionStore(new Control(cs), new Tenants(cs), NullLogger<SqlCacheVersionStore>.Instance);
+            var general = (await store.ReadAsync(Tenant))!;
+            general.Keys.Should().Contain("fields").And.NotContain(k => k.Contains('@'), "a row per table ever written must not be read on every request");
+
+            writer.Invalidate(Tenant, MetadataCacheGroups.Fields);
+            (await check.ExecuteScalarAsync<long>("SELECT V FROM meta.CacheVersion WHERE Grp = 'fieldsstamp'")).Should().Be(1, "an unscoped write moves the stand-in");
+        }
+        finally
+        {
+            SqlConnection.ClearAllPools();
+            await using var master = new SqlConnection(server);
+            await master.ExecuteAsync($"ALTER DATABASE [{dbName}] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [{dbName}]");
+        }
+    }
+
+    [Fact]
     public async Task Without_the_table_reads_report_unavailable_and_bumps_do_not_throw()
     {
         var server = Environment.GetEnvironmentVariable("POWERBASE_TEST_SQL_CONNECTION");

@@ -174,60 +174,91 @@ public class DataAnswerStampRequestTests : IDisposable
         };
     }
 
+    // In table scope a data answer is keyed on the table-scoped stamp (what a write to one table or app does not move); the full stamp
+    // is only the fallback when the database cannot report per-table write times.
+
+    private static bool OnlyForms(IReadOnlyCollection<string>? groups) => groups is { Count: 1 } && groups.Single() == MetadataCacheGroups.Forms;
+
     [Fact]
     public async Task A_data_answer_lookup_asks_for_the_Forms_stamp()
     {
         var metadata = Substitute.For<IMetadataCache>();
-        metadata.VersionStampAsync(Arg.Any<long>(), Arg.Any<IReadOnlyCollection<string>>()).Returns("fields=1|forms=1");
+        metadata.TableScopedStampAsync(Arg.Any<long>(), Arg.Any<IReadOnlyCollection<string>?>()).Returns("fields=1|forms=1");
         var cache = Cache(metadata);
 
         var lookup = await ((IDataAnswerCache)cache).LookupAsync("parent-options", Guid.NewGuid(), "q", "s");
 
         lookup.DependencyKey.Should().NotBeNull("the stamp was available, so the lookup went on to learn the answer's tables");
-        await metadata.Received(1).VersionStampAsync(45L, Arg.Is<IReadOnlyCollection<string>>(g => g.Single() == MetadataCacheGroups.Forms));
+        await metadata.Received(1).TableScopedStampAsync(45L, Arg.Is<IReadOnlyCollection<string>?>(g => OnlyForms(g)));
         await metadata.DidNotReceive().VersionStampAsync(Arg.Any<long>());
+        await metadata.DidNotReceive().VersionStampAsync(Arg.Any<long>(), Arg.Any<IReadOnlyCollection<string>>());
     }
 
     [Fact]
     public async Task The_values_behind_a_report_filter_use_the_report_stamp_and_ignore_Forms()
     {
         var metadata = Substitute.For<IMetadataCache>();
-        metadata.VersionStampAsync(Arg.Any<long>()).Returns("fields=1");
-        metadata.VersionStampAsync(Arg.Any<long>(), Arg.Any<IReadOnlyCollection<string>>()).Returns((string?)null);   // a form write just happened
+        metadata.TableScopedStampAsync(Arg.Any<long>(), Arg.Is<IReadOnlyCollection<string>?>(g => g == null)).Returns("fields=1");
+        metadata.TableScopedStampAsync(Arg.Any<long>(), Arg.Is<IReadOnlyCollection<string>?>(g => g != null)).Returns((string?)null);   // a form write just happened
         var cache = Cache(metadata);
 
         var lookup = await ((IDataAnswerCache)cache).LookupAsync("distinct", Guid.NewGuid(), "q", "s");
 
         lookup.DependencyKey.Should().NotBeNull("a form write does not touch the values of a filter dropdown, so its lookup goes on");
-        await metadata.Received(1).VersionStampAsync(45L);
-        await metadata.DidNotReceive().VersionStampAsync(Arg.Any<long>(), Arg.Any<IReadOnlyCollection<string>>());
+        await metadata.Received(1).TableScopedStampAsync(45L, null);
+        await metadata.DidNotReceive().TableScopedStampAsync(Arg.Any<long>(), Arg.Is<IReadOnlyCollection<string>?>(g => g != null));
     }
 
     [Fact]
     public async Task A_kind_not_known_to_skip_Forms_asks_for_the_Forms_stamp()
     {
         var metadata = Substitute.For<IMetadataCache>();
-        metadata.VersionStampAsync(Arg.Any<long>()).Returns("fields=1");
-        metadata.VersionStampAsync(Arg.Any<long>(), Arg.Any<IReadOnlyCollection<string>>()).Returns((string?)null);   // a form write just happened
+        metadata.TableScopedStampAsync(Arg.Any<long>(), Arg.Is<IReadOnlyCollection<string>?>(g => g == null)).Returns("fields=1");
+        metadata.TableScopedStampAsync(Arg.Any<long>(), Arg.Is<IReadOnlyCollection<string>?>(g => g != null)).Returns((string?)null);   // a form write just happened
         var cache = Cache(metadata);
 
         var lookup = await ((IDataAnswerCache)cache).LookupAsync("a-kind-added-later", Guid.NewGuid(), "q", "s");
 
         lookup.Key.Should().BeNull("an unknown kind is stamped with Forms too, so a form write withholds it");
         lookup.DependencyKey.Should().BeNull();
-        await metadata.DidNotReceive().VersionStampAsync(Arg.Any<long>());
+        await metadata.DidNotReceive().TableScopedStampAsync(Arg.Any<long>(), Arg.Is<IReadOnlyCollection<string>?>(g => g == null));
     }
 
     [Fact]
     public async Task No_Forms_stamp_means_no_cached_data_answer()
     {
         var metadata = Substitute.For<IMetadataCache>();
-        metadata.VersionStampAsync(Arg.Any<long>(), Arg.Any<IReadOnlyCollection<string>>()).Returns((string?)null);   // a form write just happened
+        metadata.TableScopedStampAsync(Arg.Any<long>(), Arg.Any<IReadOnlyCollection<string>?>()).Returns((string?)null);   // a form write just happened
         var cache = Cache(metadata);
 
         var lookup = await ((IDataAnswerCache)cache).LookupAsync("parent-options", Guid.NewGuid(), "q", "s");
 
         lookup.Key.Should().BeNull();
         lookup.DependencyKey.Should().BeNull();
+    }
+
+    [Fact]
+    public async Task When_the_database_cannot_report_table_writes_the_full_stamp_is_the_fallback()
+    {
+        var metadata = Substitute.For<IMetadataCache>();
+        metadata.TableScopedStampAsync(Arg.Any<long>(), Arg.Any<IReadOnlyCollection<string>?>()).Returns("fields=1");
+        metadata.VersionStampAsync(Arg.Any<long>(), Arg.Any<IReadOnlyCollection<string>>()).Returns("fields=1|forms=1");
+        var cache = Cache(metadata);
+
+        // The first ask learns which tables the answer reads (nothing to key on yet).
+        var subject = Guid.NewGuid();
+        var learn = await ((IDataAnswerCache)cache).LookupAsync("parent-options", subject, "q", "s");
+        using (ReportReadScope.Begin())
+        {
+            ReportReadScope.Note("data.t_1");
+            cache.Store(learn, "{}"u8.ToArray());
+        }
+        cache.TableVersionProbe = (_, _) => Task.FromResult<TableVersions?>(null);   // the database cannot tell per-table write times now
+        metadata.ClearReceivedCalls();
+
+        // The tenant-scope path reads the data version from the (absent) database: reaching it proves the fallback ran.
+        Func<Task> lookup = () => ((IDataAnswerCache)cache).LookupAsync("parent-options", subject, "q", "s");
+        await lookup.Should().ThrowAsync<InvalidOperationException>().WithMessage("no database in this test");
+        await metadata.Received(1).VersionStampAsync(45L, Arg.Is<IReadOnlyCollection<string>>(g => g.Single() == MetadataCacheGroups.Forms));
     }
 }

@@ -77,8 +77,9 @@ public class AppVariableRepository : TenantRepositoryBase, IAppVariableRepositor
         _cache = cache;
     }
 
-    /// <summary>Drops the cached variable lists of this tenant. Called BEFORE each write below.</summary>
-    private void VariablesChanging() => _cache.Invalidate(QueryContext.TenantId, MetadataCacheGroups.Variables);
+    /// <summary>Drops the cached variable lists of this tenant. Called BEFORE each write below. Scoped to the app: a variable belongs to one app,
+    /// so only the cached report answers that read tables of that app are keyed on it (see <see cref="CacheScope"/>).</summary>
+    private void VariablesChanging(long appId) => _cache.Invalidate(QueryContext.TenantId, MetadataCacheGroups.Variables, CacheScope.App(appId));
 
     public async Task<IReadOnlyList<AppVariable>> ListAsync(long appId, CancellationToken ct = default)
     {
@@ -121,7 +122,7 @@ public class AppVariableRepository : TenantRepositoryBase, IAppVariableRepositor
 
     public async Task<Guid> CreateAsync(AppVariable variable, CancellationToken ct = default)
     {
-        VariablesChanging();
+        VariablesChanging(variable.AppId);
         await using var connection = await ConnectionFactory.CreateAsync(ct);
         return await connection.QuerySingleAsync<Guid>(
             new CommandDefinition(InsertSql, new
@@ -136,7 +137,7 @@ public class AppVariableRepository : TenantRepositoryBase, IAppVariableRepositor
 
     public async Task UpdateAsync(long appId, Guid publicId, string name, string value, string? description, CancellationToken ct = default)
     {
-        VariablesChanging();
+        VariablesChanging(appId);
         await using var connection = await ConnectionFactory.CreateAsync(ct);
         var affected = await connection.ExecuteAsync(
             new CommandDefinition(UpdateSql, new { appId, publicId, name, value, description, modifiedBy = QueryContext.UserId }, cancellationToken: ct));
@@ -146,7 +147,7 @@ public class AppVariableRepository : TenantRepositoryBase, IAppVariableRepositor
 
     public async Task DeleteAsync(long appId, Guid publicId, CancellationToken ct = default)
     {
-        VariablesChanging();
+        VariablesChanging(appId);
         await using var connection = await ConnectionFactory.CreateAsync(ct);
         var affected = await connection.ExecuteAsync(
             new CommandDefinition(SoftDeleteSql, new { appId, publicId, deletedBy = QueryContext.UserId }, cancellationToken: ct));

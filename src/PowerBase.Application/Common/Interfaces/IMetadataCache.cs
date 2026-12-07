@@ -25,6 +25,26 @@ public interface IMetadataCache
     /// write. An implementation without a stamp falls back to dropping the whole Access group.</summary>
     void InvalidateReportDefinitions(long tenantId, bool inTransaction = false) => Invalidate(tenantId, MetadataCacheGroups.Access, inTransaction);
 
+    /// <summary>
+    /// A write to <paramref name="group"/> that reaches only the tables or apps in <paramref name="scope"/> (Fields, Tables, Relationships and
+    /// Access by table; Apps and Variables by app). The cached entries of the group go exactly like for <see cref="Invalidate"/>, but the
+    /// tenant-wide stamp that tenant-scope answers are keyed on stays where it is: the scoped version rows of those tables or apps move
+    /// instead, and a table-scoped answer is keyed on the rows of the tables (and their apps) it read (see
+    /// <see cref="TableScopedStampAsync(long, IReadOnlyCollection{string}?)"/>). Call it BEFORE the write, like <see cref="Invalidate"/>. An
+    /// implementation without scoped versions, an empty scope or a group that cannot be scoped that way behaves as <see cref="Invalidate"/>.
+    /// </summary>
+    void Invalidate(long tenantId, string group, CacheScope scope, bool inTransaction = false) => Invalidate(tenantId, group, inTransaction);
+
+    /// <summary>
+    /// The stamp for an answer that is keyed, besides this stamp, on the scoped versions of the tables and apps it read (a Table report
+    /// whose tables were learned): <see cref="VersionStampAsync(long)"/> with Fields, Tables, Relationships, Apps and Variables replaced by
+    /// their tenant-wide parts, which move only with a write made without a scope. A write to one table's fields then leaves the stamp
+    /// alone, and the answers that did not read that table keep their keys. Null as <see cref="VersionStampAsync(long)"/> is. An
+    /// implementation that cannot say gives the full stamp.
+    /// </summary>
+    Task<string?> TableScopedStampAsync(long tenantId, IReadOnlyCollection<string>? alsoGroups = null) =>
+        alsoGroups is null ? VersionStampAsync(tenantId) : VersionStampAsync(tenantId, alsoGroups);
+
     /// <summary>Drops everything cached for the tenant — for changes made outside the application's repositories.</summary>
     void FlushTenant(long tenantId);
 

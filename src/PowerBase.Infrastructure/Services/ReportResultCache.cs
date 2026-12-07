@@ -40,6 +40,10 @@ public sealed class ResultCacheOptions
     /// <summary>Table scope: an answer is stored only when none of its tables was written in the last this many milliseconds, so a write that
     /// is still being committed cannot leave an old answer under the new version.</summary>
     public int WriteQuarantineMs { get; set; } = 1500;
+    /// <summary>Table scope: an answer is read or stored only when none of the scoped metadata versions of its tables and apps moved in the
+    /// last this many milliseconds (database clock): the write it announced may still be open. Default 30 s, the metadata cache's
+    /// transaction quarantine; only the answers that read the table or app wait, nothing else does.</summary>
+    public int ScopedQuarantineMs { get; set; } = 30_000;
     /// <summary>Table scope: how long the learned table list of a report question is remembered (minutes).</summary>
     public int DependencyTtlMinutes { get; set; } = 10;
     /// <summary>
@@ -57,8 +61,10 @@ public sealed class ResultCacheOptions
 }
 
 /// <summary>What the database says about the tables of one answer: a stamp that changes when any of them is written, and how long ago the
-/// newest write was (<see cref="long.MaxValue"/> = none seen since the database process started).</summary>
-internal readonly record struct TableVersions(string Stamp, long NewestWriteAgeMs);
+/// newest write was (<see cref="long.MaxValue"/> = none seen since the database process started). The scoped part is the metadata side:
+/// the versions of the scoped rows of those tables and of their apps (a field, relationship, table or access write to one of the tables,
+/// a variable or app-setting write to one of the apps) and how long ago the newest of them moved (<see cref="long.MaxValue"/> = none).</summary>
+internal readonly record struct TableVersions(string Stamp, long NewestWriteAgeMs, string ScopedStamp = "", long ScopedNewestAgeMs = long.MaxValue);
 
 /// <summary>
 /// See <see cref="IReportResultCache"/>. Two ways to know the data of an answer has not changed:
@@ -94,6 +100,26 @@ public sealed partial class ReportResultCache : TenantRepositoryBase, IReportRes
         WHERE o.name IN @names AND sc.name = N'data'
         GROUP BY sc.name, o.name
         """;
+
+    // The scoped metadata versions (meta.CacheVersion rows named by MetadataCacheGroups.TableRow / AppRow) of the answer's tables and of the
+    // apps those tables belong to, in the same round trip as the table write times. The app rows are named in SQL from the tables' apps.
+    // Two primary-key seeks on meta.CacheVersion (one row per table and app ever scoped-written must not be scanned on every lookup).
+    private static readonly string ScopedVersionSql = $"""
+        SELECT cv.Grp, cv.V, DATEDIFF_BIG(MILLISECOND, cv.ChangedOn, SYSUTCDATETIME()) AS AgeMs
+        FROM meta.CacheVersion cv
+        WHERE cv.Grp IN @rows
+        UNION ALL
+        SELECT cv.Grp, cv.V, DATEDIFF_BIG(MILLISECOND, cv.ChangedOn, SYSUTCDATETIME()) AS AgeMs
+        FROM (SELECT DISTINCT k.Prefix + CONVERT(nvarchar(20), t.AppId) AS Grp
+              FROM meta.AppTable t
+              CROSS JOIN (VALUES {string.Join(", ", MetadataCacheGroups.AppScoped.Values.Select(p => $"(N'{p}{MetadataCacheGroups.ScopeSign}a')"))}) k(Prefix)
+              WHERE t.Id IN @tableIds) apps
+        JOIN meta.CacheVersion cv ON cv.Grp = apps.Grp
+        """;
+
+    /// <summary>More tables than this in one answer: its scoped rows are not read (the query would pass too many parameters), and the answer
+    /// is keyed on the tenant-wide stamp instead.</summary>
+    private const int MaxScopedTables = 150;
 
     private static readonly ConcurrentDictionary<Guid, long> NotCacheableUntil = new();
     private static readonly ConcurrentDictionary<string, (string[] Tables, long UntilTicks)> Dependencies = new(StringComparer.Ordinal);
@@ -144,23 +170,28 @@ public sealed partial class ReportResultCache : TenantRepositoryBase, IReportRes
         if (NotCacheableUntil.TryGetValue(reportPublicId, out var until) && now < until) return ReportResultLookup.None;
         if (now < Interlocked.Read(ref _downUntilTicks)) { CacheMetrics.ResultCache("skip-down"); return ReportResultLookup.None; }
 
-        var stamp = await _metadata.VersionStampAsync(QueryContext.TenantId);
-        if (stamp is null) { CacheMetrics.ResultCache("skip-versions"); return ReportResultLookup.None; }
-
         // The report's own row is part of the question: a write to one report moves only ITS key (the tenant stamp no longer moves for it, see
         // IMetadataCache.InvalidateReportDefinitions), so creating or editing a report leaves every other report's cached pages alone. The same
         // read is the visibility check a cached answer must not skip: report roles are not in the stamp. The entry is a cached one, and
         // the run reads the same one right after.
         var report = await _reports.GetVisibleReportAsync(reportPublicId, ct);
         if (report is null) return ReportResultLookup.None;
-        stamp = string.Concat(stamp, "|r", ReportStampOf(report));
+        var reportStamp = string.Concat("|r", ReportStampOf(report));
 
         if (shape is not null && TableScopeActive && report.ReportType == "Table")
         {
-            var scoped = await LookupByTablesAsync(reportPublicId, question, shape, stamp, ct);
+            // Keyed on the tables the answer read: the stamp holds only what a write to ONE table or app does not move (see
+            // IMetadataCache.TableScopedStampAsync), and the key holds the versions of the tables and apps this answer read.
+            var tableStamp = await _metadata.TableScopedStampAsync(QueryContext.TenantId);
+            if (tableStamp is null) { CacheMetrics.ResultCache("skip-versions"); return ReportResultLookup.None; }
+            var scoped = await LookupByTablesAsync(reportPublicId, question, shape, string.Concat(tableStamp, reportStamp), ct);
             if (scoped is not null) return scoped;
             // Fall back to tenant scope if the database cannot report per-table write times.
         }
+
+        var stamp = await _metadata.VersionStampAsync(QueryContext.TenantId);
+        if (stamp is null) { CacheMetrics.ResultCache("skip-versions"); return ReportResultLookup.None; }
+        stamp = string.Concat(stamp, reportStamp);
 
         (long Dbts, bool Quiet) version;
         await using (var connection = await OpenConnectionAsync(ct))
@@ -213,7 +244,15 @@ public sealed partial class ReportResultCache : TenantRepositoryBase, IReportRes
             return new ReportResultLookup(null, null, dependencyKey, tables);
         }
 
-        var key = KeyForTables(QueryContext.TenantId, QueryContext.UserId, stamp, versions.Value.Stamp, reportPublicId, question);
+        // A table or app of the answer had a metadata write (a field, a relationship, a variable...) a moment ago, which may still be open.
+        if (versions.Value.ScopedNewestAgeMs < Math.Max(0, _options.ScopedQuarantineMs))
+        {
+            CacheMetrics.ResultCache("skip-scope-write");
+            return new ReportResultLookup(null, null, dependencyKey, tables);
+        }
+
+        var tableVersions = versions.Value.ScopedStamp.Length == 0 ? versions.Value.Stamp : string.Concat(versions.Value.Stamp, "|", versions.Value.ScopedStamp);
+        var key = KeyForTables(QueryContext.TenantId, QueryContext.UserId, stamp, tableVersions, reportPublicId, question);
         return await ReadBodyAsync(key, dependencyKey, tables, ct);
     }
 
@@ -346,10 +385,49 @@ public sealed partial class ReportResultCache : TenantRepositoryBase, IReportRes
         if (TableVersionProbe is { } probe) return await probe(tables, ct);
 
         var names = tables.Select(t => t[(t.IndexOf('.') + 1)..]).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+        var tableIds = TableIdsOf(tables);
+        // Too many tables for the scoped read: not an error, this answer is then keyed on the tenant-wide stamp.
+        if (tableIds.Length > MaxScopedTables) return null;
+
         IReadOnlyList<(string Name, string? LastWrite, long? AgeMs, string? StartedAt)> rows;
+        IReadOnlyList<(string Grp, long V, long AgeMs)> scoped = [];
         await using (var connection = await OpenConnectionAsync(ct))
-            rows = (await connection.QueryAsync<(string, string?, long?, string?)>(new CommandDefinition(TableVersionSql, new { names }, cancellationToken: ct))).ToList();
-        return Combine(tables, rows);
+        {
+            if (tableIds.Length == 0)
+                rows = (await connection.QueryAsync<(string, string?, long?, string?)>(new CommandDefinition(TableVersionSql, new { names }, cancellationToken: ct))).ToList();
+            else
+            {
+                // One round trip for both: the tables' write times and the scoped metadata versions of the tables and their apps.
+                var scopedRows = tableIds.SelectMany(MetadataCacheGroups.RowsOfTable).ToArray();
+                using var multi = await connection.QueryMultipleAsync(new CommandDefinition(
+                    string.Concat(TableVersionSql, ";\n", ScopedVersionSql), new { names, rows = scopedRows, tableIds }, cancellationToken: ct));
+                rows = (await multi.ReadAsync<(string, string?, long?, string?)>()).ToList();
+                scoped = (await multi.ReadAsync<(string, long, long)>()).ToList();
+            }
+        }
+        var (scopedStamp, scopedAge) = CombineScoped(scoped);
+        return Combine(tables, rows) with { ScopedStamp = scopedStamp, ScopedNewestAgeMs = scopedAge };
+    }
+
+    /// <summary>The ids of the tables of a learned list (<c>data.t_12</c> is table 12); names that are not record tables are left out.</summary>
+    internal static long[] TableIdsOf(IEnumerable<string> tables) =>
+        tables.Select(t => t[(t.IndexOf('.') + 1)..])
+            .Where(n => n.Length > 2 && n.StartsWith("t_", StringComparison.OrdinalIgnoreCase) && long.TryParse(n.AsSpan(2), out _))
+            .Select(n => long.Parse(n.AsSpan(2)))
+            .Distinct().Order().ToArray();
+
+    /// <summary>The stamp and newest-move age of the scoped version rows that exist (a row never written is not there: a table or app nobody
+    /// has scoped-written to contributes nothing, and the first such write adds its row, which changes the stamp).</summary>
+    internal static (string Stamp, long NewestAgeMs) CombineScoped(IEnumerable<(string Grp, long V, long AgeMs)> rows)
+    {
+        var newest = long.MaxValue;
+        var sb = new StringBuilder();
+        foreach (var row in rows.OrderBy(r => r.Grp, StringComparer.Ordinal))
+        {
+            sb.Append(row.Grp).Append('=').Append(row.V).Append('|');
+            newest = Math.Min(newest, Math.Max(0, row.AgeMs));
+        }
+        return (sb.ToString(), newest);
     }
 
     /// <summary>The stamp and newest-write age of a list of tables from the rows the database returned. A table the database does not know

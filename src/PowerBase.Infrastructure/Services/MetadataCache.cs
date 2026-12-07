@@ -44,7 +44,8 @@ public sealed class MetadataCache : IMetadataCache
     private static readonly string[] TenantGroups =
         [MetadataCacheGroups.Fields, MetadataCacheGroups.Tables, MetadataCacheGroups.Apps, MetadataCacheGroups.Relationships, MetadataCacheGroups.Access, MetadataCacheGroups.Ids,
          MetadataCacheGroups.Forms, MetadataCacheGroups.Variables, MetadataCacheGroups.FieldTypes, MetadataCacheGroups.ConnectedTables, MetadataCacheGroups.ImportRuns,
-         MetadataCacheGroups.AccessStamp];
+         MetadataCacheGroups.AccessStamp, MetadataCacheGroups.FieldsStamp, MetadataCacheGroups.TablesStamp, MetadataCacheGroups.RelationshipsStamp,
+         MetadataCacheGroups.AppsStamp, MetadataCacheGroups.VariablesStamp, MetadataCacheGroups.AccessScopedStamp];
 
     /// <summary>Groups that no report, form or permission answer depends on. Their writes must not move <see cref="VersionStampAsync"/>,
     /// which is part of every result-cache key: a scheduled import creating a run every few minutes would otherwise drop every cached
@@ -67,6 +68,22 @@ public sealed class MetadataCache : IMetadataCache
         MetadataCacheGroups.ImportRuns, MetadataCacheGroups.Sessions, MetadataCacheGroups.UserTokens, MetadataCacheGroups.UserPreferences,
         MetadataCacheGroups.Access, MetadataCacheGroups.Forms, MetadataCacheGroups.Ids, MetadataCacheGroups.ConnectedTables,
     };
+    /// <summary>The full stamp (every answer that is not keyed on scoped versions) leaves out the tenant-wide stand-ins of the scopable groups:
+    /// the groups themselves move with every write, scoped or not, which is what such an answer needs.</summary>
+    private static readonly HashSet<string> StandInsLeftOut = new(StringComparer.Ordinal)
+    {
+        MetadataCacheGroups.FieldsStamp, MetadataCacheGroups.TablesStamp, MetadataCacheGroups.RelationshipsStamp,
+        MetadataCacheGroups.AppsStamp, MetadataCacheGroups.VariablesStamp,
+    };
+
+    /// <summary>The table-scoped stamp leaves out the scopable groups themselves and holds their stand-ins, which move only with a write
+    /// made without a scope; a scoped write moves the rows of its tables or app, which the answer's key holds for the tables it read.</summary>
+    private static readonly HashSet<string> TableScopedLeftOut = new(StringComparer.Ordinal)
+    {
+        MetadataCacheGroups.Fields, MetadataCacheGroups.Tables, MetadataCacheGroups.Relationships,
+        MetadataCacheGroups.Apps, MetadataCacheGroups.Variables, MetadataCacheGroups.AccessScopedStamp,
+    };
+
     private static readonly string[] GlobalGroups =
         [MetadataCacheGroups.UserPermissions, MetadataCacheGroups.Sessions, MetadataCacheGroups.Users, MetadataCacheGroups.Tenants,
          MetadataCacheGroups.UserTokens, MetadataCacheGroups.UserPreferences];
@@ -380,8 +397,35 @@ public sealed class MetadataCache : IMetadataCache
     {
         if (!_options.Enabled) return;
         InvalidateGroup(tenantId, group, inTransaction);
-        // What the result cache's stamp stands on for Access (the group itself is outside the stamp, see OutsideVersionStamp).
-        if (group == MetadataCacheGroups.Access) InvalidateGroup(tenantId, MetadataCacheGroups.AccessStamp, inTransaction);
+        // What the result cache's stamp stands on for the group: Access (the group itself is outside the stamp, see OutsideVersionStamp)
+        // and the groups that writes can be scoped on, whose tenant-wide part moves with every write made without a scope.
+        if (MetadataCacheGroups.StampOf(group) is { } stand) InvalidateGroup(tenantId, stand, inTransaction);
+    }
+
+    public void Invalidate(long tenantId, string group, CacheScope scope, bool inTransaction = false)
+    {
+        if (!_options.Enabled) return;
+        var rows = MetadataCacheGroups.ScopedRows(group, scope);
+        if (rows.Count == 0 || _versions is null)
+        {
+            // Nothing to scope on (or no shared versions to put a scoped row in): an ordinary write.
+            Invalidate(tenantId, group, inTransaction);
+            return;
+        }
+
+        // The cached entries of the group go as for any write (every instance drops the group), and the group's own version moves, so a
+        // tenant-scope answer (Summary, Chart, a fallback) that is keyed on the whole stamp still leaves. The scoped rows are what a
+        // table-scoped answer is keyed on; the tenant-wide stand-in is NOT moved.
+        InvalidateGroup(tenantId, group, inTransaction);
+        // Access is outside the stamp and AccessStamp (unscoped writes only) stands in for it; a scoped write must still move the full stamp.
+        if (group == MetadataCacheGroups.Access) InvalidateGroup(tenantId, MetadataCacheGroups.AccessScopedStamp, inTransaction);
+        foreach (var row in rows)
+        {
+            if (_versions.Bump(tenantId, row)) continue;
+            // The row could not be moved: fall back to moving what every answer is keyed on, so nothing stays cached on an old version.
+            if (MetadataCacheGroups.StampOf(group) is { } stand) InvalidateGroup(tenantId, stand, inTransaction);
+            break;
+        }
     }
 
     public void InvalidateReportDefinitions(long tenantId, bool inTransaction = false)
@@ -399,17 +443,21 @@ public sealed class MetadataCache : IMetadataCache
             _l2BlockedUntilTicks[(tenantId, group)] = (DateTime.UtcNow + TimeSpan.FromHours(Math.Max(1, _options.TtlHours))).Ticks;
     }
 
-    public Task<string?> VersionStampAsync(long tenantId) => StampAsync(tenantId, null);
+    public Task<string?> VersionStampAsync(long tenantId) => StampAsync(tenantId, null, tableScoped: false);
 
-    public Task<string?> VersionStampAsync(long tenantId, IReadOnlyCollection<string> alsoGroups) => StampAsync(tenantId, alsoGroups);
+    public Task<string?> VersionStampAsync(long tenantId, IReadOnlyCollection<string> alsoGroups) => StampAsync(tenantId, alsoGroups, tableScoped: false);
 
-    private async Task<string?> StampAsync(long tenantId, IReadOnlyCollection<string>? alsoGroups)
+    public Task<string?> TableScopedStampAsync(long tenantId, IReadOnlyCollection<string>? alsoGroups = null) => StampAsync(tenantId, alsoGroups, tableScoped: true);
+
+    private async Task<string?> StampAsync(long tenantId, IReadOnlyCollection<string>? alsoGroups, bool tableScoped)
     {
         if (!_options.Enabled || _versions is null) return null;
         if (!await SyncAsync(tenantId) || !await SyncAsync(MetadataCacheGroups.GlobalTenant)) return null;
         var now = DateTime.UtcNow.Ticks;
-        // Left out of the stamp, unless this answer asked for the group back.
-        bool Outside(string group) => OutsideVersionStamp.Contains(group) && alsoGroups?.Contains(group) != true;
+        // Left out of the stamp, unless this answer asked for the group back. The full stamp holds the groups themselves (every write moves
+        // them, scoped or not) and leaves out their tenant-wide stand-ins; the table-scoped one holds the stand-ins instead.
+        var left = tableScoped ? TableScopedLeftOut : StandInsLeftOut;
+        bool Outside(string group) => (OutsideVersionStamp.Contains(group) || left.Contains(group)) && alsoGroups?.Contains(group) != true;
         string? Part(long t)
         {
             if (!_tenantVersions.TryGetValue(t, out var tv)) return null;

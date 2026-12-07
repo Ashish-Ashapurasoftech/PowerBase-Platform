@@ -18,6 +18,71 @@ public static class MetadataCacheGroups
     /// tenant. It has no entries of its own; <see cref="Access"/> itself is left out of the stamp (see MetadataCache.OutsideVersionStamp).</summary>
     public const string AccessStamp = "accessstamp";
 
+    // The tenant-wide part of each group that report answers can also be scoped on (see CacheScope): it moves only with a write made
+    // WITHOUT a scope, so an answer that is keyed on the versions of the tables and apps it reads still leaves when such a write happens.
+    // They have no entries of their own. Like AccessStamp, they are what the table-scoped stamp holds in place of the group itself.
+    /// <summary>Access has no row in the full stamp but <see cref="AccessStamp"/>, which only a write made without a scope moves, so a write
+    /// scoped to tables (field access, record rules of a table) moves this one instead: the full stamp holds both, the table-scoped stamp
+    /// only AccessStamp. (The other scopable groups need no such row: the full stamp holds the groups themselves.)</summary>
+    public const string AccessScopedStamp = "accessscoped";
+
+    public const string FieldsStamp = "fieldsstamp";
+    public const string TablesStamp = "tablesstamp";
+    public const string RelationshipsStamp = "relationshipsstamp";
+    public const string AppsStamp = "appsstamp";
+    public const string VariablesStamp = "variablesstamp";
+
+    /// <summary>The name of a scoped version row in <c>meta.CacheVersion</c> (<c>Grp</c> is 32 characters): two letters for the group, then
+    /// <c>@t</c> and the table id or <c>@a</c> and the app id, e.g. <c>fl@t1234</c>. The sign is what keeps these rows out of the general
+    /// read of a tenant's versions (a row per table ever written would otherwise be read on every request); they are read by name, for the
+    /// tables and apps one answer depends on.</summary>
+    public const char ScopeSign = '@';
+
+    /// <summary>The groups whose writes can be scoped to tables, and their scoped row prefixes.</summary>
+    public static readonly IReadOnlyDictionary<string, string> TableScoped = new Dictionary<string, string>(StringComparer.Ordinal)
+    {
+        [Fields] = "fl", [Tables] = "tb", [Relationships] = "rl", [Access] = "ac",
+    };
+
+    /// <summary>The groups whose writes can be scoped to an app, and their scoped row prefixes.</summary>
+    public static readonly IReadOnlyDictionary<string, string> AppScoped = new Dictionary<string, string>(StringComparer.Ordinal)
+    {
+        [Apps] = "ap", [Variables] = "vr",
+    };
+
+    /// <summary>The tenant-wide stand-in that moves with an unscoped write to the group, or null when the group has none.</summary>
+    public static string? StampOf(string group) => group switch
+    {
+        Fields => FieldsStamp,
+        Tables => TablesStamp,
+        Relationships => RelationshipsStamp,
+        Apps => AppsStamp,
+        Variables => VariablesStamp,
+        Access => AccessStamp,
+        _ => null,
+    };
+
+    /// <summary>The scoped version rows a write to <paramref name="group"/> with this scope moves; empty when the group cannot be scoped
+    /// that way (the caller then writes without a scope).</summary>
+    public static IReadOnlyList<string> ScopedRows(string group, CacheScope scope)
+    {
+        var rows = new List<string>();
+        if (TableScoped.TryGetValue(group, out var tablePrefix) && scope.TableIds is { } tables)
+            rows.AddRange(tables.Distinct().Select(id => TableRow(tablePrefix, id)));
+        if (AppScoped.TryGetValue(group, out var appPrefix) && scope.AppIds is { } apps)
+            rows.AddRange(apps.Distinct().Select(id => AppRow(appPrefix, id)));
+        return rows;
+    }
+
+    public static string TableRow(string prefix, long tableId) => $"{prefix}{ScopeSign}t{tableId}";
+    public static string AppRow(string prefix, long appId) => $"{prefix}{ScopeSign}a{appId}";
+
+    /// <summary>Every scoped row one table's answers depend on.</summary>
+    public static IEnumerable<string> RowsOfTable(long tableId) => TableScoped.Values.Select(p => TableRow(p, tableId));
+
+    /// <summary>Every scoped row one app's answers depend on.</summary>
+    public static IEnumerable<string> RowsOfApp(long appId) => AppScoped.Values.Select(p => AppRow(p, appId));
+
     /// <summary>The app id behind a table, report or app public id. A public id never moves to another app, so only a delete changes it.
     /// Not part of the version stamp of the report result cache (see MetadataCache.OutsideVersionStamp).</summary>
     public const string Ids = "ids";

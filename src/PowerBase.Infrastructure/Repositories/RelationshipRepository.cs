@@ -56,11 +56,16 @@ public class RelationshipRepository : TenantRepositoryBase, IRelationshipReposit
         _cache = cache;
     }
 
-    private void RelationshipsChanging() => _cache?.Invalidate(QueryContext.TenantId, MetadataCacheGroups.Relationships);
+    /// <summary>Drops the cached relationships of this tenant, BEFORE the write. A relationship joins two tables (its reference field is on the
+    /// child, what it looks up and rolls up lives on both), so the write is scoped to those two: the cached report answers that read other
+    /// tables keep their keys (see <see cref="CacheScope"/>). No scope (an ordinary write) when the tables are not known.</summary>
+    private void RelationshipsChanging(Relationship? rel = null) =>
+        _cache?.Invalidate(QueryContext.TenantId, MetadataCacheGroups.Relationships,
+            rel is { ParentTableId: > 0, ChildTableId: > 0 } ? CacheScope.Tables(rel.ParentTableId, rel.ChildTableId) : default);
 
     public async Task<(long Id, Guid PublicId)> CreateAsync(Relationship rel, CancellationToken ct = default)
     {
-        RelationshipsChanging();
+        RelationshipsChanging(rel);
         await using var connection = await ConnectionFactory.CreateAsync(ct);
         var row = await connection.QuerySingleAsync(
             new CommandDefinition(InsertSql, new
@@ -80,7 +85,7 @@ public class RelationshipRepository : TenantRepositoryBase, IRelationshipReposit
 
     public async Task UpdateProxyFieldAsync(long id, long? proxyFieldId, CancellationToken ct = default)
     {
-        RelationshipsChanging();
+        RelationshipsChanging(await GetByIdAsync(id, ct));
         await using var connection = await ConnectionFactory.CreateAsync(ct);
         await connection.ExecuteAsync(
             new CommandDefinition(UpdateProxyFieldSql, new { id, proxyFieldId, modifiedBy = QueryContext.UserId }, cancellationToken: ct));
@@ -88,7 +93,7 @@ public class RelationshipRepository : TenantRepositoryBase, IRelationshipReposit
 
     public async Task UpdateReferenceFieldAsync(long id, long referenceFieldId, int referenceFid, CancellationToken ct = default)
     {
-        RelationshipsChanging();
+        RelationshipsChanging(await GetByIdAsync(id, ct));
         await using var connection = await ConnectionFactory.CreateAsync(ct);
         await connection.ExecuteAsync(
             new CommandDefinition(UpdateReferenceFieldSql, new { id, referenceFieldId, referenceFid, modifiedBy = QueryContext.UserId }, cancellationToken: ct));
@@ -96,7 +101,7 @@ public class RelationshipRepository : TenantRepositoryBase, IRelationshipReposit
 
     public async Task UpdateDisplayKeyFieldAsync(long id, long? displayKeyFieldId, CancellationToken ct = default)
     {
-        RelationshipsChanging();
+        RelationshipsChanging(await GetByIdAsync(id, ct));
         await using var connection = await ConnectionFactory.CreateAsync(ct);
         await connection.ExecuteAsync(
             new CommandDefinition(UpdateDisplayKeyFieldSql, new { id, displayKeyFieldId, modifiedBy = QueryContext.UserId }, cancellationToken: ct));
@@ -140,7 +145,7 @@ public class RelationshipRepository : TenantRepositoryBase, IRelationshipReposit
 
     public async Task<int> SoftDeleteAsync(Guid publicId, CancellationToken ct = default)
     {
-        RelationshipsChanging();
+        RelationshipsChanging(await GetByPublicIdAsync(publicId, ct));
         await using var connection = await ConnectionFactory.CreateAsync(ct);
         return await connection.ExecuteAsync(
             new CommandDefinition(SoftDeleteSql, new { publicId, deletedBy = QueryContext.UserId }, cancellationToken: ct));

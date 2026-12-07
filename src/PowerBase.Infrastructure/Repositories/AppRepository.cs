@@ -243,7 +243,21 @@ public class AppRepository : TenantRepositoryBase, IAppRepository
     private const string AppsCacheGroup = MetadataCacheGroups.Apps;
 
     /// <summary>Drops the cached apps of this tenant. Called BEFORE each write below (see <see cref="IMetadataCache.Invalidate"/>).</summary>
-    private void AppsChanging(bool inTransaction = false) => _cache.Invalidate(QueryContext.TenantId, AppsCacheGroup, inTransaction);
+    /// <remarks>A write that knows its app says so: the cached report answers that read tables of other apps keep their keys (see
+    /// <see cref="CacheScope"/>). Without it (<c>default</c>: an app being created, or one that was not found) every cached answer of the
+    /// tenant leaves, as before.</remarks>
+    private void AppsChanging(CacheScope scope = default, bool inTransaction = false) =>
+        _cache.Invalidate(QueryContext.TenantId, AppsCacheGroup, scope, inTransaction);
+
+    private static CacheScope AppScope(long appId) => appId > 0 ? CacheScope.App(appId) : default;
+
+    /// <summary>The scope of a write to the app with this public id; no scope (an ordinary write) when there is no such app. Read BEFORE the
+    /// write drops the Ids group (a delete does).</summary>
+    private async Task<CacheScope> ScopeOfAsync(Guid publicId, CancellationToken ct)
+    {
+        try { return AppScope(await GetIdByPublicIdAsync(publicId, ct)); }
+        catch (NotFoundException) { return default; }
+    }
 
     public async Task<App> GetByPublicIdAsync(Guid publicId, CancellationToken ct = default)
     {
@@ -334,7 +348,7 @@ public class AppRepository : TenantRepositoryBase, IAppRepository
 
     public async Task<(Guid PublicId, long Id)> CreateAsync(App app, System.Data.IDbTransaction? transaction = null, CancellationToken ct = default)
     {
-        AppsChanging(transaction is not null);
+        AppsChanging(inTransaction: transaction is not null);
         var parameters = new
         {
             ownerId = app.OwnerId,
@@ -431,7 +445,7 @@ public class AppRepository : TenantRepositoryBase, IAppRepository
 
     public async Task SetDefaultRoleAsync(long appId, long roleId, System.Data.IDbTransaction? transaction = null, CancellationToken ct = default)
     {
-        AppsChanging(transaction is not null);
+        AppsChanging(AppScope(appId), transaction is not null);
         var parameters = new { appId, roleId };
         if (transaction is not null)
         {
@@ -451,7 +465,7 @@ public class AppRepository : TenantRepositoryBase, IAppRepository
 
     public async Task<int> UpdateAsync(Guid publicId, string name, string? description, string? icon, string? color, string? formatting, string? securityOptions, bool isEncrypted, CancellationToken ct = default)
     {
-        AppsChanging();
+        AppsChanging(await ScopeOfAsync(publicId, ct));
         await using var connection = await ConnectionFactory.CreateAsync(ct);
         return await connection.ExecuteAsync(
             new CommandDefinition(UpdateSql, new
@@ -463,7 +477,7 @@ public class AppRepository : TenantRepositoryBase, IAppRepository
 
     public async Task<int> UpdateBrandingAsync(Guid publicId, string? branding, string? layoutSettings, CancellationToken ct = default)
     {
-        AppsChanging();
+        AppsChanging(await ScopeOfAsync(publicId, ct));
         await using var connection = await ConnectionFactory.CreateAsync(ct);
         return await connection.ExecuteAsync(
             new CommandDefinition(UpdateBrandingSql, new
@@ -475,7 +489,7 @@ public class AppRepository : TenantRepositoryBase, IAppRepository
 
     public async Task<int> UpdateTimeZoneAsync(Guid publicId, string timeZoneId, CancellationToken ct = default)
     {
-        AppsChanging();
+        AppsChanging(await ScopeOfAsync(publicId, ct));
         await using var connection = await ConnectionFactory.CreateAsync(ct);
         return await connection.ExecuteAsync(
             new CommandDefinition(UpdateTimeZoneSql, new { publicId, timeZoneId, modifiedBy = QueryContext.UserId }, cancellationToken: ct));
@@ -510,8 +524,9 @@ public class AppRepository : TenantRepositoryBase, IAppRepository
 
     public async Task DeleteAsync(Guid publicId, CancellationToken ct = default)
     {
+        var scope = await ScopeOfAsync(publicId, ct);   // before the Ids group is dropped
         _cache.Invalidate(QueryContext.TenantId, MetadataCacheGroups.Ids);
-        AppsChanging();
+        AppsChanging(scope);
         await using var connection = await ConnectionFactory.CreateAsync(ct);
         var affected = await connection.ExecuteAsync(
             new CommandDefinition(SoftDeleteSql, new { publicId, modifiedBy = QueryContext.UserId }, cancellationToken: ct));
@@ -550,8 +565,9 @@ public class AppRepository : TenantRepositoryBase, IAppRepository
               WHERE Id = @TableId AND AppId = @appId
               """;
 
-        AppsChanging();
-        _cache.Invalidate(QueryContext.TenantId, MetadataCacheGroups.Tables); // QB table ids are on the cached tables
+        AppsChanging(AppScope(appId));
+        // QB table ids are on the cached tables
+        _cache.Invalidate(QueryContext.TenantId, MetadataCacheGroups.Tables, CacheScope.Tables(tables.Select(t => t.TableId).Where(id => id > 0).ToArray()));
         await using var connection = await ConnectionFactory.CreateAsync(ct);
         await connection.ExecuteAsync(new CommandDefinition(appSql, new { appId, qbAppId, qbAppLogicalId }, cancellationToken: ct));
         foreach (var t in tables)
