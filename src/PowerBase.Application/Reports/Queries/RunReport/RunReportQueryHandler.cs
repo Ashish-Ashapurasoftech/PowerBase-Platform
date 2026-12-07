@@ -2051,6 +2051,8 @@ public class RunReportQueryHandler
             _ => null,
         };
         if (resolved is null) return cond;
+        // The answer now depends on today's date: the result cache keeps it only for its short time.
+        ReportReadScope.MarkShortLived();
         return new FilterCondition
         {
             FieldId = cond.FieldId, Operator = cond.Operator, SubField = cond.SubField,
@@ -2070,6 +2072,8 @@ public class RunReportQueryHandler
         var isDuring = string.Equals(cond.Operator, "during", StringComparison.OrdinalIgnoreCase);
         var isNotDuring = string.Equals(cond.Operator, "notDuring", StringComparison.OrdinalIgnoreCase);
         if (!isDuring && !isNotDuring) return null;
+        // A range around today's date: the result cache keeps the answer only for its short time.
+        ReportReadScope.MarkShortLived();
 
         var (count, unit) = ParseDuringValue(cond.Value);
         var (start, end) = ComputeDuringRange(cond.ValueMode, count, unit, today);

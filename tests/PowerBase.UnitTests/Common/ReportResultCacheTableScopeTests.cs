@@ -25,8 +25,9 @@ namespace PowerBase.UnitTests.Common;
 /// (or one it started to read) drops it, a write a moment ago keeps it from being stored, and a run that cannot be tied to tables is never kept.
 /// </summary>
 [Collection("ReportResultCache")]   // the learned lists, the not-cacheable list and the circuit are process-wide
-public class ReportResultCacheTableScopeTests
+public class ReportResultCacheTableScopeTests : IDisposable
 {
+    public void Dispose() => ReportResultCache.ResetForTests();   // a test that moved the clock must not leave it moved
     private static readonly Guid Report = Guid.Parse("00000000-0000-0000-0000-0000000000a1");
     private const string Shape = "list|all";
 
@@ -36,7 +37,25 @@ public class ReportResultCacheTableScopeTests
         public Task<SqlConnection> CreateAsync(CancellationToken ct = default) => throw new InvalidOperationException("no database in this test");
     }
 
-    private readonly MemoryDistributedCache _redis = new(Options.Create(new MemoryDistributedCacheOptions()));
+    /// <summary>A Redis stand-in that also remembers how long each entry was asked to live.</summary>
+    private sealed class RecordingCache(IDistributedCache inner) : IDistributedCache
+    {
+        public System.Collections.Concurrent.ConcurrentDictionary<string, TimeSpan?> Lifetimes { get; } = new();
+        public byte[]? Get(string key) => inner.Get(key);
+        public Task<byte[]?> GetAsync(string key, CancellationToken token = default) => inner.GetAsync(key, token);
+        public void Refresh(string key) => inner.Refresh(key);
+        public Task RefreshAsync(string key, CancellationToken token = default) => inner.RefreshAsync(key, token);
+        public void Remove(string key) => inner.Remove(key);
+        public Task RemoveAsync(string key, CancellationToken token = default) => inner.RemoveAsync(key, token);
+        public void Set(string key, byte[] value, DistributedCacheEntryOptions options) { Lifetimes[key] = options.AbsoluteExpirationRelativeToNow; inner.Set(key, value, options); }
+        public Task SetAsync(string key, byte[] value, DistributedCacheEntryOptions options, CancellationToken token = default)
+        {
+            Lifetimes[key] = options.AbsoluteExpirationRelativeToNow;
+            return inner.SetAsync(key, value, options, token);
+        }
+    }
+
+    private readonly RecordingCache _redis = new(new MemoryDistributedCache(Options.Create(new MemoryDistributedCacheOptions())));
     private readonly Dictionary<string, string> _lastWrite = new() { ["data.t_1"] = "2026-12-03 10:00:00.000", ["data.t_2"] = "2026-12-03 10:00:00.000", ["data.t_3"] = "2026-12-03 10:00:00.000" };
     private long _ageMs = 60_000;
 
@@ -46,7 +65,8 @@ public class ReportResultCacheTableScopeTests
         SqlReadTracker.Start();
     }
 
-    private ReportResultCache Cache(int quarantineMs = 1500, string scope = ResultCacheOptions.TableScope, long tenant = 45, long user = 7, string stamp = "fields=1", string reportType = "Table")
+    private ReportResultCache Cache(int quarantineMs = 1500, string scope = ResultCacheOptions.TableScope, long tenant = 45, long user = 7, string stamp = "fields=1", string reportType = "Table",
+        int ttlSeconds = 60, int stableTtlSeconds = 60)
     {
         var qc = Substitute.For<IQueryContext>();
         qc.TenantId.Returns(tenant);
@@ -54,7 +74,7 @@ public class ReportResultCacheTableScopeTests
         var metadata = Substitute.For<IMetadataCache>();
         metadata.VersionStampAsync(Arg.Any<long>()).Returns(stamp);
         var config = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?> { ["ReadReplica:Enabled"] = "false" }).Build();
-        return new ReportResultCache(new Tenant(), qc, metadata, new ResultCacheOptions { Enabled = true, Scope = scope, WriteQuarantineMs = quarantineMs },
+        return new ReportResultCache(new Tenant(), qc, metadata, new ResultCacheOptions { Enabled = true, Scope = scope, WriteQuarantineMs = quarantineMs, TtlSeconds = ttlSeconds, StableTtlSeconds = stableTtlSeconds },
             config, NullLogger<ReportResultCache>.Instance, Reports(reportType), _redis)
         {
             TableVersionProbe = (tables, _) => Task.FromResult<TableVersions?>(ReportResultCache.Combine(tables,
@@ -377,6 +397,109 @@ public class ReportResultCacheTableScopeTests
         var cache = Cache();
         cache.MarkNotCacheable(Report);
         (await cache.LookupAsync(Report, "q", Shape)).Should().Be(ReportResultLookup.None);
+    }
+
+    // ---- how long a stored answer lives -------------------------------------------------------------------------------------------
+
+    private static void ClockAt(int hour, int minute, int second) =>
+        ReportResultCache.Clock = () => new DateTime(2026, 12, 4, hour, minute, second, DateTimeKind.Utc);
+
+    /// <summary>Learns the tables of a question with a first run, then runs it again as the controller does and stores that answer;
+    /// <paramref name="inRun"/> is what the run does inside its read scope. Returns the key the answer was stored under.</summary>
+    private async Task<string> StoredKeyAsync(ReportResultCache cache, Action? inRun = null)
+    {
+        await RunAsync(cache, "q", "data.t_1");
+        var lookup = await cache.LookupAsync(Report, "q", Shape);
+        using (ReportReadScope.Begin())
+        {
+            ReportReadScope.Note("data.t_1");
+            inRun?.Invoke();
+            cache.Store(lookup, "{\"rows\":1}"u8.ToArray());
+        }
+        lookup.Key.Should().NotBeNull();
+        await StoredAsync(lookup.Key!);
+        return lookup.Key!;
+    }
+
+    [Fact]
+    public async Task An_answer_with_nothing_time_based_is_kept_for_the_stable_time()
+    {
+        ClockAt(10, 0, 0);
+        var key = await StoredKeyAsync(Cache(ttlSeconds: 60, stableTtlSeconds: 300));
+        _redis.Lifetimes[key].Should().Be(TimeSpan.FromSeconds(300));
+    }
+
+    [Fact]
+    public async Task An_answer_that_read_the_clock_keeps_the_short_time()
+    {
+        ClockAt(10, 0, 0);
+        var key = await StoredKeyAsync(Cache(ttlSeconds: 60, stableTtlSeconds: 300), inRun: ReportReadScope.MarkShortLived);
+        _redis.Lifetimes[key].Should().Be(TimeSpan.FromSeconds(60));
+    }
+
+    [Theory]
+    [InlineData(10, 0, 0, 300)]    // plenty of the day left
+    [InlineData(23, 55, 0, 300)]   // exactly the stable time left
+    [InlineData(23, 58, 0, 120)]   // the stable time would cross midnight: cut at midnight
+    [InlineData(23, 59, 59, 1)]
+    public async Task The_stable_time_never_goes_past_the_next_utc_midnight(int hour, int minute, int second, int expectedSeconds)
+    {
+        ClockAt(hour, minute, second);
+        var key = await StoredKeyAsync(Cache(ttlSeconds: 60, stableTtlSeconds: 300));
+        _redis.Lifetimes[key].Should().Be(TimeSpan.FromSeconds(expectedSeconds));
+    }
+
+    [Fact]
+    public async Task The_short_time_is_not_cut_at_midnight()
+    {
+        ClockAt(23, 59, 50);
+        var key = await StoredKeyAsync(Cache(ttlSeconds: 60, stableTtlSeconds: 300), inRun: ReportReadScope.MarkShortLived);
+        _redis.Lifetimes[key].Should().Be(TimeSpan.FromSeconds(60));   // as before: the short time is what it always was
+    }
+
+    // The app settings decide both times: no ceiling in code (1800 = 30 min, 3600 = 1 hour, 86400 = a day), only a floor of 1 s.
+    [Theory]
+    [InlineData(1800, 1800)]
+    [InlineData(3600, 3600)]
+    [InlineData(86_400, 86_400)]
+    [InlineData(10, 10)]    // shorter than the short time: used as set, the two settings are not tied together
+    [InlineData(0, 1)]      // floor
+    [InlineData(-5, 1)]
+    public async Task The_stable_time_is_what_the_app_setting_says(int configured, int expectedSeconds)
+    {
+        ClockAt(0, 0, 0);   // right after midnight, so the midnight cut cannot be what is measured
+        var key = await StoredKeyAsync(Cache(ttlSeconds: 60, stableTtlSeconds: configured));
+        _redis.Lifetimes[key].Should().Be(TimeSpan.FromSeconds(expectedSeconds));
+    }
+
+    [Theory]
+    [InlineData(300, 300)]   // above the old 60 s ceiling
+    [InlineData(1800, 1800)]
+    [InlineData(10, 10)]
+    [InlineData(0, 1)]
+    public async Task The_short_time_is_what_the_app_setting_says(int configured, int expectedSeconds)
+    {
+        ClockAt(10, 0, 0);
+        var key = await StoredKeyAsync(Cache(ttlSeconds: configured, stableTtlSeconds: 3600), inRun: ReportReadScope.MarkShortLived);
+        _redis.Lifetimes[key].Should().Be(TimeSpan.FromSeconds(expectedSeconds));
+    }
+
+    [Fact]
+    public async Task A_long_stable_time_is_still_cut_at_the_next_utc_midnight()
+    {
+        ClockAt(23, 30, 0);   // 30 minutes of the day left, the setting says 1 hour
+        var key = await StoredKeyAsync(Cache(ttlSeconds: 60, stableTtlSeconds: 3600));
+        _redis.Lifetimes[key].Should().Be(TimeSpan.FromMinutes(30));
+    }
+
+    [Fact]
+    public async Task Tenant_scope_keeps_the_short_time_whatever_the_stable_time_says()
+    {
+        ClockAt(10, 0, 0);
+        var cache = Cache(scope: ResultCacheOptions.TenantScope, ttlSeconds: 90, stableTtlSeconds: 3600);
+        cache.Store(new ReportResultLookup("rr:t45:u7:d1:r1:hash", null, null, null), "{\"rows\":1}"u8.ToArray());
+        await StoredAsync("rr:t45:u7:d1:r1:hash");
+        _redis.Lifetimes["rr:t45:u7:d1:r1:hash"].Should().Be(TimeSpan.FromSeconds(90));
     }
 
     // ---- against a real SQL Server (POWERBASE_TEST_SQL_CONNECTION) --------------------------------------------------------------------

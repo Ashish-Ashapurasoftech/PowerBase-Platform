@@ -8,8 +8,8 @@ internal static class DateFunctions
 {
     public static void Register(FunctionRegistry r)
     {
-        r.Add(Fn.Nullary("Today", FormulaType.Date, opt => FormulaValue.Date(opt.Today)));
-        r.Add(Fn.Nullary("Now", FormulaType.DateTime, opt => FormulaValue.DateTime(opt.UtcNow)));
+        r.Add(Fn.Nullary("Today", FormulaType.Date, opt => { EvaluationOptions.ClockRead(); return FormulaValue.Date(opt.Today); }));
+        r.Add(Fn.Nullary("Now", FormulaType.DateTime, opt => { EvaluationOptions.ClockRead(); return FormulaValue.DateTime(opt.UtcNow); }));
 
         r.Add(Fn.Exact("Year", FormulaType.Number, new[] { P.DateLike }, (a, o) => Part(a[0], o.TimeZone, d => d.Year)));
         r.Add(Fn.Exact("Month", FormulaType.Number, new[] { P.DateLike }, (a, o) => Part(a[0], o.TimeZone, d => d.Month)));
