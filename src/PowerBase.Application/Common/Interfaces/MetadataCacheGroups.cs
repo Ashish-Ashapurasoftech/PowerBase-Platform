@@ -12,6 +12,12 @@ public static class MetadataCacheGroups
     /// field access, record rules, report visibility. One group, so a change to any of them clears all of them.</summary>
     public const string Access = "access";
 
+    /// <summary>The part of <see cref="Access"/> that cached report answers are keyed on. It moves with every <see cref="Access"/> write
+    /// except a report-definition write (<see cref="IMetadataCache.InvalidateReportDefinitions"/>): a report answer carries its own
+    /// report's last-modified time in its key, so creating or editing one report must not drop the answers of every other report of the
+    /// tenant. It has no entries of its own; <see cref="Access"/> itself is left out of the stamp (see MetadataCache.OutsideVersionStamp).</summary>
+    public const string AccessStamp = "accessstamp";
+
     /// <summary>The app id behind a table, report or app public id. A public id never moves to another app, so only a delete changes it.</summary>
     public const string Ids = "ids";
 

@@ -16,6 +16,15 @@ public interface IMetadataCache
     /// Call it BEFORE the write.</summary>
     void Invalidate(long tenantId, string group, bool inTransaction = false);
 
+    /// <summary>A write to a report's own row or visibility (create, edit, delete, default flag, form override, report roles). Drops every
+    /// <see cref="MetadataCacheGroups.Access"/> entry exactly like <see cref="Invalidate"/> (the cached copies of the report, who may see it,
+    /// the first visible report of a table), but does NOT move <see cref="VersionStampAsync"/>: a cached answer is keyed on its report's
+    /// last-modified time, so only that report's answers are left behind and every other report keeps its cached pages. Only for writes whose
+    /// SQL sets <c>meta.Report.ModifiedOn</c> (or that change no answer, like report roles); anything else that edits a report
+    /// (field cleanup, import, ...) keeps calling <see cref="Invalidate"/> on <see cref="MetadataCacheGroups.Access"/>. Call it BEFORE the
+    /// write. An implementation without a stamp falls back to dropping the whole Access group.</summary>
+    void InvalidateReportDefinitions(long tenantId, bool inTransaction = false) => Invalidate(tenantId, MetadataCacheGroups.Access, inTransaction);
+
     /// <summary>Drops everything cached for the tenant — for changes made outside the application's repositories.</summary>
     void FlushTenant(long tenantId);
 

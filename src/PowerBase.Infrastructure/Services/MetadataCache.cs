@@ -43,12 +43,20 @@ public sealed class MetadataCache : IMetadataCache
 
     private static readonly string[] TenantGroups =
         [MetadataCacheGroups.Fields, MetadataCacheGroups.Tables, MetadataCacheGroups.Apps, MetadataCacheGroups.Relationships, MetadataCacheGroups.Access, MetadataCacheGroups.Ids,
-         MetadataCacheGroups.Forms, MetadataCacheGroups.Variables, MetadataCacheGroups.FieldTypes, MetadataCacheGroups.ConnectedTables, MetadataCacheGroups.ImportRuns];
+         MetadataCacheGroups.Forms, MetadataCacheGroups.Variables, MetadataCacheGroups.FieldTypes, MetadataCacheGroups.ConnectedTables, MetadataCacheGroups.ImportRuns,
+         MetadataCacheGroups.AccessStamp];
 
     /// <summary>Groups that no report, form or permission answer depends on. Their writes must not move <see cref="VersionStampAsync"/>,
     /// which is part of every result-cache key: a scheduled import creating a run every few minutes would otherwise drop every cached
     /// report answer of the tenant each time.</summary>
-    private static readonly HashSet<string> OutsideVersionStamp = new(StringComparer.Ordinal) { MetadataCacheGroups.ImportRuns };
+    /// <remarks>Access is out too, and <see cref="MetadataCacheGroups.AccessStamp"/> stands in for it: Access is bumped by every report
+    /// definition write (create, edit, delete) to drop the cached copies of the report, and a report answer is keyed on its own report's
+    /// last-modified time, so one report edit must not move the stamp of every other report. <see cref="Invalidate"/> bumps AccessStamp with
+    /// Access, so every other Access write (roles, permissions, field access, record rules) still moves the stamp as before.</remarks>
+    private static readonly HashSet<string> OutsideVersionStamp = new(StringComparer.Ordinal)
+    {
+        MetadataCacheGroups.ImportRuns, MetadataCacheGroups.Access,
+    };
     private static readonly string[] GlobalGroups =
         [MetadataCacheGroups.UserPermissions, MetadataCacheGroups.Sessions, MetadataCacheGroups.Users, MetadataCacheGroups.Tenants,
          MetadataCacheGroups.UserTokens];
@@ -361,6 +369,20 @@ public sealed class MetadataCache : IMetadataCache
     public void Invalidate(long tenantId, string group, bool inTransaction = false)
     {
         if (!_options.Enabled) return;
+        InvalidateGroup(tenantId, group, inTransaction);
+        // What the result cache's stamp stands on for Access (the group itself is outside the stamp, see OutsideVersionStamp).
+        if (group == MetadataCacheGroups.Access) InvalidateGroup(tenantId, MetadataCacheGroups.AccessStamp, inTransaction);
+    }
+
+    public void InvalidateReportDefinitions(long tenantId, bool inTransaction = false)
+    {
+        if (!_options.Enabled) return;
+        // The cached entries go like for any Access write; the stamp stays where it is (the answers are keyed on the report's own row).
+        InvalidateGroup(tenantId, MetadataCacheGroups.Access, inTransaction);
+    }
+
+    private void InvalidateGroup(long tenantId, string group, bool inTransaction)
+    {
         InvalidateLocal(tenantId, group, inTransaction);
         // Every other instance: the shared version moves now (before the write), so they stop caching the group on their next request.
         if (_versions is not null && !_versions.Bump(tenantId, group) && _l2 is not null)

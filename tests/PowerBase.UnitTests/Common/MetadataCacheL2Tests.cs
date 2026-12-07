@@ -349,7 +349,11 @@ public class MetadataCacheL2Tests
         var before = await Stamp();
         before.Should().NotBeNull();
 
-        versions.Rows["access"] = (6, 60_000);   // a role permission changed (long enough ago to be settled)
+        versions.Rows[MetadataCacheGroups.Access] = (6, 100);   // a report was created or edited: Access drops its entries but is not part of the stamp,
+        (await Stamp()).Should().Be(before);                    // not even while it has just moved (a report write is no reason to stop caching answers)
+
+        versions.Rows[MetadataCacheGroups.Access] = (6, 60_000);
+        versions.Rows[MetadataCacheGroups.AccessStamp] = (1, 60_000);   // a role permission changed (long enough ago to be settled)
         var afterRoleChange = await Stamp();
         afterRoleChange.Should().NotBe(before);
 

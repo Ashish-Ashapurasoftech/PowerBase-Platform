@@ -147,16 +147,19 @@ public sealed partial class ReportResultCache : TenantRepositoryBase, IReportRes
         var stamp = await _metadata.VersionStampAsync(QueryContext.TenantId);
         if (stamp is null) { CacheMetrics.ResultCache("skip-versions"); return ReportResultLookup.None; }
 
-        if (shape is not null && TableScopeActive)
+        // The report's own row is part of the question: a write to one report moves only ITS key (the tenant stamp no longer moves for it, see
+        // IMetadataCache.InvalidateReportDefinitions), so creating or editing a report leaves every other report's cached pages alone. The same
+        // read is the visibility check a cached answer must not skip: report roles are not in the stamp. The entry is a cached one, and
+        // the run reads the same one right after.
+        var report = await _reports.GetVisibleReportAsync(reportPublicId, ct);
+        if (report is null) return ReportResultLookup.None;
+        stamp = string.Concat(stamp, "|r", ReportStampOf(report));
+
+        if (shape is not null && TableScopeActive && report.ReportType == "Table")
         {
-            var report = await _reports.GetVisibleReportAsync(reportPublicId, ct);
-            if (report is null) return ReportResultLookup.None;
-            if (report.ReportType == "Table")
-            {
-                var scoped = await LookupByTablesAsync(reportPublicId, question, shape, stamp, ct);
-                if (scoped is not null) return scoped;
-                // Fall back to tenant scope if the database cannot report per-table write times.
-            }
+            var scoped = await LookupByTablesAsync(reportPublicId, question, shape, stamp, ct);
+            if (scoped is not null) return scoped;
+            // Fall back to tenant scope if the database cannot report per-table write times.
         }
 
         (long Dbts, bool Quiet) version;
@@ -375,6 +378,11 @@ public sealed partial class ReportResultCache : TenantRepositoryBase, IReportRes
     }
 
     // ---- keys --------------------------------------------------------------------------------------------------------------------
+
+    /// <summary>The report row's version as part of the question: its creation and last-modified times (every SQL that writes a report row
+    /// through the report repository sets ModifiedOn). Hashed with the rest, so it never shows in a key.</summary>
+    internal static string ReportStampOf(PowerBase.Domain.Entities.Report report) =>
+        string.Concat(report.CreatedOn.Ticks.ToString("x"), ".", (report.ModifiedOn?.Ticks ?? 0).ToString("x"));
 
     /// <summary>The only place a result key is built: tenant first, then user, the hashed versions and question (doc 23 §4).</summary>
     internal static string KeyFor(long tenantId, long userId, string stamp, long dbts, Guid reportPublicId, string question)
