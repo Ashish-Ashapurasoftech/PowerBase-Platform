@@ -240,7 +240,10 @@ public sealed partial class ReportResultCache : TenantRepositoryBase, IReportRes
         {
             var read = ReportReadScope.Current;
             // Nothing observed, or a statement could not be read: the answer cannot be tied to tables, so it is neither kept nor learned from.
-            if (read is null || read.Incomplete || read.Tables.Count == 0) { CacheMetrics.ResultCache("skip-read-set"); return; }
+            // skip-read-incomplete: a statement or a ready cached field could not be tied to tables (the reason goes to the Server-Timing header);
+            // skip-read-set: the run read no data table at all (answered from the search index, or nothing was observed).
+            if (read is { Incomplete: true }) { CacheMetrics.ResultCache("skip-read-incomplete", read.IncompleteReason); return; }
+            if (read is null || read.Tables.Count == 0) { CacheMetrics.ResultCache("skip-read-set"); return; }
             var seen = read.Tables;
             var known = lookup.Tables;
             if (known is null || !seen.All(t => known.Contains(t)))

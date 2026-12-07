@@ -186,6 +186,63 @@ public class ReportResultCacheTableScopeTests : IDisposable
         (await cache.LookupAsync(Report, "q", Shape)).Body.Should().BeNull("its own table was written");
     }
 
+    // ---- why an answer was not kept (Server-Timing: result-cache) ------------------------------------------------------------------
+
+    [Fact]
+    public async Task A_run_that_cannot_be_tied_to_tables_says_why_in_the_requests_cache_outcomes()
+    {
+        var stats = CacheRequestStats.Begin();
+        var cache = Cache();
+        await RunAsync(cache, "why-1", "data.t_1");                                // table-learn, then table-learned (the list is per report and shape)
+        var lookup = await cache.LookupAsync(Report, "why-2", Shape);              // the list is known now: a miss
+        using (ReportReadScope.Begin())
+        {
+            ReportReadScope.Note("data.t_1");
+            RuntimeFieldCacheStore.NoteReadTables([0L]);                           // a ready cached field that reads "any table"
+            cache.Store(lookup, "{\"rows\":1}"u8.ToArray());
+        }
+
+        stats.ResultOutcomes.Should().Be("table-learn,table-learned,miss,skip-read-incomplete:runtime-field-reads-any-table");
+    }
+
+    [Fact]
+    public async Task A_run_that_read_no_data_table_is_a_different_outcome_from_one_that_could_not_be_told()
+    {
+        var stats = CacheRequestStats.Begin();
+        var cache = Cache();
+        var lookup = await cache.LookupAsync(Report, "why-3", Shape);
+        using (ReportReadScope.Begin()) cache.Store(lookup, "{\"rows\":1}"u8.ToArray());   // answered from the search index: no table read
+
+        stats.ResultOutcomes.Should().Be("table-learn,skip-read-set");
+    }
+
+    [Fact]
+    public void Only_the_first_reason_a_read_set_was_marked_incomplete_is_kept()
+    {
+        using (ReportReadScope.Begin())
+        {
+            ReportReadScope.Current!.IncompleteReason.Should().BeNull();
+            ReportReadScope.Current.MarkIncomplete();
+            ReportReadScope.Current.IncompleteReason.Should().BeNull("no reason was given");
+            ReportReadScope.Current.MarkIncomplete("first");
+            ReportReadScope.Current.MarkIncomplete("second");
+            ReportReadScope.Current.IncompleteReason.Should().Be("first");
+        }
+    }
+
+    [Fact]
+    public void Read_ahead_outcomes_are_not_the_requests_and_the_header_carries_the_rest()
+    {
+        var stats = CacheRequestStats.Begin();
+        CacheMetrics.ResultCache("prefetch-stored");
+        stats.ResultOutcomes.Should().BeNull();
+
+        CacheMetrics.ResultCache("hit");
+        var timing = new ServerTiming();
+        PowerBase.API.Middleware.ServerTimingMiddleware.AddCacheEntries(timing, stats);
+        timing.ToHeaderValue().Should().Be("result-cache;dur=0.0;desc=\"hit\"");
+    }
+
     [Fact]
     public void A_read_set_can_be_marked_incomplete_and_a_new_scope_starts_complete()
     {

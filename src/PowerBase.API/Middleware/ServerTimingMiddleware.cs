@@ -66,6 +66,8 @@ public class ServerTimingMiddleware
             timing.Add("cache-l2", cache.L2Time, $"{cache.L2Hits}hit/{cache.L2Misses}miss");
         if (cache.SqlCount > 0)
             timing.Add("cache-sql", cache.SqlTime, cache.BypassCount > 0 ? $"{cache.SqlCount}({cache.BypassCount}bypass)" : cache.SqlCount.ToString(System.Globalization.CultureInfo.InvariantCulture));
+        // What the report result cache did (hit, miss, or why the answer was not kept): dur 0, the outcomes are in desc.
+        if (cache.ResultOutcomes is { } result) timing.Add("result-cache", TimeSpan.Zero, result);
         // Every SQL connection the request opened (cached reads and everything else): dur 0, the count is in desc.
         if (cache.TenantConnections + cache.ControlConnections > 0)
             timing.Add("db-conn", TimeSpan.Zero, $"{cache.TenantConnections}tenant/{cache.ControlConnections}control");

@@ -62,11 +62,17 @@ public static class CacheMetrics
     /// <summary>Report result cache outcome: hit, miss, skip-versions, skip-write-open, skip-down, error; and of the next-page prefetch:
     /// prefetch-stored (a page was read ahead), prefetch-joined (a request waited for a page being read ahead), prefetch-skip-busy; with
     /// ResultCache:Scope = Table: table-learn (table list not known yet), table-learned / table-grown (a run set or widened it),
-    /// skip-recent-write, skip-read-set (a run not tied to tables), skip-table-versions (database would not tell: tenant-wide key instead).</summary>
-    public static void ResultCache(string outcome)
+    /// skip-recent-write, skip-read-set (the run read no data table: answered from the search index), skip-read-incomplete (the tables it read could
+    /// not all be told: a statement SqlClient gave no text for, or a ready cached field that reads "any table"; the request's Server-Timing
+    /// <c>result-cache</c> entry names which), skip-table-versions (database would not tell: tenant-wide key instead).</summary>
+    /// <param name="detail">Why, for the request's own <c>Server-Timing</c> header only (the counters keep just the outcome).</param>
+    public static void ResultCache(string outcome, string? detail = null)
     {
         ResultCacheCounter.Add(1, new KeyValuePair<string, object?>("outcome", outcome));
         Totals.AddOrUpdate($"result:{outcome}", 1, (_, n) => n + 1);
+        // A read-ahead page is not part of the request that queued it.
+        if (!outcome.StartsWith("prefetch", StringComparison.Ordinal))
+            CacheRequestStats.ResultOutcome(detail is null ? outcome : $"{outcome}:{detail}");
     }
 
     public static void ResultCacheBytes(long bytes)
