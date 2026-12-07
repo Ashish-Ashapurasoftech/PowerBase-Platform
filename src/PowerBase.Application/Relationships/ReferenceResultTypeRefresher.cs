@@ -55,6 +55,10 @@ public static class ReferenceResultTypeRefresher
             settings.ResultTypeCode = wanted;
             await fieldRepo.UpdateSettingsAsync(reference.Id, RelationshipFieldFactory.Serialize(settings), ct);
             updated++;
+
+            // Lookups of this Reference show the key it holds (FieldValueTypes.OfLookupSource): keep them in step too.
+            var lookupType = wanted is nameof(Domain.Enums.FieldTypeCode.Number) ? nameof(Domain.Enums.FieldTypeCode.Reference) : wanted;
+            updated += await FieldValueTypes.RefreshLookupsOfAsync(reference, lookupType, relRepo, fieldRepo, ct);
         }
         return updated;
     }
