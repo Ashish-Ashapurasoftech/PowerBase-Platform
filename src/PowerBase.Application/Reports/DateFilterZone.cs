@@ -18,6 +18,11 @@ public static class DateFilterZone
     private const string DayFormat = "yyyy-MM-dd";
     private const string InstantFormat = "yyyy-MM-dd'T'HH:mm:ss'Z'";
 
+    // "2026-11-15T07:30", "2026-11-15 07:30:00", "2026-11-15T07:30:00.123": a date with a time and no Z or offset.
+    private static readonly System.Text.RegularExpressions.Regex ZoneLessDateTime = new(
+        @"^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d{1,7})?)?$",
+        System.Text.RegularExpressions.RegexOptions.Compiled | System.Text.RegularExpressions.RegexOptions.CultureInvariant);
+
     /// <summary>The same tree with every whole-day condition on a Date &amp; Time field replaced by the instants that bound that day in
     /// <paramref name="zone"/>. <paramref name="fieldsByFid"/> maps the condition's field id to its field; a condition on a field that is not
     /// in it is left alone.</summary>
@@ -54,6 +59,25 @@ public static class DateFilterZone
         if (!fields.TryGetValue(c.FieldId, out var field) || !IsInstantField(field)) return null;
         var op = c.Operator?.StartsWith("date_", StringComparison.Ordinal) == true ? c.Operator[5..] : c.Operator;
         if (op is not ("eq" or "ne" or "gt" or "gte" or "lt" or "lte")) return null;
+
+        // A date WITH a time and no zone ("2026-11-15T07:30:00", what the filter's date-time picker sends) is the wall clock the user
+        // picked, in the app's zone. It becomes the exact instant ("...Z") so the SQL builder and the search index, which read text
+        // without a zone as UTC, compare the right moment. Text that already carries Z or an offset is an instant and is left alone.
+        if (c.Operator is "eq" or "ne" or "gt" or "gte" or "lt" or "lte" && ZoneLessDateTime.IsMatch(c.Value.Trim())
+            && AppTimeZone.TryParseInstant(c.Value, zone, out var instant))
+            return new FilterGroup
+            {
+                Logic = "and",
+                Nodes = [new FilterNode
+                {
+                    Condition = new FilterCondition
+                    {
+                        FieldId = c.FieldId, Operator = c.Operator, Value = instant.ToString(InstantFormat, CultureInfo.InvariantCulture),
+                        ValueMode = "literal", ValueType = c.ValueType,
+                    },
+                }],
+            };
+
         if (!DateTime.TryParseExact(c.Value, DayFormat, CultureInfo.InvariantCulture, DateTimeStyles.None, out var day)) return null;
 
         var start = AppTimeZone.StartOfDayUtc(day, zone).ToString(InstantFormat, CultureInfo.InvariantCulture);

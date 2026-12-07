@@ -88,6 +88,47 @@ public class DateFilterZoneTests
     public void DateCreated_IsAnInstantToo() =>
         Leaves(Run(Tree(Created, "gte", "2026-11-15"), Eastern)).Should().Equal(("gte", "2026-11-15T05:00:00Z"));
 
+    // ---- a date WITH a time and no zone: the wall clock in the app's zone ----
+
+    [Theory]
+    [InlineData("eq", "2026-12-09T23:30:00", "2026-12-10T04:30:00Z")]    // Eastern winter: UTC-5, so late evening is the next UTC day
+    [InlineData("eq", "2026-12-09T23:30", "2026-12-10T04:30:00Z")]       // seconds optional
+    [InlineData("gte", "2026-12-09 23:30:00", "2026-12-10T04:30:00Z")]   // a space instead of the T
+    [InlineData("lt", "2026-07-01T09:00:00", "2026-07-01T13:00:00Z")]    // Eastern summer: UTC-4
+    [InlineData("ne", "2026-12-09T19:00:00", "2026-12-10T00:00:00Z")]
+    public void ADateTimeWithoutAZone_IsTheWallClockInTheAppZone(string op, string value, string expectedInstant) =>
+        Leaves(Run(Tree(Stamp, op, value), Eastern)).Should().Equal((op, expectedInstant));
+
+    [Fact]
+    public void ADateTimeWithoutAZone_InASouthernZone_IsTheDayBefore() =>
+        Leaves(Run(Tree(Stamp, "eq", "2026-12-04T08:00:00"), Sydney)).Should().Equal(("eq", "2026-12-03T21:00:00Z"));
+
+    [Fact]
+    public void ADateTimeWithoutAZone_OnDateCreated_IsConvertedToo() =>
+        Leaves(Run(Tree(Created, "gt", "2026-12-09T23:30:00"), Eastern)).Should().Equal(("gt", "2026-12-10T04:30:00Z"));
+
+    [Fact]
+    public void ADateTimeWithoutAZone_OnADateField_IsNeverConverted() =>
+        Leaves(Run(Tree(Day, "eq", "2026-12-09T23:30:00"), Eastern)).Should().Equal(("eq", "2026-12-09T23:30:00"));
+
+    [Fact]
+    public void ADateTimeWithoutAZone_InAUtcApp_IsLeftAsItIs()
+    {
+        var tree = Tree(Stamp, "eq", "2026-12-09T23:30:00");
+
+        DateFilterZone.ToInstants(tree, Fields, TimeZoneInfo.Utc).Should().BeSameAs(tree);
+    }
+
+    [Theory]
+    [InlineData("2026-12-09T23:30:00Z")]
+    [InlineData("2026-12-09T23:30:00+05:30")]
+    public void ADateTimeWithAZoneOrOffset_IsAlreadyAnInstant_AndIsLeftAlone(string value) =>
+        Leaves(Run(Tree(Stamp, "eq", value), Eastern)).Should().Equal(("eq", value));
+
+    [Fact]
+    public void ADateTimeWithoutAZone_UnderADateOperator_IsLeftAlone() =>
+        Leaves(Run(Tree(Stamp, "date_eq", "2026-12-09T23:30:00"), Eastern)).Should().Equal(("date_eq", "2026-12-09T23:30:00"));
+
     [Fact]
     public void ADateField_IsNeverConverted()
     {
