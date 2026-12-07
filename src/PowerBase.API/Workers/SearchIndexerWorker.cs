@@ -36,6 +36,8 @@ public class SearchIndexerWorker : BackgroundService
     private readonly bool _enabled;
     private readonly SearchPipelineState? _state;
     private DateTime _lastMissingQueueLogUtc = DateTime.MinValue;
+    /// <summary>Messages of the batch in hand that are settled already: lock renewal skips them (see <see cref="SettledMessages"/>).</summary>
+    private readonly SettledMessages _settledMessages = new();
 
     /// <summary>How long a table's slot map is trusted. Slots themselves never move once stored, and a field that was just added or
     /// switched on reloads the map as soon as a message or a database read names it, so this only bounds other metadata changes.
@@ -162,7 +164,7 @@ public class SearchIndexerWorker : BackgroundService
                 // rewrite) could outlast the lock, so its pages were never completed and the job never moved. Keep the locks while it runs.
                 using (var renewCts = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken))
                 {
-                    var renewal = KeepLocksAsync(messages, renewCts.Token);
+                    var renewal = KeepLocksAsync(messages, _settledMessages, (m, t) => _receiver.RenewMessageLockAsync(m, t), renewCts.Token);
                     try
                     {
                         await ProcessMessageBatchAsync(messages, stoppingToken);
@@ -171,6 +173,7 @@ public class SearchIndexerWorker : BackgroundService
                     {
                         renewCts.Cancel();
                         try { await renewal; } catch (OperationCanceledException) { }
+                        _settledMessages.Forget(messages);
                     }
                 }
             }
@@ -218,24 +221,30 @@ public class SearchIndexerWorker : BackgroundService
         catch { }
     }
 
-    /// <summary>Renews the batch's message locks before they run out, until cancelled (the batch is done). A message already settled
-    /// (or whose lock is gone) is dropped from the list; renewal stops after an hour so a hung batch is still redelivered.</summary>
-    private async Task KeepLocksAsync(IReadOnlyList<ServiceBusReceivedMessage> messages, CancellationToken ct)
+    /// <summary>Renews the batch's message locks before they run out, until cancelled (the batch is done). A message that is settled
+    /// (completed, dead-lettered or sent back, see <paramref name="settled"/>) is left alone: renewing it always fails, and the client logs
+    /// a warning for each failure. One whose renewal fails anyway (its lock is gone) is dropped from the list. Renewal stops after an
+    /// hour so a hung batch is still redelivered. <paramref name="renew"/> must update the message's LockedUntil.</summary>
+    internal static async Task KeepLocksAsync(IReadOnlyList<ServiceBusReceivedMessage> messages, SettledMessages settled,
+        Func<ServiceBusReceivedMessage, CancellationToken, Task> renew, CancellationToken ct)
     {
         var live = messages.ToList();
         var until = DateTimeOffset.UtcNow.AddHours(1);
-        while (live.Count > 0 && DateTimeOffset.UtcNow < until)
+        while (DateTimeOffset.UtcNow < until)
         {
+            live.RemoveAll(settled.IsSettled);
+            if (live.Count == 0) break;
             var soonest = live.Min(m => m.LockedUntil);
             var wait = soonest - DateTimeOffset.UtcNow - TimeSpan.FromSeconds(15);
             await Task.Delay(wait > TimeSpan.FromSeconds(1) ? wait : TimeSpan.FromSeconds(1), ct);
-            var due = live.Where(m => m.LockedUntil - DateTimeOffset.UtcNow < TimeSpan.FromSeconds(20)).ToList();
-            var lost = new System.Collections.Concurrent.ConcurrentBag<ServiceBusReceivedMessage>();
+            var due = live.Where(m => !settled.IsSettled(m) && m.LockedUntil - DateTimeOffset.UtcNow < TimeSpan.FromSeconds(20)).ToList();
+            var lost = new ConcurrentBag<ServiceBusReceivedMessage>();
             await Task.WhenAll(due.Select(async m =>
             {
-                try { await _receiver.RenewMessageLockAsync(m, ct); }   // updates m.LockedUntil
+                if (settled.IsSettled(m)) return;   // settled while this round was starting
+                try { await renew(m, ct); }
                 catch (OperationCanceledException) { throw; }
-                catch (Exception) { lost.Add(m); }                     // settled already, or the lock is gone
+                catch (Exception) { lost.Add(m); }  // the lock is gone
             }));
             foreach (var m in lost) live.Remove(m);
         }
@@ -346,9 +355,14 @@ public class SearchIndexerWorker : BackgroundService
 
         await Parallel.ForEachAsync(deferred, new ParallelOptions { MaxDegreeOfParallelism = 25, CancellationToken = ct }, async (message, token) =>
         {
-            try { await _receiver.CompleteMessageAsync(message, token); }
+            try
+            {
+                await _receiver.CompleteMessageAsync(message, token);
+                _settledMessages.Mark(message);
+            }
             catch (ServiceBusException ex) when (ex.Reason == ServiceBusFailureReason.MessageLockLost)
             {
+                _settledMessages.Mark(message);   // the lock is gone: nothing left to renew
                 _logger.LogWarning("Message lock lost for {MessageId} while sending it back; a copy is already queued, so it runs twice (harmless).", message.MessageId);
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
@@ -732,9 +746,11 @@ public class SearchIndexerWorker : BackgroundService
                 try
                 {
                     await _receiver.CompleteMessageAsync(sbMessage, ct);
+                    _settledMessages.Mark(sbMessage);
                 }
                 catch (ServiceBusException ex) when (ex.Reason == ServiceBusFailureReason.MessageLockLost)
                 {
+                    _settledMessages.Mark(sbMessage);   // the lock is gone: nothing left to renew
                     _logger.LogWarning("Message lock lost for {MessageId}; message will be redelivered.", sbMessage.MessageId);
                 }
                 catch (Exception ex)
@@ -767,10 +783,12 @@ public class SearchIndexerWorker : BackgroundService
         try
         {
             await _receiver.DeadLetterMessageAsync(message, reason, Truncate(description, 1000), ct);
+            _settledMessages.Mark(message);
             _state?.MarkDeadLettered();
         }
         catch (ServiceBusException ex) when (ex.Reason is ServiceBusFailureReason.MessageLockLost or ServiceBusFailureReason.MessageNotFound)
         {
+            _settledMessages.Mark(message);   // the lock is gone: nothing left to renew
             _logger.LogWarning("Could not dead-letter message {MessageId} ({Reason}): its lock was lost; the broker will redeliver it.", message.MessageId, reason);
         }
         catch (Exception ex)
