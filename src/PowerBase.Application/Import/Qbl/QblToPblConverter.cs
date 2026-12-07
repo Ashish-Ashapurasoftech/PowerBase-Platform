@@ -2964,6 +2964,8 @@ public static class QblToPblConverter
                 {
                     "Equals" or "Is" => "eq",
                     "IsTrue" => "eq",
+                    // "is false" (a checkbox not checked): = false, which the filter engine also matches on an empty checkbox.
+                    "IsFalse" => "eq",
                     "IsNot" or "NotEquals" => "ne",
                     "Contains" => "contains",
                     "DoesNotContain" => "notContains",
@@ -2979,7 +2981,7 @@ public static class QblToPblConverter
                     SourceColumnName = ResolveScalar(column, "Name") ?? columnRef,
                     SourceFid = column.SourceId,
                     Operator = mapped,
-                    Value = op == "IsTrue" ? "true" : value,
+                    Value = op == "IsTrue" ? "true" : op == "IsFalse" ? "false" : value,
                 });
             }
             connected.DataFilter = string.Join(connected.FilterLogic == "any" ? " or " : " and ", connected.FilterConditions.Select(c => $"{c.SourceColumnName} {c.Operator} {c.Value}"));

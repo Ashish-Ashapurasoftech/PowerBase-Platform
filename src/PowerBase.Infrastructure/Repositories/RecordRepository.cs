@@ -3300,6 +3300,17 @@ public class RecordRepository : TenantRepositoryBase, IRecordRepository
             }
         }
 
+        // A checkbox never set is empty (NULL), and Quickbase reads it as not checked: "= false" / "≠ true" match it too
+        // (Quickbase's "is false", e.g. an imported connected-table filter "DuplicateBSQ is false"); "= true" / "≠ false"
+        // stay checked only. Plain SQL "= 0" / "<> 1" would skip every empty checkbox.
+        if (isBooleanCol && string.IsNullOrWhiteSpace(cond.SubField) && cond.Operator is "eq" or "ne"
+            && formatVal(cond.Value) is bool checkedValue)
+        {
+            var wantsChecked = cond.Operator == "eq" ? checkedValue : !checkedValue;
+            p.Add(pname, true);
+            return wantsChecked ? $"{colExpr} = @{pname}" : $"({colExpr} IS NULL OR {colExpr} <> @{pname})";
+        }
+
         switch (cond.Operator)
         {
             case "eq":
