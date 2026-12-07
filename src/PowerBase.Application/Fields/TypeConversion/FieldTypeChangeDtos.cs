@@ -3,7 +3,7 @@ using PowerBase.Application.Fields.Queries.GetFieldUsage;
 namespace PowerBase.Application.Fields.TypeConversion;
 
 public sealed record FieldTypeChangeTargetDto(
-    string Code, string DisplayName, string Category, string? Icon, string Kind, string DataLoss);
+    string Code, string DisplayName, string Category, string? Icon, string Kind, string DataLoss, string? BlockedReason = null);
 
 public sealed record FieldTypeChangeTargetsDto(
     string CurrentTypeCode,
