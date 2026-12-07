@@ -27,10 +27,18 @@ public sealed class SearchOutboxOptions
     /// <summary>A field job whose progress has not moved for this long is re-sent from where it stopped (its page was lost or dead-lettered).
     /// Every page moves it, so only a job that really stopped waits this long; a duplicate run is harmless and stops at the next page.</summary>
     public int FieldJobStalledMinutes { get; set; } = 10;
+    /// <summary>A relay round of this many messages or fewer (per tenant) goes to the priority queue, like a small bulk create does
+    /// (the same "100 or fewer" rule as RecordRepository); a bigger one goes to the standard queue so it cannot crowd out single edits.</summary>
+    public int PriorityMaxMessages { get; set; } = 100;
 }
 
 public static class SearchOutboxPlanner
 {
+    /// <summary>Whether a relay round of <paramref name="messageCount"/> messages goes to the priority queue (small, like a single edit)
+    /// or to the standard queue (big, like a bulk change).</summary>
+    public static bool UsePriorityQueue(int messageCount, int priorityMaxMessages) =>
+        messageCount > 0 && messageCount <= Math.Max(0, priorityMaxMessages);
+
     /// <summary>
     /// The messages that put unconfirmed changes right: one per record. A delete wins over anything before it. Otherwise a single upsert
     /// with the newest version. The message carries no values: the indexer reads the record's current state from the database, so a

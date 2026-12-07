@@ -28,6 +28,7 @@ public class SearchOutboxRelay : BackgroundService
     private readonly SearchPipelineState? _state;
     private DateTime _nextSweepUtc;
     private DateTime _lastStatsUtc = DateTime.MinValue;
+    private DateTime _lastNotConfiguredLogUtc = DateTime.MinValue;
 
     public SearchOutboxRelay(IServiceProvider serviceProvider, IControlConnectionFactory control, IConfiguration configuration, ILogger<SearchOutboxRelay> logger)
     {
@@ -55,7 +56,7 @@ public class SearchOutboxRelay : BackgroundService
             try
             {
                 var tenants = await ListTenantsAsync(stoppingToken);
-                await ForEachTenantAsync(tenants, RelayTenantAsync, stoppingToken);
+                if (CanSend()) await ForEachTenantAsync(tenants, RelayTenantAsync, stoppingToken);
                 _state?.MarkRelayCycle();
 
                 if (DateTime.UtcNow >= _nextSweepUtc)
@@ -102,7 +103,22 @@ public class SearchOutboxRelay : BackgroundService
             });
     }
 
-    private async Task RelayTenantAsync(long tenantId, CancellationToken ct)
+    /// <summary>Whether this process can really send. With no Service Bus connection every publish is a silent no-op, so the relay must not
+    /// claim a row at all: claiming counts an attempt, and rows would run out of attempts without anything having been sent (a local or
+    /// second instance on the same database did exactly that). Said in the log at most every ten minutes.</summary>
+    internal bool CanSend()
+    {
+        using var scope = _serviceProvider.CreateScope();
+        if (scope.ServiceProvider.GetRequiredService<IMessagePublisher>().IsConfigured) return true;
+        if (DateTime.UtcNow - _lastNotConfiguredLogUtc > TimeSpan.FromMinutes(10))
+        {
+            _lastNotConfiguredLogUtc = DateTime.UtcNow;
+            _logger.LogWarning("Search outbox relay: AzureServiceBus is not configured in this process, so it re-publishes nothing and leaves every row and field job untouched.");
+        }
+        return false;
+    }
+
+    internal async Task RelayTenantAsync(long tenantId, CancellationToken ct)
     {
         using var scope = _serviceProvider.CreateScope();
         scope.ServiceProvider.GetRequiredService<IQueryContext>().SetTenantId(tenantId);
@@ -117,8 +133,12 @@ public class SearchOutboxRelay : BackgroundService
         var messages = SearchOutboxPlanner.ToMessages(tenantId, due);
         try
         {
-            await scope.ServiceProvider.GetRequiredService<IMessagePublisher>().PublishBatchAsync(messages, ct);
-            _logger.LogWarning("Search outbox: re-published {Count} unconfirmed index change(s) for tenant {TenantId}.", messages.Count, tenantId);
+            var publisher = scope.ServiceProvider.GetRequiredService<IMessagePublisher>();
+            var priority = SearchOutboxPlanner.UsePriorityQueue(messages.Count, _options.PriorityMaxMessages);
+            if (priority) await publisher.PublishPriorityBatchAsync(messages, ct);
+            else await publisher.PublishBatchAsync(messages, ct);
+            _logger.LogWarning("Search outbox: re-published {Count} message(s) for {Rows} unconfirmed index change(s) of tenant {TenantId} to the {Queue} queue.",
+                messages.Count, due.Count, tenantId, priority ? "priority" : "standard");
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {

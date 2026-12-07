@@ -99,7 +99,10 @@ public class SearchOutboxRepository : TenantRepositoryBase, ISearchOutbox
             FROM meta.SearchOutbox WITH (UPDLOCK, READPAST, ROWLOCK)
             WHERE Attempts < @maxAttempts
               AND CreatedOn <= DATEADD(SECOND, -@graceSeconds, SYSUTCDATETIME())
-              AND (LastAttemptOn IS NULL OR LastAttemptOn <= DATEADD(SECOND, -@retrySeconds, SYSUTCDATETIME()))
+              -- The wait doubles with every attempt (1x, 1x, 2x, 4x, 8x, 16x, then 32x of RetryAfterSeconds), so a change that is only
+              -- waiting in a long queue is not published again and again at a flat interval.
+              AND (LastAttemptOn IS NULL OR LastAttemptOn <= DATEADD(SECOND,
+                    -(@retrySeconds * CASE WHEN Attempts <= 1 THEN 1 WHEN Attempts >= 6 THEN 32 ELSE POWER(2, Attempts - 1) END), SYSUTCDATETIME()))
             ORDER BY Id
         )
         UPDATE due SET Attempts = Attempts + 1, LastAttemptOn = SYSUTCDATETIME()

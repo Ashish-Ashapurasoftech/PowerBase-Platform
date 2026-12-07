@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Linq;
 using System.Text.Json;
 using System.Threading;
@@ -27,6 +28,11 @@ public class SearchIndexerWorker : BackgroundService
     protected readonly int _maxBatchSize;
     protected readonly TimeSpan _maxWaitTime;
     private readonly int _maxDeliveryAttempts;
+    private readonly int _prefetchCount;
+    private readonly int _maxHeavyPagesPerBatch;
+    /// <summary>How many messages the next receive asks for: the full batch, or a small one right after a batch that had more heavy pages
+    /// than it works on (a stretch of the queue full of heavy pages; fetching 500 of them just to send most back would be wasted work).</summary>
+    private int _receiveMax;
     private readonly bool _enabled;
     private readonly SearchPipelineState? _state;
     private DateTime _lastMissingQueueLogUtc = DateTime.MinValue;
@@ -47,7 +53,8 @@ public class SearchIndexerWorker : BackgroundService
             logger,
             configuration["AzureServiceBus:SearchIndexQueue"] ?? "search-indexing-queue",
             maxBatchSize: 500,
-            maxWaitTime: TimeSpan.FromSeconds(5))
+            maxWaitTime: TimeSpan.FromSeconds(5),
+            prefetchCount: IntSetting(configuration, "Search:Indexer:PrefetchCount", 0, 0, 1000))
     {
     }
 
@@ -58,7 +65,8 @@ public class SearchIndexerWorker : BackgroundService
         string queueName,
         int maxBatchSize,
         TimeSpan maxWaitTime,
-        bool enabled = true)
+        bool enabled = true,
+        int? prefetchCount = null)
     {
         _enabled = enabled;
         _serviceProvider = serviceProvider;
@@ -66,7 +74,13 @@ public class SearchIndexerWorker : BackgroundService
         _logger = logger;
         _queueName = queueName;
         _maxBatchSize = maxBatchSize;
+        _receiveMax = maxBatchSize;
         _maxWaitTime = maxWaitTime;
+        // A message fetched ahead has its lock running while the batch before it is still being worked on, and nobody renews it: a long
+        // batch loses it (redelivery, delivery count up, dead letter at the limit). The default is the batch size (the priority worker,
+        // whose batches are quick); the standard worker passes its own, 0 unless configured.
+        _prefetchCount = prefetchCount ?? maxBatchSize;
+        _maxHeavyPagesPerBatch = IntSetting(configuration, "Search:Indexer:MaxHeavyPagesPerBatch", 5, 1, 500);
 
         // Same limit as the publisher's retries and the broker's default; must not be higher than the queue's own maximum delivery count.
         _maxDeliveryAttempts = int.TryParse(configuration["AzureServiceBus:MaxDeliveryAttempts"], out var attempts) && attempts > 0
@@ -76,9 +90,13 @@ public class SearchIndexerWorker : BackgroundService
         _client = ServiceBusRetry.CreateClient(configuration, out _);
         _receiver = _client.CreateReceiver(_queueName, new ServiceBusReceiverOptions
         {
-            PrefetchCount = _maxBatchSize
+            PrefetchCount = _prefetchCount
         });
     }
+
+    /// <summary>An integer setting, kept within min..max; the fallback when it is missing or not a number.</summary>
+    private static int IntSetting(IConfiguration configuration, string key, int fallback, int min, int max) =>
+        int.TryParse(configuration[key], out var value) ? Math.Clamp(value, min, max) : fallback;
 
     private int _consecutiveFullBatches = 0;
 
@@ -113,12 +131,12 @@ public class SearchIndexerWorker : BackgroundService
                 {
                     _receiver = _client.CreateReceiver(_queueName, new ServiceBusReceiverOptions
                     {
-                        PrefetchCount = _maxBatchSize
+                        PrefetchCount = _prefetchCount
                     });
                 }
 
                 // Wait for a batch of messages
-                var messages = await _receiver.ReceiveMessagesAsync(maxMessages: _maxBatchSize, maxWaitTime: _maxWaitTime, cancellationToken: stoppingToken);
+                var messages = await _receiver.ReceiveMessagesAsync(maxMessages: _receiveMax, maxWaitTime: _maxWaitTime, cancellationToken: stoppingToken);
 
                 if (messages == null || !messages.Any())
                 {
@@ -127,12 +145,12 @@ public class SearchIndexerWorker : BackgroundService
                 }
 
                 // D15: Backlog congestion detection
-                if (messages.Count >= _maxBatchSize)
+                if (messages.Count >= _receiveMax)
                 {
                     _consecutiveFullBatches++;
                     if (_consecutiveFullBatches >= 3)
                     {
-                        _logger.LogWarning("{WorkerName} queue backlog alert: received {BatchSize} messages continuously for {Count} batches on {QueueName}. Queue backlog is active.", GetType().Name, _maxBatchSize, _consecutiveFullBatches, _queueName);
+                        _logger.LogWarning("{WorkerName} queue backlog alert: received {BatchSize} messages continuously for {Count} batches on {QueueName}. Queue backlog is active.", GetType().Name, _receiveMax, _consecutiveFullBatches, _queueName);
                     }
                 }
                 else
@@ -245,13 +263,102 @@ public class SearchIndexerWorker : BackgroundService
         // A whole-table paging job (re-index, field-slot copy): a background read that may come from the read replica when it is on
         // (up to ReadReplica:BackgroundMaxLagSeconds behind). Live single-record index events never read the replica.
         using var replicaScope = PowerBase.Application.Common.ReadReplicaScope.Begin(PowerBase.Application.Common.ReadReplicaLane.Background);
+        var pageSize = PageSizeFor(message);
         return message.AfterId is long afterId
-            ? await recordRepo.GetTableIndexPageAsync(message.TenantId, message.TableId, afterId, SearchWideMigration.PageSize, ct)
-            : await recordRepo.GetTableIndexPageAsync(message.TenantId, message.TableId, 0, SearchWideMigration.PageSize, ct,
-                skip: (Math.Max(1, message.Page) - 1) * SearchWideMigration.PageSize);
+            ? await recordRepo.GetTableIndexPageAsync(message.TenantId, message.TableId, afterId, pageSize, ct)
+            : await recordRepo.GetTableIndexPageAsync(message.TenantId, message.TableId, 0, pageSize, ct,
+                skip: (Math.Max(1, message.Page) - 1) * pageSize);
     }
 
+    /// <summary>Records per page for this message: the configured size, or the original 500 for a message that pages by position (its
+    /// position only means the same thing with the size it was queued with). The "was it a full page" check must use the same value.</summary>
+    internal static int PageSizeFor(SearchIndexMessage message) =>
+        message.AfterId.HasValue ? SearchWideMigration.PageSize : SearchWideMigration.BackfillPageSize;
+
+    /// <summary>
+    /// Works through one received batch by weight. A heavy page (a field job or table move: up to a page of records rewritten in full) can
+    /// take seconds, a record change milliseconds, and a batch used to be one unit (every page read first, one big upload at the end, every
+    /// message completed after), so a handful of heavy pages held up everything else for as long as an hour and a lost lock redid it all.
+    ///  1. Record changes go first, together, as before.
+    ///  2. Heavy pages past <see cref="_maxHeavyPagesPerBatch"/> are sent back to the end of the queue (a copy first, then the original
+    ///     is completed), so work queued behind them is not stuck.
+    ///  3. Each remaining heavy page runs on its own: its documents are uploaded and its message completed before the next one starts.
+    /// </summary>
     private async Task ProcessMessageBatchAsync(IReadOnlyList<ServiceBusReceivedMessage> messages, CancellationToken stoppingToken)
+    {
+        var started = Stopwatch.StartNew();
+        var plan = SearchBatchPlanner.Split(messages, IsHeavyMessage, _maxHeavyPagesPerBatch);
+
+        if (plan.Light.Count > 0)
+            await ProcessBatchCoreAsync(plan.Light, stoppingToken);
+
+        if (plan.Deferred.Count > 0)
+            await SendBackAsync(plan.Deferred, stoppingToken);
+
+        foreach (var page in plan.Heavy)
+        {
+            stoppingToken.ThrowIfCancellationRequested();
+            await ProcessBatchCoreAsync([page], stoppingToken);
+        }
+
+        // Right after a batch that had to send heavy pages back, the queue is in a stretch of them: take a few at a time until it is over.
+        _receiveMax = plan.Deferred.Count > 0 ? Math.Min(_maxBatchSize, Math.Max(10, _maxHeavyPagesPerBatch * 2)) : _maxBatchSize;
+
+        if (plan.Heavy.Count > 0 || plan.Deferred.Count > 0 || started.Elapsed > TimeSpan.FromSeconds(10))
+            _logger.LogInformation(
+                "{WorkerName} batch on {QueueName}: {Total} message(s) = {Light} record change(s), {Heavy} heavy page(s) done one by one, {Deferred} heavy page(s) sent back to the end of the queue; {Seconds:n1} s.",
+                GetType().Name, _queueName, messages.Count, plan.Light.Count, plan.Heavy.Count, plan.Deferred.Count, started.Elapsed.TotalSeconds);
+    }
+
+    /// <summary>A field job page or a table move page: it rewrites up to a page of records in full. A message that cannot be read is
+    /// treated as light: the batch discards it as before.</summary>
+    private static bool IsHeavyMessage(ServiceBusReceivedMessage message)
+    {
+        try
+        {
+            var parsed = JsonSerializer.Deserialize<SearchIndexMessage>(message.Body);
+            return parsed != null && SearchBatchPlanner.IsHeavy(parsed.Action);
+        }
+        catch (JsonException)
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Hands heavy pages this batch did not take back to the end of the queue: a copy is published first, and only then is the original
+    /// completed, so a failed send loses nothing (the original is redelivered when its lock runs out). A copy starts with a fresh delivery
+    /// count, so being sent back never counts towards the dead-letter limit.
+    /// </summary>
+    private async Task SendBackAsync(IReadOnlyList<ServiceBusReceivedMessage> deferred, CancellationToken ct)
+    {
+        try
+        {
+            var copies = deferred.Select(m => JsonSerializer.Deserialize<SearchIndexMessage>(m.Body)!).ToList();
+            using var scope = _serviceProvider.CreateScope();
+            await scope.ServiceProvider.GetRequiredService<IMessagePublisher>().PublishBatchAsync(copies, ct);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger.LogWarning(ex, "Could not send {Count} heavy search page(s) back to the end of {QueueName}; they are redelivered when their locks run out.", deferred.Count, _queueName);
+            return;
+        }
+
+        await Parallel.ForEachAsync(deferred, new ParallelOptions { MaxDegreeOfParallelism = 25, CancellationToken = ct }, async (message, token) =>
+        {
+            try { await _receiver.CompleteMessageAsync(message, token); }
+            catch (ServiceBusException ex) when (ex.Reason == ServiceBusFailureReason.MessageLockLost)
+            {
+                _logger.LogWarning("Message lock lost for {MessageId} while sending it back; a copy is already queued, so it runs twice (harmless).", message.MessageId);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                _logger.LogWarning(ex, "Failed to complete message {MessageId} after sending it back.", message.MessageId);
+            }
+        });
+    }
+
+    private async Task ProcessBatchCoreAsync(IReadOnlyList<ServiceBusReceivedMessage> messages, CancellationToken stoppingToken)
     {
         using var batchScope = _serviceProvider.CreateScope();
         var searchService = batchScope.ServiceProvider.GetRequiredService<IAzureSearchService>();
@@ -360,7 +467,7 @@ public class SearchIndexerWorker : BackgroundService
                                 AddDocument(sbMessage, doc);
 
                             // The next page, queued once this one is indexed
-                            if (docs.Count >= SearchWideMigration.PageSize)
+                            if (docs.Count >= PageSizeFor(message))
                                 next = FieldSlotSync.Message(message.TenantId, message.AppId, message.TableId, fid, isNullify, clearSlot, lastId, message.JobId);
                             // The last page of emptying a column: once it is in the index no document holds the old values any more,
                             // so a deleted field's column can go back to the pool (a live field's old column already has).
@@ -390,7 +497,7 @@ public class SearchIndexerWorker : BackgroundService
                         foreach (var doc in SearchIndexDocumentBuilder.Build(info, d.TenantId, d.AppId, d.TableId, d.PublicId, d.Values, null, complete: true))
                             AddDocument(sbMessage, doc);
 
-                    if (docs.Count >= SearchWideMigration.PageSize)
+                    if (docs.Count >= PageSizeFor(message))
                         continuations.Add((sbMessage, SearchWideMigration.Message(message.TenantId, message.AppId, message.TableId, Math.Max(1, message.Page) + 1, lastId)));
                     else
                         finalizations.Add((sbMessage, message.TenantId, message.TableId));
@@ -763,7 +870,7 @@ public class SearchIndexerWorker : BackgroundService
         {
             _migrationRequested[key] = DateTime.UtcNow;
             if (!await scope.ServiceProvider.GetRequiredService<IAzureSearchService>().CanUseWideIndexAsync(tableId, ct)) return info;
-            await scope.ServiceProvider.GetRequiredService<IMessagePublisher>().PublishAsync(SearchWideMigration.Message(tenantId, 0, tableId, 1), ct);
+            await scope.ServiceProvider.GetRequiredService<IMessagePublisher>().PublishAsync(SearchWideMigration.Message(tenantId, 0, tableId, 1, afterId: 0), ct);
             _logger.LogInformation("Table {TableId} (tenant {TenantId}) has outgrown the shared search index; moving it to its own index.", tableId, tenantId);
         }
 

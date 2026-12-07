@@ -99,7 +99,10 @@ public class SearchFieldJobRepository : TenantRepositoryBase, ISearchFieldJobs
             ;WITH due AS (
                 SELECT TOP (@max) *
                 FROM meta.SearchFieldJob WITH (UPDLOCK, READPAST, ROWLOCK)
-                WHERE Attempts < @maxAttempts AND UpdatedOn < DATEADD(SECOND, -@stalledSeconds, SYSUTCDATETIME())
+                -- The stalled window doubles with every re-send (1x, 2x, 4x, 8x, then 16x): a job that is only waiting in a long queue
+                -- is not re-sent at a flat interval. Progress sets Attempts back to 0.
+                WHERE Attempts < @maxAttempts AND UpdatedOn < DATEADD(SECOND,
+                    -(@stalledSeconds * CASE WHEN Attempts >= 4 THEN 16 ELSE POWER(2, Attempts) END), SYSUTCDATETIME())
                 ORDER BY Id
             )
             UPDATE due SET Attempts = Attempts + 1, UpdatedOn = SYSUTCDATETIME()

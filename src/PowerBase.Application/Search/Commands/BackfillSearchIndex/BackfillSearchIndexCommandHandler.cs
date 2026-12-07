@@ -90,7 +90,7 @@ public class BackfillSearchIndexCommandHandler
                             IReadOnlyList<SearchIndexDocument> batch;
                             try
                             {
-                                (batch, afterId) = await _recordRepo.GetTableIndexPageAsync(request.TenantId, table.Id, afterId, SearchWideMigration.PageSize, cancellationToken);
+                                (batch, afterId) = await _recordRepo.GetTableIndexPageAsync(request.TenantId, table.Id, afterId, SearchWideMigration.BackfillPageSize, cancellationToken);
                             }
                             catch (Exception ex)
                             {
@@ -135,7 +135,7 @@ public class BackfillSearchIndexCommandHandler
 
                             request.OnProgress?.Invoke(totalApps, totalTables, totalRecordsIndexed, failedRecordsCount, batchError);
 
-                            if (batch.Count < SearchWideMigration.PageSize)
+                            if (batch.Count < SearchWideMigration.BackfillPageSize)
                             {
                                 break;
                             }

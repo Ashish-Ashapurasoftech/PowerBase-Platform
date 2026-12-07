@@ -917,6 +917,10 @@ builder.Services.AddScoped<PowerBase.Application.Groups.Commands.ShareGroupWithA
 builder.Services.AddScoped<PowerBase.Application.Groups.Commands.UnshareGroupFromApp.UnshareGroupFromAppCommandHandler>();
 builder.Services.AddScoped<PowerBase.Application.Groups.Queries.GetSharedApps.GetSharedAppsQueryHandler>();
 
+// Records per page of a field job / table move (each page rewrites its records in full, so keep it small). See SearchWideMigration.PageSize.
+PowerBase.Application.Search.SearchWideMigration.ConfigurePageSize(
+    builder.Configuration.GetValue("Search:Indexer:PageSize", PowerBase.Application.Search.SearchWideMigration.DefaultPageSize));
+
 if (builder.Configuration.GetValue<bool>("Search:Indexer:Enabled", true))
 {
     builder.Services.AddHostedService<PowerBase.API.Workers.SearchIndexerWorker>();
