@@ -12,7 +12,7 @@ public partial class PipelineEngine
     {
         var emailId = c.Eval(c.Config.EmailId).Trim();
         var limit = c.Config.LimitValue();
-        c.StepRun.InputContext = SerializeAndSanitizeAudit(new { EmailId = emailId, SharedMailbox = c.Mailbox, Limit = limit });
+        c.StepRun.InputContext = SerializeAndSanitizeAudit(new { EmailId = emailId, SharedMailbox = c.Mailbox, Limit = limit, Filters = OutlookFilterInput(c.Step) });
         if (emailId.Length == 0) throw new InvalidOperationException("Validation error: {'email_id': 'required field'}");
         var filter = OutlookFilter(c.Step, c.Eval);
         var found = limit == 0 ? [] : await c.Mail.ListAttachmentsAsync(await c.Token(), c.Mailbox, emailId, filter == null ? limit : null, c.Ct);

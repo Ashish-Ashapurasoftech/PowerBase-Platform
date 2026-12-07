@@ -12,7 +12,7 @@ public partial class PipelineEngine
     {
         var query = c.Eval(c.Config.Query);
         var limit = c.Config.LimitValue();
-        c.StepRun.InputContext = SerializeAndSanitizeAudit(new { Query = query, Folder = c.Config.FolderName ?? c.Config.FolderId, SharedMailbox = c.Mailbox, Limit = limit });
+        c.StepRun.InputContext = SerializeAndSanitizeAudit(new { Query = query, Folder = c.Config.FolderName ?? c.Config.FolderId, SharedMailbox = c.Mailbox, Limit = limit, Filters = OutlookFilterInput(c.Step) });
         if (string.IsNullOrWhiteSpace(query)) throw new InvalidOperationException("Validation error: {'query': 'required field'}");
         var filter = OutlookFilter(c.Step, c.Eval);
         var found = limit == 0 ? [] : await c.Mail.SearchMessagesAsync(await c.Token(), c.Mailbox, NullIfBlank(c.Config.FolderId), query, filter == null ? limit : null, c.Ct);

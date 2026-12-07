@@ -116,6 +116,38 @@ public sealed class PipelineOutlookConnectionsController : ControllerBase
         }
     }
 
+    /// <summary>Calendars of a connected account for the Calendar select of the Calendar Event steps (label = name, value = id).</summary>
+    [HttpGet("{id:guid}/calendars")] [RequireAuth]
+    public async Task<IActionResult> Calendars(Guid id, [FromServices] IOutlookCalendarClient calendar, CancellationToken ct)
+    {
+        try
+        {
+            var token = await _outlook.GetAccessTokenAsync(id, _identity.UserId, ct);
+            var calendars = await calendar.ListCalendarsAsync(token, ct);
+            return Ok(new { data = calendars.Select(c => new { id = c.Id, name = c.Name }) });
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or UnauthorizedAccessException or HttpRequestException)
+        {
+            return BadRequest(new { error = new { code = "OUTLOOK_CALENDARS_FAILED", message = ex.Message } });
+        }
+    }
+
+    /// <summary>Time zones Outlook supports for the account (the Time zone select of Create / Update a Calendar Event).</summary>
+    [HttpGet("{id:guid}/time-zones")] [RequireAuth]
+    public async Task<IActionResult> TimeZones(Guid id, [FromServices] IOutlookCalendarClient calendar, CancellationToken ct)
+    {
+        try
+        {
+            var token = await _outlook.GetAccessTokenAsync(id, _identity.UserId, ct);
+            var zones = await calendar.ListTimeZonesAsync(token, ct);
+            return Ok(new { data = zones.Select(z => new { id = z.Id, name = z.Name }) });
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or UnauthorizedAccessException or HttpRequestException)
+        {
+            return BadRequest(new { error = new { code = "OUTLOOK_TIME_ZONES_FAILED", message = ex.Message } });
+        }
+    }
+
     /// <summary>Disconnects (soft-deletes) an account and erases its tokens.</summary>
     [HttpDelete("{id:guid}")] [RequireAuth]
     public async Task<IActionResult> Delete(Guid id, CancellationToken ct)

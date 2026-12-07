@@ -456,6 +456,40 @@ public class OutlookChannelEngineTests
         Render("q=Quotation{{steps.ao.subject}}|{{ao.subject}}|", TriggerPayload(), TriggerFlow(later)).Should().Be("q=Quotation||");
     }
 
+    // Live Quickbase, 2026-12-07: what the history shows for calendar steps.
+    [Theory]
+    [InlineData("outlook-fetch-calendar-event", "{}", "{}", "Success", "No linked item found")]
+    [InlineData("outlook-fetch-calendar-event", "{\"id\":\"AQMk1\"}", "{}", "Success", "Linked item no longer exists")]
+    [InlineData("outlook-calendar-event-updated", "{}", "null", "Skipped", PipelineEngine.OUTLOOK_TRIGGER_INCOMPLETE)]
+    [InlineData("outlook-calendar-event-created", "{}", "null", "Skipped", PipelineEngine.OUTLOOK_TRIGGER_INCOMPLETE)]
+    public void RunDetails_CalendarNotes_AsQuickbase(string subtype, string input, string raw, string status, string notes)
+    {
+        var formatter = new PipelineAuditFormatter(Substitute.For<IPipelineRepository>(), Substitute.For<IAppRepository>(), Substitute.For<IAppTableRepository>(),
+            Substitute.For<IAppFieldRepository>(), Substitute.For<IUserRepository>(), Substitute.For<IRecordRepository>());
+        var step = Step(2, "af", "action", subtype, new { outlookConnectionId = ConnectionId.ToString() });
+        var (inputJson, outputJson, _) = formatter.FormatStepRun(step, input, raw, status, "c", DateTime.UtcNow, DateTime.UtcNow);
+        JsonNode.Parse(inputJson)!["Header"]!["Notes"]!.GetValue<string>().Should().Be(notes);
+        if (raw == "null") JsonNode.Parse(outputJson)!["Output"]!["Raw Output"].Should().BeNull();
+    }
+
+    [Fact]
+    public void RunDetails_DeleteNullOutputAndLinkedResources_AsQuickbase()
+    {
+        var formatter = new PipelineAuditFormatter(Substitute.For<IPipelineRepository>(), Substitute.For<IAppRepository>(), Substitute.For<IAppTableRepository>(),
+            Substitute.For<IAppFieldRepository>(), Substitute.For<IUserRepository>(), Substitute.For<IRecordRepository>());
+        var delete = Step(3, "ag", "action", "outlook-delete-calendar-event", new { outlookConnectionId = ConnectionId.ToString() });
+        var (_, deleted, _) = formatter.FormatStepRun(delete, "{\"id\":\"AQMk1\"}", "null", "Success", "c", DateTime.UtcNow, DateTime.UtcNow);
+        JsonNode.Parse(deleted)!["Output"]!.AsObject().ContainsKey("Raw Output").Should().BeTrue();
+        JsonNode.Parse(deleted)!["Output"]!["Raw Output"].Should().BeNull();
+
+        var create = Step(4, "ab", "action", "outlook-create-calendar-event", new { outlookConnectionId = ConnectionId.ToString() });
+        var raw = """{"id":"AQMk1","subject":"s","_linked":{"side_a":{"channel":"microsoft-outlook","resource":"calendar_event","id":"AQMk1"},"side_b":{"channel":"powerbase","resource":"record","id":"r1"}}}""";
+        var (_, created, _) = formatter.FormatStepRun(create, "{}", raw, "Success", "c", DateTime.UtcNow, DateTime.UtcNow);
+        var output = JsonNode.Parse(created)!["Output"]!;
+        output["Raw Output"]!.AsObject().ContainsKey("_linked").Should().BeFalse();
+        output["Linked Resources"]!["side_b"]!["id"]!.GetValue<string>().Should().Be("r1");
+    }
+
     [Theory]
     [InlineData("outlook-search-emails", """{"records":[{"subject":"Order Inquiry"}],"count":1,"_metadata":{"batch":{"size":1},"loop":{"index":null}}}""",
         """[{"subject":"Order Inquiry"}]""", """{"batch":{"size":1}}""")]

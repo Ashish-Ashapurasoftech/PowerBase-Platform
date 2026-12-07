@@ -33,6 +33,10 @@ public partial class PipelineEngine : IPipelineEngine
 {
     /// <summary>Quickbase's note on a New Email its trigger filters reject (live, 2026-12-02).</summary>
     public const string OUTLOOK_DISCARDED = "Discarded due to filter conditions";
+    /// <summary>Quickbase's note when a calendar trigger's event is gone before it is read (live, 2026-12-07: the "updated" Outlook sends on delete).</summary>
+    public const string OUTLOOK_TRIGGER_INCOMPLETE = "Incomplete incoming trigger: The email was not found in the designated folder - it was either moved or deleted.";
+    /// <summary>Set on a calendar trigger payload whose event could not be read.</summary>
+    public const string OUTLOOK_INCOMPLETE_MARKER = "_incompleteTrigger";
 
     /// <summary>Shared empty Computed dict for FormulaFilterSorter pairs built from rows that
     /// have no compute-on-read (formula) fields — only encrypted-field in-memory filtering.</summary>
@@ -591,6 +595,7 @@ public partial class PipelineEngine : IPipelineEngine
                 }
             }
 
+            string? outlookSkipNote = null;
             if (!isSkipped && eventName == PowerBase.Application.Pipelines.Outlook.OutlookStepTypes.NEW_EMAIL
                 && rootStep?.Subtype == PowerBase.Application.Pipelines.Outlook.OutlookStepTypes.NEW_EMAIL
                 && PowerBase.Application.Pipelines.Outlook.OutlookFilters.Read(rootStep.ConfigJson) is { } emailFilter)
@@ -600,15 +605,22 @@ public partial class PipelineEngine : IPipelineEngine
                 var emailRoot = emailPayload.RootElement;
                 // A value with a formula / reference ({{…}}) reads this email, as Quickbase's trigger filter does.
                 emailFilter.ResolveValues(value => IncomingWebhookConfig.RenderValue(value, emailRoot, rootStep.RefId));
-                if (!emailFilter.Matches(emailRoot, rootStep.RefId))
+                if (!emailFilter.Matches(emailRoot, rootStep.RefId)) outlookSkipNote = OUTLOOK_DISCARDED;
+            }
+            if (!isSkipped && rootStep != null && PowerBase.Application.Pipelines.Outlook.OutlookCalendarStepTypes.IsTrigger(rootStep.Subtype)
+                && (task.TriggerPayloadJson ?? "").Contains(OUTLOOK_INCOMPLETE_MARKER, StringComparison.Ordinal))
+                outlookSkipNote = OUTLOOK_TRIGGER_INCOMPLETE;
+            if (outlookSkipNote != null && rootStep != null)
+            {
                 {
                     isSkipped = true;
-                    skipReason = OUTLOOK_DISCARDED;
-                    // Quickbase still lists the trigger ("Email Received", Ref ID) with the email and this note.
+                    skipReason = outlookSkipNote;
+                    // Quickbase still lists the trigger (its Ref ID) with what it received and this note.
                     var email = System.Text.Json.Nodes.JsonNode.Parse(task.TriggerPayloadJson ?? "{}") as System.Text.Json.Nodes.JsonObject ?? new System.Text.Json.Nodes.JsonObject();
                     email.Remove("TriggerStepId");
                     email.Remove("TriggerStepRefId");
-                    var emailJson = email.ToJsonString();
+                    // An event read too late has no output (Quickbase: object_result null).
+                    var emailJson = email.ContainsKey(OUTLOOK_INCOMPLETE_MARKER) ? "null" : email.ToJsonString();
                     var now = DateTime.UtcNow;
                     // Finished runs are shown as stored, so the row is stored formatted (Header with "Notes", the email as output).
                     string discardInput = emailJson, discardOutput = emailJson;
@@ -631,7 +643,7 @@ public partial class PipelineEngine : IPipelineEngine
                         CompletedOn = now,
                         InputContext = discardInput,
                         OutputContext = discardOutput,
-                        LogMessage = OUTLOOK_DISCARDED,
+                        LogMessage = outlookSkipNote,
                         PipelineRunAttemptId = attemptId,
                         ExecutionPath = "root/" + rootStep.RefId,
                         SequenceNumber = 1,
@@ -3285,8 +3297,10 @@ public partial class PipelineEngine : IPipelineEngine
                 ConnectionId = sendsViaOutlook ? config.OutlookConnectionGuid?.ToString() : null
             });
 
+            // Quickbase renders the Outlook Body (an HTML-format field) with Markdown before it sends it.
             var emailMessage = new PipelineEmailMessage(
-                resolvedTo, resolvedSubject, resolvedBody, resolvedCc, resolvedBcc, resolvedFrom,
+                resolvedTo, resolvedSubject, sendsViaOutlook ? Outlook.OutlookEmailMapper.FormatHtmlField(resolvedBody ?? "") : resolvedBody,
+                resolvedCc, resolvedBcc, resolvedFrom,
                 EvaluateTokens(config.SharedMailbox, payloadJson, executionPath, allSteps),
                 EvaluateTokens(config.ContentType ?? "HTML", payloadJson, executionPath, allSteps),
                 EvaluateTokens(config.Importance ?? "Normal", payloadJson, executionPath, allSteps),
@@ -4381,7 +4395,7 @@ public partial class PipelineEngine : IPipelineEngine
                 throw;
             }
         }
-        else if (step.Type == "trigger" && (subtype == "new-event" || subtype == "new-bulk-event" || subtype == "record-added" || subtype == "record-updated" || subtype == "record-deleted" || subtype == "schedule" || subtype == "webhook" || subtype == PowerBase.Application.Pipelines.Outlook.OutlookStepTypes.NEW_EMAIL))
+        else if (step.Type == "trigger" && (subtype == "new-event" || subtype == "new-bulk-event" || subtype == "record-added" || subtype == "record-updated" || subtype == "record-deleted" || subtype == "schedule" || subtype == "webhook" || subtype == PowerBase.Application.Pipelines.Outlook.OutlookStepTypes.NEW_EMAIL || PowerBase.Application.Pipelines.Outlook.OutlookCalendarStepTypes.IsTrigger(subtype)))
         {
             var triggerInfo = new Dictionary<string, object?>();
             triggerInfo["Status"] = "Fired";
@@ -4394,6 +4408,9 @@ public partial class PipelineEngine : IPipelineEngine
                 "schedule" => "On Schedule",
                 "webhook" => "Incoming Request",
                 PowerBase.Application.Pipelines.Outlook.OutlookStepTypes.NEW_EMAIL => "New Email",
+                PowerBase.Application.Pipelines.Outlook.OutlookCalendarStepTypes.EVENT_CREATED => "Calendar Event Created",
+                PowerBase.Application.Pipelines.Outlook.OutlookCalendarStepTypes.EVENT_UPDATED => "Calendar Event Updated",
+                PowerBase.Application.Pipelines.Outlook.OutlookCalendarStepTypes.EVENT_DELETED => "Calendar Event Deleted",
                 _ => "On New Event"
             };
 
@@ -4421,7 +4438,7 @@ public partial class PipelineEngine : IPipelineEngine
             }
 
             // Quickbase's New Email output is the email alone (its activity log shows exactly those 24 keys).
-            if (subtype == PowerBase.Application.Pipelines.Outlook.OutlookStepTypes.NEW_EMAIL)
+            if (subtype == PowerBase.Application.Pipelines.Outlook.OutlookStepTypes.NEW_EMAIL || PowerBase.Application.Pipelines.Outlook.OutlookCalendarStepTypes.IsTrigger(subtype))
                 foreach (var key in new[] { "Status", "TriggerType", "TriggerStepId", "TriggerStepRefId", "CorrelationId" })
                     triggerInfo.Remove(key);
 
@@ -5271,7 +5288,8 @@ public partial class PipelineEngine : IPipelineEngine
     {
         var pipelineId = allSteps.FirstOrDefault(s => s.PipelineId > 0)?.PipelineId ?? 0;
         if (pipelineId <= 0 || !allSteps.Any(s => PowerBase.Application.Pipelines.Outlook.OutlookStepTypes.IsOutlookStep(s.Subtype)
-                                                  || s.Subtype == PowerBase.Application.Pipelines.Outlook.OutlookStepTypes.NEW_EMAIL)) return null;
+                                                  || s.Subtype == PowerBase.Application.Pipelines.Outlook.OutlookStepTypes.NEW_EMAIL
+                                                  || PowerBase.Application.Pipelines.Outlook.OutlookCalendarStepTypes.IsTrigger(s.Subtype))) return null;
         var settings = _appFormatting.GetOrAdd(pipelineId, id =>
         {
             try

@@ -19,10 +19,10 @@ public static class OutlookStepTypes
     public const string SEND_EMAIL = "send-email-outlook";
 
     public static bool IsOutlookStep(string? subtype) => subtype is NEW_EMAIL or REPLY_EMAIL or LOOKUP_EMAIL or SEARCH_EMAILS
-        or SEND_EMAIL_ATTACHMENTS or SEARCH_ATTACHMENTS;
+        or SEND_EMAIL_ATTACHMENTS or SEARCH_ATTACHMENTS || OutlookCalendarStepTypes.IsStep(subtype);
 
     /// <summary>Steps whose output is an email (they can be the "Email" a Reply to an email acts on).</summary>
-    public static bool IsSearch(string? subtype) => subtype is SEARCH_EMAILS or SEARCH_ATTACHMENTS;
+    public static bool IsSearch(string? subtype) => subtype is SEARCH_EMAILS or SEARCH_ATTACHMENTS or OutlookCalendarStepTypes.SEARCH;
 }
 
 /// <summary>Configuration shared by the Outlook steps (each step uses the keys it shows).</summary>
@@ -38,6 +38,8 @@ public sealed class OutlookStepConfig
     public object? Limit { get; set; }
     /// <summary>Reply to an email: ref id (or step id) of the step whose email is answered.</summary>
     public string? TargetStepId { get; set; }
+    /// <summary>Link (advanced): the step whose resource the event is linked to (Create / Update / Look Up a Calendar Event).</summary>
+    public string? LinkStepId { get; set; }
     public string? ConversationHistory { get; set; }
     public string? AttachmentNames { get; set; }
     public string? AttachmentUrls { get; set; }
@@ -51,6 +53,37 @@ public sealed class OutlookStepConfig
     public string? Importance { get; set; }
     public string? SaveToSentItems { get; set; }
     public List<PipelineFilterGroup>? FilterGroups { get; set; }
+
+    // Calendar Event steps (Quickbase calendar_event mapping / options).
+    public string? CalendarId { get; set; }
+    public string? CalendarName { get; set; }
+    /// <summary>Look Up a Calendar Event: the event ID (usually {{ref.id}}).</summary>
+    public string? EventId { get; set; }
+    public string? Attendees { get; set; }
+    public string? BodyContentType { get; set; }
+    public string? IsAllDay { get; set; }
+    public string? Start { get; set; }
+    public string? End { get; set; }
+    public string? TimeZone { get; set; }
+    public string? TimeZoneName { get; set; }
+    public string? IsReminderOn { get; set; }
+    public string? ReminderMinutesBeforeStart { get; set; }
+    public string? LocationDisplayName { get; set; }
+    public string? LocationEmailAddress { get; set; }
+    public string? LocationUri { get; set; }
+    public string? LocationType { get; set; }
+    public string? LocationCity { get; set; }
+    public string? LocationCountryOrRegion { get; set; }
+    public string? LocationPostalCode { get; set; }
+    public string? LocationState { get; set; }
+    public string? LocationStreet { get; set; }
+    public string? LocationAccuracy { get; set; }
+    public string? LocationAltitude { get; set; }
+    public string? LocationAltitudeAccuracy { get; set; }
+    public string? LocationLatitude { get; set; }
+    public string? LocationLongitude { get; set; }
+    public string? IsOnlineMeeting { get; set; }
+    public string? OnlineMeetingProvider { get; set; }
 
     public int? LimitValue()
     {
@@ -141,7 +174,7 @@ public interface IOutlookMailClient
     /// <summary>Graph change-notification subscriptions this app holds for the signed-in account.</summary>
     Task<IReadOnlyList<OutlookSubscription>> ListSubscriptionsAsync(string accessToken, CancellationToken ct);
     /// <summary>Subscribes <paramref name="notificationUrl"/> to new messages of <paramref name="resource"/> (Graph "created" changes).</summary>
-    Task<OutlookSubscription> CreateSubscriptionAsync(string accessToken, string resource, string notificationUrl, string clientState, DateTimeOffset expiresAt, CancellationToken ct);
+    Task<OutlookSubscription> CreateSubscriptionAsync(string accessToken, string resource, string notificationUrl, string clientState, DateTimeOffset expiresAt, CancellationToken ct, string changeType = "created");
     Task<OutlookSubscription> RenewSubscriptionAsync(string accessToken, string subscriptionId, DateTimeOffset expiresAt, CancellationToken ct);
 }
 
@@ -267,10 +300,11 @@ public static class OutlookEmailMapper
         return text + "+00:00";
     }
 
-    private static readonly Regex AdjacentBlocks = new(@"(</(?:p|div|h[1-6]|ul|ol|li|table|thead|tbody|tr|blockquote|pre)>)(?=<)", RegexOptions.IgnoreCase | RegexOptions.Compiled);
-
-    /// <summary>Quickbase stores an HTML-format field with CRLF as LF and a line break between adjacent block elements.</summary>
-    public static string FormatHtmlField(string value) => AdjacentBlocks.Replace(value.Replace("\r\n", "\n"), "$1\n");
+    /// <summary>
+    /// What Quickbase sends for a mapped HTML-format field (an email or calendar event Body): the value rendered with Markdown
+    /// (plain text becomes a paragraph, block HTML stays as it is, with a line break between adjacent blocks).
+    /// </summary>
+    public static string FormatHtmlField(string value) => QuickbaseMarkdown.ToHtml(value);
 
     /// <summary>Several files are given one per line in both Name and URL (Quickbase's attachment_upload).</summary>
     public static IReadOnlyList<(string? Name, string Url)> AttachmentLines(string? names, string? urls)

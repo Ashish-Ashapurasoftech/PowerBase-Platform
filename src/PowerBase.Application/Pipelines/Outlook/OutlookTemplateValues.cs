@@ -80,7 +80,7 @@ public static class OutlookTemplateValues
     {
         foreach (var step in allSteps)
         {
-            var outlook = OutlookStepTypes.IsOutlookStep(step.Subtype) || step.Subtype == OutlookStepTypes.NEW_EMAIL;
+            var outlook = OutlookStepTypes.IsOutlookStep(step.Subtype) || step.Subtype == OutlookStepTypes.NEW_EMAIL || OutlookCalendarStepTypes.IsTrigger(step.Subtype);
             if (outlook)
             {
                 if (steps.TryGetValue(step.RefId, out var output) && output is JsonElement json) steps[step.RefId] = Wrap(json, printDate)!;

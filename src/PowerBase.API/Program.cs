@@ -229,14 +229,18 @@ builder.Services.AddScoped<PowerBase.Application.Pipelines.IRequestConnectionSer
 builder.Services.AddHttpClient(PowerBase.API.Pipelines.OutlookConnectionService.HTTP_CLIENT_NAME, client => client.Timeout = TimeSpan.FromSeconds(30));
 builder.Services.AddHttpClient(PowerBase.Infrastructure.Services.OutlookGraphMailSender.HTTP_CLIENT_NAME, client => client.Timeout = TimeSpan.FromSeconds(100));
 builder.Services.AddScoped<PowerBase.Application.Common.Interfaces.IMicrosoftConnectionRepository, PowerBase.Infrastructure.Repositories.MicrosoftConnectionRepository>();
+builder.Services.AddScoped<PowerBase.Application.Common.Interfaces.IPipelineResourceLinkRepository, PowerBase.Infrastructure.Repositories.PipelineResourceLinkRepository>();
 builder.Services.AddScoped<PowerBase.Application.Pipelines.Outlook.IOutlookGraphMailSender, PowerBase.Infrastructure.Services.OutlookGraphMailSender>();
 builder.Services.AddScoped<PowerBase.API.Pipelines.OutlookConnectionService>();
 builder.Services.AddScoped<PowerBase.Application.Pipelines.Outlook.IOutlookConnectionService>(services => services.GetRequiredService<PowerBase.API.Pipelines.OutlookConnectionService>());
 // Outlook channel steps (New Email trigger, Reply, Look Up, Search Emails, Send with Attachments, Search Attachments).
 builder.Services.AddScoped<PowerBase.Application.Pipelines.Outlook.IOutlookAccountTokens>(services => services.GetRequiredService<PowerBase.API.Pipelines.OutlookConnectionService>());
 builder.Services.AddScoped<PowerBase.Application.Pipelines.Outlook.IOutlookMailClient, PowerBase.Infrastructure.Services.OutlookGraphMailClient>();
+builder.Services.AddScoped<PowerBase.Application.Pipelines.Outlook.IOutlookCalendarClient, PowerBase.Infrastructure.Services.OutlookGraphCalendarClient>();
 builder.Services.AddSingleton<PowerBase.API.Pipelines.OutlookNewEmailTriggerWorker>();
 builder.Services.AddHostedService(services => services.GetRequiredService<PowerBase.API.Pipelines.OutlookNewEmailTriggerWorker>());
+builder.Services.AddSingleton<PowerBase.API.Pipelines.OutlookCalendarTriggerWorker>();
+builder.Services.AddHostedService(services => services.GetRequiredService<PowerBase.API.Pipelines.OutlookCalendarTriggerWorker>());
 var executionSection = builder.Configuration.GetSection("PipelineExecution");
 builder.Services.Configure<PowerBase.Application.Common.Configurations.PipelineExecutionOptions>(executionSection);
 

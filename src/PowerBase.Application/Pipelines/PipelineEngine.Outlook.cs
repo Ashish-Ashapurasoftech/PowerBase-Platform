@@ -64,6 +64,12 @@ public partial class PipelineEngine
             OutlookStepTypes.SEARCH_ATTACHMENTS => await RunOutlookSearchAttachmentsAsync(c),
             OutlookStepTypes.SEND_EMAIL_ATTACHMENTS => await RunOutlookSendEmailAttachmentsAsync(c),
             OutlookStepTypes.REPLY_EMAIL => await RunOutlookReplyEmailAsync(c),
+            OutlookCalendarStepTypes.CREATE => await RunOutlookCreateCalendarEventAsync(c),
+            OutlookCalendarStepTypes.UPDATE => await RunOutlookUpdateCalendarEventAsync(c),
+            OutlookCalendarStepTypes.DELETE => await RunOutlookDeleteCalendarEventAsync(c),
+            OutlookCalendarStepTypes.LOOKUP => await RunOutlookLookUpCalendarEventAsync(c),
+            OutlookCalendarStepTypes.FETCH_LINK => await RunOutlookFetchCalendarEventAsync(c),
+            OutlookCalendarStepTypes.SEARCH => await RunOutlookSearchCalendarEventsAsync(c),
             _ => throw new InvalidOperationException($"Unsupported Microsoft Outlook step '{subtype}'.")
         };
     }
@@ -105,6 +111,22 @@ public partial class PipelineEngine
 
     /// <summary>The step's FILTERS with each value that references an earlier step or holds a formula filled in (the same evaluation
     /// as the step's other fields), so "Subject is equal to {{a.subject}}" compares with the trigger email's subject.</summary>
+    /// <summary>
+    /// The search's FILTERS as its history Input shows them (Quickbase lists them as the step's mapping, live 2026-12-07):
+    /// one list of {field, operator, value} rules per group, the advanced Jinja expression, or null without filters.
+    /// </summary>
+    private static object? OutlookFilterInput(PipelineStep step)
+    {
+        if (OutlookFilters.Read(step.ConfigJson) == null) return null;
+        var root = JsonNode.Parse(step.ConfigJson!) as JsonObject;
+        if (root?["isSimpleFilter"] is JsonValue simple && simple.TryGetValue<bool>(out var isSimple) && !isSimple)
+            return root["advancedQuery"]?.GetValue<string>();
+        return new JsonArray((root?["filterGroups"] as JsonArray ?? new JsonArray()).OfType<JsonObject>()
+            .Select(g => (JsonNode)new JsonArray((g["rules"] as JsonArray ?? new JsonArray()).OfType<JsonObject>()
+                .Select(r => (JsonNode)new JsonObject { ["field"] = r["field"]?.DeepClone(), ["operator"] = r["operator"]?.DeepClone(), ["value"] = r["value"]?.DeepClone() })
+                .ToArray())).ToArray());
+    }
+
     private static IncomingWebhookConfig? OutlookFilter(PipelineStep step, Func<string?, string> eval) =>
         OutlookFilters.Read(step.ConfigJson)?.ResolveValues(value => eval(value));
 

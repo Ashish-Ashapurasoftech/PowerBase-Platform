@@ -425,6 +425,15 @@ public class PipelineAuditFormatter : IPipelineAuditFormatter
                 if (string.Equals(status, "Skipped", StringComparison.OrdinalIgnoreCase)
                     && string.Equals(step.Subtype, PowerBase.Application.Pipelines.Outlook.OutlookStepTypes.NEW_EMAIL, StringComparison.OrdinalIgnoreCase))
                     header["Notes"] = PipelineEngine.OUTLOOK_DISCARDED;
+                if (string.Equals(status, "Skipped", StringComparison.OrdinalIgnoreCase)
+                    && PowerBase.Application.Pipelines.Outlook.OutlookCalendarStepTypes.IsTrigger(step.Subtype))
+                    header["Notes"] = PipelineEngine.OUTLOOK_TRIGGER_INCOMPLETE;
+                // Fetch a Linked Calendar Event that output {}: Quickbase notes "No linked item found" when nothing is linked and
+                // "Linked item no longer exists" when the linked event (its id is in the Input) is gone (live, 2026-12-07).
+                if (string.Equals(status, "Success", StringComparison.OrdinalIgnoreCase)
+                    && string.Equals(step.Subtype, PowerBase.Application.Pipelines.Outlook.OutlookCalendarStepTypes.FETCH_LINK, StringComparison.OrdinalIgnoreCase)
+                    && outputDict.Count == 0)
+                    header["Notes"] = inputDict.ContainsKey("id") ? "Linked item no longer exists" : "No linked item found";
             }
             RegisterStoredMetadata(inputDict);
 
@@ -1470,7 +1479,9 @@ public class PipelineAuditFormatter : IPipelineAuditFormatter
             else
             {
                 friendlyInput["Raw Input"] = inputDict;
-                friendlyOutput["Raw Output"] = outputDict;
+                // A step whose result is null (Quickbase's Delete a Calendar Event, live 2026-12-07) shows null, not {}.
+                if (outputDict.Remove(PipelineEngine.LINKED_RESOURCES_KEY, out var linked)) friendlyOutput["Linked Resources"] = linked;
+                friendlyOutput["Raw Output"] = string.Equals(rawOutputJson?.Trim(), "null", StringComparison.Ordinal) ? null : outputDict;
                 logMessage = $"Step executed: Type: {step.Type}, Subtype: {step.Subtype}";
             }
 
@@ -1744,6 +1755,9 @@ public class PipelineAuditFormatter : IPipelineAuditFormatter
         string recordPublicId)
         => PipelineRecordDisplayName.Resolve(table, fields, fieldValues, recordPublicId);
 
+    /// <summary>"an Email", "an Attachment", "a Calendar Event" (Quickbase's wording).</summary>
+    private static string Article(string word) => "AEIOUaeiou".Contains(word[0]) ? "an" : "a";
+
     /// <summary>
     /// Quickbase's activity-log line for an Outlook step (live, 2026-12-02): the action ("Email Received", "Found no Emails",
     /// "Found an Email", "Found 3 Emails", "Found 2 Attachments" …), its kind (Trigger / Action / Query) and the channel
@@ -1756,8 +1770,8 @@ public class PipelineAuditFormatter : IPipelineAuditFormatter
         static string Found(int? count, string singular) => count switch
         {
             0 => $"Found no {singular}s",
-            null => $"Found an {singular}",
-            1 => $"Found an {singular}",
+            null => $"Found {Article(singular)} {singular}",
+            1 => $"Found {Article(singular)} {singular}",
             _ => $"Found {count} {singular}s"
         };
         return subtype?.ToLowerInvariant() switch
@@ -1769,6 +1783,15 @@ public class PipelineAuditFormatter : IPipelineAuditFormatter
             "send-email-outlook" => ("Send an Email", "Action", "send_email"),
             "outlook-search-emails" => (Found(itemCount, "Email"), "Query", "search"),
             "outlook-search-attachments" => (Found(itemCount, "Attachment"), "Query", "search"),
+            "outlook-calendar-event-created" => ("Calendar Event Created", "Trigger", "on_create"),
+            "outlook-calendar-event-updated" => ("Calendar Event Updated", "Trigger", "on_update"),
+            "outlook-calendar-event-deleted" => ("Calendar Event Deleted", "Trigger", "on_delete"),
+            "outlook-create-calendar-event" => ("Create a Calendar Event", "Action", "create"),
+            "outlook-update-calendar-event" => ("Update a Calendar Event", "Action", "update"),
+            "outlook-delete-calendar-event" => ("Delete a Calendar Event", "Action", "delete"),
+            "outlook-lookup-calendar-event" => ("Look Up a Calendar Event", "Action", "look_up"),
+            "outlook-fetch-calendar-event" => ("Fetched a Linked Calendar Event", "Action", "fetch_link"),
+            "outlook-search-calendar-events" => (Found(itemCount, "Calendar Event"), "Query", "search"),
             _ => null
         };
     }

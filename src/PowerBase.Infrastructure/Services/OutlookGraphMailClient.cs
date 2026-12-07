@@ -162,11 +162,11 @@ public sealed class OutlookGraphMailClient : IOutlookMailClient
         (await PageAsync(accessToken, $"{_graph}/subscriptions", null, ct)).Select(ToSubscription).ToList();
 
     public async Task<OutlookSubscription> CreateSubscriptionAsync(string accessToken, string resource, string notificationUrl, string clientState,
-        DateTimeOffset expiresAt, CancellationToken ct)
+        DateTimeOffset expiresAt, CancellationToken ct, string changeType = "created")
     {
         var body = new JsonObject
         {
-            ["changeType"] = "created",
+            ["changeType"] = changeType,
             ["notificationUrl"] = notificationUrl,
             ["resource"] = resource,
             ["expirationDateTime"] = expiresAt.UtcDateTime.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", System.Globalization.CultureInfo.InvariantCulture),

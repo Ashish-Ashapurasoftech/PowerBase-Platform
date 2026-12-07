@@ -70,7 +70,7 @@ public class DatabasePipelineExecutionQueue : IPipelineExecutionQueue
             {
                 queueSource = "Callable";
             }
-            else if (task.TriggerEvent == "webhook" || task.TriggerEvent == "outlook-new-email")
+            else if (task.TriggerEvent == "webhook" || task.TriggerEvent == "outlook-new-email" || PowerBase.Application.Pipelines.Outlook.OutlookCalendarStepTypes.IsTrigger(task.TriggerEvent))
             {
                 queueSource = "Webhook";
             }
