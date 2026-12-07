@@ -360,6 +360,31 @@ public class MetadataCacheL2Tests
         (await Stamp()).Should().BeNull();
     }
 
+    /// <summary>Import runs are started by schedules all day; a started run must not empty every cached report answer, so that group
+    /// stays out of the stamp (it still has its own version, so the import-runs answers themselves do drop).</summary>
+    [Fact]
+    public async Task Import_runs_never_move_the_stamp_nor_hold_it_back()
+    {
+        var versions = new AgedVersions();
+        versions.Rows["fields"] = (3, 60_000);
+        var l2 = new MemoryDistributedCache(Options.Create(new MemoryDistributedCacheOptions()));
+
+        async Task<string?> Stamp()
+        {
+            using var _ = CacheVersionScope.Begin();
+            return await Quarantined(versions, l2).VersionStampAsync(Tenant);
+        }
+
+        var before = await Stamp();
+        before.Should().NotBeNull();
+
+        versions.Rows[MetadataCacheGroups.ImportRuns] = (1, 60_000);   // a run was created
+        (await Stamp()).Should().Be(before);
+
+        versions.Rows[MetadataCacheGroups.ImportRuns] = (2, 100);       // and another one just now: still no effect on the stamp
+        (await Stamp()).Should().Be(before);
+    }
+
     [Fact]
     public async Task No_stamp_without_shared_versions()
     {

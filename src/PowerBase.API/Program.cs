@@ -152,6 +152,8 @@ builder.Services.AddCors(options =>
         policy.AllowAnyHeader()
               .AllowAnyMethod()
               .AllowCredentials()
+              // The web app reads its metadata cache lifetime from this response header (see ClientCacheOptions).
+              .WithExposedHeaders(PowerBase.API.Middleware.ClientCacheOptions.TtlHeader)
               // Every API call carries an Authorization header, so the browser sends an OPTIONS preflight first. Without a
               // max age it re-asks within seconds, doubling the round trips; 2 hours is the most Chromium honours.
               .SetPreflightMaxAge(TimeSpan.FromHours(2));
@@ -239,6 +241,8 @@ PowerBase.Infrastructure.Services.MetadataRedisSetup.AddMetadataRedis(builder.Se
 builder.Services.AddSingleton(builder.Configuration.GetSection(PowerBase.Infrastructure.Services.ResultCacheOptions.SectionName)
     .Get<PowerBase.Infrastructure.Services.ResultCacheOptions>() ?? new PowerBase.Infrastructure.Services.ResultCacheOptions());
 builder.Services.AddScoped<PowerBase.Application.Common.Interfaces.IReportResultCache, PowerBase.Infrastructure.Services.ReportResultCache>();
+// The same cache (same settings, same Redis, same process-wide state) answers the distinct-values and Reference-picker reads.
+builder.Services.AddScoped<PowerBase.Application.Common.Interfaces.IDataAnswerCache, PowerBase.Infrastructure.Services.ReportResultCache>();
 // ResultCache:Scope = Table: an answer depends only on the tables its SQL named, learned by listening to the SQL commands of a report run.
 if (builder.Configuration.GetSection(PowerBase.Infrastructure.Services.ResultCacheOptions.SectionName)
         .Get<PowerBase.Infrastructure.Services.ResultCacheOptions>() is { Enabled: true } tableScopeOptions && tableScopeOptions.IsTableScope)
@@ -252,6 +256,8 @@ builder.Services.AddSingleton<PowerBase.Application.Common.Interfaces.ICacheVers
 builder.Services.AddSingleton<PowerBase.Application.Common.Interfaces.IMetadataCache, PowerBase.Infrastructure.Services.MetadataCache>();
 builder.Services.AddSingleton<PowerBase.Application.Common.Interfaces.IRequestOriginRegistry, PowerBase.Infrastructure.Services.RequestOriginRegistry>();
 builder.Services.Configure<PowerBase.API.Middleware.ServerTimingOptions>(builder.Configuration.GetSection(PowerBase.API.Middleware.ServerTimingOptions.SectionName));
+// How long the web app reuses what it read about metadata (ClientCache__MetadataTtlSeconds; sent to it in the X-Client-Cache-Ttl header).
+builder.Services.Configure<PowerBase.API.Middleware.ClientCacheOptions>(builder.Configuration.GetSection(PowerBase.API.Middleware.ClientCacheOptions.SectionName));
 builder.Services.AddScoped<PowerBase.Infrastructure.Services.ServerTiming>();
 builder.Services.AddScoped<PowerBase.Application.Common.Interfaces.IServerTiming>(sp => sp.GetRequiredService<PowerBase.Infrastructure.Services.ServerTiming>());
 // JSON responses (report rows, field lists) compress to a fraction of their size; the SPA is on another origin, so this also matters over HTTPS.
@@ -949,6 +955,7 @@ app.UseMiddleware<ExceptionHandlingMiddleware>();
 app.UseResponseCompression();
 app.UseCors("Frontend");
 app.UseMiddleware<PowerBase.API.Middleware.ServerTimingMiddleware>();
+app.UseMiddleware<PowerBase.API.Middleware.ClientCacheHeaderMiddleware>();
 
 if (app.Environment.IsDevelopment())
 {

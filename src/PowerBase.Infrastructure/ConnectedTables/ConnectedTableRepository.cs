@@ -1,6 +1,7 @@
 using System.Data;
 using Dapper;
 using PowerBase.Application.Common.Interfaces;
+using PowerBase.Application.ConnectedTables;
 using PowerBase.Application.ConnectedTables.Interfaces;
 using PowerBase.Domain.ConnectedTables;
 using PowerBase.Domain.Exceptions;
@@ -35,6 +36,13 @@ public sealed class ConnectedTableRepository(ITenantConnectionFactory connection
     private const string GetByPublicIdSql = $"SELECT {Columns} FROM connected.ConnectedTable WHERE PublicId = @publicId AND IsDeleted = 0";
     private const string GetByAppTableIdSql = $"SELECT {Columns} FROM connected.ConnectedTable WHERE AppTableId = @appTableId AND IsDeleted = 0";
     private const string ListByAppSql = $"SELECT {Columns} FROM connected.ConnectedTable WHERE AppId = @appId AND IsDeleted = 0 ORDER BY CreatedOn";
+    private const string ListMarkerSourcesSql = """
+        SELECT c.Id AS ConnectedTableId, c.AppTableId, cf.AppFieldId
+        FROM connected.ConnectedTable c
+        LEFT JOIN connected.ConnectedField cf ON cf.ConnectedTableId = c.Id AND cf.IsDeleted = 0
+        WHERE c.AppId = @appId AND c.IsDeleted = 0
+        ORDER BY c.CreatedOn, c.Id, cf.SortOrder, cf.Id
+        """;
     private const string ListDueSql = $"""
         SELECT TOP (@take) {Columns} FROM connected.ConnectedTable
         WHERE IsDeleted = 0 AND NextRunOn IS NOT NULL AND NextRunOn <= @now AND Status IN ('active', 'needs_attention')
@@ -145,6 +153,29 @@ public sealed class ConnectedTableRepository(ITenantConnectionFactory connection
         return (await conn.QueryAsync<ConnectedTable>(new CommandDefinition(ListByAppSql, new { appId }, cancellationToken: ct))).AsList();
     }
 
+    private sealed class MarkerRow { public long ConnectedTableId { get; set; } public long AppTableId { get; set; } public long? AppFieldId { get; set; } }
+
+    public async Task<IReadOnlyList<ConnectedMarkerSource>> ListMarkerSourcesAsync(long appId, CancellationToken ct = default)
+    {
+        // Same order as ListByAppAsync (oldest connected table first). Without a cache (some tests) it simply reads.
+        if (cache is null) return await LoadMarkerSourcesAsync(appId, ct);
+        return await cache.GetOrAddAsync(QueryContext.TenantId, MetadataCacheGroups.ConnectedTables, $"markers:{appId}", () => LoadMarkerSourcesAsync(appId, ct));
+    }
+
+    private async Task<IReadOnlyList<ConnectedMarkerSource>> LoadMarkerSourcesAsync(long appId, CancellationToken ct)
+    {
+        await using var conn = await ConnectionFactory.CreateAsync(ct);
+        var rows = await conn.QueryAsync<MarkerRow>(new CommandDefinition(ListMarkerSourcesSql, new { appId }, cancellationToken: ct));
+        var sources = new List<ConnectedMarkerSource>();
+        foreach (var row in rows)
+        {
+            if (sources.Count == 0 || sources[^1].ConnectedTableId != row.ConnectedTableId)
+                sources.Add(new ConnectedMarkerSource { ConnectedTableId = row.ConnectedTableId, AppTableId = row.AppTableId });
+            if (row.AppFieldId is { } fieldId) sources[^1].AppFieldIds.Add(fieldId);
+        }
+        return sources;
+    }
+
     public async Task<IReadOnlyList<ConnectedTable>> ListDueAsync(DateTime nowUtc, int take, CancellationToken ct = default)
     {
         await using var conn = await ConnectionFactory.CreateAsync(ct);
@@ -239,6 +270,7 @@ public sealed class ConnectedTableRepository(ITenantConnectionFactory connection
     public async Task AddFieldsAsync(long connectedTableId, IReadOnlyList<ConnectedField> fields, CancellationToken ct = default)
     {
         if (fields.Count == 0) return;
+        ConnectedChanging(); // the plug-icon markers (ListMarkerSourcesAsync) list these fields
         foreach (var f in fields) f.ConnectedTableId = connectedTableId;
         await using var conn = await ConnectionFactory.CreateAsync(ct);
         await conn.ExecuteAsync(new CommandDefinition(InsertFieldSql, fields, cancellationToken: ct));
@@ -252,6 +284,7 @@ public sealed class ConnectedTableRepository(ITenantConnectionFactory connection
 
     public async Task RemoveFieldAsync(long connectedFieldId, CancellationToken ct = default)
     {
+        ConnectedChanging(); // the plug-icon markers (ListMarkerSourcesAsync) list these fields
         await using var conn = await ConnectionFactory.CreateAsync(ct);
         await conn.ExecuteAsync(new CommandDefinition(RemoveFieldSql, new { id = connectedFieldId }, cancellationToken: ct));
     }

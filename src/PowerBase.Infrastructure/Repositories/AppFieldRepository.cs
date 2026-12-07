@@ -52,6 +52,21 @@ public class AppFieldRepository : TenantRepositoryBase, IAppFieldRepository
         ORDER BY af.AppTableId, af.Id
         """;
 
+    // The "Fields" column of the manage-tables listing: live, non-hidden fields per live table. Same rule the listing's old
+    // correlated sub-query used, in one grouped read for the whole app.
+    private const string CountVisibleByTableSql = """
+        SELECT af.AppTableId AS TableId, COUNT(1) AS [Count]
+        FROM meta.AppField af
+        JOIN meta.AppTable t ON t.Id = af.AppTableId
+        WHERE t.AppId = @appId
+          AND t.IsDeleted = 0
+          AND af.IsDeleted = 0
+          AND af.IsHidden = 0
+        GROUP BY af.AppTableId
+        """;
+
+    private sealed class TableFieldCountRow { public long TableId { get; set; } public int Count { get; set; } }
+
     private const string ListByTableWithSlotSql = $"""
         SELECT {SelectColumns}, af.SearchSlot
         FROM meta.AppField af
@@ -427,6 +442,19 @@ public class AppFieldRepository : TenantRepositoryBase, IAppFieldRepository
             return results.AsList();
         });
         return cached.Select(f => f.Clone()).ToList();
+    }
+
+    public async Task<IReadOnlyDictionary<long, int>> CountVisibleByTableAsync(long appId, CancellationToken ct = default)
+    {
+        // Same group as the field lists, so every field write (add, delete, hide/show, conversion, encryption) drops it first.
+        // A table with no visible field has no entry: the caller reads that as 0.
+        return await _cache.GetOrAddAsync<IReadOnlyDictionary<long, int>>(QueryContext.TenantId, FieldsCacheGroup, $"visiblecount:{appId}", async () =>
+        {
+            await using var connection = await ConnectionFactory.CreateAsync(ct);
+            var rows = await connection.QueryAsync<TableFieldCountRow>(
+                new CommandDefinition(CountVisibleByTableSql, new { appId }, cancellationToken: ct));
+            return rows.ToDictionary(r => r.TableId, r => r.Count);
+        });
     }
 
     private async Task<IReadOnlyList<AppField>> LoadFieldsByTableAsync(long tableId, CancellationToken ct)

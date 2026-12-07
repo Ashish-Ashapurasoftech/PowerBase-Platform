@@ -74,7 +74,7 @@ internal readonly record struct TableVersions(string Stamp, long NewestWriteAgeM
 /// The rest — field definitions, relationships, role rules, user permissions — is covered by the metadata versions. Keys hold ids and
 /// hashes only.
 /// </summary>
-public sealed class ReportResultCache : TenantRepositoryBase, IReportResultCache
+public sealed partial class ReportResultCache : TenantRepositoryBase, IReportResultCache
 {
     private const string DataVersionSql = """
         SELECT CONVERT(BIGINT, @@DBTS) AS Dbts,

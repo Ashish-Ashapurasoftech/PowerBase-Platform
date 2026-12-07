@@ -43,7 +43,12 @@ public sealed class MetadataCache : IMetadataCache
 
     private static readonly string[] TenantGroups =
         [MetadataCacheGroups.Fields, MetadataCacheGroups.Tables, MetadataCacheGroups.Apps, MetadataCacheGroups.Relationships, MetadataCacheGroups.Access, MetadataCacheGroups.Ids,
-         MetadataCacheGroups.Forms, MetadataCacheGroups.Variables, MetadataCacheGroups.FieldTypes, MetadataCacheGroups.ConnectedTables];
+         MetadataCacheGroups.Forms, MetadataCacheGroups.Variables, MetadataCacheGroups.FieldTypes, MetadataCacheGroups.ConnectedTables, MetadataCacheGroups.ImportRuns];
+
+    /// <summary>Groups that no report, form or permission answer depends on. Their writes must not move <see cref="VersionStampAsync"/>,
+    /// which is part of every result-cache key: a scheduled import creating a run every few minutes would otherwise drop every cached
+    /// report answer of the tenant each time.</summary>
+    private static readonly HashSet<string> OutsideVersionStamp = new(StringComparer.Ordinal) { MetadataCacheGroups.ImportRuns };
     private static readonly string[] GlobalGroups =
         [MetadataCacheGroups.UserPermissions, MetadataCacheGroups.Sessions, MetadataCacheGroups.Users, MetadataCacheGroups.Tenants,
          MetadataCacheGroups.UserTokens];
@@ -87,7 +92,7 @@ public sealed class MetadataCache : IMetadataCache
         MetadataCacheGroups.Access, MetadataCacheGroups.UserPermissions, MetadataCacheGroups.Sessions,
         MetadataCacheGroups.Forms, MetadataCacheGroups.Variables,
         MetadataCacheGroups.Users, MetadataCacheGroups.Tenants, MetadataCacheGroups.UserTokens, MetadataCacheGroups.FieldTypes,
-        MetadataCacheGroups.ConnectedTables,
+        MetadataCacheGroups.ConnectedTables, MetadataCacheGroups.ImportRuns,
     };
 
     public MetadataCache(IMemoryCache cache, IOptions<MetadataCacheOptions> options, ILogger<MetadataCache> logger, ICacheVersionStore? versions = null,
@@ -374,8 +379,9 @@ public sealed class MetadataCache : IMetadataCache
             {
                 if (!tv.Available) return null;
                 // A version younger than the quarantine (age unknown counts as "just moved") may announce a write still open.
-                if (tv.SettledAtTicks.Values.Any(at => now < at)) return null;
-                return string.Join(",", tv.Seen.OrderBy(g => g.Key, StringComparer.Ordinal).Select(g => $"{g.Key}={g.Value}"));
+                if (tv.SettledAtTicks.Any(g => !OutsideVersionStamp.Contains(g.Key) && now < g.Value)) return null;
+                return string.Join(",", tv.Seen.Where(g => !OutsideVersionStamp.Contains(g.Key))
+                    .OrderBy(g => g.Key, StringComparer.Ordinal).Select(g => $"{g.Key}={g.Value}"));
             }
         }
         var tenant = Part(tenantId);

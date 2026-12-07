@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Text.Json;
+using PowerBase.Application.Common.Caching;
 using PowerBase.Application.Common.Formatting;
 using PowerBase.Application.Common.Interfaces;
 using PowerBase.Application.Formulas;
@@ -140,6 +141,8 @@ public class GetParentOptionsQueryHandler
             labelFields = labelFields.Where(CanSee).ToList();
             if (primaryLabelField is not null && !CanSee(primaryLabelField)) primaryLabelField = null;
         }
+
+        await KeepOutOfAnswerCacheWhenSensitiveAsync(parent, choice, labelFields, primaryLabelField, displayKey, ct);
 
         // The reference column always stores the parent row Id, so the picker always submits it
         // (option.Id). SearchForReferenceAsync already returns the row Id as text; a Set Key / Display Key only
@@ -286,6 +289,30 @@ public class GetParentOptionsQueryHandler
         }
 
         return new GetParentOptionsResult(headers, options, hasMore);
+    }
+
+    /// <summary>
+    /// The options of the default picker may be kept in the shared answer cache (<see cref="IDataAnswerCache"/>, Redis), asked again by the same
+    /// user with nothing changed in the tables they read. Not these, which keep out by marking the open read scope (null when no cache is
+    /// learning from this call) incomplete: a picker on a report or a lookup field (the report's filter, columns and sort are not part of
+    /// any version), and one that lists decrypted values (encrypted values never rest in plain text outside the database). A user's name is
+    /// looked up in the user directory, which no table version sees, so those only get the short lifetime.
+    /// </summary>
+    private async Task KeepOutOfAnswerCacheWhenSensitiveAsync(
+        AppTable parent, RecordPickerRules.Choice choice, IReadOnlyList<AppField> labelFields, AppField? primaryLabelField, AppField? displayKey, CancellationToken ct)
+    {
+        if (ReportReadScope.Current is not { } read) return;
+        if (choice.Mode is { Length: > 0 } mode && !string.Equals(mode, RecordPickerModes.Default, StringComparison.OrdinalIgnoreCase))
+        {
+            read.MarkIncomplete();
+            return;
+        }
+
+        var shown = labelFields.Concat(primaryLabelField is null ? [] : [primaryLabelField]).Concat(displayKey is null ? [] : [displayKey]).ToList();
+        // Without the app there is no telling whether the whole app is encrypted: assume it is.
+        var appEncrypted = _appRepo is null || (await _appRepo.GetByIdAsync(parent.AppId, ct)).IsEncrypted;
+        if (shown.Any(f => EncryptedRowFilter.IsEncrypted(f, appEncrypted))) read.MarkIncomplete();
+        if (shown.Any(f => f.TypeCode is "User" or "MultiUser")) read.MarkShortLived();
     }
 
     /// <summary>The columns, filter and sort a form element's record picker choice stands for.</summary>
