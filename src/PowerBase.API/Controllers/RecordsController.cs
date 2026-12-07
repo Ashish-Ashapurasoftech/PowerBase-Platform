@@ -199,8 +199,12 @@ public class RecordsController : ControllerBase
     /// (<c>URLRoot() &amp; "up/" &amp; Dbid() &amp; "/a/r" &amp; [Record ID#] &amp; "/e26/v0"</c>) opens. Version 0 is the current file,
     /// N the file's revision N. The caller's role decides whether the record and field are visible.</summary>
     [HttpGet("tables/{tableId:guid}/records/by-rid/{rid:long}/files/{fid:long}/versions/{version:int}/download")]
+    // Signed in first (a session, or the link's ?usertoken= sent as a user token): with nobody signed in — a wrong or
+    // deleted token included — this answers 401 instead of failing on the missing workspace.
+    [RequireAuth(Order = -1)]
     [RequireAppMember(AppAccessResolver.ByTableId)]
     [ProducesResponseType(StatusCodes.Status200OK)]
+    [ProducesResponseType(StatusCodes.Status401Unauthorized)]
     [ProducesResponseType(StatusCodes.Status403Forbidden)]
     [ProducesResponseType(StatusCodes.Status404NotFound)]
     public async Task<IActionResult> DownloadRecordFile(Guid tableId, long rid, long fid, int version,
