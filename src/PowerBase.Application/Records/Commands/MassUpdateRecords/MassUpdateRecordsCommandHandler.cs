@@ -174,7 +174,8 @@ public class MassUpdateRecordsCommandHandler
         foreach (var recordId in foundIds)
         {
             var recordViolations = await RecordConstraintValidator.CollectViolationsAsync(
-                table, fields, effectiveValues, _recordRepo, isCreate: false, excludeRecordId: idMap[recordId], ct, recordId, appDateFormat: dateFormat);
+                table, fields, effectiveValues, _recordRepo, isCreate: false, excludeRecordId: idMap[recordId], ct, recordId, appDateFormat: dateFormat,
+                showDuplicateRecordId: true);
             violations.AddRange(recordViolations.Where(v => !(v.ConstraintType == "Unique" && inRequestDuplicateFids.Contains(v.FieldId))));
         }
 
@@ -247,7 +248,8 @@ public class MassUpdateRecordsCommandHandler
                 ));
 
                 var recordViolations = await RecordConstraintValidator.CollectViolationsAsync(
-                    table, fields, effectiveValues, _recordRepo, isCreate: false, excludeRecordId: idMap[recordPublicId], ct, recordPublicId, appDateFormat: dateFormat);
+                    table, fields, effectiveValues, _recordRepo, isCreate: false, excludeRecordId: idMap[recordPublicId], ct, recordPublicId, appDateFormat: dateFormat,
+                    showDuplicateRecordId: true);
                 violations.AddRange(recordViolations.Where(v => !(v.ConstraintType == "Unique" && inRequestDuplicateFids.Contains(v.FieldId))));
 
                 var formRuleViolations = await FormRuleServerValidator.CollectViolationsAsync(

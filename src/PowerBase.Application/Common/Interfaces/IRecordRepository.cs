@@ -356,15 +356,20 @@ public interface IRecordRepository
     /// <summary>
     /// One page of non-deleted rows (Id, the system columns and every f_ column of <paramref name="fields"/>, decrypted in an encrypted
     /// app), ordered by Id and starting after <paramref name="afterId"/>. What a unique formula's "Check existing entries" scan
-    /// evaluates the formula over (StoredFormulaEvaluator reads exactly these columns).
+    /// evaluates the formula over (StoredFormulaEvaluator reads exactly these columns). <paramref name="parentKeys"/>: References replaced by
+    /// their parent's key value (ParentKeyValues), as the save does.
     /// </summary>
     Task<IReadOnlyList<IReadOnlyDictionary<string, object?>>> ReadRowsForFormulaAsync(AppTable table, IReadOnlyList<AppField> fields,
-        long afterId, int take, CancellationToken ct = default);
+        long afterId, int take, CancellationToken ct = default, IReadOnlyList<PowerBase.Application.Compute.ParentKeyRead>? parentKeys = null);
 
     /// <summary>Returns true if any other non-deleted row already has <paramref name="value"/> in the
     /// field's column — the per-write check behind the Unique constraint. <paramref name="excludeRecordId"/>
     /// (the record's internal row Id, not PublicId) excludes the record being updated from the check.</summary>
     Task<bool> HasValueDuplicateAsync(AppTable table, AppField field, object value, long? excludeRecordId = null, System.Data.IDbTransaction? transaction = null, CancellationToken ct = default);
+
+    /// <summary>The Record ID# of one other non-deleted row that already has <paramref name="value"/> (the lowest), or null when none —
+    /// same comparison as <see cref="HasValueDuplicateAsync"/>. Used to name the duplicate record in the Unique error.</summary>
+    Task<long?> FindValueDuplicateIdAsync(AppTable table, AppField field, object value, long? excludeRecordId = null, System.Data.IDbTransaction? transaction = null, CancellationToken ct = default);
 
     /// <summary>True when the field's values are stored encrypted (so SQL cannot compare them).</summary>
     Task<bool> FieldValuesAreEncryptedAsync(AppTable table, AppField field, System.Data.IDbTransaction? transaction = null, CancellationToken ct = default);

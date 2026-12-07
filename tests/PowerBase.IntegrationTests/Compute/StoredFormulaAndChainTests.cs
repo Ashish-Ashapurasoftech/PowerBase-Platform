@@ -304,6 +304,40 @@ public class StoredFormulaAndChainTests : IClassFixture<ComputeSqlFixture>, IAsy
     }
 
     [Fact]
+    public async Task A_unique_formula_reads_the_parent_key_in_the_build_the_save_and_after_a_parent_rename()
+    {
+        // Departments keyed by Name: the formula sees "Dept 2", not the parent Id (PLAN_Unique_Formula_Reference_Key.md).
+        await using var conn = await OpenAsync();
+        await conn.ExecuteAsync($"UPDATE meta.AppTable SET KeyFieldId = (SELECT Id FROM meta.AppField WHERE AppTableId = {Dept} AND Fid = 6) WHERE Id = {Dept}");
+        await conn.ExecuteAsync($"UPDATE meta.AppField SET Settings = N'{{\"ParentTableId\":{Dept}}}' WHERE AppTableId = {Emp} AND Fid = 6");
+        var tag = await Add(conn, Emp, 7, 15, "Tag", "{\"Expression\":\"[First] & \\\"@\\\" & [Department]\"}", unique: true);
+        await conn.ExecuteAsync("UPDATE meta.AppField SET MaterializeMode = 1 WHERE Id = @tag", new { tag });
+
+        var (builder, processor) = Worker();
+        var outcomes = await builder.BuildPendingAsync(_options, CancellationToken.None);
+        outcomes.Single(o => o.FieldId == tag).Outcome.Should().Be("ready");
+        (await conn.ExecuteScalarAsync<string>($"SELECT c_15 FROM data.t_{Emp} WHERE Id = 1")).Should().Be("Emp1@Dept 2");
+
+        var (factory, context, _) = Tenant();
+        var fields = (await new ComputeSchemaRepository(factory, context).LoadAsync()).FieldsOf(Emp);
+        var table = new AppTable { Id = Emp, AppId = 2 };
+        var repo = Records();
+        var clash = () => repo.CreateAsync(table, fields, new Dictionary<long, object?> { [9] = "Emp1", [10] = "Other", [6] = 2L });
+        await clash.Should().ThrowAsync<ConflictException>().WithMessage("*Tag*must be unique*");
+
+        // The parent key is renamed: the worker recomputes the children's stored value.
+        await conn.ExecuteAsync($"UPDATE data.t_{Dept} SET f_6 = N'Sales' WHERE Id = 2");
+        await Outbox().AddAsync([new ComputeChange(Dept, ComputeChangeReason.Update, RecordId: 2, ChangedFids: [6])], null);
+        await processor.DrainAsync(Dept, _options, CancellationToken.None);
+        await processor.DrainAsync(Emp, _options, CancellationToken.None);
+        (await conn.ExecuteScalarAsync<string>($"SELECT c_15 FROM data.t_{Emp} WHERE Id = 1")).Should().Be("Emp1@Sales");
+
+        // A save after the rename stores the new key too.
+        var id = await repo.CreateAsync(table, fields, new Dictionary<long, object?> { [9] = "New", [10] = "Person", [6] = 2L });
+        (await conn.ExecuteScalarAsync<string>($"SELECT c_15 FROM data.t_{Emp} WHERE PublicId = @id", new { id })).Should().Be("New@Sales");
+    }
+
+    [Fact]
     public async Task Existing_duplicates_are_kept_without_the_unique_index_and_new_repeats_are_still_refused()
     {
         // Unique turned on without "Check existing entries": older repeats stay (PLAN_Formula_Field_Unique.md, decision Q4).

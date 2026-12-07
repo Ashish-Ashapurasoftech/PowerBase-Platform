@@ -109,6 +109,24 @@ public class RecordConstraintValidatorDuplicateHookTests
     }
 
     [Fact]
+    public async Task ValidateAsync_ShowDuplicateRecordId_NamesTheOtherRecord_ButThePipelineTextStaysByDefault()
+    {
+        var field = Unique(6);
+        field.Label = "name";
+        var values = new Dictionary<long, object?> { [6L] = "Raj" };
+        _recordRepo.HasValueDuplicateAsync(_table, field, "Raj", 9, null, Arg.Any<CancellationToken>()).Returns(true);
+        _recordRepo.FindValueDuplicateIdAsync(_table, field, "Raj", 9, null, Arg.Any<CancellationToken>()).Returns(42L);
+
+        var shown = await Assert.ThrowsAsync<ValidationException>(() =>
+            RecordConstraintValidator.ValidateAsync(_table, [field], values, _recordRepo, false, 9, CancellationToken.None, showDuplicateRecordId: true));
+        var plain = await Assert.ThrowsAsync<ValidationException>(() =>
+            RecordConstraintValidator.ValidateAsync(_table, [field], values, _recordRepo, false, 9, CancellationToken.None));
+
+        shown.Errors["6"].Should().ContainSingle().Which.Should().Be("'name' must be unique — this value is already in use by Record ID# 42.");
+        plain.Errors["6"].Should().ContainSingle().Which.Should().Be("'name' must be unique — this value is already in use.");
+    }
+
+    [Fact]
     public async Task OtherViolationsAreStillReportedNextToTheHooksAnswer()
     {
         var unique = Unique(1);

@@ -23,12 +23,17 @@ public sealed class ComputeSchema
     private readonly Dictionary<FieldKey, AppField> _byKey;
     private readonly IReadOnlyDictionary<long, long> _appByTable;
     private readonly IReadOnlySet<long> _encryptedApps;
+    private readonly IReadOnlyDictionary<FieldKey, ReferenceKeySource> _referenceSources;
 
-    public ComputeSchema(IReadOnlyList<AppField> fields, IReadOnlyDictionary<long, long> appByTable, IReadOnlySet<long> encryptedApps)
+    /// <param name="referenceSources">How a formula reads each Reference (ReferenceFormulaValue.Sources); a stored formula may read only
+    /// those References. Empty (the default) = it may read none.</param>
+    public ComputeSchema(IReadOnlyList<AppField> fields, IReadOnlyDictionary<long, long> appByTable, IReadOnlySet<long> encryptedApps,
+        IReadOnlyDictionary<FieldKey, ReferenceKeySource>? referenceSources = null)
     {
         Fields = fields;
         _appByTable = appByTable;
         _encryptedApps = encryptedApps;
+        _referenceSources = referenceSources ?? new Dictionary<FieldKey, ReferenceKeySource>();
         _byTable = fields.GroupBy(f => f.AppTableId).ToDictionary(g => g.Key, g => g.ToList());
         _byKey = new Dictionary<FieldKey, AppField>();
         foreach (var f in fields)
@@ -42,6 +47,10 @@ public sealed class ComputeSchema
     public AppField? Field(long tableId, int fid) => _byKey.GetValueOrDefault(new FieldKey(tableId, fid));
 
     public bool TableExists(long tableId) => _appByTable.ContainsKey(tableId);
+
+    /// <summary>How a stored formula reads the Reference (its stored Record ID#, or the parent's key field); null = it may not.</summary>
+    public ReferenceKeySource? ReferenceSource(AppField reference) =>
+        reference.Fid is int fid ? _referenceSources.GetValueOrDefault(new FieldKey(reference.AppTableId, fid)) : null;
 
     public bool IsAppEncrypted(long tableId) => _appByTable.TryGetValue(tableId, out var appId) && _encryptedApps.Contains(appId);
 

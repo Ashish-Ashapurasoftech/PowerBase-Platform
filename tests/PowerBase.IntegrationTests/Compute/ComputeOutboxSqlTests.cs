@@ -61,7 +61,9 @@ public sealed class ComputeSqlFixture : IAsyncLifetime
             CREATE TABLE core.FieldType (Id INT PRIMARY KEY, Code NVARCHAR(50) NOT NULL);
             INSERT INTO core.FieldType (Id, Code) VALUES (1, 'Text'), (2, 'Number'), (3, 'Reference'), (4, 'Lookup'), (5, 'Summary');
             CREATE TABLE meta.App (Id BIGINT PRIMARY KEY, IsEncrypted BIT NOT NULL DEFAULT 0, IsDeleted BIT NOT NULL DEFAULT 0);
-            CREATE TABLE meta.AppTable (Id BIGINT PRIMARY KEY, AppId BIGINT NOT NULL, IsDeleted BIT NOT NULL DEFAULT 0);
+            CREATE TABLE meta.AppTable (Id BIGINT PRIMARY KEY, AppId BIGINT NOT NULL, IsDeleted BIT NOT NULL DEFAULT 0, KeyFieldId BIGINT NULL);
+            CREATE TABLE meta.Relationship (Id BIGINT IDENTITY PRIMARY KEY, ParentTableId BIGINT NOT NULL, ChildTableId BIGINT NOT NULL, ReferenceFid INT NULL,
+                DisplayKeyFieldId BIGINT NULL, IsDeleted BIT NOT NULL DEFAULT 0);
             CREATE TABLE meta.AppField (
                 Id BIGINT IDENTITY PRIMARY KEY, AppTableId BIGINT NOT NULL DEFAULT 0, FieldTypeId INT NOT NULL DEFAULT 1, Fid INT NULL,
                 Name NVARCHAR(100) NULL, Settings NVARCHAR(MAX) NULL, IsEncrypted BIT NOT NULL DEFAULT 0, IsSystem BIT NOT NULL DEFAULT 0,

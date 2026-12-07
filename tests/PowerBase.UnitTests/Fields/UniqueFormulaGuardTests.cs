@@ -51,8 +51,8 @@ public class UniqueFormulaGuardTests
             ["Id"] = (long)(i + 1), ["CreatedOn"] = DateTime.UtcNow, ["CreatedBy"] = 1L, ["ModifiedOn"] = DateTime.UtcNow, ["ModifiedBy"] = 1L,
             ["f_9"] = p.First, ["f_10"] = p.Last,
         }).ToList();
-        _records.ReadRowsForFormulaAsync(_table, Arg.Any<IReadOnlyList<AppField>>(), 0, Arg.Any<int>(), Arg.Any<CancellationToken>()).Returns(rows);
-        _records.ReadRowsForFormulaAsync(_table, Arg.Any<IReadOnlyList<AppField>>(), Arg.Is<long>(id => id > 0), Arg.Any<int>(), Arg.Any<CancellationToken>())
+        _records.ReadRowsForFormulaAsync(_table, Arg.Any<IReadOnlyList<AppField>>(), 0, Arg.Any<int>(), Arg.Any<CancellationToken>(), Arg.Any<IReadOnlyList<ParentKeyRead>?>()).Returns(rows);
+        _records.ReadRowsForFormulaAsync(_table, Arg.Any<IReadOnlyList<AppField>>(), Arg.Is<long>(id => id > 0), Arg.Any<int>(), Arg.Any<CancellationToken>(), Arg.Any<IReadOnlyList<ParentKeyRead>?>())
             .Returns(new List<IReadOnlyDictionary<string, object?>>());
     }
 
@@ -105,7 +105,7 @@ public class UniqueFormulaGuardTests
     {
         await Sut().ValidateAsync(_table, FullName(), [First, Last], "Full name", checkExisting: false);
 
-        await _records.DidNotReceiveWithAnyArgs().ReadRowsForFormulaAsync(default!, default!, default, default, default);
+        await _records.DidNotReceiveWithAnyArgs().ReadRowsForFormulaAsync(default!, default!, default, default, default, default);
     }
 
     [Fact]

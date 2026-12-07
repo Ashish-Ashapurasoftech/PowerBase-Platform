@@ -1,6 +1,7 @@
 using System.Data;
 using PowerBase.Application.Common.Interfaces;
 using PowerBase.Application.Compute;
+using PowerBase.Application.Formulas;
 using PowerBase.Domain.Constants;
 using PowerBase.Domain.Entities;
 using PowerBase.Domain.Exceptions;
@@ -25,16 +26,23 @@ public class UniqueFormulaGuard
     private readonly IQueryContext _queryContext;
     private readonly IComputeSettings? _computeSettings;
     private readonly IMaterializedFieldState? _materialized;
+    private readonly IRelationshipRepository? _relRepo;
+    private readonly IAppTableRepository? _tableRepo;
+    private readonly IAppFieldRepository? _fieldRepo;
     private readonly StoredFormulaEvaluator _evaluator = new();
 
     public UniqueFormulaGuard(IRecordRepository recordRepo, IAppRepository appRepo, IQueryContext queryContext,
-        IComputeSettings? computeSettings = null, IMaterializedFieldState? materialized = null)
+        IComputeSettings? computeSettings = null, IMaterializedFieldState? materialized = null,
+        IRelationshipRepository? relRepo = null, IAppTableRepository? tableRepo = null, IAppFieldRepository? fieldRepo = null)
     {
         _recordRepo = recordRepo;
         _appRepo = appRepo;
         _queryContext = queryContext;
         _computeSettings = computeSettings;
         _materialized = materialized;
+        _relRepo = relRepo;
+        _tableRepo = tableRepo;
+        _fieldRepo = fieldRepo;
     }
 
     public static bool IsFormula(string typeCode) => typeCode == "Formula" || PhysicalNaming.IsFormulaVariantTypeCode(typeCode);
@@ -51,8 +59,10 @@ public class UniqueFormulaGuard
 
         var fields = tableFields.Where(f => f.Id != updated.Id).Append(updated).ToList();
         var app = await _appRepo.GetByIdAsync(table.AppId, ct);
-        var schema = new ComputeSchema(fields, new Dictionary<long, long> { [table.Id] = table.AppId },
-            app.IsEncrypted ? new HashSet<long> { table.AppId } : new HashSet<long>());
+        var appByTable = new Dictionary<long, long> { [table.Id] = table.AppId };
+        var encryptedApps = app.IsEncrypted ? new HashSet<long> { table.AppId } : new HashSet<long>();
+        var sources = await ReferenceSourcesAsync(table, fields, appByTable, encryptedApps, ct);
+        var schema = new ComputeSchema(fields, appByTable, encryptedApps, sources);
         var decision = MaterializeRules.Evaluate(updated, schema);
         if (decision is not { Outcome: MaterializeOutcome.Allowed, Plan: FormulaPlan plan })
             throw Refuse($"'{label}' cannot be unique: {decision.Reason ?? "its value cannot be stored."}");
@@ -62,6 +72,30 @@ public class UniqueFormulaGuard
         if (repeats.Count > 0)
             throw Refuse($"Cannot make '{label}' unique — duplicate values already exist ({string.Join(", ", repeats.Select(v => $"'{v}'"))}). " +
                          "Remove duplicates first.");
+    }
+
+    /// <summary>How a formula may read each of the table's Reference fields (see ReferenceFormulaValue). Adds the parent tables' apps to
+    /// <paramref name="appByTable"/> / <paramref name="encryptedApps"/>, so an encrypted parent key is decrypted.</summary>
+    private async Task<IReadOnlyDictionary<FieldKey, ReferenceKeySource>> ReferenceSourcesAsync(AppTable table, IReadOnlyList<AppField> fields,
+        Dictionary<long, long> appByTable, HashSet<long> encryptedApps, CancellationToken ct)
+    {
+        if (_relRepo is null || _tableRepo is null || _fieldRepo is null || !fields.Any(f => f.TypeCode == "Reference"))
+            return new Dictionary<FieldKey, ReferenceKeySource>();
+        var rels = await _relRepo.ListByChildTableAsync(table.Id, ct);
+        var parentIds = fields.Where(f => f.TypeCode == "Reference")
+            .Select(f => FormulaTypeMap.ParseReferenceSettings(f.Settings)?.ParentTableId).OfType<long>().Distinct().ToList();
+        var parents = new Dictionary<long, AppTable>();
+        var parentFields = new Dictionary<long, IReadOnlyList<AppField>>();
+        foreach (var id in parentIds)
+        {
+            try { parents[id] = await _tableRepo.GetByIdAsync(id, ct); }
+            catch (NotFoundException) { continue; }
+            parentFields[id] = await _fieldRepo.ListByTableAsync(id, ct);
+            appByTable[id] = parents[id].AppId;
+            if (parents[id].AppId != table.AppId && (await _appRepo.GetByIdAsync(parents[id].AppId, ct)).IsEncrypted)
+                encryptedApps.Add(parents[id].AppId);
+        }
+        return ReferenceFormulaValue.Sources(fields, rels, parents, parentFields);
     }
 
     /// <summary>After the field is saved Unique: its stored column must be built, whatever the table's size.</summary>
@@ -77,7 +111,7 @@ public class UniqueFormulaGuard
         long afterId = 0;
         while (true)
         {
-            var rows = await _recordRepo.ReadRowsForFormulaAsync(table, fields, afterId, ScanPageSize, ct);
+            var rows = await _recordRepo.ReadRowsForFormulaAsync(table, fields, afterId, ScanPageSize, ct, plan.ParentKeys);
             if (rows.Count == 0) break;
             foreach (var (_, raw) in _evaluator.Evaluate(plan, fields, rows))
             {

@@ -44,10 +44,24 @@ public sealed record SummaryPlan(long ParentTableId, int SummaryFid, long FieldI
     : MaterializePlan(ParentTableId, SummaryFid, FieldId, DecryptAppId);
 
 /// <summary>row.c_F = the formula evaluated in C# (the API's formula engine) from the row's own fields and the stored values of the calculated
-/// fields it reads (<paramref name="StoredReads"/>). <paramref name="IsUnique"/>: enforced by a filtered UNIQUE index and computed in the save.</summary>
+/// fields it reads (<paramref name="StoredReads"/>). <paramref name="IsUnique"/>: enforced by a filtered UNIQUE index and computed in the save.
+/// <paramref name="ParentKeyReads"/>: References (among <paramref name="PhysicalReads"/>) whose parent has a key other than Record ID#; the
+/// formula sees the parent's key value there, read from the parent row (ParentKeyValues), as the report projection shows it.</summary>
 public sealed record FormulaPlan(long FormulaTableId, int FormulaFid, long FieldId, string Expression, PowerBase.Formula.Types.FormulaType ResultType,
-    IReadOnlyList<int> PhysicalReads, IReadOnlyList<int> StoredReads, bool IsUnique, long? DecryptAppId = null)
-    : MaterializePlan(FormulaTableId, FormulaFid, FieldId, DecryptAppId);
+    IReadOnlyList<int> PhysicalReads, IReadOnlyList<int> StoredReads, bool IsUnique, long? DecryptAppId = null,
+    IReadOnlyList<ParentKeyRead>? ParentKeyReads = null)
+    : MaterializePlan(FormulaTableId, FormulaFid, FieldId, DecryptAppId)
+{
+    public IReadOnlyList<ParentKeyRead> ParentKeys => ParentKeyReads ?? [];
+}
+
+/// <summary>A Reference a formula reads as its parent's key value: the row's <paramref name="ReferenceColumn"/> (the parent Id) is replaced by
+/// <paramref name="KeyField"/>'s value on the live parent row (KeyFieldResolver.FormatForSubmit, as RelationalProjector shows it).
+/// <paramref name="DecryptAppId"/>: the key column may hold ciphertext of that app.</summary>
+public sealed record ParentKeyRead(int ReferenceFid, string ReferenceColumn, long ParentTableId, AppField KeyField, long? DecryptAppId)
+{
+    public string KeyColumn => KeyFieldResolver.ColumnName(KeyField);
+}
 
 /// <summary>
 /// A field the set-based SQL cannot work out (it reads other calculated fields, its criteria read them or compare to the parent, it uses
@@ -357,6 +371,7 @@ public static class MaterializeRules
         var byFid = schema.FieldsByFid(field.AppTableId);
         var physical = new List<int>();
         var stored = new List<int>();
+        var parentKeys = new List<ParentKeyRead>();
         var readsCiphertext = false;
         foreach (var read in info.Reads.Distinct())
         {
@@ -369,6 +384,27 @@ public static class MaterializeRules
                 if (!IsStoredChainInput(input))
                     return MaterializeDecision.Deny($"The formula reads the calculated field '{input.Name}', which is not stored (or is text, which is stored cut to 400 characters).");
                 stored.Add((int)read);
+            }
+            else if (input.TypeCode == "Reference")
+            {
+                // A formula reads a Reference as the parent's key (ReferenceFormulaValue): the stored Record ID# when that is the key,
+                // otherwise the parent's key field, read from the parent row — only for a unique formula (PLAN_Unique_Formula_Reference_Key
+                // Q3), so other formulas reading a Reference keep the dynamic path.
+                var source = schema.ReferenceSource(input);
+                if (source is null)
+                    return MaterializeDecision.Deny(ReferenceFormulaValue.IsCalculated(input.Settings)
+                        ? $"The formula reads the calculated Reference '{input.Name}', whose parent is worked out on each save."
+                        : ReferenceFormulaValue.HasOriginal(input.Settings)
+                            ? $"The formula reads the Reference '{input.Name}', which shows its original value for records without a parent."
+                            : $"The formula reads the Reference '{input.Name}', whose parent key is a calculated or rich text field.");
+                if (source.KeyField is { } key)
+                {
+                    if (!field.IsUnique)
+                        return MaterializeDecision.Deny($"The formula reads the Reference '{input.Name}', whose parent table has a key field other than Record ID#: the formula sees that key value, which can change without this record changing.");
+                    var keyApp = schema.StoresCiphertext(key) ? schema.AppIdOf(source.ParentTableId) : null;
+                    parentKeys.Add(new ParentKeyRead((int)read, input.PhysicalColumnName ?? PhysicalNaming.ColumnName((int)read), source.ParentTableId, key, keyApp));
+                }
+                physical.Add((int)read);
             }
             else if (!FormulaReadableTypes.Contains(input.TypeCode))
                 return MaterializeDecision.Deny($"The formula reads a {input.TypeCode} field, whose value in a report is not the stored one.");
@@ -384,7 +420,7 @@ public static class MaterializeRules
 
         var decryptApp = readsCiphertext ? schema.AppIdOf(field.AppTableId) : null;
         return MaterializeDecision.Allow(new FormulaPlan(field.AppTableId, fid, field.Id, info.Expression, info.ResultType, physical, stored, field.IsUnique,
-            decryptApp));
+            decryptApp, parentKeys));
     }
 
     internal static string? FormulaExpression(string? settingsJson)

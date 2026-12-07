@@ -163,7 +163,20 @@ public sealed class DependencyGraph
             default:   // Formula and Formula_*
                 var reads = formulaReads?.Invoke(field);
                 if (reads is null) unknown = true;
-                else inputs.AddRange(reads.Where(f => f != field.Fid).Select(f => new FieldKey(table, (int)f)));
+                else
+                {
+                    inputs.AddRange(reads.Where(f => f != field.Fid).Select(f => new FieldKey(table, (int)f)));
+                    // A unique formula reading a Reference whose parent has a custom key sees that key value (ReferenceFormulaValue):
+                    // editing the key on the parent, or deleting the parent, changes it, as for a Lookup.
+                    if (field.IsUnique && schema is not null)
+                        foreach (var read in reads)
+                            if (read != field.Fid && schema.Field(table, (int)read) is { TypeCode: "Reference" } reference
+                                && schema.ReferenceSource(reference) is { KeyField: { Fid: int keyFid } } keySource)
+                            {
+                                inputs.Add(new FieldKey(keySource.ParentTableId, keyFid));
+                                inputs.Add(FieldKey.Rows(keySource.ParentTableId));
+                            }
+                }
                 break;
         }
         return inputs;

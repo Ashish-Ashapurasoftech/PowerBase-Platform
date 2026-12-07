@@ -165,7 +165,8 @@ public sealed class RecordCreatePreparer
     {
         // Field-level Required / Unique / Format constraints (Quickbase-style) — checked against
         // the final values about to be persisted, after defaults and reference-override resolution.
-        await RecordConstraintValidator.ValidateAsync(table, fields, effectiveValues, _recordRepo, isCreate: true, excludeRecordId: null, ct, appDateFormat: dateFormat);
+        await RecordConstraintValidator.ValidateAsync(table, fields, effectiveValues, _recordRepo, isCreate: true, excludeRecordId: null, ct, appDateFormat: dateFormat,
+            showDuplicateRecordId: true);
 
         // Custom Data Rule — the table's own formula-based save gate (Add/Update only, never
         // Delete or other tables' writes). Runs after the built-in constraints above so a plain
@@ -191,7 +192,8 @@ public sealed class RecordCreatePreparer
         CancellationToken ct, Guid? reportId = null, bool isGridEditSave = false)
     {
         var violations = await RecordConstraintValidator.CollectViolationsAsync(
-            table, fields, effectiveValues, _recordRepo, isCreate: true, excludeRecordId: null, ct, appDateFormat: dateFormat);
+            table, fields, effectiveValues, _recordRepo, isCreate: true, excludeRecordId: null, ct, appDateFormat: dateFormat,
+            showDuplicateRecordId: true);
 
         try
         {

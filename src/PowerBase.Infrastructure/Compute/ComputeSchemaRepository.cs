@@ -28,10 +28,14 @@ public sealed class ComputeSchemaRepository : TenantRepositoryBase
         JOIN meta.App a ON a.Id = t.AppId AND a.IsDeleted = 0   -- a deleted app keeps its tables "live": its fields are never built
         WHERE af.IsDeleted = 0;
 
-        SELECT t.Id AS TableId, t.AppId, CAST(a.IsEncrypted AS BIT) AS IsEncrypted
+        SELECT t.Id AS TableId, t.AppId, CAST(a.IsEncrypted AS BIT) AS IsEncrypted, t.KeyFieldId
         FROM meta.AppTable t
         JOIN meta.App a ON a.Id = t.AppId AND a.IsDeleted = 0
         WHERE t.IsDeleted = 0;
+
+        SELECT r.Id, r.ParentTableId, r.ChildTableId, r.ReferenceFid, r.DisplayKeyFieldId
+        FROM meta.Relationship r
+        WHERE r.IsDeleted = 0;
         """;
 
     public async Task<ComputeSchema> LoadAsync(CancellationToken ct = default)
@@ -39,10 +43,15 @@ public sealed class ComputeSchemaRepository : TenantRepositoryBase
         await using var connection = await OpenConnectionAsync(ct);
         using var grid = await connection.QueryMultipleAsync(new CommandDefinition(FieldsSql, cancellationToken: ct));
         var fields = (await grid.ReadAsync<AppField>()).AsList();
-        var tables = (await grid.ReadAsync<(long TableId, long AppId, bool IsEncrypted)>()).AsList();
+        var tables = (await grid.ReadAsync<(long TableId, long AppId, bool IsEncrypted, long? KeyFieldId)>()).AsList();
+        var relationships = (await grid.ReadAsync<Relationship>()).AsList();
+        // How a stored formula may read each Reference (its Record ID#, or the parent's key field): ReferenceFormulaValue.
+        var parentTables = tables.ToDictionary(t => t.TableId, t => new AppTable { Id = t.TableId, AppId = t.AppId, KeyFieldId = t.KeyFieldId });
+        var fieldsByTable = fields.GroupBy(f => f.AppTableId).ToDictionary(g => g.Key, g => (IReadOnlyList<AppField>)g.ToList());
         return new ComputeSchema(fields,
             tables.ToDictionary(t => t.TableId, t => t.AppId),
-            tables.Where(t => t.IsEncrypted).Select(t => t.AppId).ToHashSet());
+            tables.Where(t => t.IsEncrypted).Select(t => t.AppId).ToHashSet(),
+            ReferenceFormulaValue.Sources(fields, relationships, parentTables, fieldsByTable));
     }
 
     /// <summary>
@@ -56,6 +65,9 @@ public sealed class ComputeSchemaRepository : TenantRepositoryBase
         return await connection.ExecuteScalarAsync<long>(new CommandDefinition("""
             SELECT ISNULL(CAST(CHECKSUM_AGG(CHECKSUM(af.Id, af.MaterializeMode, af.MaterializeState, af.MaterializeVersion, af.Settings, af.IsDeleted)) AS BIGINT), 0) * 100000
                    + COUNT_BIG(*)
+                   -- A stored formula reads a Reference as its parent's key (ReferenceFormulaValue): a key change must reload the model.
+                   + ISNULL((SELECT CAST(CHECKSUM_AGG(CHECKSUM(t.Id, t.KeyFieldId)) AS BIGINT) FROM meta.AppTable t WHERE t.IsDeleted = 0), 0) * 7
+                   + ISNULL((SELECT CAST(CHECKSUM_AGG(CHECKSUM(r.Id, r.DisplayKeyFieldId, r.IsDeleted)) AS BIGINT) FROM meta.Relationship r), 0) * 13
             FROM meta.AppField af
             WHERE af.MaterializeMode <> 0 OR af.MaterializeState <> 0
             """, cancellationToken: ct));

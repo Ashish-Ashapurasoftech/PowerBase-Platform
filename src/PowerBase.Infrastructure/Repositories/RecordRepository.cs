@@ -79,6 +79,13 @@ public class RecordRepository : TenantRepositoryBase, IRecordRepository
         // In an encrypted app the row holds ciphertext: the formula is worked out from the plain values (decision Q6), and kept plain in c_.
         var enc = await GetEncryptionContextAsync(connection, table.AppId, transaction, ct);
         await enc.DecryptRowsAsync(stored, fields, ct);
+        // A Reference whose parent has a custom key is seen as that key (ParentKeyValues), as the report shows it. Applied once for all the
+        // plans: a second pass would read a numeric key as a parent Id.
+        var parentKeys = new List<PowerBase.Application.Compute.ParentKeyRead>();
+        foreach (var (_, plan) in plans)
+            parentKeys.AddRange(await Compute.ParentKeyValues.ResolveAsync(connection, transaction, fields, plan.PhysicalReads, ct));
+        await Compute.ParentKeyValues.ApplyAsync(connection, transaction, parentKeys.DistinctBy(k => k.ReferenceColumn).ToList(), stored,
+            DecryptParentKeys(connection, transaction), ct);
         var rows = stored.Select(r => (IReadOnlyDictionary<string, object?>)(Dictionary<string, object?>)r).ToList();
         var rowIds = JsonSerializer.Serialize(rows.Select(r => Convert.ToInt64(r["Id"], System.Globalization.CultureInfo.InvariantCulture)));
 
@@ -115,8 +122,18 @@ public class RecordRepository : TenantRepositoryBase, IRecordRepository
         }
     }
 
-    private static ConflictException UniqueFormulaConflict(string label) =>
-        new($"'{label}' must be unique — another record already has the same value.");
+    /// <summary>Decrypts a parent key column with the parent app's key (a no-op when that app or field is not encrypted).</summary>
+    private Compute.ParentKeyValues.DecryptKeys DecryptParentKeys(System.Data.IDbConnection connection, IDbTransaction? transaction) =>
+        async (read, parentRows, c) =>
+        {
+            var parentEnc = await GetEncryptionContextAsync(connection, read.DecryptAppId!.Value, transaction, c);
+            await parentEnc.DecryptRowsAsync(parentRows, [read.KeyField], c);
+        };
+
+    private static ConflictException UniqueFormulaConflict(string label, long? duplicateRecordId = null) =>
+        new(duplicateRecordId is long id
+            ? $"'{label}' must be unique — Record ID# {id} already has the same value."
+            : $"'{label}' must be unique — another record already has the same value.");
 
     /// <summary>
     /// Refuses a unique formula value this save gives that another record already has, or that two rows of this save share. The filtered
@@ -144,12 +161,12 @@ public class RecordRepository : TenantRepositoryBase, IRecordRepository
         {
             // READPAST, as for the rows above: a row another save holds locked is skipped instead of waited on (no deadlock); the index
             // settles that race where it exists.
-            var taken = await transaction.Connection!.ExecuteScalarAsync<int?>(new CommandDefinition($"""
-                SELECT TOP (1) 1 FROM {PhysicalNaming.FullTableName(table.Id)} WITH (READPAST)
+            var taken = await transaction.Connection!.ExecuteScalarAsync<long?>(new CommandDefinition($"""
+                SELECT MIN(Id) FROM {PhysicalNaming.FullTableName(table.Id)} WITH (READPAST)
                 WHERE IsDeleted = 0 AND {column} IN @chunk
                   AND Id NOT IN (SELECT k FROM OPENJSON(@rowIds) WITH (k BIGINT '$'))
                 """, new { chunk, rowIds }, transaction, cancellationToken: ct));
-            if (taken is not null) throw UniqueFormulaConflict(label);
+            if (taken is not null) throw UniqueFormulaConflict(label, taken);
         }
     }
 
@@ -4299,7 +4316,7 @@ public class RecordRepository : TenantRepositoryBase, IRecordRepository
     }
 
     public async Task<IReadOnlyList<IReadOnlyDictionary<string, object?>>> ReadRowsForFormulaAsync(AppTable table, IReadOnlyList<AppField> fields,
-        long afterId, int take, CancellationToken ct = default)
+        long afterId, int take, CancellationToken ct = default, IReadOnlyList<PowerBase.Application.Compute.ParentKeyRead>? parentKeys = null)
     {
         await using var connection = await ConnectionFactory.CreateAsync(ct);
         // The same columns ApplyUniqueFormulasAsync reads for a save, so the scan and the save work the formula out from the same values.
@@ -4313,6 +4330,8 @@ public class RecordRepository : TenantRepositoryBase, IRecordRepository
         // In an encrypted app the formula is worked out from the plain values, as the save and the worker do.
         var enc = await GetEncryptionContextAsync(connection, table.AppId, null, ct);
         await enc.DecryptRowsAsync(list, fields, ct);
+        if (parentKeys is { Count: > 0 })
+            await Compute.ParentKeyValues.ApplyAsync(connection, null, parentKeys, list, DecryptParentKeys(connection, null), ct);
         return list.Select(r => (IReadOnlyDictionary<string, object?>)(Dictionary<string, object?>)r).ToList();
     }
 
@@ -4411,6 +4430,49 @@ public class RecordRepository : TenantRepositoryBase, IRecordRepository
 
         return await connection.ExecuteScalarAsync<bool>(
             new CommandDefinition(sql, new { value, excludeRecordId }, cancellationToken: ct));
+    }
+
+    public async Task<long?> FindValueDuplicateIdAsync(AppTable table, AppField field, object value, long? excludeRecordId = null, IDbTransaction? transaction = null, CancellationToken ct = default)
+    {
+        var col = PhysicalNaming.ColumnName(field.Fid!.Value);
+        await using var ownedConnection = transaction is null ? await ConnectionFactory.CreateAsync(ct) : null;
+        // Reuses the caller's transaction connection for the same self-deadlock reason as HasValueDuplicateAsync.
+        var connection = transaction?.Connection ?? ownedConnection!;
+        var enc = await GetEncryptionContextAsync(connection, table.AppId, transaction, ct);
+
+        if (enc.IsActive && NeedsDecrypt(enc, field))
+        {
+            var targetStr = value?.ToString()?.Trim();
+            if (string.IsNullOrEmpty(targetStr)) return null;
+            var sqlEnc = $"""
+                SELECT Id, {col} AS V FROM {PhysicalNaming.FullTableName(table.Id)}
+                WHERE IsDeleted = 0 AND {col} IS NOT NULL
+                  AND (@excludeRecordId IS NULL OR Id <> @excludeRecordId)
+                ORDER BY Id
+                """;
+            var rows = await connection.QueryAsync<(long Id, string V)>(
+                new CommandDefinition(sqlEnc, new { excludeRecordId }, transaction, cancellationToken: ct));
+            foreach (var (id, cipher) in rows)
+            {
+                if (string.IsNullOrEmpty(cipher)) continue;
+                try
+                {
+                    var decrypted = await enc.DecryptValueAsync(cipher, ct);
+                    if (string.Equals(decrypted?.Trim(), targetStr, StringComparison.OrdinalIgnoreCase))
+                        return id;
+                }
+                catch { }
+            }
+            return null;
+        }
+
+        var sql = $"""
+            SELECT MIN(Id) FROM {PhysicalNaming.FullTableName(table.Id)}
+            WHERE IsDeleted = 0 AND {col} = @value
+              AND (@excludeRecordId IS NULL OR Id <> @excludeRecordId)
+            """;
+        return await connection.ExecuteScalarAsync<long?>(
+            new CommandDefinition(sql, new { value, excludeRecordId }, transaction, cancellationToken: ct));
     }
 
     public async Task<bool> FieldValuesAreEncryptedAsync(AppTable table, AppField field, IDbTransaction? transaction = null, CancellationToken ct = default)

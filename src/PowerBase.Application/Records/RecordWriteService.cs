@@ -33,7 +33,8 @@ public interface IRecordWriteService
         Action<PowerBase.Application.Common.Models.SearchIndexMessage>? onIndexMessageCreated = null,
         IReadOnlyDictionary<string, object?>? existingRecord = null,
         Guid? reportId = null,
-        bool isGridEditSave = false);
+        bool isGridEditSave = false,
+        bool showDuplicateRecordId = false);
 }
 
 public sealed class RecordWriteService : IRecordWriteService
@@ -136,7 +137,8 @@ public sealed class RecordWriteService : IRecordWriteService
         Action<PowerBase.Application.Common.Models.SearchIndexMessage>? onIndexMessageCreated = null,
         IReadOnlyDictionary<string, object?>? existingRecord = null,
         Guid? reportId = null,
-        bool isGridEditSave = false)
+        bool isGridEditSave = false,
+        bool showDuplicateRecordId = false)
     {
         // Bulk upsert already loaded the row on its transaction. Reusing that snapshot avoids a
         // second connection waiting on locks held by the bulk commit itself.
@@ -197,7 +199,8 @@ public sealed class RecordWriteService : IRecordWriteService
         // A Unique value the edit leaves as it was is not checked again: a field made unique for new entries only (Quickbase's
         // "Check existing entries" off) may still hold an older repeat, and editing another field of that record must still save.
         await RecordConstraintValidator.ValidateAsync(table, fields, effectiveValues, _recordRepo, isCreate: false, excludeRecordId: recordId, ct, appDateFormat: dateFormat, transaction: transaction,
-            isDuplicate: (f, value) => existingByFid.TryGetValue(f.Fid!.Value, out var stored) && AreValuesEqual(stored, value, f.TypeCode) ? false : null);
+            isDuplicate: (f, value) => existingByFid.TryGetValue(f.Fid!.Value, out var stored) && AreValuesEqual(stored, value, f.TypeCode) ? false : null,
+            showDuplicateRecordId: showDuplicateRecordId);
 
         // Custom Data Rule — same formula-based save gate as record creation (see
         // CreateRecordCommandHandler), covering both plain record edits and Action Button writes

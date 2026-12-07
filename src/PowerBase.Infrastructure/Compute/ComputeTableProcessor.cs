@@ -225,6 +225,9 @@ public sealed class ComputeTableProcessor : TenantRepositoryBase
                 case FormulaPlan f:
                     if (f.TableId == tableId && change.RecordIds.Count > 0)
                         result.Add((field, plan, new WriteScope.Rows(change.RecordIds)));
+                    // A parent whose key the formula sees (ParentKeyValues) changed: its children, as for a Lookup.
+                    if (f.ParentKeys.Any(k => k.ParentTableId == tableId) && change.RecordIds.Count > 0)
+                        result.Add((field, plan, new WriteScope.ChildrenOf(change.RecordIds)));
                     break;
             }
             // A projected field reading a calculated field that is NOT stored hears of that field's changes only through this table-level

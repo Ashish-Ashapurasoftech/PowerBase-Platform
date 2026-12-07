@@ -249,7 +249,7 @@ public static class MaterializedColumnWriter
         WriteScope scope, ComputeSchema schema, ComputeOptions options, bool reconcile, CancellationToken ct, ComputeDecryptor? decryptor = null,
         ProjectedValueComputer? projector = null, Func<long, long, bool, Task>? onProgress = null, ComputeModel? model = null)
     {
-        if (plan.DecryptAppId is not null && decryptor is null)
+        if ((plan.DecryptAppId is not null || plan is FormulaPlan { ParentKeys: var keys } && keys.Any(k => k.DecryptAppId is not null)) && decryptor is null)
             throw new InvalidOperationException($"Field {plan.FieldId} reads encrypted data and no decryptor is configured for the compute worker.");
         if (plan is ProjectedPlan && projector is null)
             throw new InvalidOperationException($"Field {plan.FieldId} is worked out by the read code and no projector is configured for the compute worker.");
@@ -398,6 +398,9 @@ public static class MaterializedColumnWriter
         var mutable = await ReadRowsAsync(connection, sql, new { ids = JsonSerializer.Serialize(ids), lo = ids.Min(), hi = ids.Max() }, ct);
         if (plan.DecryptAppId is long appId)
             await decryptor!.DecryptRowsAsync(connection, appId, mutable, PhysicalFields(readFields), ct);
+        // A Reference whose parent has a custom key is seen as that key, as in the save and the report (ParentKeyValues).
+        await ParentKeyValues.ApplyAsync(connection, null, plan.ParentKeys, mutable,
+            decryptor is null ? null : (read, parentRows, c) => decryptor.DecryptRowsAsync(connection, read.DecryptAppId!.Value, parentRows, [read.KeyField], c), ct);
         var rows = mutable.Select(r => (IReadOnlyDictionary<string, object?>)(Dictionary<string, object?>)r).ToList();
         var values = Formulas.Evaluate(plan, tableFields, rows);
 
@@ -653,8 +656,15 @@ public static class MaterializedColumnWriter
                     after = ids[^1];
                 }
 
-            case WriteScope.ChildrenOf parents when plan is LookupPlan lookup:
-                var refCol = PhysicalNaming.ColumnName(lookup.ReferenceFid);
+            case WriteScope.ChildrenOf parents when plan is LookupPlan or FormulaPlan { ParentKeys.Count: > 0 }:
+                // A formula's children through every Reference whose parent key it reads (a parent Id matched through another Reference
+                // only recomputes a few more rows).
+                var refCol = plan is LookupPlan lookup
+                    ? PhysicalNaming.ColumnName(lookup.ReferenceFid)
+                    : null;
+                var refMatch = refCol is not null
+                    ? $"p.k = c.{refCol}"
+                    : string.Join(" OR ", ((FormulaPlan)plan).ParentKeys.Select(k => k.ReferenceColumn).Distinct().Select(col => $"p.k = c.{col}"));
                 foreach (var parentChunk in parents.ParentIds.Distinct().Order().Chunk(2000))
                 {
                     var parentJson = JsonSerializer.Serialize(parentChunk);
@@ -665,7 +675,7 @@ public static class MaterializedColumnWriter
                         var ids = (await connection.QueryAsync<long>(new CommandDefinition($"""
                             DECLARE @p TABLE (k BIGINT NOT NULL PRIMARY KEY);
                             INSERT INTO @p (k) SELECT DISTINCT k FROM OPENJSON(@parents) WITH (k BIGINT '$');
-                            SELECT TOP (@batch) c.Id FROM {table} c JOIN @p p ON p.k = c.{refCol}
+                            SELECT TOP (@batch) c.Id FROM {table} c JOIN @p p ON {refMatch}
                             WHERE c.IsDeleted = 0 AND c.Id > @after ORDER BY c.Id;
                             """,
                             new { batch = batchSize, after, parents = parentJson }, commandTimeout: CommandTimeoutSeconds, cancellationToken: ct))).ToArray();

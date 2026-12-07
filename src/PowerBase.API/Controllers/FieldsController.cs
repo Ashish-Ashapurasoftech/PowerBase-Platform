@@ -35,6 +35,7 @@ public class FieldsController : ControllerBase
     private readonly RestoreFieldVersionCommandHandler _restoreVersionHandler;
     private readonly ListFieldVersionsQueryHandler _listVersionsHandler;
     private readonly GetFieldVersionDetailQueryHandler _getVersionDetailHandler;
+    private readonly PowerBase.Application.Compute.IMaterializedFieldState? _materialized;
 
     public FieldsController(
         CreateFieldCommandHandler createHandler,
@@ -47,7 +48,8 @@ public class FieldsController : ControllerBase
         GetFieldQueryHandler getHandler,
         RestoreFieldVersionCommandHandler restoreVersionHandler,
         ListFieldVersionsQueryHandler listVersionsHandler,
-        GetFieldVersionDetailQueryHandler getVersionDetailHandler)
+        GetFieldVersionDetailQueryHandler getVersionDetailHandler,
+        PowerBase.Application.Compute.IMaterializedFieldState? materialized = null)
     {
         _createHandler = createHandler;
         _bulkCreateHandler = bulkCreateHandler;
@@ -60,6 +62,7 @@ public class FieldsController : ControllerBase
         _restoreVersionHandler = restoreVersionHandler;
         _listVersionsHandler = listVersionsHandler;
         _getVersionDetailHandler = getVersionDetailHandler;
+        _materialized = materialized;
     }
 
     /// <summary>Add a field to a table (also runs ALTER TABLE on the physical data table).</summary>
@@ -155,7 +158,7 @@ public class FieldsController : ControllerBase
     {
         var result = await _getHandler.HandleAsync(new GetFieldQuery(tableId, publicId), ct);
         return Ok(new ApiResponse<FieldDetailResponse>(
-            MapToDetailResponse(result.Field, result.HasRecords, result.IsKeyField, result.RelationshipKeyUsages)));
+            MapToDetailResponse(result.Field, result.HasRecords, result.IsKeyField, result.RelationshipKeyUsages, await StoredReadyAsync(result.Field, ct))));
     }
 
     /// <summary>List every supported field type configuration (reference data — not tenant- or table-scoped).</summary>
@@ -503,7 +506,14 @@ public class FieldsController : ControllerBase
         IsKeyField = f.IsKeyField,
     };
 
-    private static FieldDetailResponse MapToDetailResponse(AppField f, bool hasRecords, bool isKeyField, IReadOnlyList<string>? relationshipKeyUsages) => new()
+    /// <summary>Formula fields only: the stored column is built and may be read now (switched on, Ready, compute on for the tenant), from the
+    /// same live, seconds-fresh state the reports use — not from the field metadata cache, which the compute worker does not refresh.</summary>
+    private async Task<bool?> StoredReadyAsync(AppField f, CancellationToken ct) =>
+        !PowerBase.Application.Fields.Common.UniqueFormulaGuard.IsFormula(f.TypeCode) ? null
+        : _materialized is not null && (await _materialized.ReadyFieldIdsAsync(ct)).Contains(f.Id);
+
+    private static FieldDetailResponse MapToDetailResponse(AppField f, bool hasRecords, bool isKeyField, IReadOnlyList<string>? relationshipKeyUsages,
+        bool? storedReady = null) => new()
     {
         Id = f.Id,
         PublicId = f.PublicId,
@@ -531,6 +541,7 @@ public class FieldsController : ControllerBase
         HasRecords = hasRecords,
         IsKeyField = isKeyField,
         RelationshipKeyUsages = relationshipKeyUsages ?? [],
+        StoredReady = storedReady,
     };
 
     private static FieldVersionListItemResponse MapToVersionListItemResponse(
