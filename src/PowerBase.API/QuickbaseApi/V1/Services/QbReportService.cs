@@ -89,12 +89,18 @@ public sealed class QbReportService
             && reportName?.Trim() is { } n && (n.Equals("List All", StringComparison.OrdinalIgnoreCase) || n.Equals("List Changes", StringComparison.OrdinalIgnoreCase))
             ? "{0.CT.''}" : filter;
 
+    private readonly Dictionary<long, IReadOnlyList<Domain.Entities.AppField>> _fieldsByTable = new();
+    private readonly Dictionary<long, Dictionary<Guid, long>> _numbersByTable = new();
+
     public async Task<QbReportResponse> GetReportAsync(Guid reportId, Guid tableId, CancellationToken ct)
     {
         var (report, table) = await LoadAsync(reportId, tableId, PermissionCodes.ReportsRead, ct);
         var detail = await _getReport.HandleAsync(new GetReportQuery(reportId), ct);
         var def = detail.Definition;
-        var fields = await _fields.ListByTableAsync(table.Id, ct);
+        // Per-request caches (this service is scoped): API_DoQuery fmt=structured reads every report of the table, and each
+        // read used to load the table's fields and all its reports again (154 reports → hundreds of round trips, 2026-12-08).
+        if (!_fieldsByTable.TryGetValue(table.Id, out var fields))
+            _fieldsByTable[table.Id] = fields = await _fields.ListByTableAsync(table.Id, ct);
         var byFid = fields.Where(f => f.Fid.HasValue).GroupBy(f => (long)f.Fid!.Value).ToDictionary(g => g.Key, g => g.First());
 
         string? ownerId = null;
@@ -107,7 +113,8 @@ public sealed class QbReportService
         var type = QbReportType(report.ReportType, def);
         // Quickbase report ids are the table's query numbers ("1" List All, "2" List Changes, then 5, 6, ...); every report id
         // input takes them too. A report without a number (the default-settings record) keeps its Guid.
-        var numbers = Xml.QbXmlQueryActions.QueryNumbers(await _reports.ListByTableIncludingDeletedAsync(table.Id, ct));
+        if (!_numbersByTable.TryGetValue(table.Id, out var numbers))
+            _numbersByTable[table.Id] = numbers = Xml.QbXmlQueryActions.QueryNumbers(await _reports.ListByTableIncludingDeletedAsync(table.Id, ct));
         return new QbReportResponse
         {
             Id = numbers.TryGetValue(report.PublicId, out var number) ? number.ToString(System.Globalization.CultureInfo.InvariantCulture) : QbIds.Format(report.PublicId),

@@ -608,7 +608,7 @@ public sealed partial class QbRecordService
         IReadOnlyDictionary<long, AppField> byFid, CancellationToken ct)
     {
         if (values.Count == 0) return true;
-        var current = await _get.HandleAsync(new GetRecordQuery(tableId, publicId), ct);
+        var current = await _get.HandleAsync(new GetRecordQuery(tableId, publicId, values.Keys.ToList()), ct);
         foreach (var (fid, value) in values)
             if (!await FieldUnchangedAsync(table, rid, byFid.GetValueOrDefault(fid), fid, value, current, ct)) return false;
         return true;
@@ -712,7 +712,7 @@ public sealed partial class QbRecordService
         IReadOnlyDictionary<long, AppField> byFid, IReadOnlyDictionary<long, object?>? users, string fileBase,
         IReadOnlyDictionary<long, QbFieldType> refTypes, CancellationToken ct, Action<long, Application.Records.RecordResult>? onRecord = null)
     {
-        var record = await _get.HandleAsync(new GetRecordQuery(tableId, publicId), ct);
+        var record = await _get.HandleAsync(new GetRecordQuery(tableId, publicId, fids.Select(f => (long)f).ToList()), ct);
         onRecord?.Invoke(rid, record);
         var cells = new Dictionary<string, QbCell>();
         foreach (var fid in fids)

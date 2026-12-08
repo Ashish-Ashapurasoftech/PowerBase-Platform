@@ -217,12 +217,9 @@ public sealed partial class QbXmlQueryActions
                 }
             else
             {
-                var source = report;
-                if (source is null && await _reports.GetDefaultByTableAsync(table.PublicId, ct) is { } def)
-                {
-                    try { source = await _reportService.GetReportAsync(def.PublicId, table.PublicId, ct); } catch (QbApiException) { }
-                }
-                foreach (var s in source?.Query.SortBy ?? Array.Empty<QbSortBy>())
+                // 2026-12-08 (user decision): no slist = no sort, unless a qid/qname report brings its own sort. The table's
+                // default report sort is not applied by itself (it hung API_DoQuery on a 1.14M-row table).
+                foreach (var s in report?.Query.SortBy ?? Array.Empty<QbSortBy>())
                     if (known.Contains(s.FieldId)) sort.Add(new { fieldId = s.FieldId, order = s.Order == "DESC" ? "DESC" : "ASC" });
             }
         }
