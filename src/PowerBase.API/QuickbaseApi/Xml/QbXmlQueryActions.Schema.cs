@@ -37,18 +37,12 @@ public sealed partial class QbXmlQueryActions
         }, ct)).Metadata.TotalRecords;
 
     /// <summary>The newest record change of a table (ms), or null when it has no records.</summary>
+    /// <summary>
+    /// Newest record change of the table (structured DoQuery mod_date, API_GetDBInfo lastRecModTime). Two index seeks:
+    /// sorting the whole table by Date Modified timed out (30 s → errcode 2) on a 1.14M-row table (UAT, 2026-12-08).
+    /// </summary>
     private async Task<long?> LastRecordChangeAsync(AppTable table, CancellationToken ct)
-    {
-        DateTime? last = null;
-        await _records.QueryAsync(new QbQueryRequest
-        {
-            From = table.PublicId.ToString(),
-            Select = new List<JsonElement> { JsonSerializer.SerializeToElement(QbIds.RECORD_ID_FID) },
-            SortBy = JsonSerializer.SerializeToElement(new[] { new { fieldId = QbIds.DATE_MODIFIED_FID, order = "DESC" } }),
-            Options = new QbQueryOptions { Top = 1 },
-        }, ct, (_, rec) => { var s = rec.ModifiedOn ?? rec.CreatedOn; if (last is null || s > last) last = s; });
-        return last is { } l ? Ms(l) : null;
-    }
+        => await _recordRows.GetLastRecordChangeAsync(table, ct) is { } last ? Ms(last) : null;
 
     // ---------------------------------------------------------------- API_GetDBInfo
 
