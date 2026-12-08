@@ -45,6 +45,9 @@ public sealed class PblRelationship
     /// <summary>The source Reference field's comment (Quickbase "Comments"). Applied to the field once it exists.</summary>
     public string? ReferenceFieldDescription { get; set; }
 
+    /// <summary>The source Reference field's default value (the parent key a new record starts linked to). Applied to the field once it exists.</summary>
+    public string? ReferenceFieldDefaultValue { get; set; }
+
     /// <summary>Quickbase "display as link to the parent record" on the Reference field: its value opens the parent record.</summary>
     public bool ReferenceDisplayAsLinkToParent { get; set; }
 

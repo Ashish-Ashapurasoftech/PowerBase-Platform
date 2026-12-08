@@ -291,7 +291,10 @@ public static class QblToPblConverter
         foreach (var rel in relationships)
         {
             if (relFieldsPerTable.TryGetValue(rel.ChildTableRef, out var ownFields) && ownFields.References.TryGetValue(rel.LogicalRef, out var ownReference))
+            {
                 rel.ReferenceFieldDescription = ownReference.Description;
+                rel.ReferenceFieldDefaultValue = ownReference.DefaultValue;
+            }
             if (!relFieldsPerTable.TryGetValue(rel.ChildTableRef, out var childFields)
                 || !childFields.References.TryGetValue(rel.LogicalRef, out var referenceInfo)
                 || referenceInfo.FilterFieldRef is null || referenceInfo.MatchFieldRef is null)
@@ -1202,7 +1205,12 @@ public static class QblToPblConverter
         string Kind, string FieldRef, string Name, string? Label, int? SourceId, string? Description, string? HelpText,
         string QblType, string PlaceholderType, string Definition, string MetadataJson);
 
-    private sealed record ReferenceFieldInfo(string FieldRef, string Name, string? Label, bool IsRequired, int? SourceId = null, string? FilterFieldRef = null, string? MatchFieldRef = null, string? Description = null, bool LinkToParent = false, PblFieldFlags? Flags = null, string? ProxyFieldRef = null);
+    private sealed record ReferenceFieldInfo(string FieldRef, string Name, string? Label, bool IsRequired, int? SourceId = null, string? FilterFieldRef = null, string? MatchFieldRef = null, string? Description = null, bool LinkToParent = false, PblFieldFlags? Flags = null, string? ProxyFieldRef = null, string? DefaultValue = null);
+    /// <summary>A Reference field's Quickbase default (the parent record's key a new child record starts linked to, e.g. "1"); "None" and blank =
+    /// no default.</summary>
+    private static string? ReferenceDefault(string? raw) =>
+        string.IsNullOrWhiteSpace(raw) || string.Equals(raw.Trim(), "None", StringComparison.OrdinalIgnoreCase) ? null : raw.Trim();
+
     private sealed record LookupFieldInfo(string FieldRef, string Name, string? Label, string? TargetFieldRef, int? SourceId = null, string? Description = null, bool LinkToParent = false, PblFieldFlags? Flags = null);
     private sealed record SummaryFieldInfo(string FieldRef, string Name, string? Label, string Function, string? TargetFieldRef, string? Query = null, int? SourceId = null, string? Description = null, PblFieldFlags? Flags = null);
 
@@ -1265,7 +1273,7 @@ public static class QblToPblConverter
                 }
                 // Quickbase's "Proxy field" of this reference: the child field that stands in for it on forms and reports.
                 var proxyFieldRef = NestedRef(fieldNode, "Reference", "Proxy")?["Field"];
-                collector.References[relRef] = new ReferenceFieldInfo(fieldRef, name, NullIfBlank(label), fieldNode.PropertyBool("IsRequired"), fieldNode.SourceId, filterFieldRef, matchFieldRef, NullIfBlank(ResolveScalar(fieldNode, "Comments")), NestedBool(fieldNode, "Reference", "DisplayAsLinkToParent"), FlagsOf(fieldNode), proxyFieldRef);
+                collector.References[relRef] = new ReferenceFieldInfo(fieldRef, name, NullIfBlank(label), fieldNode.PropertyBool("IsRequired"), fieldNode.SourceId, filterFieldRef, matchFieldRef, NullIfBlank(ResolveScalar(fieldNode, "Comments")), NestedBool(fieldNode, "Reference", "DisplayAsLinkToParent"), FlagsOf(fieldNode), proxyFieldRef, ReferenceDefault(ResolveScalar(fieldNode, "DefaultValue")));
                 return;
             }
             case "QB::Field::Lookup":

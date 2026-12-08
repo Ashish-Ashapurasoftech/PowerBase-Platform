@@ -42,6 +42,7 @@ public class ImportFixPlanMappingTests
                     Properties:
                       Label: Related Role
                       Comments: Pick the role
+                      DefaultValue: 1
                       Reference:
                         Relationship: !Ref
                           Relationship: $Relationship_To_Roles
@@ -84,6 +85,22 @@ public class ImportFixPlanMappingTests
         rel.ReferenceFilterFormFieldName.Should().Be("File Type");
         rel.ReferenceFilterParentFieldName.Should().Be("Related File Type");
         rel.ReferenceFieldDescription.Should().Be("Pick the role");
+    }
+
+    [Fact]
+    public void ReferenceDefaultValue_IsCarried()
+    {
+        var result = QblToPblConverter.Convert(QblSerializer.Deserialize(App));
+
+        result.Document.Relationships.Should().ContainSingle().Which.ReferenceFieldDefaultValue.Should().Be("1");
+    }
+
+    [Fact]
+    public void ReferenceDefaultValue_None_IsNoDefault()
+    {
+        var result = QblToPblConverter.Convert(QblSerializer.Deserialize(App.Replace("DefaultValue: 1", "DefaultValue: None")));
+
+        result.Document.Relationships.Should().ContainSingle().Which.ReferenceFieldDefaultValue.Should().BeNull();
     }
 
     [Fact]
