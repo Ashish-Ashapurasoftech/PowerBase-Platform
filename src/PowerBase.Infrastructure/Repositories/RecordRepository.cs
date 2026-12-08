@@ -2058,6 +2058,17 @@ public class RecordRepository : TenantRepositoryBase, IRecordRepository
             new CommandDefinition(sql, new { name = PhysicalNaming.FullTableName(table.Id) }, cancellationToken: ct)) ?? 1;
     }
 
+    public async Task<DateTime?> GetLastRecordChangeAsync(AppTable table, CancellationToken ct = default)
+    {
+        var name = PhysicalNaming.FullTableName(table.Id);
+        var sql = $@"
+            SELECT MAX(v) FROM (VALUES
+                ((SELECT MAX(ModifiedOn) FROM {name} WHERE IsDeleted = 0 AND ModifiedOn IS NOT NULL)),
+                ((SELECT MAX(CreatedOn) FROM {name} WHERE IsDeleted = 0))) AS x(v)";
+        await using var connection = await ConnectionFactory.CreateAsync(ct);
+        return await connection.ExecuteScalarAsync<DateTime?>(new CommandDefinition(sql, cancellationToken: ct));
+    }
+
     public async Task<long> GetRecordIdByPublicIdAsync(AppTable table, Guid publicId, IDbTransaction? transaction = null, CancellationToken ct = default)
     {
         var sql = $"SELECT Id FROM {PhysicalNaming.FullTableName(table.Id)} WHERE PublicId = @publicId";
