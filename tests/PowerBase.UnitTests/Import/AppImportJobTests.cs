@@ -11,10 +11,10 @@ namespace PowerBase.UnitTests.Import;
 public class AppImportJobTests
 {
     [Theory]
-    [InlineData(3L * 1024 * 1024, false)]
-    [InlineData(3L * 1024 * 1024 + 1, true)]
+    [InlineData(AppImportJobPolicy.BackgroundThresholdBytes, false)]
+    [InlineData(AppImportJobPolicy.BackgroundThresholdBytes + 1, true)]
     [InlineData(100, false)]
-    public void Policy_OnlyFilesOverThreeMegabytesRunInBackground(long size, bool expected) =>
+    public void Policy_OnlyFilesOverTheThresholdRunInBackground(long size, bool expected) =>
         AppImportJobPolicy.RunsInBackground(size).Should().Be(expected);
 
     [Fact]

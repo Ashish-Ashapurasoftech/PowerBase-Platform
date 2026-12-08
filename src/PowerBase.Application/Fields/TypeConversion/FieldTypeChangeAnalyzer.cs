@@ -101,6 +101,10 @@ public sealed class FieldTypeChangeAnalyzer
             impact.Blockers.Add(ex.Message);
         }
 
+        // A Lookup used as the reference field of another relationship (or the field it shows) keeps a type that suits that key.
+        if (await Relationships.LookupAsReference.FindTypeChangeProblemAsync(table, field, targetTypeCode, _relRepo, _tableRepo, _fieldRepo, ct) is { } lookupReferenceBlocker)
+            impact.Blockers.Add(lookupReferenceBlocker);
+
         var asNew = WithType(field, targetTypeCode, newSettings);
 
         // Formulas on the field's own table (and the field itself when it stays a formula).

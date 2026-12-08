@@ -20,10 +20,15 @@ public class SearchOutboxRepository : TenantRepositoryBase, ISearchOutbox
     private const int InsertChunk = 400;   // 5 parameters per row, well under SQL Server's 2,100
     private const int AckChunk = 400;      // 4 parameters per row
 
-    public SearchOutboxRepository(ITenantConnectionFactory connectionFactory, IQueryContext queryContext, ILogger<SearchOutboxRepository>? logger = null)
+    /// <summary>Search:Outbox:MaxAttempts — rows at or past it are parked (the relay's own limit).</summary>
+    private readonly int _maxAttempts;
+
+    public SearchOutboxRepository(ITenantConnectionFactory connectionFactory, IQueryContext queryContext, ILogger<SearchOutboxRepository>? logger = null,
+        Microsoft.Extensions.Configuration.IConfiguration? configuration = null)
         : base(connectionFactory, queryContext)
     {
         _logger = logger;
+        _maxAttempts = SearchOutboxMaxAttempts.From(configuration);
     }
 
     private static async Task<bool> TableExistsAsync(IDbConnection connection, IDbTransaction? tx, CancellationToken ct)
@@ -94,7 +99,10 @@ public class SearchOutboxRepository : TenantRepositoryBase, ISearchOutbox
             FROM meta.SearchOutbox WITH (UPDLOCK, READPAST, ROWLOCK)
             WHERE Attempts < @maxAttempts
               AND CreatedOn <= DATEADD(SECOND, -@graceSeconds, SYSUTCDATETIME())
-              AND (LastAttemptOn IS NULL OR LastAttemptOn <= DATEADD(SECOND, -@retrySeconds, SYSUTCDATETIME()))
+              -- The wait doubles with every attempt (1x, 1x, 2x, 4x, 8x, 16x, then 32x of RetryAfterSeconds), so a change that is only
+              -- waiting in a long queue is not published again and again at a flat interval.
+              AND (LastAttemptOn IS NULL OR LastAttemptOn <= DATEADD(SECOND,
+                    -(@retrySeconds * CASE WHEN Attempts <= 1 THEN 1 WHEN Attempts >= 6 THEN 32 ELSE POWER(2, Attempts - 1) END), SYSUTCDATETIME()))
             ORDER BY Id
         )
         UPDATE due SET Attempts = Attempts + 1, LastAttemptOn = SYSUTCDATETIME()
@@ -186,12 +194,26 @@ public class SearchOutboxRepository : TenantRepositoryBase, ISearchOutbox
         await connection.OpenAsync(ct);
         if (!await TableExistsAsync(connection, null, ct)) return null;
 
-        // IX_SearchOutbox_Record (TableId, RecordPublicId) answers this without touching other tables' rows.
+        // IX_SearchOutbox_Record (TableId, RecordPublicId) answers this without touching other tables' rows. Parked rows (out of attempts,
+        // waiting for the daily sweep) are not "on their way": counting them kept a table off the index for good (UAT, Nov 2026).
         return (await connection.QueryAsync<Guid>(new CommandDefinition("""
             SELECT DISTINCT TOP (@take) RecordPublicId
             FROM meta.SearchOutbox
-            WHERE TableId = @tableId
-            """, new { tableId, take = max + 1 }, cancellationToken: ct))).AsList();
+            WHERE TableId = @tableId AND Attempts < @maxAttempts
+            """, new { tableId, take = max + 1, maxAttempts = _maxAttempts }, cancellationToken: ct))).AsList();
+    }
+
+    public async Task<IReadOnlyList<Guid>> ListParkedRecordsAsync(long tableId, int max, CancellationToken ct = default)
+    {
+        await using var connection = await ConnectionFactory.CreateAsync(ct);
+        await connection.OpenAsync(ct);
+        if (!await TableExistsAsync(connection, null, ct)) return [];
+
+        return (await connection.QueryAsync<Guid>(new CommandDefinition("""
+            SELECT DISTINCT TOP (@take) RecordPublicId
+            FROM meta.SearchOutbox
+            WHERE TableId = @tableId AND Attempts >= @maxAttempts
+            """, new { tableId, take = max + 1, maxAttempts = _maxAttempts }, cancellationToken: ct))).AsList();
     }
 
     public async Task<IReadOnlyList<SearchOutboxPendingRecord>?> ListPendingRecordsAsync(int max, CancellationToken ct = default)

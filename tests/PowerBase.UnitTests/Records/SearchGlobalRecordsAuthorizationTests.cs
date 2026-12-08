@@ -6,8 +6,10 @@ using System.Threading.Tasks;
 using FluentAssertions;
 using NSubstitute;
 using NSubstitute.ExceptionExtensions;
+using PowerBase.Application.Common.Configurations;
 using PowerBase.Application.Common.Interfaces;
 using PowerBase.Application.Records.Queries.SearchGlobalRecords;
+using PowerBase.Application.Reports;
 using PowerBase.Domain.Constants;
 using PowerBase.Domain.Entities;
 using PowerBase.Domain.Exceptions;
@@ -43,6 +45,7 @@ public class SearchGlobalRecordsAuthorizationTests
         _tableRepo.GetByIdAsync(20L, Arg.Any<CancellationToken>()).Returns(_table);
         _fieldRepo.ListByTableAsync(20L, Arg.Any<CancellationToken>()).Returns(_fields);
         _appRepo.GetByIdAsync(10L, Arg.Any<CancellationToken>()).Returns(_app);
+        _searchService.UseProvider(DataFeature.GlobalSearch, DataProvider.AzureAiSearch);
         _outbox.ListPendingRecordsAsync(Arg.Any<int>(), Arg.Any<CancellationToken>())
             .Returns(Task.FromResult<IReadOnlyList<SearchOutboxPendingRecord>?>(new List<SearchOutboxPendingRecord>()));
         IndexHas();
@@ -75,6 +78,63 @@ public class SearchGlobalRecordsAuthorizationTests
                     ["Id"] = 1L, ["PublicId"] = r.Id,
                     [PhysicalNaming.ColumnName(7)] = r.Name, [PhysicalNaming.ColumnName(99)] = r.Diagnosis,
                 }).ToList());
+
+    // ── DataProviders:GlobalSearch = Sql ──────────────────────────────────────
+
+    private void SqlHas(params Guid[] ids)
+    {
+        _appRepo.ListAllAsync(Arg.Any<CancellationToken>()).Returns(new List<App> { _app });
+        _tableRepo.ListByAppAsync(10L, Arg.Any<CancellationToken>()).Returns(new List<AppTable> { _table });
+        _recordRepo.ListAsync(_table, Arg.Any<IReadOnlyList<AppField>>(), Arg.Any<int>(), Arg.Any<int>(), Arg.Any<FilterGroup?>(),
+                Arg.Any<IReadOnlyList<SortSpec>?>(), Arg.Any<long?>(), Arg.Any<CancellationToken>(), Arg.Any<IReadOnlySet<long>?>())
+            .Returns(ids.Select(id => (IReadOnlyDictionary<string, object?>)new Dictionary<string, object?> { ["PublicId"] = id }).ToList());
+    }
+
+    [Fact]
+    public async Task HandleAsync_WithSqlProvider_FindsRecordsInSqlAndNeverAsksTheIndex()
+    {
+        _searchService.UseProvider(DataFeature.GlobalSearch, DataProvider.Sql);
+        var id = Guid.NewGuid();
+        SqlHas(id);
+        DatabaseHas((id, "Alice", "Flu"));
+        UserSees(Sees(Diagnosis, Name));
+
+        var result = await Sut().HandleAsync(new SearchGlobalRecordsQuery("Alice", null, 1, 50));
+
+        result.Items.Should().ContainSingle().Which.RecordId.Should().Be(id);
+        result.TotalCount.Should().Be(1);
+        await _searchService.DidNotReceiveWithAnyArgs().SearchGlobalAsync(default, default!, default, default, default, default);
+        await _recordRepo.Received(1).ListAsync(_table, Arg.Any<IReadOnlyList<AppField>>(), 1, 50,
+            Arg.Is<FilterGroup?>(f => f != null && f.Logic == "or" && f.Nodes.Count == 2 && f.Nodes.All(n => n.Condition!.Operator == "contains" && n.Condition.Value == "Alice")),
+            Arg.Any<IReadOnlyList<SortSpec>?>(), Arg.Any<long?>(), Arg.Any<CancellationToken>(), Arg.Any<IReadOnlySet<long>?>());
+    }
+
+    [Fact]
+    public async Task HandleAsync_WithSqlProvider_StillChecksEachCandidateAgainstTheUsersVisibleFields()
+    {
+        _searchService.UseProvider(DataFeature.GlobalSearch, DataProvider.Sql);
+        var id = Guid.NewGuid();
+        SqlHas(id);
+        DatabaseHas((id, "Alice", "Flu"));
+        UserSees(Sees(Name));   // Diagnosis is hidden: typing "Flu" must not find the record
+
+        var result = await Sut().HandleAsync(new SearchGlobalRecordsQuery("Flu", null, 1, 50));
+
+        result.Items.Should().BeEmpty();
+    }
+
+    [Fact]
+    public async Task HandleAsync_WithSqlProvider_SkipsTablesTheUserCannotView()
+    {
+        _searchService.UseProvider(DataFeature.GlobalSearch, DataProvider.Sql);
+        SqlHas(Guid.NewGuid());
+        UserSees(new TableAccessContext { Unrestricted = false, ViewScope = RecordScopes.None });
+
+        var result = await Sut().HandleAsync(new SearchGlobalRecordsQuery("Alice", null, 1, 50));
+
+        result.Items.Should().BeEmpty();
+        await _recordRepo.DidNotReceiveWithAnyArgs().ListAsync(default!, default!, default, default, default, default, default, default, default);
+    }
 
     [Fact]
     public async Task HandleAsync_OmitRecordsFromTablesUserCannotView()

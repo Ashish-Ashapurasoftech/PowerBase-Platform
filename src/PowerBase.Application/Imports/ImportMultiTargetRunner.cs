@@ -138,7 +138,7 @@ public sealed class ImportMultiTargetRunner(
             await runs.InitTargetsAsync(run.Id, tableOf.Select(t => t.Plan.Destination.Id).ToList(), ct);
             foreach (var table in tableOf)
             {
-                var gate = await ImportDataRuleGate.CreateAsync(table.Plan.Destination, table.Plan.DestinationFields, tables, fieldRepo, records, formulaEngine, ct);
+                var gate = await ImportDataRuleGate.CreateAsync(table.Plan.Destination, table.Plan.DestinationFields, tables, fieldRepo, records, formulaEngine, ct, table.Plan.FormulaOptions.TimeZone);
                 foreach (var t in targets.Where(t => t.TableIndex == table.TableIndex)) t.Gate = gate;
             }
 

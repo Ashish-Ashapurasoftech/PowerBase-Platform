@@ -110,6 +110,31 @@ public class ImportTypeCompatibilityTests
         text.Should().Be("  Hello  ");
     }
 
+    [Theory]
+    [InlineData("2026-11-15T23:30", "2026-11-16T04:30:00")]           // Eastern winter: UTC-5
+    [InlineData("2026-07-15 23:30", "2026-07-16T03:30:00")]           // Eastern summer: UTC-4
+    [InlineData("2026-11-15T23:30:00Z", "2026-11-15T23:30:00")]       // an exact instant is left alone
+    [InlineData("2026-11-15T23:30:00+05:30", "2026-11-15T18:00:00")]
+    public void A_fixed_date_and_time_without_a_zone_is_the_wall_clock_of_the_apps_zone(string text, string expectedUtc)
+    {
+        var eastern = PowerBase.Domain.ValueObjects.AppTimeZone.Resolve("America/New_York")!;
+
+        ImportTypeCompatibility.TryParseStatic(text, F("DateTime"), out var value, out var error, eastern).Should().BeTrue(error);
+
+        ((DateTime)value!).Should().Be(DateTime.Parse(expectedUtc, CultureInfo.InvariantCulture));
+        ((DateTime)value!).Kind.Should().Be(DateTimeKind.Utc);
+    }
+
+    [Fact]
+    public void A_fixed_date_and_time_in_a_utc_app_or_with_no_zone_given_is_read_as_utc()
+    {
+        ImportTypeCompatibility.TryParseStatic("2026-11-15T23:30", F("DateTime"), out var none, out _).Should().BeTrue();
+        ImportTypeCompatibility.TryParseStatic("2026-11-15T23:30", F("DateTime"), out var utc, out _, TimeZoneInfo.Utc).Should().BeTrue();
+
+        ((DateTime)none!).Should().Be(new DateTime(2026, 11, 15, 23, 30, 0));
+        ((DateTime)utc!).Should().Be(new DateTime(2026, 11, 15, 23, 30, 0));
+    }
+
     [Fact]
     public void A_fixed_text_longer_than_the_field_allows_is_refused_up_front()
     {

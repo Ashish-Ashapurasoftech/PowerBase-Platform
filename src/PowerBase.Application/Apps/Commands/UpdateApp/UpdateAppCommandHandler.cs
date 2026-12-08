@@ -2,6 +2,7 @@ using System.Text.Json;
 using PowerBase.Application.Common.Interfaces;
 using PowerBase.Domain.Constants;
 using PowerBase.Domain.Exceptions;
+using PowerBase.Domain.ValueObjects;
 
 namespace PowerBase.Application.Apps.Commands.UpdateApp;
 
@@ -53,12 +54,26 @@ public class UpdateAppCommandHandler
             }
         }
 
+        // The zone is not edited here. meta.App.TimeZoneId is the source of truth and the formatting JSON only mirrors it, so a screen that
+        // sends formatting without a zone (or with the default "UTC") can no longer reset it. An import may name one (command.TimeZoneId).
+        var zone = existingApp.TimeZoneId;
+        var zoneFromImport = AppTimeZone.TryNormalize(command.TimeZoneId, out var importedZone) && !string.Equals(importedZone, existingApp.TimeZoneId, StringComparison.Ordinal);
+        if (zoneFromImport) zone = importedZone;
+        if (command.Formatting != null)
+        {
+            command.Formatting.Date ??= new DateFormatSettings();
+            command.Formatting.Date.TimeZone = zone;
+        }
+
         var formattingStr = command.Formatting != null ? JsonSerializer.Serialize(command.Formatting) : null;
         var securityStr = finalSecurityOptions != null ? JsonSerializer.Serialize(finalSecurityOptions) : null;
         
         var affected = await _appRepo.UpdateAsync(command.AppPublicId, command.Name, command.Description, command.Icon, command.Color, formattingStr, securityStr, command.IsEncrypted, ct);
         if (affected == 0)
             throw new NotFoundException("App", command.AppPublicId);
+
+        if (zoneFromImport)
+            await _appRepo.UpdateTimeZoneAsync(command.AppPublicId, zone, ct);
 
         await _auditRepo.LogActivityAsync(AuditActions.Updated, AuditEntityTypes.App, command.AppPublicId.ToString(), $"Application name changed to {command.Name}", ct: ct);
     }

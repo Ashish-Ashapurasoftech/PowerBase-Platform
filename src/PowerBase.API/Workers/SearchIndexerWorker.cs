@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Linq;
 using System.Text.Json;
 using System.Threading;
@@ -27,9 +28,19 @@ public class SearchIndexerWorker : BackgroundService
     protected readonly int _maxBatchSize;
     protected readonly TimeSpan _maxWaitTime;
     private readonly int _maxDeliveryAttempts;
+    private readonly int _prefetchCount;
+    private readonly int _maxHeavyPagesPerBatch;
+    /// <summary>How many messages the next receive asks for: the full batch, or a small one right after a batch that had more heavy pages
+    /// than it works on (a stretch of the queue full of heavy pages; fetching 500 of them just to send most back would be wasted work).</summary>
+    private int _receiveMax;
     private readonly bool _enabled;
     private readonly SearchPipelineState? _state;
     private DateTime _lastMissingQueueLogUtc = DateTime.MinValue;
+    /// <summary>Messages of the batch in hand that are settled already: lock renewal skips them (see <see cref="SettledMessages"/>).</summary>
+    private readonly SettledMessages _settledMessages = new();
+    /// <summary>Whether a recorded field-job page whose job is gone or has moved on is dropped before it is read (see <see cref="StaleJobPages"/>).
+    /// On unless Search:Indexer:SkipStaleJobPages is "false": a switch to go back to running every copy, without a deploy.</summary>
+    private readonly bool _skipStaleJobPages;
 
     /// <summary>How long a table's slot map is trusted. Slots themselves never move once stored, and a field that was just added or
     /// switched on reloads the map as soon as a message or a database read names it, so this only bounds other metadata changes.
@@ -47,7 +58,8 @@ public class SearchIndexerWorker : BackgroundService
             logger,
             configuration["AzureServiceBus:SearchIndexQueue"] ?? "search-indexing-queue",
             maxBatchSize: 500,
-            maxWaitTime: TimeSpan.FromSeconds(5))
+            maxWaitTime: TimeSpan.FromSeconds(5),
+            prefetchCount: IntSetting(configuration, "Search:Indexer:PrefetchCount", 0, 0, 1000))
     {
     }
 
@@ -58,7 +70,8 @@ public class SearchIndexerWorker : BackgroundService
         string queueName,
         int maxBatchSize,
         TimeSpan maxWaitTime,
-        bool enabled = true)
+        bool enabled = true,
+        int? prefetchCount = null)
     {
         _enabled = enabled;
         _serviceProvider = serviceProvider;
@@ -66,7 +79,14 @@ public class SearchIndexerWorker : BackgroundService
         _logger = logger;
         _queueName = queueName;
         _maxBatchSize = maxBatchSize;
+        _receiveMax = maxBatchSize;
         _maxWaitTime = maxWaitTime;
+        // A message fetched ahead has its lock running while the batch before it is still being worked on, and nobody renews it: a long
+        // batch loses it (redelivery, delivery count up, dead letter at the limit). The default is the batch size (the priority worker,
+        // whose batches are quick); the standard worker passes its own, 0 unless configured.
+        _prefetchCount = prefetchCount ?? maxBatchSize;
+        _maxHeavyPagesPerBatch = IntSetting(configuration, "Search:Indexer:MaxHeavyPagesPerBatch", 5, 1, 500);
+        _skipStaleJobPages = !string.Equals(configuration["Search:Indexer:SkipStaleJobPages"], "false", StringComparison.OrdinalIgnoreCase);
 
         // Same limit as the publisher's retries and the broker's default; must not be higher than the queue's own maximum delivery count.
         _maxDeliveryAttempts = int.TryParse(configuration["AzureServiceBus:MaxDeliveryAttempts"], out var attempts) && attempts > 0
@@ -76,9 +96,13 @@ public class SearchIndexerWorker : BackgroundService
         _client = ServiceBusRetry.CreateClient(configuration, out _);
         _receiver = _client.CreateReceiver(_queueName, new ServiceBusReceiverOptions
         {
-            PrefetchCount = _maxBatchSize
+            PrefetchCount = _prefetchCount
         });
     }
+
+    /// <summary>An integer setting, kept within min..max; the fallback when it is missing or not a number.</summary>
+    private static int IntSetting(IConfiguration configuration, string key, int fallback, int min, int max) =>
+        int.TryParse(configuration[key], out var value) ? Math.Clamp(value, min, max) : fallback;
 
     private int _consecutiveFullBatches = 0;
 
@@ -113,12 +137,12 @@ public class SearchIndexerWorker : BackgroundService
                 {
                     _receiver = _client.CreateReceiver(_queueName, new ServiceBusReceiverOptions
                     {
-                        PrefetchCount = _maxBatchSize
+                        PrefetchCount = _prefetchCount
                     });
                 }
 
                 // Wait for a batch of messages
-                var messages = await _receiver.ReceiveMessagesAsync(maxMessages: _maxBatchSize, maxWaitTime: _maxWaitTime, cancellationToken: stoppingToken);
+                var messages = await _receiver.ReceiveMessagesAsync(maxMessages: _receiveMax, maxWaitTime: _maxWaitTime, cancellationToken: stoppingToken);
 
                 if (messages == null || !messages.Any())
                 {
@@ -127,12 +151,12 @@ public class SearchIndexerWorker : BackgroundService
                 }
 
                 // D15: Backlog congestion detection
-                if (messages.Count >= _maxBatchSize)
+                if (messages.Count >= _receiveMax)
                 {
                     _consecutiveFullBatches++;
                     if (_consecutiveFullBatches >= 3)
                     {
-                        _logger.LogWarning("{WorkerName} queue backlog alert: received {BatchSize} messages continuously for {Count} batches on {QueueName}. Queue backlog is active.", GetType().Name, _maxBatchSize, _consecutiveFullBatches, _queueName);
+                        _logger.LogWarning("{WorkerName} queue backlog alert: received {BatchSize} messages continuously for {Count} batches on {QueueName}. Queue backlog is active.", GetType().Name, _receiveMax, _consecutiveFullBatches, _queueName);
                     }
                 }
                 else
@@ -140,7 +164,22 @@ public class SearchIndexerWorker : BackgroundService
                     _consecutiveFullBatches = 0;
                 }
 
-                await ProcessMessageBatchAsync(messages, stoppingToken);
+                // The receiver does not renew locks by itself: a batch of field-job pages on a wide, big table (each a whole-record
+                // rewrite) could outlast the lock, so its pages were never completed and the job never moved. Keep the locks while it runs.
+                using (var renewCts = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken))
+                {
+                    var renewal = KeepLocksAsync(messages, _settledMessages, (m, t) => _receiver.RenewMessageLockAsync(m, t), renewCts.Token);
+                    try
+                    {
+                        await ProcessMessageBatchAsync(messages, stoppingToken);
+                    }
+                    finally
+                    {
+                        renewCts.Cancel();
+                        try { await renewal; } catch (OperationCanceledException) { }
+                        _settledMessages.Forget(messages);
+                    }
+                }
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
             {
@@ -186,6 +225,35 @@ public class SearchIndexerWorker : BackgroundService
         catch { }
     }
 
+    /// <summary>Renews the batch's message locks before they run out, until cancelled (the batch is done). A message that is settled
+    /// (completed, dead-lettered or sent back, see <paramref name="settled"/>) is left alone: renewing it always fails, and the client logs
+    /// a warning for each failure. One whose renewal fails anyway (its lock is gone) is dropped from the list. Renewal stops after an
+    /// hour so a hung batch is still redelivered. <paramref name="renew"/> must update the message's LockedUntil.</summary>
+    internal static async Task KeepLocksAsync(IReadOnlyList<ServiceBusReceivedMessage> messages, SettledMessages settled,
+        Func<ServiceBusReceivedMessage, CancellationToken, Task> renew, CancellationToken ct)
+    {
+        var live = messages.ToList();
+        var until = DateTimeOffset.UtcNow.AddHours(1);
+        while (DateTimeOffset.UtcNow < until)
+        {
+            live.RemoveAll(settled.IsSettled);
+            if (live.Count == 0) break;
+            var soonest = live.Min(m => m.LockedUntil);
+            var wait = soonest - DateTimeOffset.UtcNow - TimeSpan.FromSeconds(15);
+            await Task.Delay(wait > TimeSpan.FromSeconds(1) ? wait : TimeSpan.FromSeconds(1), ct);
+            var due = live.Where(m => !settled.IsSettled(m) && m.LockedUntil - DateTimeOffset.UtcNow < TimeSpan.FromSeconds(20)).ToList();
+            var lost = new ConcurrentBag<ServiceBusReceivedMessage>();
+            await Task.WhenAll(due.Select(async m =>
+            {
+                if (settled.IsSettled(m)) return;   // settled while this round was starting
+                try { await renew(m, ct); }
+                catch (OperationCanceledException) { throw; }
+                catch (Exception) { lost.Add(m); }  // the lock is gone
+            }));
+            foreach (var m in lost) live.Remove(m);
+        }
+    }
+
     /// <summary>Which message(s) produced a document, so a document Azure rejects can be traced back to its message.</summary>
     private sealed record DocOwner(ServiceBusReceivedMessage Message, long TenantId, long TableId);
 
@@ -202,14 +270,171 @@ public class SearchIndexerWorker : BackgroundService
 
     /// <summary>One page of a paging job, by record id. A message queued before paging by id existed carries only a page number: it is
     /// read by position once, and its follow-up continues by id.</summary>
-    private static Task<(IReadOnlyList<SearchIndexDocument> Documents, long LastId)> ReadPageAsync(
-        IRecordRepository recordRepo, SearchIndexMessage message, CancellationToken ct) =>
-        message.AfterId is long afterId
-            ? recordRepo.GetTableIndexPageAsync(message.TenantId, message.TableId, afterId, SearchWideMigration.PageSize, ct)
-            : recordRepo.GetTableIndexPageAsync(message.TenantId, message.TableId, 0, SearchWideMigration.PageSize, ct,
-                skip: (Math.Max(1, message.Page) - 1) * SearchWideMigration.PageSize);
+    private static async Task<(IReadOnlyList<SearchIndexDocument> Documents, long LastId)> ReadPageAsync(
+        IRecordRepository recordRepo, SearchIndexMessage message, CancellationToken ct)
+    {
+        // A whole-table paging job (re-index, field-slot copy): a background read that may come from the read replica when it is on
+        // (up to ReadReplica:BackgroundMaxLagSeconds behind). Live single-record index events never read the replica.
+        using var replicaScope = PowerBase.Application.Common.ReadReplicaScope.Begin(PowerBase.Application.Common.ReadReplicaLane.Background);
+        var pageSize = PageSizeFor(message);
+        return message.AfterId is long afterId
+            ? await recordRepo.GetTableIndexPageAsync(message.TenantId, message.TableId, afterId, pageSize, ct)
+            : await recordRepo.GetTableIndexPageAsync(message.TenantId, message.TableId, 0, pageSize, ct,
+                skip: (Math.Max(1, message.Page) - 1) * pageSize);
+    }
 
+    /// <summary>Records per page for this message: the configured size, or the original 500 for a message that pages by position (its
+    /// position only means the same thing with the size it was queued with). The "was it a full page" check must use the same value.</summary>
+    internal static int PageSizeFor(SearchIndexMessage message) =>
+        message.AfterId.HasValue ? SearchWideMigration.PageSize : SearchWideMigration.BackfillPageSize;
+
+    /// <summary>
+    /// Works through one received batch by weight. A heavy page (a field job or table move: up to a page of records rewritten in full) can
+    /// take seconds, a record change milliseconds, and a batch used to be one unit (every page read first, one big upload at the end, every
+    /// message completed after), so a handful of heavy pages held up everything else for as long as an hour and a lost lock redid it all.
+    ///  1. Record changes go first, together, as before.
+    ///  2. Heavy pages past <see cref="_maxHeavyPagesPerBatch"/> are sent back to the end of the queue (a copy first, then the original
+    ///     is completed), so work queued behind them is not stuck.
+    ///  3. Each remaining heavy page runs on its own: its documents are uploaded and its message completed before the next one starts.
+    /// </summary>
     private async Task ProcessMessageBatchAsync(IReadOnlyList<ServiceBusReceivedMessage> messages, CancellationToken stoppingToken)
+    {
+        var started = Stopwatch.StartNew();
+
+        // Copies of a field-job page that another copy already did: completed here, before they take one of the heavy slots of this batch.
+        var stale = _skipStaleJobPages ? await DropStaleJobPagesAsync(messages, stoppingToken) : new HashSet<ServiceBusReceivedMessage>();
+        var work = stale.Count == 0 ? messages : messages.Where(m => !stale.Contains(m)).ToList();
+        var plan = SearchBatchPlanner.Split(work, IsHeavyMessage, _maxHeavyPagesPerBatch);
+
+        if (plan.Light.Count > 0)
+            await ProcessBatchCoreAsync(plan.Light, stoppingToken);
+
+        if (plan.Deferred.Count > 0)
+            await SendBackAsync(plan.Deferred, stoppingToken);
+
+        foreach (var page in plan.Heavy)
+        {
+            stoppingToken.ThrowIfCancellationRequested();
+            await ProcessBatchCoreAsync([page], stoppingToken);
+        }
+
+        // Right after a batch that had to send heavy pages back, the queue is in a stretch of them: take a few at a time until it is over.
+        _receiveMax = plan.Deferred.Count > 0 ? Math.Min(_maxBatchSize, Math.Max(10, _maxHeavyPagesPerBatch * 2)) : _maxBatchSize;
+
+        if (plan.Heavy.Count > 0 || plan.Deferred.Count > 0 || stale.Count > 0 || started.Elapsed > TimeSpan.FromSeconds(10))
+            _logger.LogInformation(
+                "{WorkerName} batch on {QueueName}: {Total} message(s) = {Light} record change(s), {Heavy} heavy page(s) done one by one, {Deferred} heavy page(s) sent back to the end of the queue, {Stale} stale job page(s) dropped without being read; {Seconds:n1} s.",
+                GetType().Name, _queueName, messages.Count, plan.Light.Count, plan.Heavy.Count, plan.Deferred.Count, stale.Count, started.Elapsed.TotalSeconds);
+    }
+
+    /// <summary>
+    /// Completes the field-job pages of the batch that are not worth running (<see cref="StaleJobPages"/>) and returns them. One read of
+    /// the job table per tenant. It never fails the batch: if the check cannot be made, nothing is dropped and every page runs as before.
+    /// A page that cannot be completed here is not run either; it comes back when its lock runs out and is checked again.
+    /// </summary>
+    private async Task<HashSet<ServiceBusReceivedMessage>> DropStaleJobPagesAsync(IReadOnlyList<ServiceBusReceivedMessage> messages, CancellationToken ct)
+    {
+        var stale = new HashSet<ServiceBusReceivedMessage>();
+        try
+        {
+            var pages = new List<(ServiceBusReceivedMessage Message, SearchIndexMessage Page)>();
+            foreach (var message in messages)
+                if (StaleJobPages.AsJobPage(message) is { } page) pages.Add((message, page));
+            if (pages.Count == 0) return stale;
+
+            foreach (var tenant in pages.GroupBy(p => p.Page.TenantId))
+            {
+                using var scope = _serviceProvider.CreateScope();
+                scope.ServiceProvider.GetRequiredService<IQueryContext>().SetTenantId(tenant.Key);
+                if (scope.ServiceProvider.GetService<ISearchFieldJobs>() is not { } jobs) continue;
+
+                var positions = await jobs.GetPositionsAsync(tenant.Select(p => p.Page.JobId!.Value).ToList(), ct);
+                if (positions == null) continue;   // no job table in this tenant: nothing to compare with
+                foreach (var message in StaleJobPages.FindStale(tenant, positions)) stale.Add(message);
+            }
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger.LogWarning(ex, "Could not check which field-job pages of the batch are stale; every page runs.");
+            return new HashSet<ServiceBusReceivedMessage>();
+        }
+
+        if (stale.Count == 0) return stale;
+
+        await Parallel.ForEachAsync(stale, new ParallelOptions { MaxDegreeOfParallelism = 25, CancellationToken = ct }, async (message, token) =>
+        {
+            try
+            {
+                await _receiver.CompleteMessageAsync(message, token);
+                _settledMessages.Mark(message);
+            }
+            catch (ServiceBusException ex) when (ex.Reason == ServiceBusFailureReason.MessageLockLost)
+            {
+                _settledMessages.Mark(message);   // the lock is gone: nothing left to renew
+                _logger.LogWarning("Message lock lost for {MessageId} while dropping it as a stale job page; it is checked again when redelivered.", message.MessageId);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                _logger.LogWarning(ex, "Failed to complete stale job page {MessageId}; it is checked again when redelivered.", message.MessageId);
+            }
+        });
+        return stale;
+    }
+
+    /// <summary>A field job page or a table move page: it rewrites up to a page of records in full. A message that cannot be read is
+    /// treated as light: the batch discards it as before.</summary>
+    private static bool IsHeavyMessage(ServiceBusReceivedMessage message)
+    {
+        try
+        {
+            var parsed = JsonSerializer.Deserialize<SearchIndexMessage>(message.Body);
+            return parsed != null && SearchBatchPlanner.IsHeavy(parsed.Action);
+        }
+        catch (JsonException)
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Hands heavy pages this batch did not take back to the end of the queue: a copy is published first, and only then is the original
+    /// completed, so a failed send loses nothing (the original is redelivered when its lock runs out). A copy starts with a fresh delivery
+    /// count, so being sent back never counts towards the dead-letter limit.
+    /// </summary>
+    private async Task SendBackAsync(IReadOnlyList<ServiceBusReceivedMessage> deferred, CancellationToken ct)
+    {
+        try
+        {
+            var copies = deferred.Select(m => JsonSerializer.Deserialize<SearchIndexMessage>(m.Body)!).ToList();
+            using var scope = _serviceProvider.CreateScope();
+            await scope.ServiceProvider.GetRequiredService<IMessagePublisher>().PublishBatchAsync(copies, ct);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger.LogWarning(ex, "Could not send {Count} heavy search page(s) back to the end of {QueueName}; they are redelivered when their locks run out.", deferred.Count, _queueName);
+            return;
+        }
+
+        await Parallel.ForEachAsync(deferred, new ParallelOptions { MaxDegreeOfParallelism = 25, CancellationToken = ct }, async (message, token) =>
+        {
+            try
+            {
+                await _receiver.CompleteMessageAsync(message, token);
+                _settledMessages.Mark(message);
+            }
+            catch (ServiceBusException ex) when (ex.Reason == ServiceBusFailureReason.MessageLockLost)
+            {
+                _settledMessages.Mark(message);   // the lock is gone: nothing left to renew
+                _logger.LogWarning("Message lock lost for {MessageId} while sending it back; a copy is already queued, so it runs twice (harmless).", message.MessageId);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                _logger.LogWarning(ex, "Failed to complete message {MessageId} after sending it back.", message.MessageId);
+            }
+        });
+    }
+
+    private async Task ProcessBatchCoreAsync(IReadOnlyList<ServiceBusReceivedMessage> messages, CancellationToken stoppingToken)
     {
         using var batchScope = _serviceProvider.CreateScope();
         var searchService = batchScope.ServiceProvider.GetRequiredService<IAzureSearchService>();
@@ -233,7 +458,10 @@ public class SearchIndexerWorker : BackgroundService
         var slotReleases = new List<(ServiceBusReceivedMessage Owner, long TenantId, long TableId, long Fid, string Slot)>();
         var versionChecks = new List<(long TenantId, long TableId, long AppId, IReadOnlyDictionary<Guid, long> Before, List<PendingUpsert> Upserts)>();
         // Pages of recorded field jobs: the job moves from FromAfterId to the next page's start (Next), or ends (Next null).
-        var jobSteps = new List<(ServiceBusReceivedMessage Owner, long TenantId, long JobId, long FromAfterId, SearchIndexMessage? Next)>();
+        // TableId / Fid: the field the job is about. Wrote: this page wrote the field's values (a backfill with a column to write), so the
+        // job's last page is when a stored field is fully in the index.
+        var jobSteps = new List<(ServiceBusReceivedMessage Owner, long TenantId, long JobId, long FromAfterId, SearchIndexMessage? Next,
+            long TableId, long Fid, bool Wrote)>();
         // Changes this batch settles, to be confirmed to the outbox once the index really holds them.
         var pendingAcks = new List<(long TenantId, long TableId, SearchOutboxAck Ack, ServiceBusReceivedMessage Owner)>();
 
@@ -315,7 +543,7 @@ public class SearchIndexerWorker : BackgroundService
                                 AddDocument(sbMessage, doc);
 
                             // The next page, queued once this one is indexed
-                            if (docs.Count >= SearchWideMigration.PageSize)
+                            if (docs.Count >= PageSizeFor(message))
                                 next = FieldSlotSync.Message(message.TenantId, message.AppId, message.TableId, fid, isNullify, clearSlot, lastId, message.JobId);
                             // The last page of emptying a column: once it is in the index no document holds the old values any more,
                             // so a deleted field's column can go back to the pool (a live field's old column already has).
@@ -326,7 +554,7 @@ public class SearchIndexerWorker : BackgroundService
                         // A recorded job moves forward (or ends) only once this page is in the index; with no column left to write
                         // it simply ends.
                         if (message.JobId is long jobId)
-                            jobSteps.Add((sbMessage, message.TenantId, jobId, message.AfterId ?? 0, next));
+                            jobSteps.Add((sbMessage, message.TenantId, jobId, message.AfterId ?? 0, next, message.TableId, fid, !isNullify && plan.HasTarget));
                         else if (next != null)
                             continuations.Add((sbMessage, next));
                     }
@@ -345,7 +573,7 @@ public class SearchIndexerWorker : BackgroundService
                         foreach (var doc in SearchIndexDocumentBuilder.Build(info, d.TenantId, d.AppId, d.TableId, d.PublicId, d.Values, null, complete: true))
                             AddDocument(sbMessage, doc);
 
-                    if (docs.Count >= SearchWideMigration.PageSize)
+                    if (docs.Count >= PageSizeFor(message))
                         continuations.Add((sbMessage, SearchWideMigration.Message(message.TenantId, message.AppId, message.TableId, Math.Max(1, message.Page) + 1, lastId)));
                     else
                         finalizations.Add((sbMessage, message.TenantId, message.TableId));
@@ -515,14 +743,18 @@ public class SearchIndexerWorker : BackgroundService
             // Recorded field jobs: compare-and-set from the page's start, so a job the relay re-sent and its original never both carry on
             // (the run that loses stops here). A failure throws out to the batch retry; if the job moved but its next page was not sent,
             // the relay re-sends it from there once its progress has stopped.
-            foreach (var (owner, tenantId, jobId, fromAfterId, next) in jobSteps)
+            foreach (var (owner, tenantId, jobId, fromAfterId, next, jobTableId, jobFid, wrote) in jobSteps)
             {
                 if (!messagesToComplete.Contains(owner)) continue;
                 using var scope = _serviceProvider.CreateScope();
                 scope.ServiceProvider.GetRequiredService<IQueryContext>().SetTenantId(tenantId);
                 var jobs = scope.ServiceProvider.GetRequiredService<ISearchFieldJobs>();
                 if (next == null)
+                {
+                    // Before the job row is removed (the check reads its CreatedOn): a stored field waiting for this job is now in the index.
+                    await MarkStoredFieldAsync(scope.ServiceProvider, tenantId, jobTableId, jobFid, jobId, fromAfterId, wrote, stoppingToken);
                     await jobs.CompleteAsync(jobId, fromAfterId, stoppingToken);
+                }
                 else if (await jobs.AdvanceAsync(jobId, fromAfterId, next.AfterId!.Value, stoppingToken))
                     await scope.ServiceProvider.GetRequiredService<IMessagePublisher>().PublishAsync(next, stoppingToken);
             }
@@ -576,9 +808,11 @@ public class SearchIndexerWorker : BackgroundService
                 try
                 {
                     await _receiver.CompleteMessageAsync(sbMessage, ct);
+                    _settledMessages.Mark(sbMessage);
                 }
                 catch (ServiceBusException ex) when (ex.Reason == ServiceBusFailureReason.MessageLockLost)
                 {
+                    _settledMessages.Mark(sbMessage);   // the lock is gone: nothing left to renew
                     _logger.LogWarning("Message lock lost for {MessageId}; message will be redelivered.", sbMessage.MessageId);
                 }
                 catch (Exception ex)
@@ -611,16 +845,62 @@ public class SearchIndexerWorker : BackgroundService
         try
         {
             await _receiver.DeadLetterMessageAsync(message, reason, Truncate(description, 1000), ct);
+            _settledMessages.Mark(message);
             _state?.MarkDeadLettered();
         }
         catch (ServiceBusException ex) when (ex.Reason is ServiceBusFailureReason.MessageLockLost or ServiceBusFailureReason.MessageNotFound)
         {
+            _settledMessages.Mark(message);   // the lock is gone: nothing left to renew
             _logger.LogWarning("Could not dead-letter message {MessageId} ({Reason}): its lock was lost; the broker will redeliver it.", message.MessageId, reason);
         }
         catch (Exception ex)
         {
             _logger.LogWarning(ex, "Could not dead-letter message {MessageId} ({Reason}).", message.MessageId, reason);
         }
+    }
+
+    /// <summary>
+    /// The last page of a field job is in the index: a stored Lookup / Summary / Formula that was waiting for this job becomes Indexed (its
+    /// values may now be read from the index), or Failed when the job had no column to write it to. Does nothing for a normal field. Never
+    /// throws: the field simply stays Indexing (read from SQL), which is always correct, and the job still completes.
+    /// </summary>
+    private async Task MarkStoredFieldAsync(IServiceProvider services, long tenantId, long tableId, long fid, long jobId, long fromAfterId, bool wrote, CancellationToken ct)
+    {
+        if (services.GetService<ISearchIndexStates>() is not { } states) return;
+        try
+        {
+            if (!wrote)
+            {
+                await states.MarkNotIndexedAsync(tableId, fid, jobId, ct);
+                return;
+            }
+            if (await states.MarkIndexedAsync(tableId, fid, jobId, fromAfterId, ct) is { } indexed)
+                _ = CheckExactInBackgroundAsync(tenantId, indexed, ct);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger.LogWarning(ex, "Could not record that field {Fid} of table {TableId} is in the search index; it keeps being read from SQL.", fid, tableId);
+        }
+    }
+
+    /// <summary>
+    /// Decision Q2: the digit check reads one column of the whole table, so it runs after the batch, in its own scope, and never holds up the
+    /// messages (their locks would run out). Until it finishes the field stays SearchExact = 0: filters use the index, sort and shown value SQL.
+    /// </summary>
+    private async Task CheckExactInBackgroundAsync(long tenantId, SearchIndexedField field, CancellationToken ct)
+    {
+        await Task.Yield();
+        try
+        {
+            using var scope = _serviceProvider.CreateScope();
+            scope.ServiceProvider.GetRequiredService<IQueryContext>().SetTenantId(tenantId);
+            await scope.ServiceProvider.GetRequiredService<ISearchIndexStates>().CheckExactAsync(field, ct);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger.LogWarning(ex, "Could not check the digits of stored field {FieldId}; its sort and shown values stay on SQL.", field.FieldId);
+        }
+        catch (OperationCanceledException) { /* shutting down: stays not exact, which is safe */ }
     }
 
     private static string Truncate(string value, int max) =>
@@ -656,6 +936,10 @@ public class SearchIndexerWorker : BackgroundService
             fields = await fieldRepo.ListByTableAsync(tableId, ct);
         }
 
+        // Ready stored Lookup / Summary / Formula fields are indexed from their c_ value (decision Q7): as stand-ins of their value type
+        // they join the quick-search text; the shown value stays dynamic.
+        if (scope.ServiceProvider.GetService<PowerBase.Application.Compute.IMaterializedFieldState>() is { } materialized)
+            fields = PowerBase.Application.Compute.MaterializedReadFields.Substitute(fields, await materialized.ReadyFieldIdsAsync(ct));
         var info = SearchTableSlotInfo.From(tableId, fields);
         _tableSlotCache[key] = (info, DateTime.UtcNow);
 
@@ -666,7 +950,7 @@ public class SearchIndexerWorker : BackgroundService
         {
             _migrationRequested[key] = DateTime.UtcNow;
             if (!await scope.ServiceProvider.GetRequiredService<IAzureSearchService>().CanUseWideIndexAsync(tableId, ct)) return info;
-            await scope.ServiceProvider.GetRequiredService<IMessagePublisher>().PublishAsync(SearchWideMigration.Message(tenantId, 0, tableId, 1), ct);
+            await scope.ServiceProvider.GetRequiredService<IMessagePublisher>().PublishAsync(SearchWideMigration.Message(tenantId, 0, tableId, 1, afterId: 0), ct);
             _logger.LogInformation("Table {TableId} (tenant {TenantId}) has outgrown the shared search index; moving it to its own index.", tableId, tenantId);
         }
 

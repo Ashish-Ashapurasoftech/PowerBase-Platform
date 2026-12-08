@@ -120,7 +120,8 @@ public sealed class QbReportService
             {
                 TableId = QbIds.Format(table.PublicId),
                 Filter = DefaultFilter(QbQuerySerializer.Serialize(def.FilterTree,
-                    fid => byFid.TryGetValue(fid, out var f) && QbFieldPropertiesBuilder.TypeOf(f).FieldType is "date" or "timestamp") ?? "", report.Name, table),
+                    fid => byFid.TryGetValue(fid, out var f) && QbFieldPropertiesBuilder.TypeOf(f).FieldType is "date" or "timestamp",
+                    QbTimeZone.ForApp(await _apps.GetByIdAsync(table.AppId, ct))) ?? "", report.Name, table),
                 FormulaFields = def.ReportFormulas.Select(f => new QbFormulaField(
                     f.Id, f.Name, QbFieldTypeMap.Map(f.TypeCode).FieldType, QbFieldPropertiesBuilder.QbFormula(f.Expression) ?? "", null)).ToList(),
                 Fields = type != "table" ? null

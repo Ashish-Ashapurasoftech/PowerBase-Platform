@@ -23,3 +23,22 @@ public sealed class EvaluateFormulaRequest
     /// <summary>In-flight field values keyed by field id (as JSON), used to evaluate the expression.</summary>
     public Dictionary<string, JsonElement>? Values { get; set; }
 }
+
+/// <summary>Several expressions evaluated against one set of values: the same as calling evaluate once per expression, in one request.</summary>
+public sealed class EvaluateFormulaBatchRequest
+{
+    /// <summary>In-flight field values keyed by field id (as JSON), shared by every item.</summary>
+    public Dictionary<string, JsonElement>? Values { get; set; }
+
+    public List<EvaluateFormulaBatchItemRequest>? Items { get; set; }
+}
+
+public sealed class EvaluateFormulaBatchItemRequest
+{
+    /// <summary>The caller's id for this expression (a field id, a rule id ...); echoed back on its result.</summary>
+    public string Key { get; set; } = string.Empty;
+
+    public string Expression { get; set; } = string.Empty;
+
+    public string? ExpectedType { get; set; }
+}

@@ -24,3 +24,19 @@ public interface IEncryptionService
     /// </summary>
     Task<string> DecryptDataAsync(string ciphertext, string wrappedDek, long tenantId, long appId, CancellationToken ct = default);
 }
+
+/// <summary>
+/// An <see cref="IEncryptionService"/> that can say "this is not a ciphertext of this app's key" without throwing. A reader of
+/// mixed data (legacy plaintext rows in a newly encrypted app, a row's other long strings) meets that case on every value; an
+/// exception per miss costs 15-20 µs. Optional and separate so a service that only has <see cref="IEncryptionService.DecryptDataAsync"/>
+/// (a test double) keeps working: callers fall back to it and catch.
+/// </summary>
+public interface IEncryptionTryDecrypt
+{
+    /// <summary>
+    /// The plaintext, or <c>null</c> when <paramref name="ciphertext"/> is not a ciphertext this key produced (not Base64, too short,
+    /// tampered, or sealed under another key). An empty input is returned as is, like <see cref="IEncryptionService.DecryptDataAsync"/>.
+    /// Failures that are not a property of the value (key vault unreachable, a malformed wrapped DEK) still throw.
+    /// </summary>
+    ValueTask<string?> TryDecryptDataAsync(string ciphertext, string wrappedDek, long tenantId, long appId, CancellationToken ct = default);
+}

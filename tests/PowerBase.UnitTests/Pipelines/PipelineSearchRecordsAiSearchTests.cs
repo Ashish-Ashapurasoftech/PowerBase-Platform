@@ -149,7 +149,7 @@ public class PipelineSearchRecordsAiSearchTests
     [Fact]
     public async Task GridSearchEnabled_HealthyIndex_RoutesThroughAzureSearchAndVerifiesCandidatesInSql()
     {
-        _azureSearchService.IsGridSearchEnabled.Returns(true);
+        _azureSearchService.UseAzure(grid: true);
         _azureSearchService.IsHealthyAsync(Arg.Any<CancellationToken>()).Returns(true);
         var matchedPublicId = Guid.NewGuid();
         AiPages(new AiSearchIdPage([matchedPublicId], "~"));
@@ -173,7 +173,7 @@ public class PipelineSearchRecordsAiSearchTests
     [Fact]
     public async Task GridSearchEnabled_FilterIsBuiltAsCaseInsensitivePhraseMatchOnThePhysicalColumn()
     {
-        _azureSearchService.IsGridSearchEnabled.Returns(true);
+        _azureSearchService.UseAzure(grid: true);
         _azureSearchService.IsHealthyAsync(Arg.Any<CancellationToken>()).Returns(true);
         AiPages();
         StubSearchServiceAsync(new List<IReadOnlyDictionary<string, object?>>());
@@ -189,7 +189,7 @@ public class PipelineSearchRecordsAiSearchTests
     {
         // Regression: an earlier version capped AI Search matches (50,000 in the service, 2,000 in the engine) and silently
         // dropped the rest. Every page must be read and every candidate fetched, via chunked queries.
-        _azureSearchService.IsGridSearchEnabled.Returns(true);
+        _azureSearchService.UseAzure(grid: true);
         _azureSearchService.IsHealthyAsync(Arg.Any<CancellationToken>()).Returns(true);
         const int pageCount = 60, perPage = 1000;                         // 60,000: past the old 50,000 service cap
         long nextRecordId = 0;
@@ -225,7 +225,7 @@ public class PipelineSearchRecordsAiSearchTests
     [Fact]
     public async Task GridSearchEnabled_AnOversizedPageOfCandidates_IsSentToSqlInBoundedChunks()
     {
-        _azureSearchService.IsGridSearchEnabled.Returns(true);
+        _azureSearchService.UseAzure(grid: true);
         _azureSearchService.IsHealthyAsync(Arg.Any<CancellationToken>()).Returns(true);
         AiPages(new AiSearchIdPage(Enumerable.Range(0, 2500).Select(_ => Guid.NewGuid()).ToList(), "~"));
         long next = 0;
@@ -251,10 +251,10 @@ public class PipelineSearchRecordsAiSearchTests
     public async Task GridSearchEnabled_TheIndexAndTenantComeFromTheStepsOwnScope_NotTheFlowOwners()
     {
         // A step that runs through a saved account reads ANOTHER tenant's table: its tenant id and index are the scope's.
-        _azureSearchService.IsGridSearchEnabled.Returns(true);              // the flow owner's service must stay untouched
+        _azureSearchService.UseAzure(grid: true);              // the flow owner's service must stay untouched
         _azureSearchService.IsHealthyAsync(Arg.Any<CancellationToken>()).Returns(true);
         var scopeAzure = Substitute.For<IAzureSearchService>();
-        scopeAzure.IsGridSearchEnabled.Returns(true);
+        scopeAzure.UseAzure(grid: true);
         scopeAzure.IsHealthyAsync(Arg.Any<CancellationToken>()).Returns(true);
         scopeAzure.SearchRecordIdsByFilterPagedAsync(Arg.Any<long>(), _table.Id, Arg.Any<string>(), Arg.Any<string?>(), Arg.Any<CancellationToken>())
             .Returns(_ => Pages(new AiSearchIdPage([Guid.NewGuid()], "~")));
@@ -276,10 +276,10 @@ public class PipelineSearchRecordsAiSearchTests
     [Fact]
     public async Task GridSearchDisabledInTheStepsScope_SqlAnswers_EvenIfTheFlowOwnersServiceIsEnabled()
     {
-        _azureSearchService.IsGridSearchEnabled.Returns(true);
+        _azureSearchService.UseAzure(grid: true);
         _azureSearchService.IsHealthyAsync(Arg.Any<CancellationToken>()).Returns(true);
         var scopeAzure = Substitute.For<IAzureSearchService>();
-        scopeAzure.IsGridSearchEnabled.Returns(false);
+        scopeAzure.UseAzure(grid: false);
         var scope = Substitute.For<IServiceProvider>();
         scope.GetService(typeof(IAzureSearchService)).Returns(scopeAzure);
         StubSearchServiceAsync(new List<IReadOnlyDictionary<string, object?>> { Row(1L, Guid.NewGuid()) });
@@ -294,7 +294,7 @@ public class PipelineSearchRecordsAiSearchTests
     [Fact]
     public async Task GridSearchEnabled_NoAiMatches_ChecksSqlInsteadOfReturningEmpty()
     {
-        _azureSearchService.IsGridSearchEnabled.Returns(true);
+        _azureSearchService.UseAzure(grid: true);
         _azureSearchService.IsHealthyAsync(Arg.Any<CancellationToken>()).Returns(true);
         AiPages();   // the index has nothing (e.g. the record was created a moment ago and is not indexed yet)
         var publicId = Guid.NewGuid();
@@ -312,7 +312,7 @@ public class PipelineSearchRecordsAiSearchTests
     [Fact]
     public async Task GridSearchEnabled_AiSearchThrows_FallsBackToSqlPath()
     {
-        _azureSearchService.IsGridSearchEnabled.Returns(true);
+        _azureSearchService.UseAzure(grid: true);
         _azureSearchService.IsHealthyAsync(Arg.Any<CancellationToken>()).Returns(true);
         _azureSearchService.SearchRecordIdsByFilterPagedAsync(Arg.Any<long>(), _table.Id, Arg.Any<string>(), Arg.Any<string?>(), Arg.Any<CancellationToken>())
             .Returns(_ => ThrowingPages());
@@ -341,7 +341,7 @@ public class PipelineSearchRecordsAiSearchTests
     public async Task GridSearchEnabled_CandidateSqlDoesNotMatch_IsNotReturned()
     {
         // A record deleted or changed since it was indexed: the index proposes it, SQL (with the full filter) does not return it.
-        _azureSearchService.IsGridSearchEnabled.Returns(true);
+        _azureSearchService.UseAzure(grid: true);
         _azureSearchService.IsHealthyAsync(Arg.Any<CancellationToken>()).Returns(true);
         var stale = Guid.NewGuid();
         var good = Guid.NewGuid();
@@ -372,7 +372,7 @@ public class PipelineSearchRecordsAiSearchTests
     {
         // The index lists ids in its own order. MaxResults = "the first N by record id" (what SQL returns), so with few enough
         // candidates they are ALL read, sorted by record id and cut — never the first N the index happened to list.
-        _azureSearchService.IsGridSearchEnabled.Returns(true);
+        _azureSearchService.UseAzure(grid: true);
         _azureSearchService.IsHealthyAsync(Arg.Any<CancellationToken>()).Returns(true);
         var p1 = Enumerable.Range(0, 3).Select(_ => Guid.NewGuid()).ToList();
         var p2 = Enumerable.Range(0, 3).Select(_ => Guid.NewGuid()).ToList();
@@ -396,7 +396,7 @@ public class PipelineSearchRecordsAiSearchTests
     [Fact]
     public async Task GridSearchEnabled_MaxResults_WithMoreCandidatesThanTheLimitedReadAllows_IsReadFromSql()
     {
-        _azureSearchService.IsGridSearchEnabled.Returns(true);
+        _azureSearchService.UseAzure(grid: true);
         _azureSearchService.IsHealthyAsync(Arg.Any<CancellationToken>()).Returns(true);
         AiPages(new AiSearchIdPage([Guid.NewGuid()], "~"));
         AiTotal(1001);   // one above AiSearchLimitedReadMaxMatches
@@ -413,7 +413,7 @@ public class PipelineSearchRecordsAiSearchTests
     public async Task GridSearchEnabled_MaxResults_AValidRecentRecordWithALowerIdThanTheIndexedOnes_IsNotLost()
     {
         // The index found record 5; record 2 changed a moment ago (not indexed yet) and has the lower id, so it is the first of two.
-        _azureSearchService.IsGridSearchEnabled.Returns(true);
+        _azureSearchService.UseAzure(grid: true);
         _azureSearchService.IsHealthyAsync(Arg.Any<CancellationToken>()).Returns(true);
         var indexed = Guid.NewGuid();
         AiPages(new AiSearchIdPage([indexed], "~"));
@@ -453,7 +453,7 @@ public class PipelineSearchRecordsAiSearchTests
     public async Task GridSearchEnabled_IneligibleSearch_IsAnsweredFromSqlAndNeverTouchesTheIndex(string scenario, AppField field, string op)
     {
         _ = scenario;
-        _azureSearchService.IsGridSearchEnabled.Returns(true);
+        _azureSearchService.UseAzure(grid: true);
         _azureSearchService.IsHealthyAsync(Arg.Any<CancellationToken>()).Returns(true);
         StubSearchServiceAsync(new List<IReadOnlyDictionary<string, object?>>());
         var config = new
@@ -471,7 +471,7 @@ public class PipelineSearchRecordsAiSearchTests
     [Fact]
     public async Task GridSearchEnabled_OneIneligibleConditionAmongEligibleOnes_NarrowsWithTheEligibleOneAndSqlStillChecksBoth()
     {
-        _azureSearchService.IsGridSearchEnabled.Returns(true);
+        _azureSearchService.UseAzure(grid: true);
         _azureSearchService.IsHealthyAsync(Arg.Any<CancellationToken>()).Returns(true);
         var fields = new List<AppField>
         {
@@ -520,7 +520,7 @@ public class PipelineSearchRecordsAiSearchTests
     public async Task GridSearchEnabled_Contains_WithTheDefaultOptions_IsAnsweredByTheIndex()
     {
         // Pattern operators are on by default: "contains" asks the index for the word inside any word, and SQL still re-checks it.
-        _azureSearchService.IsGridSearchEnabled.Returns(true);
+        _azureSearchService.UseAzure(grid: true);
         _azureSearchService.IsHealthyAsync(Arg.Any<CancellationToken>()).Returns(true);
         AiPages(new AiSearchIdPage([Guid.NewGuid()], "~"));
         _recordRepo.GetIdsByPublicIdsAsync(_table, Arg.Any<IReadOnlyCollection<Guid>>(), Arg.Any<CancellationToken>()).Returns(new List<long> { 1 });
@@ -537,7 +537,7 @@ public class PipelineSearchRecordsAiSearchTests
     [Fact]
     public async Task GridSearchEnabled_Contains_WithPatternOperatorsSwitchedOff_IsAnsweredFromSql()
     {
-        _azureSearchService.IsGridSearchEnabled.Returns(true);
+        _azureSearchService.UseAzure(grid: true);
         _azureSearchService.IsHealthyAsync(Arg.Any<CancellationToken>()).Returns(true);
         StubSearchServiceAsync(new List<IReadOnlyDictionary<string, object?>> { Row(1L, Guid.NewGuid()) });
         var off = new PipelineExecutionOptions { AiSearchMinTableRows = 0, AiSearchCountGuard = false, AiSearchFieldSettleHours = 0, AiSearchPatternOperators = false };
@@ -551,7 +551,7 @@ public class PipelineSearchRecordsAiSearchTests
     public async Task GridSearchEnabled_AFieldChangedWithinTheSettleWindow_IsAnsweredFromSql()
     {
         // A field just switched on for search is still being copied into the index for the records already there.
-        _azureSearchService.IsGridSearchEnabled.Returns(true);
+        _azureSearchService.UseAzure(grid: true);
         _azureSearchService.IsHealthyAsync(Arg.Any<CancellationToken>()).Returns(true);
         StubSearchServiceAsync(new List<IReadOnlyDictionary<string, object?>> { Row(1L, Guid.NewGuid()) });
         var fresh = Fields();
@@ -565,7 +565,7 @@ public class PipelineSearchRecordsAiSearchTests
     [Fact]
     public async Task GridSearchEnabled_ASmallTable_IsAnsweredFromSql()
     {
-        _azureSearchService.IsGridSearchEnabled.Returns(true);
+        _azureSearchService.UseAzure(grid: true);
         _azureSearchService.IsHealthyAsync(Arg.Any<CancellationToken>()).Returns(true);
         _recordRepo.CountAsync(_table, Arg.Any<IReadOnlyList<AppField>>(), Arg.Any<FilterGroup?>(), Arg.Any<long?>(), Arg.Any<CancellationToken>(), Arg.Any<IReadOnlySet<long>?>())
             .Returns(500);
@@ -579,7 +579,7 @@ public class PipelineSearchRecordsAiSearchTests
     [Fact]
     public async Task GridSearchEnabled_AnIndexMissingRecords_IsAnsweredFromSql()
     {
-        _azureSearchService.IsGridSearchEnabled.Returns(true);
+        _azureSearchService.UseAzure(grid: true);
         _azureSearchService.IsHealthyAsync(Arg.Any<CancellationToken>()).Returns(true);
         _recordRepo.CountAsync(_table, Arg.Any<IReadOnlyList<AppField>>(), Arg.Any<FilterGroup?>(), Arg.Any<long?>(), Arg.Any<CancellationToken>(), Arg.Any<IReadOnlySet<long>?>())
             .Returns(100000);
@@ -595,7 +595,7 @@ public class PipelineSearchRecordsAiSearchTests
     [Fact]
     public async Task GridSearchEnabled_ACompleteIndexOfALargeTable_AnswersTheSearch()
     {
-        _azureSearchService.IsGridSearchEnabled.Returns(true);
+        _azureSearchService.UseAzure(grid: true);
         _azureSearchService.IsHealthyAsync(Arg.Any<CancellationToken>()).Returns(true);
         _recordRepo.CountAsync(_table, Arg.Any<IReadOnlyList<AppField>>(), Arg.Any<FilterGroup?>(), Arg.Any<long?>(), Arg.Any<CancellationToken>(), Arg.Any<IReadOnlySet<long>?>())
             .Returns(100000);
@@ -613,7 +613,7 @@ public class PipelineSearchRecordsAiSearchTests
     [Fact]
     public async Task GridSearchEnabled_UnhealthyIndex_IsAnsweredFromSql()
     {
-        _azureSearchService.IsGridSearchEnabled.Returns(true);
+        _azureSearchService.UseAzure(grid: true);
         _azureSearchService.IsHealthyAsync(Arg.Any<CancellationToken>()).Returns(false);
         StubSearchServiceAsync(new List<IReadOnlyDictionary<string, object?>> { Row(1L, Guid.NewGuid()) });
 
@@ -626,7 +626,7 @@ public class PipelineSearchRecordsAiSearchTests
     [Fact]
     public async Task GridSearchDisabled_NeverCallsAzureSearch()
     {
-        _azureSearchService.IsGridSearchEnabled.Returns(false);
+        _azureSearchService.UseAzure(grid: false);
         StubSearchServiceAsync(new List<IReadOnlyDictionary<string, object?>>());
 
         await RunAsync(Provider());
@@ -637,7 +637,7 @@ public class PipelineSearchRecordsAiSearchTests
     [Fact]
     public async Task LegacyEditorGroupSavedAsOr_ExecutesVisibleRulesAsAnd()
     {
-        _azureSearchService.IsGridSearchEnabled.Returns(false);
+        _azureSearchService.UseAzure(grid: false);
         FilterGroup? capturedFilter = null;
         StubSearchServiceAsync(new List<IReadOnlyDictionary<string, object?>>(), f => capturedFilter = f);
         var legacyConfig = new
@@ -667,7 +667,7 @@ public class PipelineSearchRecordsAiSearchTests
     [Fact]
     public async Task NestedEditorGroups_ExecuteAsAndRulesInsideOrAlternatives()
     {
-        _azureSearchService.IsGridSearchEnabled.Returns(false);
+        _azureSearchService.UseAzure(grid: false);
         FilterGroup? capturedFilter = null;
         StubSearchServiceAsync(new List<IReadOnlyDictionary<string, object?>>(), f => capturedFilter = f);
         var config = new
@@ -727,7 +727,7 @@ public class PipelineSearchRecordsAiSearchTests
     /// <summary>A table of Active records 1..n, read by id like the SQL search: the index proposes some, SQL lists the recent ones.</summary>
     private Dictionary<long, Guid> IndexLagTable(int count, long[] indexed, long[] recentlyChanged)
     {
-        _azureSearchService.IsGridSearchEnabled.Returns(true);
+        _azureSearchService.UseAzure(grid: true);
         _azureSearchService.IsHealthyAsync(Arg.Any<CancellationToken>()).Returns(true);
         var publicIds = Enumerable.Range(1, count).ToDictionary(i => (long)i, _ => Guid.NewGuid());
         AiPages(new AiSearchIdPage(indexed.Select(id => publicIds[id]).ToList(), "~"));

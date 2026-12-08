@@ -12,6 +12,10 @@ public sealed class FieldValueConversionContext
     /// <summary>The app's Formatting settings — date order (MM-DD vs DD-MM) for parsing, date text for → Text.</summary>
     public AppFormattingSettings AppFormatting { get; init; } = new();
 
+    /// <summary>The app's time zone (UTC unless the app chose one): a Date &amp; Time value is an instant, so turning it into a Date, a Time of Day or
+    /// text reads it as this zone's wall clock, and typed text or a Date becoming a Date &amp; Time is that wall clock in this zone.</summary>
+    public TimeZoneInfo TimeZone { get; init; } = TimeZoneInfo.Utc;
+
     /// <summary>Source field's Settings JSON (e.g. the Duration display unit when converting Duration → Number).</summary>
     public string? SourceSettingsJson { get; init; }
 

@@ -89,7 +89,7 @@ public sealed class QbXmlRecordActions
     {
         // Cached per request: API_ImportFromCSV asks once per row.
         if (!_zones.TryGetValue(table.AppId, out var zone))
-            _zones[table.AppId] = zone = QbTimeZone.OfApp((await _apps.GetByIdAsync(table.AppId, ct)).Formatting);
+            _zones[table.AppId] = zone = QbTimeZone.ForApp(await _apps.GetByIdAsync(table.AppId, ct));
         return zone;
     }
 
@@ -152,7 +152,7 @@ public sealed class QbXmlRecordActions
             // Range text "a - b" / "a to b" (or JSON {"start","end"}); XML dates may use MM-DD-YYYY.
             var trimmed = text.Trim();
             using var doc = JsonDocument.Parse(trimmed.StartsWith('{') ? trimmed : JsonSerializer.Serialize(trimmed));
-            try { return QbRecordService.RangeValue(doc.RootElement, field); }
+            try { return QbRecordService.RangeValue(doc.RootElement, field, zone); }
             catch (QbApiException e) { throw new QbXmlException(QbXmlErrors.INVALID_INPUT, "Invalid input", e.Description); }
         }
         switch (type)

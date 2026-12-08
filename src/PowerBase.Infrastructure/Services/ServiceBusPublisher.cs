@@ -22,6 +22,8 @@ public class ServiceBusPublisher : IMessagePublisher
     private readonly bool _configured;
     private readonly bool _priorityEnabled;
 
+    public bool IsConfigured => _configured;
+
     public ServiceBusPublisher(IConfiguration configuration, Microsoft.Extensions.Logging.ILogger<ServiceBusPublisher>? logger = null)
     {
         _logger = logger;

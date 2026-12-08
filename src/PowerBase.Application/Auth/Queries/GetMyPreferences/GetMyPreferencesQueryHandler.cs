@@ -1,5 +1,4 @@
 using PowerBase.Application.Common.Interfaces;
-using PowerBase.Domain.Entities;
 using PowerBase.Domain.Exceptions;
 
 namespace PowerBase.Application.Auth.Queries.GetMyPreferences;
@@ -15,11 +14,12 @@ public class GetMyPreferencesQueryHandler
         _queryContext = queryContext;
     }
 
-    public async Task<User> HandleAsync(GetMyPreferencesQuery query, CancellationToken ct = default)
+    /// <summary>The current user's personal-preferences JSON (null = never saved). Read from the metadata cache: every page load asks.</summary>
+    public async Task<string?> HandleAsync(GetMyPreferencesQuery query, CancellationToken ct = default)
     {
         if (_queryContext.UserId == 0)
             throw new UnauthorizedActionException("get personal preferences");
 
-        return await _userRepo.GetByIdAsync(_queryContext.UserId, ct);
+        return await _userRepo.GetPreferencesJsonAsync(_queryContext.UserId, ct);
     }
 }

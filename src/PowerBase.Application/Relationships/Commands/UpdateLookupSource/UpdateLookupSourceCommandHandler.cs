@@ -77,6 +77,10 @@ public class UpdateLookupSourceCommandHandler
         if (settings.RelationshipId == rel.Id && settings.SourceFid == source.Fid && settings.ReferenceFid == rel.ReferenceFid
             && settings.SourceTableId == parent.Id)
             return;   // nothing changed
+        // The reference field of another relationship decides its parent records from this value; changing what it shows would
+        // relink them all behind the user's back (Quickbase guards a reference field the same way): that relationship goes first.
+        if (settings.UsedAsReferenceFid is not null)
+            throw Invalid("fieldId", $"'{Display(lookup)}' is the reference field of another relationship. Delete that relationship before changing what the lookup shows.");
 
         // The same parent field through another relationship to that table keeps its address part, if it has one.
         var sameSource = settings.SourceTableId == parent.Id && settings.SourceFid == source.Fid;

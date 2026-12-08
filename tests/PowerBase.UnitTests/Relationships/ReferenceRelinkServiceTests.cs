@@ -6,6 +6,7 @@ using NSubstitute.ExceptionExtensions;
 using PowerBase.Application.Common.Interfaces;
 using PowerBase.Application.Common.Models;
 using PowerBase.Application.Relationships;
+using PowerBase.Application.Reports;
 using PowerBase.Domain.Entities;
 using PowerBase.Domain.Exceptions;
 
@@ -318,5 +319,146 @@ public class ReferenceRelinkServiceTests
 
         await _publisher.Received(1).PublishBatchAsync(
             Arg.Is<IEnumerable<SearchIndexMessage>>(m => m.Single().Payload!["8"]!.Equals(500L)), Arg.Any<CancellationToken>());
+    }
+
+    // ── A calculated Reference is linked the way a save links it (formula + dropdown filter), not directly ─────────
+
+    private (ReferenceRelinkService Service, CalculatedReferenceRecalculator Recalculator) WithRecalculator()
+    {
+        var recalculator = Substitute.For<CalculatedReferenceRecalculator>(
+            _tableRepo, _fieldRepo, _records, _relRepo, new PowerBase.Formula.FormulaEngine(), null, null, null, null, null);
+        recalculator.RecalculateAsync(default!, default!, default!, default, default).ReturnsForAnyArgs(1);
+        var service = new ReferenceRelinkService(_relRepo, _tableRepo, _fieldRepo, _records, _audit, _publisher, _queryContext, _queue,
+            NullLogger<ReferenceRelinkService>.Instance, calculatedReferences: recalculator);
+        return (service, recalculator);
+    }
+
+    [Fact]
+    public async Task RunAsync_CalculatedReference_RecalculatesTheCandidates_InsteadOfLinkingThem()
+    {
+        _reference = Field(50, 8, "Department", "Reference",
+            settings: """{"relationshipId":1,"parentTableId":10,"originalFid":9,"formulaExpression":"[fid_6|Name]","formulaResultType":"Text"}""");
+        _currentNames = new Dictionary<long, object?> { [500] = "Marketing" };
+        _unlinked = [(100, "Marketing"), (102, "Sales")];
+        var (service, recalculator) = WithRecalculator();
+
+        var linked = await service.RunAsync(ParentTableId, [500]);
+
+        linked.Should().Be(1);
+        await recalculator.Received(1).RecalculateAsync(Employee, Arg.Any<IReadOnlyList<AppField>>(),
+            Arg.Is<IReadOnlyCollection<long>>(ids => ids.SequenceEqual(new long[] { 100 })),
+            Arg.Is<IReadOnlyCollection<long>?>(w => w == null), Arg.Any<CancellationToken>());
+        await _records.DidNotReceiveWithAnyArgs().LinkUnlinkedReferencesAsync(default!, default!, default!, default!, default, default);
+    }
+
+    [Fact]
+    public async Task RunAsync_NormalReference_IsStillLinkedDirectly_EvenWithARecalculator()
+    {
+        _currentNames = new Dictionary<long, object?> { [500] = "Marketing" };
+        _unlinked = [(100, "Marketing")];
+        var (service, recalculator) = WithRecalculator();
+
+        var linked = await service.RunAsync(ParentTableId, [500]);
+
+        linked.Should().Be(1);
+        _linkedArg.Should().BeEquivalentTo(new Dictionary<long, long> { [100] = 500 });
+        await recalculator.DidNotReceiveWithAnyArgs().RecalculateAsync(default!, default!, default!, default, default);
+    }
+
+    // ── A calculated Reference's children unlink when their parent's key changes away from their formula's value ─────────
+
+    private const string CalculatedSettings =
+        """{"relationshipId":1,"parentTableId":10,"originalFid":9,"formulaExpression":"[fid_6|Name]","formulaResultType":"Text"}""";
+
+    private void ChildrenLinkedTo(long parentId, params long[] rowIds) =>
+        _records.ListRowsByReferenceAsync(Employee, Arg.Any<IReadOnlyList<AppField>>(), 8,
+                Arg.Is<IReadOnlyCollection<object>>(k => k.Cast<long>().Contains(parentId)), Arg.Any<FilterGroup?>(),
+                Arg.Any<IReadOnlyDictionary<long, AppField>?>(), Arg.Any<ParentFieldScope?>(), Arg.Any<CancellationToken>())
+            .Returns(rowIds.Select(id => (IReadOnlyDictionary<string, object?>)new Dictionary<string, object?> { ["Id"] = id }).ToList());
+
+    [Fact]
+    public async Task QueueIfKeyChangedAsync_CalculatedReference_NameCleared_QueuesTheRecord()
+    {
+        _reference = Field(50, 8, "Department", "Reference", settings: CalculatedSettings);
+        var before = new RelinkSnapshot(500, new Dictionary<long, object?> { [6] = "Mktg" });
+
+        await _service.QueueIfKeyChangedAsync(Department, [before], new Dictionary<long, object?> { [6] = null });
+
+        await _queue.Received(1).EnqueueAfterCommitAsync(ParentTableId,
+            Arg.Is<IReadOnlyCollection<long>>(ids => ids.SequenceEqual(new long[] { 500 })), Arg.Any<CancellationToken>());
+    }
+
+    [Fact]
+    public async Task QueueIfKeyChangedAsync_CalculatedReference_SameNameGivenToSeveralRecords_QueuesThemAll()
+    {
+        _reference = Field(50, 8, "Department", "Reference", settings: CalculatedSettings);
+        RelinkSnapshot[] before =
+        [
+            new(500, new Dictionary<long, object?> { [6] = "Mktg" }),
+            new(501, new Dictionary<long, object?> { [6] = "Sales" }),
+        ];
+
+        await _service.QueueIfKeyChangedAsync(Department, before, new Dictionary<long, object?> { [6] = "Marketing" });
+
+        await _queue.Received(1).EnqueueAfterCommitAsync(ParentTableId,
+            Arg.Is<IReadOnlyCollection<long>>(ids => ids.OrderBy(i => i).SequenceEqual(new long[] { 500, 501 })), Arg.Any<CancellationToken>());
+    }
+
+    [Fact]
+    public async Task QueueIfKeyChangedAsync_CalculatedReference_KeyUnchanged_QueuesNothing()
+    {
+        _reference = Field(50, 8, "Department", "Reference", settings: CalculatedSettings);
+        var before = new RelinkSnapshot(500, new Dictionary<long, object?> { [6] = "Marketing" });
+
+        await _service.QueueIfKeyChangedAsync(Department, [before], new Dictionary<long, object?> { [6] = " marketing" });
+
+        await AssertNothingQueued();
+    }
+
+    [Fact]
+    public async Task RunAsync_CalculatedReference_ParentRenamed_RecalculatesTheChildrenStillLinkedToIt()
+    {
+        _reference = Field(50, 8, "Department", "Reference", settings: CalculatedSettings);
+        _currentNames = new Dictionary<long, object?> { [500] = "Marketing" };
+        _unlinked = [(100, "Marketing")];
+        ChildrenLinkedTo(500, 200, 201);
+        var (service, recalculator) = WithRecalculator();
+
+        await service.RunAsync(ParentTableId, [500]);
+
+        await recalculator.Received(1).RecalculateAsync(Employee, Arg.Any<IReadOnlyList<AppField>>(),
+            Arg.Is<IReadOnlyCollection<long>>(ids => ids.OrderBy(i => i).SequenceEqual(new long[] { 100, 200, 201 })),
+            Arg.Is<IReadOnlyCollection<long>?>(w => w == null), Arg.Any<CancellationToken>());
+        await _records.DidNotReceiveWithAnyArgs().LinkUnlinkedReferencesAsync(default!, default!, default!, default!, default, default);
+    }
+
+    [Fact]
+    public async Task RunAsync_CalculatedReference_ParentKeyNowBlank_StillRechecksItsChildren()
+    {
+        _reference = Field(50, 8, "Department", "Reference", settings: CalculatedSettings);
+        _currentNames = new Dictionary<long, object?>();
+        ChildrenLinkedTo(500, 200);
+        var (service, recalculator) = WithRecalculator();
+
+        await service.RunAsync(ParentTableId, [500]);
+
+        await recalculator.Received(1).RecalculateAsync(Employee, Arg.Any<IReadOnlyList<AppField>>(),
+            Arg.Is<IReadOnlyCollection<long>>(ids => ids.SequenceEqual(new long[] { 200 })),
+            Arg.Is<IReadOnlyCollection<long>?>(w => w == null), Arg.Any<CancellationToken>());
+        await _records.DidNotReceiveWithAnyArgs().ListUnlinkedOriginalsAsync(default!, default!, default!, default, default);
+    }
+
+    [Fact]
+    public async Task RunAsync_CalculatedReference_NoChildrenAndNoMatches_RecalculatesNothing()
+    {
+        _reference = Field(50, 8, "Department", "Reference", settings: CalculatedSettings);
+        _currentNames = new Dictionary<long, object?> { [500] = "Marketing" };
+        ChildrenLinkedTo(500);
+        var (service, recalculator) = WithRecalculator();
+
+        var linked = await service.RunAsync(ParentTableId, [500]);
+
+        linked.Should().Be(0);
+        await recalculator.DidNotReceiveWithAnyArgs().RecalculateAsync(default!, default!, default!, default, default);
     }
 }

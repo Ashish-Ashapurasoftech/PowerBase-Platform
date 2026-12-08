@@ -61,22 +61,17 @@ public static class ImportDateFormats
         return null;
     }
 
-    /// <summary>The time zone with this IANA (or system) id, or null when there is none.</summary>
-    public static TimeZoneInfo? ZoneOf(string? id)
-    {
-        if (string.IsNullOrWhiteSpace(id)) return null;
-        try { return TimeZoneInfo.FindSystemTimeZoneById(id.Trim()); }
-        catch (Exception ex) when (ex is TimeZoneNotFoundException or InvalidTimeZoneException) { return null; }
-    }
+    /// <summary>The time zone with this IANA id, Windows id or Quickbase display name, or null when there is none.</summary>
+    public static TimeZoneInfo? ZoneOf(string? id) => PowerBase.Domain.ValueObjects.AppTimeZone.Resolve(id);
 
-    /// <summary>A date and time is stored in UTC, as one saved from the screen is, and shown in the viewer's zone. The clock reading in the file is in the zone of the
-    /// person who set the import up, so converting it from that zone makes it show as written; with no zone it is stored as written, as UTC.</summary>
+    /// <summary>A date and time is stored in UTC, as one saved from the screen is, and shown in the app's zone. The clock reading in the file is in the zone the
+    /// mapping names, else the app's, so converting it from that zone makes it show as written (a skipped time reads one jump earlier and an ambiguous one takes its
+    /// first occurrence, as everywhere else); with no zone it is stored as written, as UTC.</summary>
     private static DateTime ToUtc(DateTime wall, TimeZoneInfo? zone)
     {
         wall = DateTime.SpecifyKind(wall, DateTimeKind.Unspecified);
         if (zone is null) return DateTime.SpecifyKind(wall, DateTimeKind.Utc);
-        if (zone.IsInvalidTime(wall)) wall = wall.AddHours(1); // a time the clocks skipped
-        return DateTime.SpecifyKind(TimeZoneInfo.ConvertTimeToUtc(wall, zone), DateTimeKind.Utc);
+        return DateTime.SpecifyKind(PowerBase.Domain.ValueObjects.AppTimeZone.ToUtc(wall, zone), DateTimeKind.Utc);
     }
 
     /// <summary>Reads a cell as a date (or date and time) in the chosen format. The time of a Date and Time is read in its own format; a Date ignores any time.</summary>

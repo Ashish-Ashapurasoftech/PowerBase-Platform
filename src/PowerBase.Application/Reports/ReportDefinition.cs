@@ -210,6 +210,11 @@ public class FilterCondition
     /// against) or "parentField" (the field on the parent table).</summary>
     public long? ValueFieldId { get; set; }
 
+    /// <summary>A Reference condition whose value is the parent's Record ID#, compared with the stored column as it is — not
+    /// rewritten to the parent's display key (<c>ReferenceDisplayFilter</c>). Set only for a parent-scoping runtime filter
+    /// ("fid__rid:value": a relationship's Report Link, an embedded child report, its Full Report and export).</summary>
+    public bool ByRecordId { get; set; }
+
     /// <summary>What the left side is, for the import filter only (a report never sets it): null or "field" is the field in <see cref="FieldId"/>;
     /// "variable" is the import variable named in <see cref="LeftValue"/>; "formula" is the formula in <see cref="LeftValue"/>. A variable or a formula
     /// that uses no field of the row is the same for every row, so an import works it out once, before it runs, and the condition then reads as an

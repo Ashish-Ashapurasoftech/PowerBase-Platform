@@ -77,6 +77,14 @@ public class DeleteRelationshipCommandHandler
 
         await EnsurePipelinesDoNotUseAsync(rel, null, ct);
 
+        // A lookup of this relationship that is the reference field of another relationship would be deleted with it, leaving that
+        // relationship nothing to decide its parent from: that relationship has to be deleted first.
+        if (childFields.FirstOrDefault(f => f.TypeCode == "Lookup" && !f.IsDeleted
+                && FormulaTypeMap.ParseLookupSettings(f.Settings) is { } ls && ls.RelationshipId == rel.Id && ls.UsedAsReferenceFid is not null)
+            is { } usedLookup)
+            throw new ConflictException(
+                $"The lookup field '{usedLookup.Label ?? usedLookup.Name}' is the reference field of another relationship. Delete that relationship first.");
+
         // Restrict: deleting the reference field would orphan child links.
         if (!command.Force && refField is not null && await _recordRepo.HasAnyDataAsync(child, refField, ct))
             throw new ConflictException(
@@ -86,7 +94,17 @@ public class DeleteRelationshipCommandHandler
         // Soft-delete the participating fields.
         if (refField is not null)
         {
-            if (rel.ReferenceFieldIsExisting)
+            if (FormulaTypeMap.ParseReferenceSettings(refField.Settings)?.SourceLookupFid is int sourceLookupFid)
+            {
+                // Made from a Lookup: the hidden Reference (and its "(original)" field) only ever held what the Lookup decided, so both
+                // go; the Lookup stays as it was, no longer marked as a reference.
+                await _fieldRepo.DeleteAsync(refField.PublicId, child.Id, ct);
+                if (OriginalFieldOf(refField, childFields) is { IsDeleted: false } lookupOriginal)
+                    await _fieldRepo.DeleteAsync(lookupOriginal.PublicId, child.Id, ct);
+                if (childFields.FirstOrDefault(f => f.Fid == sourceLookupFid && f.TypeCode == "Lookup") is { } sourceLookup)
+                    await LookupAsReference.SetUsedAsReferenceAsync(_fieldRepo, sourceLookup, null, ct);
+            }
+            else if (rel.ReferenceFieldIsExisting)
             {
                 // The reference field existed before this relationship was created. Turn it back into a real field
                 // holding what the user sees now (the parent's key text), so deleting the relationship loses nothing.
@@ -102,7 +120,10 @@ public class DeleteRelationshipCommandHandler
                     Console.WriteLine($"[DeleteRelationship] '{refField.Name}' (fid {refField.Fid}) reverted to Number, not restored: {why}");
                 }
                 if (outcome != RestoreOutcome.Restored)
+                {
                     await _fieldRepo.RevertToNumberFieldAsync(refField.Id, ct);
+                    await DeleteCalculatedOriginalAsync(refField, childFields, child, ct);
+                }
             }
             else if (command.Restore != OriginalFieldRestore.None)
             {
@@ -111,11 +132,15 @@ public class DeleteRelationshipCommandHandler
                 // relationship loses nothing. Only when that can't be done is it deleted, as before.
                 var (outcome, why) = await TryRestoreOriginalFieldAsync(rel, child, parent, childFields, parentFields, refField, ct);
                 if (outcome == RestoreOutcome.RevertToNumber)
+                {
                     await _fieldRepo.RevertToNumberFieldAsync(refField.Id, ct);
+                    await DeleteCalculatedOriginalAsync(refField, childFields, child, ct);
+                }
                 else if (outcome == RestoreOutcome.Failed)
                 {
                     Console.WriteLine($"[DeleteRelationship] '{refField.Name}' (fid {refField.Fid}) deleted, not restored: {why}");
                     await _fieldRepo.DeleteAsync(refField.PublicId, child.Id, ct);
+                    await DeleteCalculatedOriginalAsync(refField, childFields, child, ct);
                 }
             }
             else
@@ -336,6 +361,16 @@ public class DeleteRelationshipCommandHandler
     }
 
     /// <summary>The hidden "(original)" text field a reference keeps unmatched values in, if it has one.</summary>
+    /// <summary>A calculated Reference's "(original)" field only ever held its formula's value (worked out, never typed), so once
+    /// the Reference is no longer restored as that formula it has nothing to keep: delete it rather than leave a hidden orphan.
+    /// A Reference that is not calculated keeps its "(original)" field — that one can hold text a user typed or imported.</summary>
+    private async Task DeleteCalculatedOriginalAsync(AppField refField, IReadOnlyList<AppField> childFields, AppTable child, CancellationToken ct)
+    {
+        if (!CalculatedReferenceResolver.IsCalculatedField(refField)) return;
+        if (OriginalFieldOf(refField, childFields) is { IsDeleted: false } original)
+            await _fieldRepo.DeleteAsync(original.PublicId, child.Id, ct);
+    }
+
     private static AppField? OriginalFieldOf(AppField refField, IReadOnlyList<AppField> childFields) =>
         FormulaTypeMap.ParseReferenceSettings(refField.Settings)?.OriginalFid is int ofid
             ? childFields.FirstOrDefault(f => f.Fid == ofid)

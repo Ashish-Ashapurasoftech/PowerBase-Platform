@@ -23,6 +23,14 @@ public static class RelationshipKeyFieldDeleteGuard
 
         foreach (var field in fields)
         {
+            // A Lookup used as the reference field of another relationship is that relationship's reference field (Quickbase:
+            // a reference field can't be deleted until its relationship is).
+            if (field.TypeCode == "Lookup"
+                && Formulas.FormulaTypeMap.ParseLookupSettings(field.Settings)?.UsedAsReferenceFid is not null)
+                throw new ConflictException(
+                    $"Cannot delete field '{field.Label ?? field.Name}': it is the reference field of a relationship on {table.Name}. " +
+                    "Delete that relationship first.");
+
             var isKey = relationships.Any(r =>
                 (r.ParentTableId == table.Id && table.KeyFieldId == field.Id)
                 || r.DisplayKeyFieldId == field.Id

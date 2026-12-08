@@ -5,9 +5,9 @@ namespace PowerBase.Application.Fields;
 /// <summary>
 /// Per-type capability matrix for a field's General settings (Required / Unique / Default Value).
 /// Mirrors the frontend's <c>field-general-settings.ts</c> helper so the Field Detail page and the API
-/// agree on which of these three a given field type supports. Types not covered here (Reference, Lookup,
-/// Summary, ReportLink, ActionButton*, or anything unrecognized) are left unrestricted — <see cref="Resolve"/>
-/// returns null and <see cref="Validate"/> is a no-op for them, preserving their pre-existing behavior.
+/// agree on which of these three a given field type supports. Types not covered here (ActionButton*, or
+/// anything unrecognized) are left unrestricted — <see cref="Resolve"/> returns null and <see cref="Validate"/>
+/// is a no-op for them, preserving their pre-existing behavior.
 /// </summary>
 public static class FieldGeneralSettingsCapability
 {
@@ -38,6 +38,14 @@ public static class FieldGeneralSettingsCapability
         ["Address"] = new Capabilities(false, false, false),
         ["User"] = new Capabilities(true, true, true),
         ["MultiUser"] = new Capabilities(true, false, true),
+        // Quickbase offers "Must be unique" on a reference field (a one-to-one relationship: one child per parent).
+        // Its column is a plain BIGINT, so the usual filtered unique index applies. Required/Default stay as before.
+        ["Reference"] = new Capabilities(true, true, true),
+        // Quickbase has no "Must be unique" on lookup, summary or report link fields, and none of them has a column
+        // to index. Required/Default stay allowed, as they were before these types entered the matrix.
+        ["Lookup"] = new Capabilities(true, false, true),
+        ["Summary"] = new Capabilities(true, false, true),
+        ["ReportLink"] = new Capabilities(true, false, true),
     };
 
     // Formula_Url now follows the same "Formula_{X}" naming convention as every other Formula

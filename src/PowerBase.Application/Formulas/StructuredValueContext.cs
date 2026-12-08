@@ -25,15 +25,26 @@ internal sealed class StructuredValueContext : IRecordContext
     private readonly IRecordContext _inner;
     private readonly IReadOnlyDictionary<long, string> _typeByFid;
 
-    public StructuredValueContext(IRecordContext inner, IReadOnlyList<AppField> fields)
+    /// <summary>For a caller with one record. A caller that builds one context per ROW must not use this: it walks every field of the table
+    /// (and parses each Lookup's settings JSON) every time. Work the kinds out once with <see cref="KindsOf"/> and pass them to every row.</summary>
+    public StructuredValueContext(IRecordContext inner, IReadOnlyList<AppField> fields) : this(inner, KindsOf(fields))
+    {
+    }
+
+    /// <summary>One context per row over kinds worked out once for the whole batch (<see cref="KindsOf"/>): O(1) per row instead of O(fields).</summary>
+    public StructuredValueContext(IRecordContext inner, IReadOnlyDictionary<long, string> kinds)
     {
         _inner = inner;
-        _typeByFid = fields
-            .Where(f => f.Fid.HasValue)
-            .Select(f => (Fid: (long)f.Fid!.Value, Kind: StructuredKind(f)))
-            .Where(x => x.Kind is not null)
-            .ToDictionary(x => x.Fid, x => x.Kind!);
+        _typeByFid = kinds;
     }
+
+    /// <summary>The structured kind (Phone, MultiSelect, File, Address) of every field of the table that has one, by Fid. Immutable once built,
+    /// so a batch builds it once and shares it across its rows.</summary>
+    public static IReadOnlyDictionary<long, string> KindsOf(IReadOnlyList<AppField> fields) => fields
+        .Where(f => f.Fid.HasValue)
+        .Select(f => (Fid: (long)f.Fid!.Value, Kind: StructuredKind(f)))
+        .Where(x => x.Kind is not null)
+        .ToDictionary(x => x.Fid, x => x.Kind!);
 
     public object? GetValue(long fid)
     {

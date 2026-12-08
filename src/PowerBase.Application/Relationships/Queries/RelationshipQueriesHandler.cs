@@ -212,7 +212,8 @@ public class RelationshipQueriesHandler
                 ParentSingularLabel = string.IsNullOrWhiteSpace(parent.SingularLabel) ? parent.Name : parent.SingularLabel,
                 ChildSingularLabel = string.IsNullOrWhiteSpace(child.SingularLabel) ? child.Name : child.SingularLabel,
                 ReferenceFid = rel.ReferenceFid,
-                ReferenceFieldName = refField?.Name ?? string.Empty,
+                ReferenceFieldName = SourceLookupOf(refField, childFields) is { } usedLookup ? usedLookup.Label ?? usedLookup.Name : refField?.Name ?? string.Empty,
+                SourceLookupFid = SourceLookupOf(refField, childFields)?.Fid,
                 ProxyFid = proxyField?.Fid,
                 ProxyFieldName = proxyField is null ? null : proxyField.Label ?? proxyField.Name,
                 DisplayKeyFid = displayKeyFid,
@@ -221,4 +222,10 @@ public class RelationshipQueriesHandler
         }
         return result;
     }
+
+    /// <summary>The child Lookup a Lookup-made calculated Reference reads (the relationship's reference field as the user sees it).</summary>
+    private static AppField? SourceLookupOf(AppField? reference, IReadOnlyList<AppField> childFields) =>
+        FormulaTypeMap.ParseReferenceSettings(reference?.Settings)?.SourceLookupFid is int fid
+            ? childFields.FirstOrDefault(f => f.Fid == fid && f.TypeCode == "Lookup" && !f.IsDeleted)
+            : null;
 }

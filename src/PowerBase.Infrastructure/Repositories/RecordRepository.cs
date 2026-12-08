@@ -3,7 +3,9 @@ using System.Text.Json;
 using Dapper;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Data.SqlClient;
+using PowerBase.Application.Common.Diagnostics;
 using PowerBase.Application.Common.Interfaces;
+using PowerBase.Application.Compute;
 using PowerBase.Application.Relationships;
 using PowerBase.Application.Reports;
 using PowerBase.Application.Reports.Validation;
@@ -22,6 +24,166 @@ public class RecordRepository : TenantRepositoryBase, IRecordRepository
     private readonly IControlConnectionFactory _controlConnectionFactory;
     /// <summary>Durable record of index changes, written in the record's own transaction (null where the repository is built by hand).</summary>
     private readonly ISearchOutbox? _outbox;
+    /// <summary>Durable record of stored-column (c_{fid}) work, written in the same transaction as the data change. Null where the
+    /// repository is built by hand; also writes nothing while the feature is off for the tenant.</summary>
+    private readonly IComputeOutbox? _computeOutbox;
+    private readonly IComputeQueuePublisher? _computePublisher;
+    /// <summary>Which stored columns are Ready: a Ready unique formula is computed inside the save (design section 5).</summary>
+    private readonly IMaterializedFieldState? _materialized;
+    private static readonly StoredFormulaEvaluator UniqueFormulaEvaluator = new();
+
+    /// <summary>
+    /// The unique formula fields of the table whose stored column is Ready (built, with its UNIQUE index). Only same-record formulas get
+    /// there (the rules refuse others), so each is computed from the saved row alone. Empty when stored columns are off for the tenant.
+    /// </summary>
+    private async Task<IReadOnlyList<(AppField Field, FormulaPlan Plan)>> UniqueFormulasAsync(IReadOnlyList<AppField> fields, CancellationToken ct)
+    {
+        if (_materialized is null) return [];
+        var candidates = fields.Where(f => f.IsUnique && f.Fid.HasValue && PhysicalNaming.IsMaterializableTypeCode(f.TypeCode)
+            && f.TypeCode is not ("Lookup" or "Summary")).ToList();
+        if (candidates.Count == 0) return [];
+        var ready = await _materialized.ReadyFieldIdsAsync(ct);
+        var plans = new List<(AppField, FormulaPlan)>();
+        foreach (var f in candidates.Where(c => ready.Contains(c.Id)))
+        {
+            if (FormulaAnalysis.Analyze(f, fields) is not { HasErrors: false, UsesDynamicFieldReference: false, UsesVariables: false } info) continue;
+            if (FormulaAnalysis.StoredSqlType(info.ResultType) is null) continue;
+            var reads = info.Reads.Where(r => r != f.Fid).Select(r => (int)r).ToList();
+            plans.Add((f, new FormulaPlan(f.AppTableId, f.Fid!.Value, f.Id, info.Expression, info.ResultType, reads, [], IsUnique: true)));
+        }
+        return plans;
+    }
+
+    /// <summary>
+    /// Computes the Ready unique formulas for the rows <paramref name="predicate"/> selects and writes them to c_{fid} in the save's own
+    /// transaction. The filtered UNIQUE index is the final authority: two users saving the same value at the same moment — one save fails
+    /// with a validation message, and nothing of it is kept.
+    /// </summary>
+    private async Task ApplyUniqueFormulasAsync(AppTable table, IReadOnlyList<AppField> fields, IReadOnlyList<(AppField Field, FormulaPlan Plan)> plans,
+        string predicate, object predicateArgs, IDbTransaction transaction, CancellationToken ct)
+    {
+        if (plans.Count == 0) return;
+        var connection = transaction.Connection!;
+        // READPAST: the rows asked for were written by THIS transaction a moment ago, so a row another save has locked cannot be one of
+        // them. Without it, two saves at once (each holding a new row) scan past each other's uncommitted row and deadlock (SQL 1205)
+        // on a server where READ_COMMITTED_SNAPSHOT is off; the loser must get the "must be unique" message, not a deadlock error.
+        // The stored values as they are before this save: a value the save leaves unchanged is not checked again (a unique formula kept for
+        // new entries only may still hold an older repeat, and editing another field of that record must still save).
+        var storedColumns = string.Concat(plans.Select(p => ", " + PhysicalNaming.MaterializedColumnName(p.Plan.Fid)));
+        var stored = (await connection.QueryAsync(new CommandDefinition(
+                $"SELECT Id, CreatedOn, CreatedBy, ModifiedOn, ModifiedBy{BuildFieldColumnList(fields)}{storedColumns} FROM {PhysicalNaming.FullTableName(table.Id)} WITH (READPAST) WHERE {predicate}",
+                predicateArgs, transaction, cancellationToken: ct)))
+            .Select(r => (IDictionary<string, object?>)((IDictionary<string, object?>)r).ToDictionary(kv => kv.Key, kv => kv.Value is DBNull ? null : kv.Value))
+            .ToList();
+        if (stored.Count == 0) return;
+        // In an encrypted app the row holds ciphertext: the formula is worked out from the plain values (decision Q6), and kept plain in c_.
+        var enc = await GetEncryptionContextAsync(connection, table.AppId, transaction, ct);
+        await enc.DecryptRowsAsync(stored, fields, ct);
+        // A Reference whose parent has a custom key is seen as that key (ParentKeyValues), as the report shows it. Applied once for all the
+        // plans: a second pass would read a numeric key as a parent Id.
+        var parentKeys = new List<PowerBase.Application.Compute.ParentKeyRead>();
+        foreach (var (_, plan) in plans)
+            parentKeys.AddRange(await Compute.ParentKeyValues.ResolveAsync(connection, transaction, fields, plan.PhysicalReads, ct));
+        await Compute.ParentKeyValues.ApplyAsync(connection, transaction, parentKeys.DistinctBy(k => k.ReferenceColumn).ToList(), stored,
+            DecryptParentKeys(connection, transaction), ct);
+        var rows = stored.Select(r => (IReadOnlyDictionary<string, object?>)(Dictionary<string, object?>)r).ToList();
+        var rowIds = JsonSerializer.Serialize(rows.Select(r => Convert.ToInt64(r["Id"], System.Globalization.CultureInfo.InvariantCulture)));
+
+        foreach (var (field, plan) in plans)
+        {
+            var values = UniqueFormulaEvaluator.Evaluate(plan, fields, rows, enc.TimeZone);
+            var column = PhysicalNaming.MaterializedColumnName(plan.Fid);
+            var label = string.IsNullOrWhiteSpace(field.Label) ? field.Name : field.Label;
+            await EnsureUniqueFormulaValuesFreeAsync(table, column, plan, values, rows, rowIds, label, transaction, ct);
+            foreach (var chunk in values.Chunk(900))
+            {
+                var parameters = new DynamicParameters();
+                var tuples = new List<string>(chunk.Length);
+                for (var i = 0; i < chunk.Length; i++)
+                {
+                    tuples.Add($"(@i{i}, @v{i})");
+                    parameters.Add($"i{i}", chunk[i].Id);
+                    parameters.Add($"v{i}", StoredFormulaEvaluator.Normalize(StoredFormulaEvaluator.ToStored(chunk[i].Value, plan.ResultType)));
+                }
+                var sql = $"""
+                    UPDATE x SET x.{column} = v.v
+                    FROM {PhysicalNaming.FullTableName(table.Id)} x
+                    JOIN (VALUES {string.Join(", ", tuples)}) v (Id, v) ON v.Id = x.Id
+                    """;
+                try
+                {
+                    await connection.ExecuteAsync(new CommandDefinition(sql, parameters, transaction, cancellationToken: ct));
+                }
+                catch (SqlException ex) when (ex.Number is 2601 or 2627)
+                {
+                    throw UniqueFormulaConflict(label);
+                }
+            }
+        }
+    }
+
+    /// <summary>Decrypts a parent key column with the parent app's key (a no-op when that app or field is not encrypted).</summary>
+    private Compute.ParentKeyValues.DecryptKeys DecryptParentKeys(System.Data.IDbConnection connection, IDbTransaction? transaction) =>
+        async (read, parentRows, c) =>
+        {
+            var parentEnc = await GetEncryptionContextAsync(connection, read.DecryptAppId!.Value, transaction, c);
+            await parentEnc.DecryptRowsAsync(parentRows, [read.KeyField], c);
+        };
+
+    private static ConflictException UniqueFormulaConflict(string label, long? duplicateRecordId = null) =>
+        new(duplicateRecordId is long id
+            ? $"'{label}' must be unique — Record ID# {id} already has the same value."
+            : $"'{label}' must be unique — another record already has the same value.");
+
+    /// <summary>
+    /// Refuses a unique formula value this save gives that another record already has, or that two rows of this save share. The filtered
+    /// UNIQUE index (when the column has it) is still the final authority for two saves at the same moment; this check is what enforces
+    /// uniqueness for a formula kept unique for new entries only (older repeats, so no index). A row whose value does not change is skipped.
+    /// </summary>
+    private static async Task EnsureUniqueFormulaValuesFreeAsync(AppTable table, string column, FormulaPlan plan,
+        IReadOnlyList<(long Id, object? Value)> values, IReadOnlyList<IReadOnlyDictionary<string, object?>> rows, string rowIds, string label,
+        IDbTransaction transaction, CancellationToken ct)
+    {
+        var before = rows.ToDictionary(r => Convert.ToInt64(r["Id"], System.Globalization.CultureInfo.InvariantCulture),
+            r => StoredFormulaEvaluator.Normalize(r.TryGetValue(column, out var v) ? v : null));
+        var changed = new List<object>();
+        var inThisSave = new HashSet<object>(PowerBase.Application.Fields.Common.UniqueFormulaGuard.UniqueValueComparer.Instance);
+        foreach (var (id, raw) in values)
+        {
+            if (StoredFormulaEvaluator.Normalize(StoredFormulaEvaluator.ToStored(raw, plan.ResultType)) is not { } value) continue;
+            if (!inThisSave.Add(value)) throw UniqueFormulaConflict(label);
+            var old = before.GetValueOrDefault(id);
+            if (old is null || !PowerBase.Application.Fields.Common.UniqueFormulaGuard.UniqueValueComparer.Instance.Equals(old, value))
+                changed.Add(value);
+        }
+
+        foreach (var chunk in changed.Chunk(900))
+        {
+            // READPAST, as for the rows above: a row another save holds locked is skipped instead of waited on (no deadlock); the index
+            // settles that race where it exists.
+            var taken = await transaction.Connection!.ExecuteScalarAsync<long?>(new CommandDefinition($"""
+                SELECT MIN(Id) FROM {PhysicalNaming.FullTableName(table.Id)} WITH (READPAST)
+                WHERE IsDeleted = 0 AND {column} IN @chunk
+                  AND Id NOT IN (SELECT k FROM OPENJSON(@rowIds) WITH (k BIGINT '$'))
+                """, new { chunk, rowIds }, transaction, cancellationToken: ct));
+            if (taken is not null) throw UniqueFormulaConflict(label, taken);
+        }
+    }
+
+    /// <summary>A save that has no transaction but must compute a unique formula runs in one of its own, so the value and the record are saved
+    /// together or not at all. The index message is sent after the commit, as before.</summary>
+    private async Task<T> InOwnTransactionAsync<T>(Func<IDbTransaction, Action<PowerBase.Application.Common.Models.SearchIndexMessage>, Task<T>> save,
+        Action<PowerBase.Application.Common.Models.SearchIndexMessage>? onIndexMessageCreated, CancellationToken ct)
+    {
+        var messages = new List<PowerBase.Application.Common.Models.SearchIndexMessage>();
+        await using var connection = await ConnectionFactory.CreateAsync(ct);
+        await connection.OpenAsync(ct);
+        await using var tx = (SqlTransaction)await connection.BeginTransactionAsync(ct);
+        var result = await save(tx, onIndexMessageCreated ?? messages.Add);
+        await tx.CommitAsync(ct);
+        foreach (var message in messages) Send(() => _messagePublisher.PublishAsync(message, default));
+        return result;
+    }
     /// <summary>Resolves the projectors lazily (they depend on this repository, so they can't be constructor-injected).</summary>
     private readonly IServiceProvider? _services;
 
@@ -32,15 +194,42 @@ public class RecordRepository : TenantRepositoryBase, IRecordRepository
         IEncryptionService encryptionService,
         IControlConnectionFactory controlConnectionFactory,
         IServiceProvider? services = null,
-        ISearchOutbox? outbox = null)
+        ISearchOutbox? outbox = null,
+        IComputeOutbox? computeOutbox = null,
+        IComputeQueuePublisher? computePublisher = null,
+        IMaterializedFieldState? materialized = null,
+        Services.HeavyReadGovernor? heavyReads = null)
         : base(connectionFactory, queryContext)
     {
+        _heavyReads = heavyReads;
         _outbox = outbox;
+        _computeOutbox = computeOutbox;
+        _computePublisher = computePublisher;
+        _materialized = materialized;
         _services = services;
         _messagePublisher = messagePublisher;
         _encryptionService = encryptionService;
         _controlConnectionFactory = controlConnectionFactory;
     }
+
+    private readonly Services.HeavyReadGovernor? _heavyReads;
+
+    /// <summary>A slot for one heavy read batch of this tenant's database (doc 21): a limited number at once per instance, and a short wait
+    /// first under high Azure SQL load. No governor (tests, the pipeline projector): no limit.</summary>
+    private Task<IDisposable?> HeavyReadSlotAsync(CancellationToken ct) =>
+        _heavyReads is null
+            ? Task.FromResult<IDisposable?>(null)
+            : EnterAsync(ct);
+
+    private async Task<IDisposable?> EnterAsync(CancellationToken ct = default) =>
+        await _heavyReads!.EnterAsync(QueryContext.TenantId, async c =>
+        {
+            await using var probe = await ConnectionFactory.CreateAsync(c);
+            var row = await probe.QueryFirstOrDefaultAsync<(double? Cpu, double? Io, double? Log)>(new CommandDefinition(
+                "SELECT TOP (1) CAST(avg_cpu_percent AS FLOAT), CAST(avg_data_io_percent AS FLOAT), CAST(avg_log_write_percent AS FLOAT) FROM sys.dm_db_resource_stats ORDER BY end_time DESC",
+                cancellationToken: c));
+            return new[] { row.Cpu, row.Io, row.Log }.Where(v => v.HasValue).Select(v => v!.Value).DefaultIfEmpty(0).Max();
+        }, ct);
 
     private Task<Services.FieldEncryptionContext> GetEncryptionContextAsync(
         System.Data.IDbConnection connection, long appId, System.Data.IDbTransaction? transaction = null, CancellationToken ct = default)
@@ -53,7 +242,7 @@ public class RecordRepository : TenantRepositoryBase, IRecordRepository
     // TypeCode is not a column of meta.AppField (the type is a join to core.FieldType). The previous query selected it directly and
     // would have failed on every call.
     private const string IndexFieldsSql = """
-        SELECT af.Id, af.AppTableId, af.Name, ft.Code AS TypeCode, af.PhysicalColumnName, af.Fid, af.IsSystem, af.IsSearchable, af.IsFilterable, af.IsEncrypted
+        SELECT af.Id, af.AppTableId, af.Name, ft.Code AS TypeCode, af.PhysicalColumnName, af.Fid, af.IsSystem, af.IsSearchable, af.IsFilterable, af.IsEncrypted, af.Settings
         FROM meta.AppField af
         JOIN core.FieldType ft ON ft.Id = af.FieldTypeId
         WHERE af.AppTableId = @tableId AND af.IsDeleted = 0 AND af.Fid IS NOT NULL
@@ -67,19 +256,25 @@ public class RecordRepository : TenantRepositoryBase, IRecordRepository
     private static string IndexColumn(AppField f) =>
         f.IsSystem && !string.IsNullOrWhiteSpace(f.PhysicalColumnName) ? f.PhysicalColumnName! : PhysicalNaming.ColumnName(f.Fid!.Value);
 
-    private static async Task<(long AppId, List<AppField> Fields)?> LoadIndexTableAsync(System.Data.IDbConnection connection, long tableId)
+    private async Task<(long AppId, List<AppField> Fields)?> LoadIndexTableAsync(System.Data.IDbConnection connection, long tableId)
     {
         var appId = await connection.QueryFirstOrDefaultAsync<long?>("SELECT AppId FROM meta.AppTable WHERE Id = @tableId AND IsDeleted = 0", new { tableId });
         if (appId == null) return null;
-        var fields = (await connection.QueryAsync<AppField>(IndexFieldsSql, new { tableId })).Where(IsIndexedField).ToList();
+        var all = (await connection.QueryAsync<AppField>(IndexFieldsSql, new { tableId })).ToList();
+        // Decision Q7: a Ready stored Lookup / Summary / Formula is indexed from its c_ column (as a stand-in of its value type), so global
+        // search finds records by those values too. Nothing changes while stored columns are off for the tenant.
+        var ready = _materialized is null ? new HashSet<long>() : await _materialized.ReadyFieldIdsAsync();
+        var fields = MaterializedReadFields.Substitute(all, ready).Where(IsIndexedField).ToList();
         return (appId.Value, fields);
     }
 
     /// <summary>Reads <paramref name="fields"/> of the rows selected by <paramref name="tail"/> (a WHERE/ORDER clause on alias t). A range
     /// comes back as {start,end}. Encrypted values are decrypted; a value that cannot be decrypted is left out, never indexed as ciphertext.</summary>
     private async Task<List<(long Id, Guid PublicId, Dictionary<long, object?> Values)>> ReadIndexRowsAsync(
-        System.Data.IDbConnection connection, long tableId, long appId, IReadOnlyList<AppField> fields, string tail, object parameters, CancellationToken ct)
+        System.Data.IDbConnection connection, long tableId, long appId, IReadOnlyList<AppField> fields, string tail, object parameters, CancellationToken ct,
+        System.Data.IDbConnection? dataConnection = null)
     {
+        // dataConnection (a replica) serves only the row query; the app's encryption metadata always comes from `connection` (the primary).
         var cols = new List<string>();
         foreach (var f in fields)
         {
@@ -88,7 +283,7 @@ public class RecordRepository : TenantRepositoryBase, IRecordRepository
         }
         // The row's id (to page after) comes back as RowId, so it never collides with Record ID#, which reads the same column.
         var sql = $"SELECT t.Id AS RowId, t.PublicId{(cols.Count > 0 ? ", " + string.Join(", ", cols) : "")} FROM {PhysicalNaming.FullTableName(tableId)} t {tail}";
-        var rows = (await connection.QueryAsync<dynamic>(new CommandDefinition(sql, parameters, cancellationToken: ct))).ToList();
+        var rows = (await (dataConnection ?? connection).QueryAsync<dynamic>(new CommandDefinition(sql, parameters, cancellationToken: ct))).ToList();
 
         var result = new List<(long, Guid, Dictionary<long, object?>)>(rows.Count);
         if (rows.Count == 0) return result;
@@ -172,9 +367,13 @@ public class RecordRepository : TenantRepositoryBase, IRecordRepository
         var table = await LoadIndexTableAsync(connection, tableId);
         if (table == null) return ([], afterId);
 
-        var rows = await ReadIndexRowsAsync(connection, tableId, table.Value.AppId, table.Value.Fields,
-            "WHERE t.IsDeleted = 0 AND t.Id > @afterId ORDER BY t.Id OFFSET @skip ROWS FETCH NEXT @pageSize ROWS ONLY",
-            new { afterId, skip = Math.Max(0, skip), pageSize }, ct);
+        const string pageTail = "WHERE t.IsDeleted = 0 AND t.Id > @afterId ORDER BY t.Id OFFSET @skip ROWS FETCH NEXT @pageSize ROWS ONLY";
+        var pageParameters = new { afterId, skip = Math.Max(0, skip), pageSize };
+        // Metadata (the table and its fields, the encryption key) is read from the primary above; only the page of rows may come from
+        // the read replica, and only inside a ReadReplicaScope (the search re-index jobs). Not for live single-record index events.
+        var rows = ReplicaIntentOfScope() is null
+            ? await ReadIndexRowsAsync(connection, tableId, table.Value.AppId, table.Value.Fields, pageTail, pageParameters, ct)
+            : await ReadDataAsync(replica => ReadIndexRowsAsync(connection, tableId, table.Value.AppId, table.Value.Fields, pageTail, pageParameters, ct, replica), ct);
         var docs = rows.Select(r => new PowerBase.Application.Common.Interfaces.SearchIndexDocument(tenantId, table.Value.AppId, tableId, r.PublicId, r.Values)).ToList();
         return (docs, rows.Count > 0 ? rows[^1].Id : afterId);
     }
@@ -194,6 +393,36 @@ public class RecordRepository : TenantRepositoryBase, IRecordRepository
         return new Dictionary<long, object?>();
     }
 
+    /// <summary>The replica intent of the surrounding <see cref="Application.Common.ReadReplicaScope"/>; null = no scope, read the primary.</summary>
+    private static ReadReplicaIntent? ReplicaIntentOfScope() =>
+        Application.Common.ReadReplicaScope.Current is { } lane
+            ? (lane == Application.Common.ReadReplicaLane.Background ? ReadReplicaIntent.Background : ReadReplicaIntent.Interactive)
+            : null;
+
+    /// <summary>
+    /// Runs a heavy DATA read. Inside a <see cref="Application.Common.ReadReplicaScope"/> it may be served by the tenant's read replica
+    /// (only when ReadReplica is switched on and fresh enough; a replica that does not know a column yet is retried on the primary).
+    /// Outside a scope it is the plain primary connection, exactly as before. Never use it for anything that must be current
+    /// (saves, metadata, permission or unique checks).
+    /// </summary>
+    private async Task<T> ReadDataAsync<T>(Func<SqlConnection, Task<T>> read, CancellationToken ct)
+    {
+        if (ReplicaIntentOfScope() is not { } intent)
+        {
+            await using var primary = await ConnectionFactory.CreateAsync(ct);
+            return await read(primary);
+        }
+        return await ReadReplicaFallback.RunAsync(ConnectionFactory, intent, read, ct);
+    }
+
+    /// <summary>First row offset from which <see cref="ListAsync"/> reads a page's Ids first (a page that deep walks tens of thousands of rows).</summary>
+    internal const int IdsFirstMinOffset = 10_000;
+    /// <summary>The second read lists the Ids as parameters; keep well under SQL Server's 2,100.</summary>
+    internal const int IdsFirstMaxPageSize = 1_000;
+
+    internal static bool UseIdsFirstPaging(int offset, int pageSize) =>
+        offset >= IdsFirstMinOffset && pageSize is > 0 and <= IdsFirstMaxPageSize;
+
     public async Task<IReadOnlyList<IReadOnlyDictionary<string, object?>>> ListAsync(
         AppTable table, IReadOnlyList<AppField> fields, int page, int pageSize,
         FilterGroup? filterTree = null,
@@ -211,16 +440,54 @@ public class RecordRepository : TenantRepositoryBase, IRecordRepository
         var filterWhere = BuildReportFilterWhere(filterTree, parameters, fieldLookup, sqlLookupFids) + BuildOwnerWhere(restrictToCreatedBy, parameters);
         var orderBy = BuildReportOrderBy(sortFields, fieldLookup, sqlLookupFids);
 
+        var fromAlias = ReportFromAlias(sqlLookupFids);
+        var tableName = PhysicalNaming.FullTableName(table.Id);
         var sql = $"""
             SELECT Id, PublicId, CreatedOn, CreatedBy, ModifiedOn, ModifiedBy{fieldCols}
-            FROM {PhysicalNaming.FullTableName(table.Id)}{ReportFromAlias(sqlLookupFids)}
+            FROM {tableName}{fromAlias}
             WHERE IsDeleted = 0{filterWhere}
             ORDER BY {orderBy}
             OFFSET @offset ROWS FETCH NEXT @pageSize ROWS ONLY
             """;
 
+        // Deep pages (offset in the tens of thousands): SQL still walks every skipped row, and with the wide select list each one is a
+        // lookup into the table. Pick the page's Ids from the narrow sort / filter index first, then read the wide rows for just those Ids.
+        var idsFirst = UseIdsFirstPaging((page - 1) * pageSize, pageSize);
+        var idsSql = idsFirst
+            ? $"""
+                SELECT Id
+                FROM {tableName}{fromAlias}
+                WHERE IsDeleted = 0{filterWhere}
+                ORDER BY {orderBy}
+                OFFSET @offset ROWS FETCH NEXT @pageSize ROWS ONLY
+                """
+            : null;
+        var rowsByIdsSql = idsFirst
+            ? $"""
+                SELECT Id, PublicId, CreatedOn, CreatedBy, ModifiedOn, ModifiedBy{fieldCols}
+                FROM {tableName}
+                WHERE IsDeleted = 0 AND Id IN @ids
+                """
+            : null;
+
+        async Task<IEnumerable<dynamic>> ReadPageAsync(SqlConnection c)
+        {
+            if (idsSql is null) return await c.QueryAsync(new CommandDefinition(sql, parameters, cancellationToken: ct));
+            var ids = (await c.QueryAsync<long>(new CommandDefinition(idsSql, parameters, cancellationToken: ct))).ToList();
+            if (ids.Count == 0) return [];
+            var wide = await c.QueryAsync(new CommandDefinition(rowsByIdsSql!, new { ids }, cancellationToken: ct));
+            var position = new Dictionary<long, int>(ids.Count);
+            for (var i = 0; i < ids.Count; i++) position[ids[i]] = i;
+            // The second read has no ORDER BY: put the rows back in the order the first one chose.
+            return wide.OrderBy(r => position[(long)((IDictionary<string, object?>)r)["Id"]!]).ToList();
+        }
+
+        // The primary connection also serves the app's encryption metadata below; the rows themselves may come from the replica
+        // when a ReadReplicaScope is open (exports, report totals).
         await using var connection = await ConnectionFactory.CreateAsync(ct);
-        var rows = await connection.QueryAsync(new CommandDefinition(sql, parameters, cancellationToken: ct));
+        var rows = ReplicaIntentOfScope() is null
+            ? await ReadPageAsync(connection)
+            : await ReadDataAsync<IEnumerable<dynamic>>(ReadPageAsync, ct);
 
         // Use mutable Dictionary so DecryptRowsAsync can mutate values in-place
         var mutableRows = rows.Select(r => (IDictionary<string, object?>)ToDictionary(r)).ToList();
@@ -232,19 +499,37 @@ public class RecordRepository : TenantRepositoryBase, IRecordRepository
     }
 
     /// <inheritdoc />
-    public async Task<IReadOnlyList<IReadOnlyDictionary<string, object?>>> ListByPublicIdsAsync(
+    public Task<IReadOnlyList<IReadOnlyDictionary<string, object?>>> ListByPublicIdsAsync(
         AppTable table, IReadOnlyList<AppField> fields, IReadOnlyList<Guid> publicIds, CancellationToken ct = default)
+        => ListColumnsByPublicIdsAsync(table, fields, publicIds, includeRecordId: true, includeAuditColumns: true, ct);
+
+    /// <inheritdoc />
+    public async Task<IReadOnlyList<IReadOnlyDictionary<string, object?>>> ListColumnsByPublicIdsAsync(
+        AppTable table, IReadOnlyList<AppField> fields, IReadOnlyList<Guid> publicIds,
+        bool includeRecordId = true, bool includeAuditColumns = true, CancellationToken ct = default)
     {
         if (publicIds.Count == 0) return [];
 
         var fieldCols = BuildFieldColumnList(fields);
+        var idCol = includeRecordId ? "Id, " : string.Empty;
+        var auditCols = includeAuditColumns ? ", CreatedOn, CreatedBy, ModifiedOn, ModifiedBy" : string.Empty;
         var parameters = new DynamicParameters();
-        parameters.Add("publicIds", publicIds);
+        string publicIdWhere;
+        if (publicIds.Count > SqlInList.MaxParameters)
+        {
+            parameters.Add("publicIds", JsonSerializer.Serialize(publicIds));
+            publicIdWhere = "PublicId IN (SELECT CAST([value] AS UNIQUEIDENTIFIER) FROM OPENJSON(@publicIds))";
+        }
+        else
+        {
+            parameters.Add("publicIds", publicIds);
+            publicIdWhere = "PublicId IN @publicIds";
+        }
 
         var sql = $"""
-            SELECT Id, PublicId, CreatedOn, CreatedBy, ModifiedOn, ModifiedBy{fieldCols}
+            SELECT {idCol}PublicId{auditCols}{fieldCols}
             FROM {PhysicalNaming.FullTableName(table.Id)}
-            WHERE IsDeleted = 0 AND PublicId IN @publicIds
+            WHERE IsDeleted = 0 AND {publicIdWhere}
             """;
 
         await using var connection = await ConnectionFactory.CreateAsync(ct);
@@ -282,10 +567,11 @@ public class RecordRepository : TenantRepositoryBase, IRecordRepository
         // Same ORDER BY rules as ListAsync: computed fields have no column and are skipped; Id when nothing sortable remains.
         var orderBy = BuildReportOrderBy(sortFields, fieldLookup, sqlLookupFids);
 
-        // Guardrail: TOP InMemoryReadLimit.Rows (50,000) ensures an in-memory pass on a massive table cannot pull millions of rows
-        // and trigger OutOfMemory. Callers that hit it say so (see RunReportQueryHandler).
+        // Guardrail: an in-memory pass on a massive table must not pull millions of rows. TOP ReadRows is one more than the budget
+        // (InMemoryReadLimit.Rows), so the caller can tell a complete read from a cut one and never passes a cut one off as complete:
+        // a report flags it, every other caller refuses (InMemoryReadLimit.EnsureComplete).
         var sql = $"""
-            SELECT TOP {Application.Records.InMemoryReadLimit.Rows} Id, PublicId, CreatedOn, CreatedBy, ModifiedOn, ModifiedBy{BuildFieldColumnList(fields)}
+            SELECT TOP {Application.Records.InMemoryReadLimit.ReadRows} Id, PublicId, CreatedOn, CreatedBy, ModifiedOn, ModifiedBy{BuildFieldColumnList(fields)}
             FROM {PhysicalNaming.FullTableName(table.Id)}{ReportFromAlias(sqlLookupFids)}
             WHERE IsDeleted = 0{filterWhere}
             ORDER BY {orderBy}
@@ -294,7 +580,11 @@ public class RecordRepository : TenantRepositoryBase, IRecordRepository
         await using var connection = await ConnectionFactory.CreateAsync(ct);
         // commandTimeout 0 = no timeout: a report over every record can legitimately take longer than
         // SqlClient's 30 s default. The request's cancellation token still aborts it.
-        var rows = await connection.QueryAsync(new CommandDefinition(sql, parameters, commandTimeout: 0, cancellationToken: ct));
+        using var heavySlot = await HeavyReadSlotAsync(ct);
+        var allCommand = new CommandDefinition(sql, parameters, commandTimeout: 0, cancellationToken: ct);
+        var rows = ReplicaIntentOfScope() is null
+            ? await connection.QueryAsync(allCommand)
+            : await ReadDataAsync<IEnumerable<dynamic>>(c => c.QueryAsync(allCommand), ct);
         var mutableRows = rows.Select(r => (IDictionary<string, object?>)ToDictionary(r)).ToList();
 
         var enc = await GetEncryptionContextAsync(connection, table.AppId, null, ct);
@@ -308,31 +598,61 @@ public class RecordRepository : TenantRepositoryBase, IRecordRepository
         AppTable table, IReadOnlyList<AppField> fields, long afterId, int batchSize,
         FilterGroup? filterTree = null,
         long? restrictToCreatedBy = null,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        IReadOnlySet<long>? sqlLookupFids = null,
+        long? upToId = null)
     {
         var parameters = new DynamicParameters();
         parameters.Add("afterId", afterId);
         parameters.Add("batchSize", batchSize);
         var fieldLookup = BuildFieldLookup(fields);
-        var filterWhere = BuildFilterTreeWhere(filterTree, parameters, fieldLookup) + BuildOwnerWhere(restrictToCreatedBy, parameters);
+        // With sqlLookupFids the report's filter builder (conditions on those Lookups read the parent column through the alias);
+        // without, exactly the SQL this method always ran.
+        var filterWhere = (sqlLookupFids is { Count: > 0 }
+                ? BuildReportFilterWhere(filterTree, parameters, fieldLookup, sqlLookupFids)
+                : BuildFilterTreeWhere(filterTree, parameters, fieldLookup))
+            + BuildOwnerWhere(restrictToCreatedBy, parameters);
+
+        // An id range for a worker that reads only its own slice of the table (a number, never user text).
+        var rangeWhere = "";
+        if (upToId is { } upTo)
+        {
+            parameters.Add("upToId", upTo);
+            rangeWhere = " AND Id <= @upToId";
+        }
 
         // Keyset paging (Id > @afterId) rather than OFFSET: every batch costs the same however deep into
         // the table it is, so a summary over millions of records doesn't slow down as it goes.
         var sql = $"""
             SELECT TOP (@batchSize) Id, PublicId, CreatedOn, CreatedBy, ModifiedOn, ModifiedBy{BuildFieldColumnList(fields)}
-            FROM {PhysicalNaming.FullTableName(table.Id)}
-            WHERE IsDeleted = 0 AND Id > @afterId{filterWhere}
+            FROM {PhysicalNaming.FullTableName(table.Id)}{ReportFromAlias(sqlLookupFids)}
+            WHERE IsDeleted = 0 AND Id > @afterId{rangeWhere}{filterWhere}
             ORDER BY Id
             """;
 
         await using var connection = await ConnectionFactory.CreateAsync(ct);
-        var rows = await connection.QueryAsync(new CommandDefinition(sql, parameters, commandTimeout: 0, cancellationToken: ct));
-        var mutableRows = rows.Select(r => (IDictionary<string, object?>)ToDictionary(r)).ToList();
+        using var heavySlot = await StageProfile.TimeAsync("repo.1 heavy-read gate wait", () => HeavyReadSlotAsync(ct));
+        var batchCommand = new CommandDefinition(sql, parameters, commandTimeout: 0, cancellationToken: ct);
+        var rows = await StageProfile.TimeAsync<IEnumerable<dynamic>>("repo.2 batch SQL query + fetch", async () =>
+            ReplicaIntentOfScope() is null
+                ? await connection.QueryAsync(batchCommand)
+                : await ReadDataAsync<IEnumerable<dynamic>>(c => c.QueryAsync(batchCommand), ct));
+        var mutableRows = StageProfile.Time("repo.3 rows to dictionaries", () => rows.Select(r => (IDictionary<string, object?>)ToDictionary(r)).ToList());
 
-        var enc = await GetEncryptionContextAsync(connection, table.AppId, null, ct);
-        await enc.DecryptRowsAsync(mutableRows, fields, ct);
+        var enc = await StageProfile.TimeAsync("repo.4 encryption context (SQL: meta.App)", () => GetEncryptionContextAsync(connection, table.AppId, null, ct));
+        using (StageProfile.Begin("repo.5 decrypt rows"))
+            await enc.DecryptRowsAsync(mutableRows, fields, ct);
 
         return mutableRows.Cast<IReadOnlyDictionary<string, object?>>().ToList();
+    }
+
+    public async Task<(long Min, long Max)?> GetIdBoundsAsync(AppTable table, CancellationToken ct = default)
+    {
+        // MIN/MAX of the clustered key: one seek at each end of the index, however many rows the table holds.
+        var sql = $"SELECT MIN(Id) AS MinId, MAX(Id) AS MaxId FROM {PhysicalNaming.FullTableName(table.Id)}";
+        await using var connection = await ConnectionFactory.CreateAsync(ct);
+        var row = await connection.QuerySingleAsync<(long? MinId, long? MaxId)>(new CommandDefinition(sql, cancellationToken: ct));
+        return row.MinId is { } min && row.MaxId is { } max ? (min, max) : null;
     }
 
     public async Task<IReadOnlyList<(long Id, Guid PublicId)>> ListIdsAfterIdAsync(
@@ -354,15 +674,25 @@ public class RecordRepository : TenantRepositoryBase, IRecordRepository
             ORDER BY Id
             """;
 
+        using var heavySlot = await HeavyReadSlotAsync(ct);
         await using var connection = await ConnectionFactory.CreateAsync(ct);
         var rows = await connection.QueryAsync<(long Id, Guid PublicId)>(
             new CommandDefinition(sql, parameters, commandTimeout: 0, cancellationToken: ct));
         return rows.AsList();
     }
 
+    /// <summary>The count query: <c>COUNT(*)</c> over every match, or, with a cap, over at most <c>@cap + 1</c> matches (the extra row
+    /// tells "exactly the cap" from "more"), so a table of millions never reads more than cap + 1 index entries for a page's total.</summary>
+    internal static string BuildCountSql(string tableName, string fromAlias, string filterWhere, bool capped) => capped
+        ? $"SELECT COUNT(*) FROM (SELECT TOP (@cap + 1) 1 AS x FROM {tableName}{fromAlias} WHERE IsDeleted = 0{filterWhere}) counted"
+        : $"SELECT COUNT(*) FROM {tableName}{fromAlias} WHERE IsDeleted = 0{filterWhere}";
+
+    /// <inheritdoc />
     public async Task<int> CountAsync(AppTable table, IReadOnlyList<AppField> fields, FilterGroup? filterTree = null, long? restrictToCreatedBy = null, CancellationToken ct = default,
-        IReadOnlySet<long>? sqlLookupFids = null)
+        IReadOnlySet<long>? sqlLookupFids = null, int? cap = null)
     {
+        // No cap (the default) is today's exact count, byte for byte. A cap of zero or less means no cap too.
+        var limit = cap is > 0 ? Math.Min(cap.Value, int.MaxValue - 1) : (int?)null;
         var parameters = new DynamicParameters();
         var fieldLookup = BuildFieldLookup(fields);
         var filterWhere = BuildReportFilterWhere(filterTree, parameters, fieldLookup, sqlLookupFids) + BuildOwnerWhere(restrictToCreatedBy, parameters);
@@ -381,11 +711,10 @@ public class RecordRepository : TenantRepositoryBase, IRecordRepository
                     WHERE st.object_id = OBJECT_ID('{PhysicalNaming.FullTableName(table.Id)}')
                       AND i.name = 'UX_{PhysicalNaming.TableName(table.Id)}_PublicId'
                       AND i.has_filter = 1;";
-                await using var fastConn = await ConnectionFactory.CreateAsync(ct);
-                var fastCount = await fastConn.ExecuteScalarAsync<long>(new CommandDefinition(fastSql, cancellationToken: ct));
+                var fastCount = await ReadDataAsync(c => c.ExecuteScalarAsync<long>(new CommandDefinition(fastSql, cancellationToken: ct)), ct);
                 if (fastCount > 0)
                 {
-                    return (int)Math.Min(fastCount, int.MaxValue);
+                    return (int)Math.Min(fastCount, limit is { } l ? l + 1L : int.MaxValue);
                 }
             }
             catch
@@ -394,9 +723,9 @@ public class RecordRepository : TenantRepositoryBase, IRecordRepository
             }
         }
 
-        var sql = $"SELECT COUNT(*) FROM {PhysicalNaming.FullTableName(table.Id)}{ReportFromAlias(sqlLookupFids)} WHERE IsDeleted = 0{filterWhere}";
-        await using var connection = await ConnectionFactory.CreateAsync(ct);
-        return await connection.ExecuteScalarAsync<int>(new CommandDefinition(sql, parameters, cancellationToken: ct));
+        var sql = BuildCountSql(PhysicalNaming.FullTableName(table.Id), ReportFromAlias(sqlLookupFids), filterWhere, limit.HasValue);
+        if (limit.HasValue) parameters.Add("cap", limit.Value);
+        return await ReadDataAsync(c => c.ExecuteScalarAsync<int>(new CommandDefinition(sql, parameters, commandTimeout: 0, cancellationToken: ct)), ct);
     }
 
     public async Task<IReadOnlyDictionary<long, Application.Records.ColumnTotal>> AggregateColumnsAsync(
@@ -424,8 +753,7 @@ public class RecordRepository : TenantRepositoryBase, IRecordRepository
         }
 
         var sql = $"SELECT {string.Join(", ", selects)} FROM {PhysicalNaming.FullTableName(table.Id)}{ReportFromAlias(sqlLookupFids)} WHERE IsDeleted = 0{filterWhere}";
-        await using var connection = await ConnectionFactory.CreateAsync(ct);
-        var row = (IDictionary<string, object?>)(await connection.QuerySingleAsync<dynamic>(new CommandDefinition(sql, parameters, commandTimeout: 0, cancellationToken: ct)));
+        var row = (IDictionary<string, object?>)(await ReadDataAsync<dynamic>(c => c.QuerySingleAsync<dynamic>(new CommandDefinition(sql, parameters, commandTimeout: 0, cancellationToken: ct)), ct));
 
         var rowCount = Convert.ToInt64(row["totalRows"] ?? 0L);
         foreach (var f in targets)
@@ -467,8 +795,13 @@ public class RecordRepository : TenantRepositoryBase, IRecordRepository
         // decrypted row instead, the same way RunReport does for lists. Filters that touch no
         // encrypted field keep the SQL path below.
         bool appEncrypted;
+        TimeZoneInfo appZone;
         await using (var encConnection = await ConnectionFactory.CreateAsync(ct))
-            appEncrypted = (await GetEncryptionContextAsync(encConnection, table.AppId, null, ct)).IsAppEncrypted;
+        {
+            var encContext = await GetEncryptionContextAsync(encConnection, table.AppId, null, ct);
+            appEncrypted = encContext.IsAppEncrypted;
+            appZone = encContext.TimeZone;
+        }
 
         if (EncryptedRowFilter.TouchesEncrypted(viewFilter, fields, appEncrypted))
         {
@@ -484,7 +817,7 @@ public class RecordRepository : TenantRepositoryBase, IRecordRepository
             // The SQL path skips a condition on a computed (Formula/Lookup/Summary) field — it has no column —
             // so drop those here too, otherwise they'd read as "no value" and wrongly reject the record.
             var inMemoryFilter = PruneComputedConditions(viewFilter, fields);
-            return inMemoryFilter is null || EncryptedRowFilter.MatchingIds([row], fields, inMemoryFilter).Count > 0;
+            return inMemoryFilter is null || EncryptedRowFilter.MatchingIds([row], fields, inMemoryFilter, zone: appZone).Count > 0;
         }
 
         var parameters = new DynamicParameters();
@@ -540,8 +873,14 @@ public class RecordRepository : TenantRepositoryBase, IRecordRepository
     public async Task<IReadOnlyList<long>> GetIdsByPublicIdsAsync(AppTable table, IReadOnlyCollection<Guid> publicIds, CancellationToken ct = default)
     {
         if (publicIds.Count == 0) return [];
-        var sql = $"SELECT Id FROM {PhysicalNaming.FullTableName(table.Id)} WHERE PublicId IN @publicIds AND IsDeleted = 0";
         await using var connection = await ConnectionFactory.CreateAsync(ct);
+        if (publicIds.Count > SqlInList.MaxParameters)
+        {
+            var jsonSql = $"SELECT Id FROM {PhysicalNaming.FullTableName(table.Id)} WHERE PublicId IN (SELECT CAST([value] AS UNIQUEIDENTIFIER) FROM OPENJSON(@publicIds)) AND IsDeleted = 0";
+            var jsonIds = await connection.QueryAsync<long>(new CommandDefinition(jsonSql, new { publicIds = JsonSerializer.Serialize(publicIds) }, cancellationToken: ct));
+            return jsonIds.AsList();
+        }
+        var sql = $"SELECT Id FROM {PhysicalNaming.FullTableName(table.Id)} WHERE PublicId IN @publicIds AND IsDeleted = 0";
         var ids = await connection.QueryAsync<long>(new CommandDefinition(sql, new { publicIds }, cancellationToken: ct));
         return ids.AsList();
     }
@@ -635,9 +974,16 @@ public class RecordRepository : TenantRepositoryBase, IRecordRepository
         IReadOnlyList<AppField>? allParentFields = null,
         FilterGroup? extraFilter = null,
         IReadOnlyList<SortSpec>? orderBy = null,
-        AppField? keyField = null)
+        AppField? keyField = null,
+        IReadOnlyList<AppField>? filterFields = null,
+        int skip = 0,
+        bool unsorted = false)
     {
-        take = Math.Clamp(take, 1, 200);
+        // 201: a page of up to 200 plus one row that tells the caller more follow.
+        take = Math.Clamp(take, 1, 201);
+        skip = Math.Max(0, skip);
+        await using var connection = await ConnectionFactory.CreateAsync(ct);
+        var enc = await GetEncryptionContextAsync(connection, parentTable.AppId, null, ct);
 
         var parameters = new DynamicParameters();
         var where = "IsDeleted = 0";
@@ -660,7 +1006,9 @@ public class RecordRepository : TenantRepositoryBase, IRecordRepository
             var tree = roleFilter is not null && extraFilter is not null
                 ? new FilterGroup { Logic = "and", Nodes = [new FilterNode { Group = roleFilter }, new FilterNode { Group = extraFilter }] }
                 : roleFilter ?? extraFilter;
-            var roleWhere = BuildFilterTreeWhere(tree, parameters, parentFieldLookup) + BuildOwnerWhere(restrictToCreatedBy, parameters);
+            // filterFields carry the stand-ins of Ready stored columns, so a rule on a stored Formula / Lookup / Summary runs here too.
+            var filterLookup = filterFields is null ? parentFieldLookup : BuildFieldLookup(filterFields);
+            var roleWhere = BuildFilterTreeWhere(tree, parameters, filterLookup) + BuildOwnerWhere(restrictToCreatedBy, parameters);
             where += roleWhere;
         }
 
@@ -678,7 +1026,11 @@ public class RecordRepository : TenantRepositoryBase, IRecordRepository
         // field, or the row Id when there is none.
         var physicalLabelFields = labelFields.Where(f => !IsComputedLabel(f)).ToList();
         var searchColExpr = physicalLabelFields.Count > 0 ? LabelColumnExpr(physicalLabelFields[0]) : "CAST(Id AS NVARCHAR(400))";
-        if (!string.IsNullOrWhiteSpace(search))
+        // A label column that holds ciphertext can't be searched with LIKE (it never matched): such a search reads the rows in Id
+        // batches, decrypts them and matches the plaintext — every row if needed, one batch in memory at a time.
+        var searchesCiphertext = !string.IsNullOrWhiteSpace(search) && enc.IsActive
+            && physicalLabelFields.Any(f => Services.FieldEncryptionContext.StoresCiphertext(f, enc.IsAppEncrypted));
+        if (!string.IsNullOrWhiteSpace(search) && !searchesCiphertext)
         {
             parameters.Add("search", $"%{search}%");
             if (physicalLabelFields.Count > 0)
@@ -692,6 +1044,7 @@ public class RecordRepository : TenantRepositoryBase, IRecordRepository
             }
         }
         parameters.Add("take", take);
+        parameters.Add("skip", skip);
 
         // Id is returned as text: the row Id by default, or (translated by the caller) the parent
         // table's Set-Key key-field value — either way, exactly what the reference column stores.
@@ -710,26 +1063,76 @@ public class RecordRepository : TenantRepositoryBase, IRecordRepository
         var labelExpr = primaryLabelField is not null ? SelectLabelExpr(primaryLabelField) : searchColExpr;
         selectCols.Add($"{labelExpr} AS Label");
 
-        // A report-based picker's own sort; levels on computed fields have no column and are skipped.
+        // A report-based picker's own sort; levels on computed fields have no column and are skipped — except a Ready stored one,
+        // which sorts by its c_{fid} column through its stand-in.
+        var sortLookup = parentFieldLookup;
+        if (orderBy is { Count: > 0 } && _materialized is not null && allParentFields is { Count: > 0 })
+        {
+            var ready = await _materialized.ReadyFieldIdsAsync(ct);
+            var swapped = MaterializedReadFields.Substitute(allParentFields, ready);
+            if (!ReferenceEquals(swapped, allParentFields)) sortLookup = BuildFieldLookup(swapped);
+        }
         var physicalSort = orderBy?
-            .Where(s => !parentFieldLookup.TryGetValue(s.FieldId, out var sf) || !PhysicalNaming.IsComputedTypeCode(sf.TypeCode))
+            .Where(s => !sortLookup.TryGetValue(s.FieldId, out var sf) || !PhysicalNaming.IsComputedTypeCode(sf.TypeCode))
             .ToList();
-        var reportOrderBy = physicalSort is { Count: > 0 } ? BuildReportOrderBy(physicalSort, parentFieldLookup, null) : "Id";
-        var orderByExpr = physicalSort is { Count: > 0 } && reportOrderBy != "Id" ? reportOrderBy : searchColExpr;
+        var reportOrderBy = physicalSort is { Count: > 0 } ? BuildReportOrderBy(physicalSort, sortLookup, null, idTiebreak: false) : "Id";
+        var hasReportSort = physicalSort is { Count: > 0 } && reportOrderBy != "Id";
+        var orderByExpr = hasReportSort ? reportOrderBy : searchColExpr;
 
+        if (searchesCiphertext)
+        {
+            const int batchSize = 500;
+            var matches = new List<ReferenceOption>();
+            var toSkip = skip;
+            parameters.Add("batch", batchSize);
+            long afterId = 0;
+            var batchSql = $"""
+                SELECT TOP (@batch) {string.Join(", ", selectCols)}
+                FROM {PhysicalNaming.FullTableName(parentTable.Id)} AS p
+                WHERE {where} AND p.Id > @afterId
+                ORDER BY p.Id
+                """;
+            while (true)
+            {
+                parameters.Add("afterId", afterId);
+                var batch = (await connection.QueryAsync<ReferenceOption>(new CommandDefinition(batchSql, parameters,
+                    commandTimeout: timeoutSeconds, cancellationToken: ct))).AsList();
+                if (batch.Count == 0) break;
+                afterId = long.Parse(batch[^1].Id, System.Globalization.CultureInfo.InvariantCulture);
+                await DecryptOptionsAsync(batch);
+                foreach (var o in batch.Where(o => new[] { o.Value1, o.Value2, o.Value3, o.Label }
+                             .Any(v => v is not null && v.Contains(search!, StringComparison.OrdinalIgnoreCase))))
+                {
+                    if (toSkip > 0) { toSkip--; continue; }
+                    matches.Add(o);
+                }
+                if (matches.Count >= take || batch.Count < batchSize) break;
+            }
+            return matches.Take(take).ToList();
+        }
+
+        // Paged: a total order (Id breaks ties) so OFFSET pages neither repeat nor skip a row.
+        var pageOrderBy = System.Text.RegularExpressions.Regex.IsMatch(orderByExpr, @"\bId\b") ? orderByExpr : $"{orderByExpr}, p.Id";
+        // A big parent table: no A–Z sort (it reads and sorts every row to hand back 50). The first rows by record number come straight
+        // off the clustered Id order and the read stops once the page is full — with a search too, which then filters in that order.
+        // A report-based picker's own sort is the admin's choice and stays.
+        if (unsorted && !hasReportSort) pageOrderBy = "p.Id";
         var sql = $"""
-            SELECT TOP (@take) {string.Join(", ", selectCols)}
+            SELECT {string.Join(", ", selectCols)}
             FROM {PhysicalNaming.FullTableName(parentTable.Id)} AS p
             WHERE {where}
-            ORDER BY {orderByExpr}
+            ORDER BY {pageOrderBy}
+            OFFSET @skip ROWS FETCH NEXT @take ROWS ONLY
             """;
-        await using var connection = await ConnectionFactory.CreateAsync(ct);
-        var enc = await GetEncryptionContextAsync(connection, parentTable.AppId, null, ct);
         var rows = await connection.QueryAsync<ReferenceOption>(new CommandDefinition(sql, parameters, commandTimeout: timeoutSeconds, cancellationToken: ct));
         var list = rows.AsList();
+        await DecryptOptionsAsync(list);
+        return list;
 
         // Decrypt label-field values in place when the parent app has field encryption active.
         // Id is the parent's internal BIGINT row Id (a system column) — it is never encrypted.
+        async Task DecryptOptionsAsync(List<ReferenceOption> list)
+        {
         if (list.Count > 0 && (enc.IsAppEncrypted || labelFields.Any(f => f.IsEncrypted) || keyField?.IsEncrypted == true))
         {
             var decryptCols = new[]
@@ -758,7 +1161,7 @@ public class RecordRepository : TenantRepositoryBase, IRecordRepository
                 }
             }
         }
-        return list;
+        }
     }
 
     /// <summary>The Ids of the rows matching <paramref name="filter"/> (and, with <paramref name="restrictToCreatedBy"/>, created by that
@@ -770,8 +1173,13 @@ public class RecordRepository : TenantRepositoryBase, IRecordRepository
     {
         if (filter is null) return null;
         bool appEncrypted;
+        TimeZoneInfo appZone;
         await using (var encConnection = await ConnectionFactory.CreateAsync(ct))
-            appEncrypted = (await GetEncryptionContextAsync(encConnection, table.AppId, null, ct)).IsAppEncrypted;
+        {
+            var encContext = await GetEncryptionContextAsync(encConnection, table.AppId, null, ct);
+            appEncrypted = encContext.IsAppEncrypted;
+            appZone = encContext.TimeZone;
+        }
         if (!EncryptedRowFilter.TouchesEncrypted(filter, fields, appEncrypted)) return null;
 
         // Read and judged in keyset batches of decrypted rows (no row cap, one batch in memory at a time); only the matching Ids are kept.
@@ -790,7 +1198,7 @@ public class RecordRepository : TenantRepositoryBase, IRecordRepository
                 matching.AddRange(rows.Where(r => r.TryGetValue("Id", out var id) && id is not null)
                     .Select(r => Convert.ToInt64(r["Id"], System.Globalization.CultureInfo.InvariantCulture)));
             else
-                matching.AddRange(EncryptedRowFilter.MatchingIds(rows, fields, inMemoryFilter));
+                matching.AddRange(EncryptedRowFilter.MatchingIds(rows, fields, inMemoryFilter, zone: appZone));
 
             if (rows.Count < batchSize) break;
         }
@@ -854,7 +1262,8 @@ public class RecordRepository : TenantRepositoryBase, IRecordRepository
         if (!filters.Any(f => f.Tree is not null)) return result;
 
         await using var connection = await ConnectionFactory.CreateAsync(ct);
-        var appEncrypted = (await GetEncryptionContextAsync(connection, parentTable.AppId, null, ct)).IsAppEncrypted;
+        var parentEncContext = await GetEncryptionContextAsync(connection, parentTable.AppId, null, ct);
+        var appEncrypted = parentEncContext.IsAppEncrypted;
 
         for (var i = 0; i < filters.Count; i++)
         {
@@ -899,7 +1308,7 @@ public class RecordRepository : TenantRepositoryBase, IRecordRepository
                 var sourceRows = await ListAllRowsDecryptedAsync(sourceTable, sourceFields, ct);
                 (rows, fields) = EncryptedRowFilter.WithLookupValue(rows, fields, lookup, settings, source, sourceRows);
             }
-            result[i] = EncryptedRowFilter.MatchingIds(rows, fields, tree, computed);
+            result[i] = EncryptedRowFilter.MatchingIds(rows, fields, tree, computed, parentEncContext.TimeZone);
         }
         return result;
     }
@@ -969,8 +1378,9 @@ public class RecordRepository : TenantRepositoryBase, IRecordRepository
         await using var connection = await ConnectionFactory.CreateAsync(ct);
         var rows = await connection.QueryAsync(new CommandDefinition(sql, parameters, cancellationToken: ct));
 
-        var enc = await GetEncryptionContextAsync(connection, table.AppId, null, ct);
+        var enc = await StageProfile.TimeAsync("repo.p1 encryption context (parent rows)", () => GetEncryptionContextAsync(connection, table.AppId, null, ct));
 
+        using var parentConvertScope = StageProfile.Begin("repo.p2 parent rows convert + decrypt");
         foreach (var row in rows)
         {
             IReadOnlyDictionary<string, object?> dict = ToDictionary(row);
@@ -1050,32 +1460,70 @@ public class RecordRepository : TenantRepositoryBase, IRecordRepository
         return result;
     }
 
+    /// <summary>The column of the inner summary query that holds each child's target value.</summary>
+    internal const string SummaryTargetAlias = "TargetValue";
+
+    /// <summary>
+    /// The aggregate a summary function runs over <see cref="SummaryTargetAlias"/>. Shared by the dynamic read
+    /// (<see cref="AggregateByReferenceAsync"/>) and the stored-column writer (MaterializedColumnWriter), so a stored c_ value is
+    /// produced by exactly the SQL that produces the value shown.
+    /// </summary>
+    internal static string SummaryAggregateExpr(string function, bool hasTarget)
+    {
+        const string target = SummaryTargetAlias;
+        return function switch
+        {
+            "Count" => "COUNT(*)",
+            "Exists" => "CAST(CASE WHEN COUNT(*) > 0 THEN 1 ELSE 0 END AS BIT)",
+            "Sum" when hasTarget => $"SUM(CAST({target} AS DECIMAL(18,4)))",
+            "Avg" when hasTarget => $"AVG(CAST({target} AS DECIMAL(18,4)))",
+            "Min" when hasTarget => $"MIN({target})",
+            "Max" when hasTarget => $"MAX({target})",
+            // Any column type: cast to text so NULLIF can also drop blank strings (a cleared text
+            // field) alongside the NULLs COUNT already skips — NULLIF(decimalCol, '') would throw.
+            "DistinctCount" when hasTarget => $"COUNT(DISTINCT NULLIF(CAST({target} AS NVARCHAR(MAX)), N''))",
+            _ => "COUNT(*)",
+        };
+    }
+
+    /// <summary>
+    /// The parent keys in sorted chunks of at most <see cref="SqlInList.MaxParameters"/>. A longer list used to go to SQL as one OPENJSON
+    /// array, and on UAT SQL Server answered "children of 3,000 parents" with a scan of the whole 1.1 M-row child table that parsed the
+    /// JSON for every row (ten minutes, nothing returned); a plain IN list of up to 1,000 keys seeks the reference index. The chunks are
+    /// sorted, so results concatenated chunk by chunk keep the "by parent key" order of one query.
+    /// </summary>
+    internal static IReadOnlyList<IReadOnlyCollection<object>> ParentKeyChunks(IReadOnlyCollection<object> keys)
+    {
+        if (keys.Count <= SqlInList.MaxParameters) return [keys];
+        List<object> sorted;
+        try { sorted = keys.OrderBy(k => k, Comparer<object>.Default).ToList(); }
+        catch (ArgumentException) { sorted = keys.ToList(); }   // keys of mixed types: no order to keep
+        return sorted.Chunk(SqlInList.MaxParameters).Select(c => (IReadOnlyCollection<object>)c).ToList();
+    }
+
     public async Task<IReadOnlyDictionary<object, object?>> AggregateByReferenceAsync(
         AppTable childTable, int referenceFid, string function, int? targetFid,
         IReadOnlyCollection<object> parentKeyValues, FilterGroup? filterTree, string? targetSubField = null,
         IReadOnlyDictionary<long, AppField>? fieldLookup = null, ParentFieldScope? parentScope = null,
         CancellationToken ct = default)
     {
+        if (parentKeyValues.Count > SqlInList.MaxParameters)
+        {
+            var merged = new Dictionary<object, object?>();
+            foreach (var chunk in ParentKeyChunks(parentKeyValues))
+                foreach (var (key, value) in await AggregateByReferenceAsync(childTable, referenceFid, function, targetFid, chunk, filterTree,
+                             targetSubField, fieldLookup, parentScope, ct))
+                    merged[key] = value;
+            return merged;
+        }
         var result = new Dictionary<object, object?>();
         if (parentKeyValues.Count == 0) return result;
 
         var refCol = PhysicalNaming.ColumnName(referenceFid);
         // Aggregated over the inner query's TargetValue column: a lookup target is a subquery on
         // the parent table, and SQL Server can't aggregate an expression containing a subquery.
-        const string target = "TargetValue";
-        var aggExpr = function switch
-        {
-            "Count" => "COUNT(*)",
-            "Exists" => "CAST(CASE WHEN COUNT(*) > 0 THEN 1 ELSE 0 END AS BIT)",
-            "Sum" when targetFid.HasValue => $"SUM(CAST({target} AS DECIMAL(18,4)))",
-            "Avg" when targetFid.HasValue => $"AVG(CAST({target} AS DECIMAL(18,4)))",
-            "Min" when targetFid.HasValue => $"MIN({target})",
-            "Max" when targetFid.HasValue => $"MAX({target})",
-            // Any column type: cast to text so NULLIF can also drop blank strings (a cleared text
-            // field) alongside the NULLs COUNT already skips — NULLIF(decimalCol, '') would throw.
-            "DistinctCount" when targetFid.HasValue => $"COUNT(DISTINCT NULLIF(CAST({target} AS NVARCHAR(MAX)), N''))",
-            _ => "COUNT(*)",
-        };
+        const string target = SummaryTargetAlias;
+        var aggExpr = SummaryAggregateExpr(function, targetFid.HasValue);
         var targetSelect = targetFid.HasValue ? $", {TargetColumnExpr(targetFid.Value, targetSubField, fieldLookup)} AS {target}" : "";
 
         var parameters = new DynamicParameters();
@@ -1118,6 +1566,15 @@ public class RecordRepository : TenantRepositoryBase, IRecordRepository
         int? sortFid, bool sortDescending, IReadOnlyDictionary<long, AppField>? fieldLookup = null,
         ParentFieldScope? parentScope = null, CancellationToken ct = default)
     {
+        if (parentKeyValues.Count > SqlInList.MaxParameters)
+        {
+            // Sorted chunks, concatenated: still ordered by parent key, then by the sort within each parent, as one query was.
+            var merged = new List<(object, object)>();
+            foreach (var chunk in ParentKeyChunks(parentKeyValues))
+                merged.AddRange(await ListValuesByReferenceAsync(childTable, referenceFid, targetFid, targetSubField, chunk, filterTree,
+                    sortFid, sortDescending, fieldLookup, parentScope, ct));
+            return merged;
+        }
         var result = new List<(object, object)>();
         if (parentKeyValues.Count == 0) return result;
 
@@ -1158,6 +1615,14 @@ public class RecordRepository : TenantRepositoryBase, IRecordRepository
         CancellationToken ct = default)
     {
         if (parentKeyValues.Count == 0) return [];
+        if (parentKeyValues.Count > SqlInList.MaxParameters)
+        {
+            // Chunks, then one Id order across them, as the single query returned.
+            var all = new List<IReadOnlyDictionary<string, object?>>();
+            foreach (var chunk in ParentKeyChunks(parentKeyValues))
+                all.AddRange(await ListRowsByReferenceAsync(childTable, fields, referenceFid, chunk, filterTree, fieldLookup, parentScope, ct));
+            return all.OrderBy(r => r.TryGetValue("Id", out var id) && id is not null ? Convert.ToInt64(id) : long.MaxValue).ToList();
+        }
 
         var refCol = PhysicalNaming.ColumnName(referenceFid);
         var parameters = new DynamicParameters();
@@ -1293,6 +1758,34 @@ public class RecordRepository : TenantRepositoryBase, IRecordRepository
         return changed;
     }
 
+    public async Task<int> SetTextColumnAsync(
+        AppTable table, AppField field, IReadOnlyDictionary<long, string?> storedTextByRowId, CancellationToken ct = default)
+    {
+        if (storedTextByRowId.Count == 0) return 0;
+        var physicalTable = PhysicalNaming.FullTableName(table.Id);
+        var column = PhysicalNaming.GetPhysicalColumnName(field);
+
+        await using var connection = await ConnectionFactory.CreateAsync(ct);
+        var sql = $"""
+            UPDATE t
+            SET {column} = m.v
+            FROM {physicalTable} t
+            JOIN OPENJSON(@values) WITH (id BIGINT '$.id', v NVARCHAR(MAX) '$.v') m ON t.Id = m.id
+            WHERE t.IsDeleted = 0
+              AND ((t.{column} IS NULL AND m.v IS NOT NULL)
+                OR (t.{column} IS NOT NULL AND m.v IS NULL)
+                OR t.{column} <> m.v)
+            """;
+        var changed = 0;
+        foreach (var batch in storedTextByRowId.Chunk(RelinkBatchSize))
+        {
+            var values = JsonSerializer.Serialize(batch.Select(p => new { id = p.Key, v = p.Value }));
+            changed += await connection.ExecuteAsync(new CommandDefinition(
+                sql, new { values }, commandTimeout: RelinkCommandTimeoutSeconds, cancellationToken: ct));
+        }
+        return changed;
+    }
+
     public async Task<IReadOnlyList<(Guid PublicId, long ParentId)>> LinkUnlinkedReferencesAsync(
         AppTable child, AppField reference, AppField original, IReadOnlyDictionary<long, long> parentIdByRowId,
         IDbTransaction? transaction = null, CancellationToken ct = default)
@@ -1322,6 +1815,17 @@ public class RecordRepository : TenantRepositoryBase, IRecordRepository
             linked.AddRange(await connection.QueryAsync<(Guid, long)>(new CommandDefinition(
                 sql, new { links, modifiedBy = QueryContext.UserId }, transaction, RelinkCommandTimeoutSeconds, cancellationToken: ct)));
         }
+
+        // Children were linked to parents: each parent's Summary changes, each child's Lookup gets a value. Only rows that had NO parent
+        // are linked here, so the old parent is always null.
+        if (linked.Count > 0 && reference.Fid.HasValue && await ComputeEnabledAsync(ct))
+        {
+            var refFid = reference.Fid.Value;
+            await RecordComputeChangesAsync(
+                linked.Select(l => new ComputeChange(child.Id, ComputeChangeReason.Relink, RecordPublicId: l.PublicId,
+                    ChangedFids: [refFid], OldRefs: new Dictionary<int, long?> { [refFid] = null })).ToList(),
+                transaction, ct);
+        }
         return linked;
     }
 
@@ -1329,7 +1833,7 @@ public class RecordRepository : TenantRepositoryBase, IRecordRepository
     /// column, a system field's own column (Id, CreatedOn, …), a Lookup's parent column (see
     /// <see cref="LookupColumnExpr"/>), or — for a composite Address field's sub-key — the
     /// JSON_VALUE-extracted part (same pattern as Address report filters).</summary>
-    private static string TargetColumnExpr(int targetFid, string? targetSubField, IReadOnlyDictionary<long, AppField>? fieldLookup)
+    internal static string TargetColumnExpr(int targetFid, string? targetSubField, IReadOnlyDictionary<long, AppField>? fieldLookup)
     {
         if (fieldLookup is not null && fieldLookup.TryGetValue(targetFid, out var field))
         {
@@ -1644,6 +2148,28 @@ public class RecordRepository : TenantRepositoryBase, IRecordRepository
         _outbox == null ? Task.CompletedTask : _outbox.AddAsync(changes, transaction, ct);
 
     /// <summary>
+    /// Records the stored-column work durably, in the record write's own transaction, then tells the compute queue once that write has
+    /// committed. One row per changed record; a write that touches more than <see cref="ComputeOutboxPlanner.TableWideThreshold"/>
+    /// records becomes ONE table-wide row. The API never computes anything here: the worker does. A no-op while the feature is off for
+    /// the tenant, so a switched-off tenant behaves (and writes SQL) exactly as before.
+    /// </summary>
+    private async Task RecordComputeChangesAsync(IReadOnlyCollection<ComputeChange> changes, IDbTransaction? transaction, CancellationToken ct)
+    {
+        if (_computeOutbox == null || changes.Count == 0) return;
+        var planned = ComputeOutboxPlanner.CollapseLargeBatch(changes);
+        if (!await _computeOutbox.AddAsync(planned, transaction, ct) || _computePublisher == null) return;
+
+        var messages = ComputeOutboxPlanner.ToMessages(QueryContext.TenantId, planned.Select(c => new ComputeOutboxEntry(0, c.TableId, 0)));
+        var publisher = _computePublisher;
+        // The outbox row is the durable record, so (as for search) a write in someone else's transaction publishes nothing here: the
+        // relay does once the row is due.
+        SendWhenCommitted(transaction, hasOutbox: true, _services?.GetService<ITenantUnitOfWork>(), () => publisher.PublishBatchAsync(messages, default));
+    }
+
+    private Task<bool> ComputeEnabledAsync(CancellationToken ct) =>
+        _computeOutbox == null ? Task.FromResult(false) : _computeOutbox.IsEnabledAsync(ct);
+
+    /// <summary>
     /// Sends a write's index message(s) once the write is committed, for a caller that did not take them to send itself. The indexer
     /// reads the record from the database, so a message sent while the caller's transaction is still open would find the record as it
     /// was (or not at all), and a rolled-back write must not reach the index. Without a transaction the write has committed already:
@@ -1682,6 +2208,10 @@ public class RecordRepository : TenantRepositoryBase, IRecordRepository
     public async Task<Guid> CreateAsync(
         AppTable table, IReadOnlyList<AppField> fields, IReadOnlyDictionary<long, object?> values, IDbTransaction? transaction = null, CancellationToken ct = default, Action<PowerBase.Application.Common.Models.SearchIndexMessage>? onIndexMessageCreated = null)
     {
+        var uniqueFormulas = await UniqueFormulasAsync(fields, ct);
+        if (uniqueFormulas.Count > 0 && transaction is null)
+            return await InOwnTransactionAsync((tx, onMessage) => CreateAsync(table, fields, values, tx, ct, onMessage), onIndexMessageCreated, ct);
+
         var relevantFields = fields.Where(f => f.Fid.HasValue && values.ContainsKey((long)f.Fid.Value) && !PhysicalNaming.IsComputedTypeCode(f.TypeCode)).ToList();
 
         // Build the SQL shape first (column names only, no values yet)
@@ -1730,6 +2260,7 @@ public class RecordRepository : TenantRepositoryBase, IRecordRepository
             {
                 await enc.EnsureDekAsync(transaction.Connection!, transaction, ct);
             }
+            values = enc.ToInstants(fields, values);
             encryptedValues = await enc.EncryptValuesAsync(fields, values, ct);
         }
         else
@@ -1741,6 +2272,7 @@ public class RecordRepository : TenantRepositoryBase, IRecordRepository
                 await using var tenantConn = await ConnectionFactory.CreateAsync(ct);
                 await enc.EnsureDekAsync(tenantConn, null, ct);
             }
+            values = enc.ToInstants(fields, values);
             encryptedValues = await enc.EncryptValuesAsync(fields, values, ct);
         }
 
@@ -1778,6 +2310,8 @@ public class RecordRepository : TenantRepositoryBase, IRecordRepository
             insertedPublicId = await ExecuteTranslatingUniqueViolationsAsync(() =>
                 connection.ExecuteScalarAsync<Guid>(new CommandDefinition(sql, parameters, cancellationToken: ct)));
         }
+        if (uniqueFormulas.Count > 0)
+            await ApplyUniqueFormulasAsync(table, fields, uniqueFormulas, "PublicId = @pid", new { pid = insertedPublicId }, transaction!, ct);
 
         // Push searchable/filterable fields to Azure AI Search (using ORIGINAL plaintext values)
         var searchableValues = fields
@@ -1804,6 +2338,11 @@ public class RecordRepository : TenantRepositoryBase, IRecordRepository
             SendWhenCommitted(transaction, () => _messagePublisher.PublishPriorityAsync(msg, default));
         }
 
+        await RecordComputeChangesAsync(
+            [new ComputeChange(table.Id, ComputeChangeReason.Create, RecordPublicId: insertedPublicId,
+                ChangedFids: relevantFields.Select(f => f.Fid!.Value).ToList())],
+            transaction, ct);
+
         return insertedPublicId;
     }
 
@@ -1821,6 +2360,8 @@ public class RecordRepository : TenantRepositoryBase, IRecordRepository
         var enc = await GetEncryptionContextAsync(connection, table.AppId, transaction, ct);
         if (!enc.IsActive && (enc.IsAppEncrypted || fields.Any(f => f.IsEncrypted)))
             await enc.EnsureDekAsync(connection, transaction, ct);
+        // Date & Time values read as UTC instants in the app's zone, once for every row (search payloads below use these too).
+        rows = rows.Select(r => enc.ToInstants(fields, r)).ToList();
 
         // Rows that write the same columns share one INSERT shape; a row that writes a different set of columns goes in another group.
         var groups = new Dictionary<string, (List<AppField> Fields, List<int> Rows)>(StringComparer.Ordinal);
@@ -1886,6 +2427,11 @@ public class RecordRepository : TenantRepositoryBase, IRecordRepository
             }
         }
 
+        var uniqueFormulas = await UniqueFormulasAsync(fields, ct);
+        if (uniqueFormulas.Count > 0)
+            await ApplyUniqueFormulasAsync(table, fields, uniqueFormulas, "PublicId IN (SELECT CAST(k AS UNIQUEIDENTIFIER) FROM OPENJSON(@ids) WITH (k NVARCHAR(36) '$'))",
+                new { ids = JsonSerializer.Serialize(publicIds) }, transaction, ct);
+
         // Search-index messages carry the ORIGINAL plaintext values, like CreateAsync.
         var messages = new List<PowerBase.Application.Common.Models.SearchIndexMessage>(rows.Count);
         var searchable = fields.Where(f => (f.IsSearchable || f.IsFilterable) && f.Fid.HasValue).ToList();
@@ -1911,6 +2457,19 @@ public class RecordRepository : TenantRepositoryBase, IRecordRepository
             SendWhenCommitted(transaction, () => _messagePublisher.PublishPriorityBatchAsync(messages, default));
         else
             SendWhenCommitted(transaction, () => _messagePublisher.PublishBatchAsync(messages, default));
+
+        if (await ComputeEnabledAsync(ct))
+        {
+            var computeChanges = new List<ComputeChange>(rows.Count);
+            for (var r = 0; r < rows.Count; r++)
+            {
+                var rowValues = rows[r];
+                computeChanges.Add(new ComputeChange(table.Id, ComputeChangeReason.Create, RecordPublicId: publicIds[r],
+                    ChangedFids: fields.Where(f => f.Fid.HasValue && rowValues.ContainsKey((long)f.Fid.Value) && !PhysicalNaming.IsComputedTypeCode(f.TypeCode))
+                        .Select(f => f.Fid!.Value).ToList()));
+            }
+            await RecordComputeChangesAsync(computeChanges, transaction, ct);
+        }
 
         return publicIds;
     }
@@ -1943,6 +2502,13 @@ public class RecordRepository : TenantRepositoryBase, IRecordRepository
         AppTable table, IReadOnlyList<AppField> fields, Guid publicId,
         IReadOnlyDictionary<long, object?> values, IDbTransaction? transaction = null, CancellationToken ct = default, Action<PowerBase.Application.Common.Models.SearchIndexMessage>? onIndexMessageCreated = null)
     {
+        var uniqueFormulas = await UniqueFormulasAsync(fields, ct);
+        if (uniqueFormulas.Count > 0 && transaction is null)
+        {
+            await InOwnTransactionAsync<bool>(async (tx, onMessage) => { await UpdateAsync(table, fields, publicId, values, tx, ct, onMessage); return true; }, onIndexMessageCreated, ct);
+            return;
+        }
+
         var relevantFields = fields.Where(f => f.Fid.HasValue && values.ContainsKey((long)f.Fid.Value) && !PhysicalNaming.IsComputedTypeCode(f.TypeCode)).ToList();
         if (relevantFields.Count == 0) return;
 
@@ -1956,6 +2522,7 @@ public class RecordRepository : TenantRepositoryBase, IRecordRepository
             {
                 await enc.EnsureDekAsync(transaction.Connection!, transaction, ct);
             }
+            values = enc.ToInstants(fields, values);
             encryptedValues = await enc.EncryptValuesAsync(fields, values, ct);
         }
         else
@@ -1967,6 +2534,7 @@ public class RecordRepository : TenantRepositoryBase, IRecordRepository
                 await using var tenantConn = await ConnectionFactory.CreateAsync(ct);
                 await enc.EnsureDekAsync(tenantConn, null, ct);
             }
+            values = enc.ToInstants(fields, values);
             encryptedValues = await enc.EncryptValuesAsync(fields, values, ct);
         }
 
@@ -1995,25 +2563,39 @@ public class RecordRepository : TenantRepositoryBase, IRecordRepository
             }
         }
 
-        var updateSql = $"""
-            UPDATE {PhysicalNaming.FullTableName(table.Id)}
-            SET {string.Join(", ", setClauses)}, ModifiedOn = SYSUTCDATETIME(), ModifiedBy = @modifiedBy
-            WHERE PublicId = @publicId AND IsDeleted = 0
-            """;
+        // Stored-column capture only: when a Reference field is written, the row's OLD parent comes back from the UPDATE itself
+        // (OUTPUT deleted.f_ref, no extra read) so the old parent's Summary can be recomputed too. Untouched while the feature is off.
+        var refFids = await ComputeEnabledAsync(ct)
+            ? relevantFields.Where(f => f.TypeCode == "Reference").Select(f => f.Fid!.Value).ToList()
+            : new List<int>();
+        var updateSql = BuildUpdateByPublicIdSql(PhysicalNaming.FullTableName(table.Id), setClauses, refFids);
+        IReadOnlyDictionary<int, long?>? oldRefs = null;
+
+        async Task<int> RunUpdateAsync(IDbConnection conn, IDbTransaction? tx)
+        {
+            if (refFids.Count == 0)
+                return await ExecuteTranslatingUniqueViolationsAsync(() =>
+                    conn.ExecuteAsync(new CommandDefinition(updateSql, parameters, tx, cancellationToken: ct)));
+
+            var changed = (await ExecuteTranslatingUniqueViolationsAsync(() =>
+                conn.QueryAsync(new CommandDefinition(updateSql, parameters, tx, cancellationToken: ct)))).ToList();
+            if (changed.Count > 0) oldRefs = ReadOldRefs(changed[0], refFids);
+            return changed.Count;
+        }
 
         if (transaction is not null)
         {
-            var affectedTx = await ExecuteTranslatingUniqueViolationsAsync(() =>
-                transaction.Connection!.ExecuteAsync(new CommandDefinition(updateSql, parameters, transaction, cancellationToken: ct)));
+            var affectedTx = await RunUpdateAsync(transaction.Connection!, transaction);
             if (affectedTx == 0) throw new NotFoundException("Record", publicId);
         }
         else
         {
             await using var connection = await ConnectionFactory.CreateAsync(ct);
-            var affected = await ExecuteTranslatingUniqueViolationsAsync(() =>
-                connection.ExecuteAsync(new CommandDefinition(updateSql, parameters, cancellationToken: ct)));
+            var affected = await RunUpdateAsync(connection, null);
             if (affected == 0) throw new NotFoundException("Record", publicId);
         }
+        if (uniqueFormulas.Count > 0)
+            await ApplyUniqueFormulasAsync(table, fields, uniqueFormulas, "PublicId = @pid", new { pid = publicId }, transaction!, ct);
 
 
         // Update Azure AI Search with searchable/filterable fields (using ORIGINAL plaintext values)
@@ -2040,6 +2622,41 @@ public class RecordRepository : TenantRepositoryBase, IRecordRepository
         {
             SendWhenCommitted(transaction, () => _messagePublisher.PublishAsync(msg, default));
         }
+
+        await RecordComputeChangesAsync(
+            [new ComputeChange(table.Id, ComputeChangeReason.Update, RecordPublicId: publicId,
+                ChangedFids: relevantFields.Select(f => f.Fid!.Value).ToList(), OldRefs: oldRefs)],
+            transaction, ct);
+    }
+
+    /// <summary>
+    /// The single-record UPDATE of <see cref="UpdateAsync"/>. With <paramref name="oldRefFids"/> it also returns the row's old Reference
+    /// values (<c>OUTPUT deleted.f_N AS f_N</c>), which is how the OLD parent is captured without an extra read. Internal so the unit
+    /// tests can check the SQL text.
+    /// </summary>
+    internal static string BuildUpdateByPublicIdSql(string fullTableName, IReadOnlyCollection<string> setClauses, IReadOnlyCollection<int> oldRefFids)
+    {
+        var output = oldRefFids.Count == 0
+            ? ""
+            : "OUTPUT " + string.Join(", ", oldRefFids.Select(fid => $"deleted.{PhysicalNaming.ColumnName(fid)} AS {PhysicalNaming.ColumnName(fid)}")) + Environment.NewLine;
+        return $"""
+            UPDATE {fullTableName}
+            SET {string.Join(", ", setClauses)}, ModifiedOn = SYSUTCDATETIME(), ModifiedBy = @modifiedBy
+            {output}WHERE PublicId = @publicId AND IsDeleted = 0
+            """;
+    }
+
+    /// <summary>The old parent of each Reference field, from the row an <c>OUTPUT deleted.f_N</c> returned (null = it had no parent).</summary>
+    internal static IReadOnlyDictionary<int, long?> ReadOldRefs(object outputRow, IReadOnlyCollection<int> refFids)
+    {
+        var row = (IDictionary<string, object?>)outputRow;
+        var result = new Dictionary<int, long?>(refFids.Count);
+        foreach (var fid in refFids)
+        {
+            row.TryGetValue(PhysicalNaming.ColumnName(fid), out var raw);
+            result[fid] = raw is null or DBNull ? null : Convert.ToInt64(raw);
+        }
+        return result;
     }
 
     public async Task<int> MassUpdateAsync(
@@ -2048,6 +2665,9 @@ public class RecordRepository : TenantRepositoryBase, IRecordRepository
     {
         var relevantFields = fields.Where(f => f.Fid.HasValue && values.ContainsKey((long)f.Fid.Value) && !PhysicalNaming.IsComputedTypeCode(f.TypeCode)).ToList();
         if (relevantFields.Count == 0 || recordIds.Count == 0) return 0;
+        var uniqueFormulas = await UniqueFormulasAsync(fields, ct);
+        if (uniqueFormulas.Count > 0 && transaction is null)
+            return await InOwnTransactionAsync((tx, onMessage) => MassUpdateAsync(table, fields, recordIds, values, ct, onIndexMessageCreated ?? onMessage, tx), onIndexMessageCreated, ct);
 
         Services.FieldEncryptionContext enc;
         IReadOnlyDictionary<long, object?> encryptedValues;
@@ -2058,6 +2678,7 @@ public class RecordRepository : TenantRepositoryBase, IRecordRepository
         enc = await GetEncryptionContextAsync(connection, table.AppId, transaction, ct);
         if (!enc.IsActive && (enc.IsAppEncrypted || relevantFields.Any(f => f.IsEncrypted)))
             await enc.EnsureDekAsync(connection, transaction, ct);
+        values = enc.ToInstants(fields, values);
         encryptedValues = await enc.EncryptValuesAsync(fields, values, ct);
 
         var parameters = new DynamicParameters();
@@ -2083,15 +2704,41 @@ public class RecordRepository : TenantRepositoryBase, IRecordRepository
             }
         }
 
+        // Stored-column capture only (see UpdateAsync): each row's OLD parent comes back from the UPDATE when a Reference field is written.
+        var refFids = await ComputeEnabledAsync(ct)
+            ? relevantFields.Where(f => f.TypeCode == "Reference").Select(f => f.Fid!.Value).ToList()
+            : new List<int>();
+        var outputClause = refFids.Count == 0
+            ? ""
+            : "OUTPUT deleted.Id AS Id, " + string.Join(", ", refFids.Select(fid => $"deleted.{PhysicalNaming.ColumnName(fid)} AS {PhysicalNaming.ColumnName(fid)}")) + Environment.NewLine;
+
         // Enlist the mutation in the same transaction as its pipeline outbox entries.
         var sql = $"""
             UPDATE {PhysicalNaming.FullTableName(table.Id)}
             SET {string.Join(", ", setClauses)}, ModifiedOn = SYSUTCDATETIME(), ModifiedBy = @modifiedBy
-            WHERE Id IN @ids AND IsDeleted = 0
+            {outputClause}WHERE Id IN @ids AND IsDeleted = 0
             """;
 
-        var affected = await ExecuteTranslatingUniqueViolationsAsync(() =>
-            connection.ExecuteAsync(new CommandDefinition(sql, parameters, transaction, cancellationToken: ct)));
+        Dictionary<long, IReadOnlyDictionary<int, long?>>? oldRefsById = null;
+        int affected;
+        if (refFids.Count == 0)
+        {
+            affected = await ExecuteTranslatingUniqueViolationsAsync(() =>
+                connection.ExecuteAsync(new CommandDefinition(sql, parameters, transaction, cancellationToken: ct)));
+        }
+        else
+        {
+            var changedRows = (await ExecuteTranslatingUniqueViolationsAsync(() =>
+                connection.QueryAsync(new CommandDefinition(sql, parameters, transaction, cancellationToken: ct)))).Cast<object>().ToList();
+            affected = changedRows.Count;
+            oldRefsById = new Dictionary<long, IReadOnlyDictionary<int, long?>>(changedRows.Count);
+            foreach (object r in changedRows)
+                oldRefsById[Convert.ToInt64(((IDictionary<string, object?>)r)["Id"])] = ReadOldRefs(r, refFids);
+        }
+
+        if (uniqueFormulas.Count > 0 && affected > 0)
+            await ApplyUniqueFormulasAsync(table, fields, uniqueFormulas, "Id IN (SELECT k FROM OPENJSON(@ids) WITH (k BIGINT '$'))",
+                new { ids = JsonSerializer.Serialize(recordIds) }, transaction!, ct);
 
         // GAP #5: Re-index in Azure AI Search after Mass Update
         if (affected > 0 && fields.Any(f => f.IsSearchable || f.IsFilterable))
@@ -2129,6 +2776,16 @@ public class RecordRepository : TenantRepositoryBase, IRecordRepository
             }
 
             await RecordSearchChangesAsync(outboxChanges, transaction, ct);
+        }
+
+        if (affected > 0 && await ComputeEnabledAsync(ct))
+        {
+            var changedFids = relevantFields.Select(f => f.Fid!.Value).ToList();
+            var touched = oldRefsById?.Keys.ToList() ?? recordIds.ToList();
+            await RecordComputeChangesAsync(
+                touched.Select(id => new ComputeChange(table.Id, ComputeChangeReason.MassUpdate, RecordId: id, ChangedFids: changedFids,
+                    OldRefs: oldRefsById != null && oldRefsById.TryGetValue(id, out var old) ? old : null)).ToList(),
+                transaction, ct);
         }
 
         return affected;
@@ -2175,6 +2832,9 @@ public class RecordRepository : TenantRepositoryBase, IRecordRepository
         {
             SendWhenCommitted(transaction, () => _messagePublisher.PublishAsync(msg, default));
         }
+
+        // The row stays (soft delete), so the worker reads its parents from it: no old value needs capturing here.
+        await RecordComputeChangesAsync([new ComputeChange(table.Id, ComputeChangeReason.Delete, RecordPublicId: publicId)], transaction, ct);
     }
 
     public async Task BulkDeleteAsync(AppTable table, IReadOnlyList<Guid> publicIds, IDbTransaction? transaction = null, CancellationToken ct = default, Action<PowerBase.Application.Common.Models.SearchIndexMessage>? onIndexMessageCreated = null)
@@ -2218,6 +2878,10 @@ public class RecordRepository : TenantRepositoryBase, IRecordRepository
         {
             SendWhenCommitted(transaction, () => _messagePublisher.PublishBatchAsync(deleteMessages, default));
         }
+
+        if (publicIds.Count > 0 && await ComputeEnabledAsync(ct))
+            await RecordComputeChangesAsync(
+                publicIds.Select(id => new ComputeChange(table.Id, ComputeChangeReason.Delete, RecordPublicId: id)).ToList(), transaction, ct);
     }
 
     public async Task BulkDeleteByIdsAsync(AppTable table, IReadOnlyList<(long Id, Guid PublicId)> rows, IDbTransaction? transaction = null, CancellationToken ct = default, Action<PowerBase.Application.Common.Models.SearchIndexMessage>? onIndexMessageCreated = null)
@@ -2265,6 +2929,10 @@ public class RecordRepository : TenantRepositoryBase, IRecordRepository
         {
             SendWhenCommitted(transaction, () => _messagePublisher.PublishBatchAsync(deleteMessages, default));
         }
+
+        if (await ComputeEnabledAsync(ct))
+            await RecordComputeChangesAsync(
+                rows.Select(r => new ComputeChange(table.Id, ComputeChangeReason.Delete, RecordId: r.Id, RecordPublicId: null)).ToList(), transaction, ct);
     }
 
     public async Task<int> BackfillDefaultAsync(AppTable table, AppField field, string defaultValue, CancellationToken ct = default)
@@ -2308,6 +2976,12 @@ public class RecordRepository : TenantRepositoryBase, IRecordRepository
             _ = _messagePublisher.PublishBatchAsync(messages, default);
         }
 
+        // A default written into every empty cell changes values that lookups, summaries and formulas read: recompute the table.
+        // Not one of the design's 12A paths; added on the user's approval (2026-11-19).
+        if (updatedPublicIds.Count > 0 && field.Fid.HasValue)
+            await RecordComputeChangesAsync(
+                [new ComputeChange(table.Id, ComputeChangeReason.TableWide, ChangedFids: [field.Fid.Value])], null, ct);
+
         return updatedPublicIds.Count;
     }
 
@@ -2324,6 +2998,25 @@ public class RecordRepository : TenantRepositoryBase, IRecordRepository
     {
         if (groupByFields.Count == 0) return [];
 
+        // Runtime field cache (P5b): a cached runtime field reaches SQL as a scalar subquery, which SQL Server cannot GROUP BY or SUM. The
+        // table is then read through a derived table that carries each one as a plain column (rc_{fid}), and every use points at that.
+        var cachedColumns = new Dictionary<int, string>();
+        AppField AsCachedColumn(AppField f)
+        {
+            if (!PowerBase.Application.RuntimeCache.RuntimeCacheValues.IsStandIn(f) || f.Fid is not int fid) return f;
+            cachedColumns.TryAdd(fid, f.PhysicalColumnName!);
+            var column = f.Clone();
+            column.PhysicalColumnName = $"rc_{fid}";
+            return column;
+        }
+        if (allFields.Any(PowerBase.Application.RuntimeCache.RuntimeCacheValues.IsStandIn) || groupByFields.Any(g => PowerBase.Application.RuntimeCache.RuntimeCacheValues.IsStandIn(g.Field))
+            || (seriesField is not null && PowerBase.Application.RuntimeCache.RuntimeCacheValues.IsStandIn(seriesField)))
+        {
+            allFields = allFields.Select(AsCachedColumn).ToList();
+            groupByFields = groupByFields.Select(g => (AsCachedColumn(g.Field), g.Mode)).ToList();
+            if (seriesField is not null) seriesField = AsCachedColumn(seriesField);
+        }
+
         static string ColumnOf(AppField f) => f.IsSystem && !string.IsNullOrEmpty(f.PhysicalColumnName)
             ? f.PhysicalColumnName!
             : PhysicalNaming.ColumnName(f.Fid!.Value);
@@ -2332,8 +3025,14 @@ public class RecordRepository : TenantRepositoryBase, IRecordRepository
         // legacy single-level Summary always pass a 1-element list here). Each level gets its own
         // GroupValue{i} SELECT/GROUP BY/ORDER BY slot, all evaluated together with the optional
         // crosstab/series dimension in one query.
+        // A Date & Time is an instant: its day / week / month ... bucket is the one in the app's zone (SQL Server's AT TIME ZONE, by the zone's
+        // Windows name). UTC (the default) and every other field type keep the plain expression.
+        string? sqlZone;
+        await using (var zoneConnection = await ConnectionFactory.CreateAsync(ct))
+            sqlZone = PowerBase.Domain.ValueObjects.AppTimeZone.SqlZoneName((await GetEncryptionContextAsync(zoneConnection, table.AppId, null, ct)).TimeZone);
+        string? ZoneOf(AppField f) => PowerBase.Application.Reports.DateFilterZone.IsInstantField(f) ? sqlZone : null;
         var groupCols = groupByFields.Select(g => ColumnOf(g.Field)).ToList();
-        var groupExprs = groupByFields.Select((g, i) => BuildGroupByExpr(groupCols[i], g.Mode, g.Field.TypeCode)).ToList();
+        var groupExprs = groupByFields.Select((g, i) => BuildGroupByExpr(groupCols[i], g.Mode, g.Field.TypeCode, ZoneOf(g.Field))).ToList();
         var fieldMap = allFields.GroupBy(f => (long)f.Fid!.Value).ToDictionary(g => g.Key, g => g.First());
 
         string? seriesExpr = null;
@@ -2341,7 +3040,7 @@ public class RecordRepository : TenantRepositoryBase, IRecordRepository
         if (seriesField is not null)
         {
             seriesCol = ColumnOf(seriesField);
-            seriesExpr = BuildGroupByExpr(seriesCol, seriesMode, seriesField.TypeCode);
+            seriesExpr = BuildGroupByExpr(seriesCol, seriesMode, seriesField.TypeCode, ZoneOf(seriesField));
         }
 
         var parameters = new DynamicParameters();
@@ -2356,7 +3055,9 @@ public class RecordRepository : TenantRepositoryBase, IRecordRepository
         // Only reached (aliased) when at least one aggregation actually uses Median.
         const string outerAlias = "rpt_o";
         const string medianAlias = "rpt_m";
-        var tableName = PhysicalNaming.FullTableName(table.Id);
+        var tableName = cachedColumns.Count == 0
+            ? PhysicalNaming.FullTableName(table.Id)
+            : $"(SELECT rc_base.*, {string.Join(", ", cachedColumns.Select(c => $"{c.Value} AS rc_{c.Key}"))} FROM {PhysicalNaming.FullTableName(table.Id)} rc_base)";
 
         var aggClauses = new List<string> { "COUNT(*) AS [Count]" };
         // Parallel to `aggregations`, not `aggClauses` (which is one longer, for the locked Count
@@ -2395,8 +3096,8 @@ public class RecordRepository : TenantRepositoryBase, IRecordRepository
                 "DistinctCount" => $"COUNT(DISTINCT {col}) AS {alias}",
                 "StdDev" => $"STDEV(CAST({col} AS DECIMAL(18,4))) AS {alias}",
                 "Median" => BuildMedianClause(tableName, outerAlias, medianAlias, col, alias, ownerWhere, filterWhere,
-                    groupCols.Select((c, i) => (c, groupByFields[i].Mode, groupByFields[i].Field.TypeCode)).ToList(),
-                    seriesCol, seriesMode, seriesField?.TypeCode),
+                    groupCols.Select((c, i) => (c, groupByFields[i].Mode, groupByFields[i].Field.TypeCode, ZoneOf(groupByFields[i].Field))).ToList(),
+                    seriesCol, seriesMode, seriesField?.TypeCode, seriesField is null ? null : ZoneOf(seriesField)),
                 _ => null,
             };
             if (clause is not null) aggClauses.Add(clause);
@@ -2447,7 +3148,10 @@ public class RecordRepository : TenantRepositoryBase, IRecordRepository
         await using var connection = await ConnectionFactory.CreateAsync(ct);
         // commandTimeout 0 = no timeout: grouping a large table (Median re-scans it per group) can outlast
         // SqlClient's 30 s default. The request's cancellation token still aborts it.
-        var rows = await connection.QueryAsync(new CommandDefinition(sql, parameters, commandTimeout: 0, cancellationToken: ct));
+        var summarizeCommand = new CommandDefinition(sql, parameters, commandTimeout: 0, cancellationToken: ct);
+        var rows = ReplicaIntentOfScope() is null
+            ? await connection.QueryAsync(summarizeCommand)
+            : await ReadDataAsync<IEnumerable<dynamic>>(c => c.QueryAsync(summarizeCommand), ct);
         var rawRows = rows.Select(ToDictionary).ToList();
         var enc = await GetEncryptionContextAsync(connection, table.AppId, null, ct);
         if (!enc.IsActive) return rawRows;
@@ -2610,21 +3314,21 @@ public class RecordRepository : TenantRepositoryBase, IRecordRepository
     private static string BuildMedianClause(
         string tableName, string outerAlias, string medianAlias,
         string col, string alias, string ownerWhere, string filterWhere,
-        IReadOnlyList<(string Col, string Mode, string TypeCode)> groupLevels,
-        string? seriesCol, string? seriesMode, string? seriesTypeCode)
+        IReadOnlyList<(string Col, string Mode, string TypeCode, string? SqlZone)> groupLevels,
+        string? seriesCol, string? seriesMode, string? seriesTypeCode, string? seriesSqlZone = null)
     {
         var correlationParts = new List<string>();
-        foreach (var (groupCol, groupByMode, groupTypeCode) in groupLevels)
+        foreach (var (groupCol, groupByMode, groupTypeCode, groupZone) in groupLevels)
         {
-            var groupOuter = BuildGroupByExpr($"{outerAlias}.{groupCol}", groupByMode, groupTypeCode);
-            var groupInner = BuildGroupByExpr($"{medianAlias}.{groupCol}", groupByMode, groupTypeCode);
+            var groupOuter = BuildGroupByExpr($"{outerAlias}.{groupCol}", groupByMode, groupTypeCode, groupZone);
+            var groupInner = BuildGroupByExpr($"{medianAlias}.{groupCol}", groupByMode, groupTypeCode, groupZone);
             correlationParts.Add($"(({groupInner} = {groupOuter}) OR ({groupInner} IS NULL AND {groupOuter} IS NULL))");
         }
 
         if (seriesCol is not null)
         {
-            var seriesOuter = BuildGroupByExpr($"{outerAlias}.{seriesCol}", seriesMode ?? "EqualValues", seriesTypeCode ?? "Text");
-            var seriesInner = BuildGroupByExpr($"{medianAlias}.{seriesCol}", seriesMode ?? "EqualValues", seriesTypeCode ?? "Text");
+            var seriesOuter = BuildGroupByExpr($"{outerAlias}.{seriesCol}", seriesMode ?? "EqualValues", seriesTypeCode ?? "Text", seriesSqlZone);
+            var seriesInner = BuildGroupByExpr($"{medianAlias}.{seriesCol}", seriesMode ?? "EqualValues", seriesTypeCode ?? "Text", seriesSqlZone);
             correlationParts.Add($"(({seriesInner} = {seriesOuter}) OR ({seriesInner} IS NULL AND {seriesOuter} IS NULL))");
         }
 
@@ -2646,7 +3350,7 @@ public class RecordRepository : TenantRepositoryBase, IRecordRepository
     /// mode/family combinations (including every family's "EqualValues") fall through to the
     /// raw column — this must stay exactly `col` for EqualValues so existing saved reports'
     /// grouping behavior never changes.</summary>
-    private static string BuildGroupByExpr(string col, string mode, string typeCode)
+    private static string BuildGroupByExpr(string col, string mode, string typeCode, string? sqlZone = null)
     {
         var family = GroupByModeCategoryHelper.GetFamily(typeCode);
 
@@ -2662,17 +3366,20 @@ public class RecordRepository : TenantRepositoryBase, IRecordRepository
 
         if (family == GroupByModeCategoryHelper.GroupByFamily.DateFamily)
         {
+            // The instant as the app zone's wall clock (a DATETIME2 again, so the bucket arithmetic below is unchanged). sqlZone is one of
+            // AppTimeZone.SqlZoneName's names — letters, digits and a few marks, never user text.
+            var local = sqlZone is null ? col : $"CAST(({col} AT TIME ZONE 'UTC' AT TIME ZONE '{sqlZone}') AS DATETIME2)";
             return mode switch
             {
-                "Day" => $"CAST({col} AS DATE)",
+                "Day" => $"CAST({local} AS DATE)",
                 // DATEDIFF(WEEK) counts Sunday boundaries, so the bucket is Sunday–Saturday; DATEADD(WEEK, n, 0) lands on
                 // the Monday after (day 0, 1900-01-01, is a Monday), so step back a day to name it by its Sunday —
                 // Quickbase's "Week of {Sunday}". Membership is unchanged.
-                "Week" => $"DATEADD(DAY, -1, DATEADD(WEEK, DATEDIFF(WEEK, 0, {col}), 0))",
-                "Month" => $"DATEADD(MONTH, DATEDIFF(MONTH, 0, {col}), 0)",
-                "Quarter" => $"DATEADD(QUARTER, DATEDIFF(QUARTER, 0, {col}), 0)",
-                "Year" => $"DATEADD(YEAR, DATEDIFF(YEAR, 0, {col}), 0)",
-                "Decade" => $"DATEFROMPARTS((YEAR({col}) / 10) * 10, 1, 1)",
+                "Week" => $"DATEADD(DAY, -1, DATEADD(WEEK, DATEDIFF(WEEK, 0, {local}), 0))",
+                "Month" => $"DATEADD(MONTH, DATEDIFF(MONTH, 0, {local}), 0)",
+                "Quarter" => $"DATEADD(QUARTER, DATEDIFF(QUARTER, 0, {local}), 0)",
+                "Year" => $"DATEADD(YEAR, DATEDIFF(YEAR, 0, {local}), 0)",
+                "Decade" => $"DATEFROMPARTS((YEAR({local}) / 10) * 10, 1, 1)",
                 _ => col,
             };
         }
@@ -2713,6 +3420,10 @@ public class RecordRepository : TenantRepositoryBase, IRecordRepository
     internal static string BuildFieldColumnList(IReadOnlyList<AppField> fields)
     {
         var cols = new List<string>();
+        // A Ready stored Lookup / Summary / Formula handed in as a stand-in reads its c_ column (global search re-checks a match against
+        // it); the value shown is still projected from the original field.
+        foreach (var f in fields.Where(f => f.IsSystem && f.PhysicalColumnName is { } c && c.StartsWith("c_", StringComparison.Ordinal)))
+            cols.Add(f.PhysicalColumnName!);
         // Computed (Formula) fields have no physical column — they are projected in at read time.
         foreach (var f in fields.Where(f => !f.IsSystem && f.Fid.HasValue && !PhysicalNaming.IsComputedTypeCode(f.TypeCode)))
         {
@@ -2732,7 +3443,7 @@ public class RecordRepository : TenantRepositoryBase, IRecordRepository
 
     /// <summary>The alias the summary queries (AggregateByReferenceAsync / ListValuesByReferenceAsync)
     /// give the child table, which a "parentField" condition's correlated subquery refers back to.</summary>
-    private const string ChildAlias = "c";
+    internal const string ChildAlias = "c";
 
     /// <param name="parentScope">Only for a query whose FROM aliases the child table as
     /// <see cref="ChildAlias"/> — "parentField" conditions are no-ops without it.</param>
@@ -2768,20 +3479,31 @@ public class RecordRepository : TenantRepositoryBase, IRecordRepository
 
     /// <summary>ORDER BY for a report read: stored columns, and the Lookups in <paramref name="sqlLookupFids"/> as the parent
     /// column they pull down. Other calculated fields have no column and are skipped (the caller sorts them in memory); Id
-    /// when nothing sortable remains.</summary>
+    /// when nothing sortable remains.
+    /// <para>With <paramref name="idTiebreak"/> (the default) the key list always ends in <c>Id</c> — in the direction of the last sort,
+    /// ascending when there is none — so the order is total: rows whose sort values tie never repeat or vanish between OFFSET pages
+    /// (an index on (column, Id) can still serve it as a forward or a backward scan). Nothing is added when Id is already a key.
+    /// A caller that adds its own tiebreak (the reference picker) passes false.</para></summary>
     internal static string BuildReportOrderBy(IReadOnlyList<SortSpec>? sortFields, IReadOnlyDictionary<long, AppField> fieldLookup,
-        IReadOnlySet<long>? sqlLookupFids) =>
-        sortFields?.Count > 0
-            ? string.Join(", ", sortFields
-                .Select(s => (Sort: s, Column: fieldLookup.TryGetValue(s.FieldId, out var sf)
-                    ? (sqlLookupFids?.Contains(s.FieldId) == true && SummaryLookupSources.IsLookup(sf)
-                        ? LookupColumnExpr(sf, ReportRowAlias)
-                        : PhysicalNaming.IsComputedTypeCode(sf.TypeCode) ? null : ResolveColumnName(sf, s.FieldId))
-                    : PhysicalNaming.ColumnName((int)s.FieldId)))
-                .Where(x => x.Column is not null)
-                .Select(x => $"{x.Column} {(x.Sort.Desc ? "DESC" : "ASC")}")
-                .DefaultIfEmpty("Id"))
-            : "Id";
+        IReadOnlySet<long>? sqlLookupFids, bool idTiebreak = true)
+    {
+        if (sortFields is not { Count: > 0 }) return "Id";
+
+        var keys = sortFields
+            .Select(s => (Sort: s, Column: fieldLookup.TryGetValue(s.FieldId, out var sf)
+                ? (sqlLookupFids?.Contains(s.FieldId) == true && SummaryLookupSources.IsLookup(sf)
+                    ? LookupColumnExpr(sf, ReportRowAlias)
+                    : PhysicalNaming.IsComputedTypeCode(sf.TypeCode) ? null : ResolveColumnName(sf, s.FieldId))
+                : PhysicalNaming.ColumnName((int)s.FieldId)))
+            .Where(x => x.Column is not null)
+            .ToList();
+        if (keys.Count == 0) return "Id";
+
+        var terms = keys.Select(x => $"{x.Column} {(x.Sort.Desc ? "DESC" : "ASC")}").ToList();
+        if (idTiebreak && !keys.Any(x => string.Equals(x.Column, "Id", StringComparison.OrdinalIgnoreCase)))
+            terms.Add($"Id {(keys[^1].Sort.Desc ? "DESC" : "ASC")}");
+        return string.Join(", ", terms);
+    }
 
     /// <summary>Whether a Lookup condition is compiled to its parent column: always in a summary query (parentScope), and in
     /// a query that aliases the row holding the reference (lookupAlias) — for a report read, only the Lookups it was given.</summary>
@@ -3425,6 +4147,23 @@ public class RecordRepository : TenantRepositoryBase, IRecordRepository
             {
                 var values = ParseValueList(cond.Value);
                 if (values.Count == 0) { i--; return null; }
+                var op = cond.Operator == "in" ? "IN" : "NOT IN";
+                if (isNumericCol && values.Count > SqlInList.MaxParameters)
+                {
+                    var wholeIds = new List<long>(values.Count);
+                    var allLong = true;
+                    foreach (var v in values)
+                    {
+                        if (long.TryParse(v, System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out var lid))
+                            wholeIds.Add(lid);
+                        else { allLong = false; break; }
+                    }
+                    if (allLong)
+                    {
+                        p.Add(pname, JsonSerializer.Serialize(wholeIds));
+                        return $"{colExpr} {op} (SELECT k FROM OPENJSON(@{pname}) WITH (k BIGINT '$'))";
+                    }
+                }
                 var names = new List<string>(values.Count);
                 var hasNonNumeric = false;
                 var formattedValues = new List<object?>(values.Count);
@@ -3441,7 +4180,6 @@ public class RecordRepository : TenantRepositoryBase, IRecordRepository
                     p.Add(pn, formattedValues[idx]);
                     names.Add($"@{pn}");
                 }
-                var op = cond.Operator == "in" ? "IN" : "NOT IN";
                 var targetExpr = (isNumericCol && hasNonNumeric) ? stringColExpr : colExpr;
                 return $"{targetExpr} {op} ({string.Join(",", names)})";
             }
@@ -3479,7 +4217,8 @@ public class RecordRepository : TenantRepositoryBase, IRecordRepository
     public async Task<(IReadOnlyList<string> Values, bool ExceedsLimit)> GetDistinctFieldValuesAsync(
         AppTable table, AppField field, int limit, string? subField = null, CancellationToken ct = default,
         IReadOnlyCollection<long>? onlyRowIds = null,
-        bool dropUndecryptable = false)
+        bool dropUndecryptable = false,
+        FilterGroup? scopeFilter = null, IReadOnlyList<AppField>? scopeFields = null, long? scopeRestrictToCreatedBy = null)
     {
         var col = field.IsSystem && !string.IsNullOrEmpty(field.PhysicalColumnName)
             ? field.PhysicalColumnName!
@@ -3506,7 +4245,11 @@ public class RecordRepository : TenantRepositoryBase, IRecordRepository
             parameters.Add("onlyRowIds", System.Text.Json.JsonSerializer.Serialize(onlyRowIds));
             whereExtra += " AND Id IN (SELECT CAST([value] AS BIGINT) FROM OPENJSON(@onlyRowIds))";
         }
-        
+        // A role's View rule as SQL: applied in the same query, over every row (no id list to build or cap).
+        if (scopeFilter is not null || scopeRestrictToCreatedBy.HasValue)
+            whereExtra += BuildFilterTreeWhere(scopeFilter, parameters, BuildFieldLookup(scopeFields ?? [field]))
+                          + BuildOwnerWhere(scopeRestrictToCreatedBy, parameters);
+
         await using var connection = await ConnectionFactory.CreateAsync(ct);
         var encContext = await GetEncryptionContextAsync(connection, table.AppId, null, ct);
         // An encrypted app stores every non-system, non-exempt field as ciphertext even when the field's own
@@ -3624,6 +4367,26 @@ public class RecordRepository : TenantRepositoryBase, IRecordRepository
         return (results, exceedsLimit);
     }
 
+    public async Task<IReadOnlyList<IReadOnlyDictionary<string, object?>>> ReadRowsForFormulaAsync(AppTable table, IReadOnlyList<AppField> fields,
+        long afterId, int take, CancellationToken ct = default, IReadOnlyList<PowerBase.Application.Compute.ParentKeyRead>? parentKeys = null)
+    {
+        await using var connection = await ConnectionFactory.CreateAsync(ct);
+        // The same columns ApplyUniqueFormulasAsync reads for a save, so the scan and the save work the formula out from the same values.
+        var rows = await connection.QueryAsync(new CommandDefinition(
+            $"SELECT TOP (@take) Id, CreatedOn, CreatedBy, ModifiedOn, ModifiedBy{BuildFieldColumnList(fields)} " +
+            $"FROM {PhysicalNaming.FullTableName(table.Id)} WHERE IsDeleted = 0 AND Id > @afterId ORDER BY Id",
+            new { take, afterId }, commandTimeout: 300, cancellationToken: ct));
+        var list = rows
+            .Select(r => (IDictionary<string, object?>)((IDictionary<string, object?>)r).ToDictionary(kv => kv.Key, kv => kv.Value is DBNull ? null : kv.Value))
+            .ToList();
+        // In an encrypted app the formula is worked out from the plain values, as the save and the worker do.
+        var enc = await GetEncryptionContextAsync(connection, table.AppId, null, ct);
+        await enc.DecryptRowsAsync(list, fields, ct);
+        if (parentKeys is { Count: > 0 })
+            await Compute.ParentKeyValues.ApplyAsync(connection, null, parentKeys, list, DecryptParentKeys(connection, null), ct);
+        return list.Select(r => (IReadOnlyDictionary<string, object?>)(Dictionary<string, object?>)r).ToList();
+    }
+
     public async Task<bool> HasDuplicatesAsync(AppTable table, AppField field, CancellationToken ct = default)
     {
         var col = PhysicalNaming.ColumnName(field.Fid!.Value);
@@ -3719,6 +4482,49 @@ public class RecordRepository : TenantRepositoryBase, IRecordRepository
 
         return await connection.ExecuteScalarAsync<bool>(
             new CommandDefinition(sql, new { value, excludeRecordId }, cancellationToken: ct));
+    }
+
+    public async Task<long?> FindValueDuplicateIdAsync(AppTable table, AppField field, object value, long? excludeRecordId = null, IDbTransaction? transaction = null, CancellationToken ct = default)
+    {
+        var col = PhysicalNaming.ColumnName(field.Fid!.Value);
+        await using var ownedConnection = transaction is null ? await ConnectionFactory.CreateAsync(ct) : null;
+        // Reuses the caller's transaction connection for the same self-deadlock reason as HasValueDuplicateAsync.
+        var connection = transaction?.Connection ?? ownedConnection!;
+        var enc = await GetEncryptionContextAsync(connection, table.AppId, transaction, ct);
+
+        if (enc.IsActive && NeedsDecrypt(enc, field))
+        {
+            var targetStr = value?.ToString()?.Trim();
+            if (string.IsNullOrEmpty(targetStr)) return null;
+            var sqlEnc = $"""
+                SELECT Id, {col} AS V FROM {PhysicalNaming.FullTableName(table.Id)}
+                WHERE IsDeleted = 0 AND {col} IS NOT NULL
+                  AND (@excludeRecordId IS NULL OR Id <> @excludeRecordId)
+                ORDER BY Id
+                """;
+            var rows = await connection.QueryAsync<(long Id, string V)>(
+                new CommandDefinition(sqlEnc, new { excludeRecordId }, transaction, cancellationToken: ct));
+            foreach (var (id, cipher) in rows)
+            {
+                if (string.IsNullOrEmpty(cipher)) continue;
+                try
+                {
+                    var decrypted = await enc.DecryptValueAsync(cipher, ct);
+                    if (string.Equals(decrypted?.Trim(), targetStr, StringComparison.OrdinalIgnoreCase))
+                        return id;
+                }
+                catch { }
+            }
+            return null;
+        }
+
+        var sql = $"""
+            SELECT MIN(Id) FROM {PhysicalNaming.FullTableName(table.Id)}
+            WHERE IsDeleted = 0 AND {col} = @value
+              AND (@excludeRecordId IS NULL OR Id <> @excludeRecordId)
+            """;
+        return await connection.ExecuteScalarAsync<long?>(
+            new CommandDefinition(sql, new { value, excludeRecordId }, transaction, cancellationToken: ct));
     }
 
     public async Task<bool> FieldValuesAreEncryptedAsync(AppTable table, AppField field, IDbTransaction? transaction = null, CancellationToken ct = default)

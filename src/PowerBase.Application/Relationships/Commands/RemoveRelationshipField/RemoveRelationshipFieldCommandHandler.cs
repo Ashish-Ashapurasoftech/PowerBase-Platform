@@ -48,6 +48,12 @@ public class RemoveRelationshipFieldCommandHandler
             {
                 ["field"] = ["The reference field can't be removed on its own — delete the relationship instead."],
             });
+        // A lookup of this relationship used as the reference field of another relationship is that one's reference field.
+        if (field.TypeCode == "Lookup" && FormulaTypeMap.ParseLookupSettings(field.Settings)?.UsedAsReferenceFid is not null)
+            throw new ValidationException(new Dictionary<string, string[]>
+            {
+                ["field"] = ["This lookup is the reference field of another relationship. Delete that relationship first."],
+            });
 
         var fieldTable = await _tableRepo.GetByIdAsync(field.AppTableId, ct);
         await PipelineDependencyGuard.EnsureFieldsNotUsedAsync(_pipelineRepo, fieldTable, new[] { field }, ct);
