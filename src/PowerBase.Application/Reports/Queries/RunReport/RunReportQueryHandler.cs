@@ -2398,6 +2398,19 @@ public class RunReportQueryHandler
             // segment), so an inexact/broken match here was silently breaking drilldown for any
             // numeric category field.
             var firstSubField = string.IsNullOrEmpty(group.Key.Item2) ? null : group.Key.Item2;
+
+            // "fid__rid:value" — a parent's Record ID# scoping a Reference (Report Link, embedded child report): an exact
+            // match on the stored column, never the display-key rewrite nor a "contains" (1 would also match 10, 11…).
+            if (firstSubField == ReferenceDisplayFilter.RecordIdSubField && field?.TypeCode == "Reference")
+            {
+                var ridNodes = group.Select(rf => rf.Value).Where(v => long.TryParse(v, out _))
+                    .Select(v => new FilterNode { Condition = new FilterCondition { FieldId = group.Key.FieldId, Operator = "eq", Value = v, ByRecordId = true } })
+                    .ToList();
+                if (ridNodes.Count == 0) continue;
+                runtimeNodes.Add(ridNodes.Count == 1 ? ridNodes[0] : new FilterNode { Group = new FilterGroup { Logic = "or", Nodes = ridNodes } });
+                continue;
+            }
+
             // A formula behaves like the stored type it returns (a number formula is matched exactly, a date
             // formula by day) — otherwise it would fall into "contains", an inexact substring match
             // (clicking 10 would also match 110).
