@@ -54,9 +54,8 @@ public sealed class QbRequireAuthAttribute : ActionFilterAttribute
 }
 
 /// <summary>
-/// Optional <c>QB-Realm-Hostname</c> check (user decision 2026-11-04: optional). When the header is present it must
-/// name the caller's tenant: either the slug itself or a hostname whose first label is the slug
-/// (e.g. slug "demo" accepts "demo" and "demo.quickbase.com"). When absent, the token's tenant is used.
+/// <c>QB-Realm-Hostname</c> is accepted and ignored (user decision 2026-12-08): the token's tenant is always used, so a
+/// caller ported from Quickbase can keep sending its Quickbase realm. <see cref="RealmMatches"/> is kept for reference only.
 /// </summary>
 [AttributeUsage(AttributeTargets.Class | AttributeTargets.Method)]
 public sealed class QbRealmHostnameAttribute : ActionFilterAttribute
@@ -65,25 +64,9 @@ public sealed class QbRealmHostnameAttribute : ActionFilterAttribute
 
     public QbRealmHostnameAttribute() => Order = -90;
 
-    public override async Task OnActionExecutionAsync(ActionExecutingContext context, ActionExecutionDelegate next)
-    {
-        var realm = context.HttpContext.Request.Headers[HEADER_NAME].FirstOrDefault();
-        if (!string.IsNullOrWhiteSpace(realm))
-        {
-            var identity = context.HttpContext.RequestServices.GetRequiredService<IQueryContext>();
-            if (identity.TenantId > 0)
-            {
-                var tenants = context.HttpContext.RequestServices.GetRequiredService<ITenantRepository>();
-                var tenant = await tenants.GetByIdAsync(identity.TenantId, context.HttpContext.RequestAborted);
-                if (!RealmMatches(realm, tenant.Slug))
-                {
-                    context.Result = QbRequireAuthAttribute.TokenInvalid(context.HttpContext);   // live realm: same as a bad token
-                    return;
-                }
-            }
-        }
-        await next();
-    }
+    // The header is optional and never rejects: the token alone decides the tenant, like every other PowerBase API.
+    // Callers ported from Quickbase keep sending their Quickbase realm (e.g. ysl.quickbase.com) unchanged.
+    public override Task OnActionExecutionAsync(ActionExecutingContext context, ActionExecutionDelegate next) => next();
 
     public static bool RealmMatches(string realm, string? slug)
     {
