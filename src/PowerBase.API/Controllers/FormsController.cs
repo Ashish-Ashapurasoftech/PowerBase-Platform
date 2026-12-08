@@ -134,12 +134,14 @@ public class FormsController : ControllerBase
         {
             EveryoneEditFormId = everyoneOverride?.EditFormId ?? forms.FirstOrDefault(f => f.IsDefault)?.Id ?? Guid.Empty,
             EveryoneAddFormId = everyoneOverride?.AddFormId ?? forms.FirstOrDefault(f => f.IsDefault)?.Id ?? Guid.Empty,
+            EveryoneViewFormId = everyoneOverride?.ViewFormId,
             Roles = roleOverrides.Select(o => new RoleFormOverrideResponse
             {
                 RoleId = o.RoleId!.Value,
                 RoleName = o.RoleName ?? "",
                 EditFormId = o.EditFormId,
-                AddFormId = o.AddFormId
+                AddFormId = o.AddFormId,
+                ViewFormId = o.ViewFormId
             }).ToList(),
             Forms = forms.Select(MapToListItem).ToList()
         };
@@ -155,9 +157,9 @@ public class FormsController : ControllerBase
     {
         var overrides = new List<RoleFormOverrideCommandDto>
         {
-            new RoleFormOverrideCommandDto(null, request.EveryoneEditFormId, request.EveryoneAddFormId)
+            new RoleFormOverrideCommandDto(null, request.EveryoneEditFormId, request.EveryoneAddFormId, request.EveryoneViewFormId)
         };
-        overrides.AddRange(request.RoleOverrides.Select(o => new RoleFormOverrideCommandDto(o.RoleId, o.EditFormId, o.AddFormId)));
+        overrides.AddRange(request.RoleOverrides.Select(o => new RoleFormOverrideCommandDto(o.RoleId, o.EditFormId, o.AddFormId, o.ViewFormId)));
 
         await _updateRoleFormOverridesHandler.HandleAsync(new UpdateRoleFormOverridesCommand(tableId, overrides), ct);
         return NoContent();

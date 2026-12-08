@@ -185,12 +185,14 @@ public class FormRepository : TenantRepositoryBase, IFormRepository
         SELECT
             r.PublicId AS RolePublicId,
             ef.PublicId AS EditFormPublicId,
-            af.PublicId AS AddFormPublicId
+            af.PublicId AS AddFormPublicId,
+            vf.PublicId AS ViewFormPublicId
         FROM meta.AppRoleTableFormOverride o
         JOIN meta.AppTable t ON t.Id = o.AppTableId
         LEFT JOIN meta.AppRole r ON r.Id = o.AppRoleId
         LEFT JOIN meta.Form ef ON ef.Id = o.EditFormId
         LEFT JOIN meta.Form af ON af.Id = o.AddFormId
+        LEFT JOIN meta.Form vf ON vf.Id = o.ViewFormId
         WHERE t.PublicId = @tablePublicId
           AND t.IsDeleted = 0
         """;
@@ -203,12 +205,13 @@ public class FormRepository : TenantRepositoryBase, IFormRepository
         """;
 
     private const string InsertRoleFormOverrideSql = """
-        INSERT INTO meta.AppRoleTableFormOverride (AppTableId, AppRoleId, EditFormId, AddFormId, CreatedBy)
+        INSERT INTO meta.AppRoleTableFormOverride (AppTableId, AppRoleId, EditFormId, AddFormId, ViewFormId, CreatedBy)
         VALUES (
             (SELECT Id FROM meta.AppTable WHERE PublicId = @tablePublicId AND IsDeleted = 0),
             CASE WHEN @rolePublicId IS NULL THEN NULL ELSE (SELECT Id FROM meta.AppRole WHERE PublicId = @rolePublicId AND IsDeleted = 0) END,
             CASE WHEN @editFormPublicId IS NULL THEN NULL ELSE (SELECT Id FROM meta.Form WHERE PublicId = @editFormPublicId AND IsDeleted = 0) END,
             CASE WHEN @addFormPublicId IS NULL THEN NULL ELSE (SELECT Id FROM meta.Form WHERE PublicId = @addFormPublicId AND IsDeleted = 0) END,
+            CASE WHEN @viewFormPublicId IS NULL THEN NULL ELSE (SELECT Id FROM meta.Form WHERE PublicId = @viewFormPublicId AND IsDeleted = 0) END,
             @createdBy
         )
         """;
@@ -1069,15 +1072,15 @@ public class FormRepository : TenantRepositoryBase, IFormRepository
             new CommandDefinition(GetQuickPeekFormSql, new { tablePublicId }, cancellationToken: ct));
     }
 
-    public async Task<IReadOnlyList<(Guid? RolePublicId, Guid? EditFormPublicId, Guid? AddFormPublicId)>> GetRoleFormOverridesAsync(Guid tablePublicId, CancellationToken ct = default)
+    public async Task<IReadOnlyList<(Guid? RolePublicId, Guid? EditFormPublicId, Guid? AddFormPublicId, Guid? ViewFormPublicId)>> GetRoleFormOverridesAsync(Guid tablePublicId, CancellationToken ct = default)
     {
         await using var connection = await ConnectionFactory.CreateAsync(ct);
-        var overrides = await connection.QueryAsync<(Guid? RolePublicId, Guid? EditFormPublicId, Guid? AddFormPublicId)>(
+        var overrides = await connection.QueryAsync<(Guid? RolePublicId, Guid? EditFormPublicId, Guid? AddFormPublicId, Guid? ViewFormPublicId)>(
             new CommandDefinition(GetRoleFormOverridesSql, new { tablePublicId }, cancellationToken: ct));
         return overrides.ToList();
     }
 
-    public async Task UpdateRoleFormOverridesAsync(Guid tablePublicId, IEnumerable<(Guid? RolePublicId, Guid? EditFormPublicId, Guid? AddFormPublicId)> overrides, CancellationToken ct = default)
+    public async Task UpdateRoleFormOverridesAsync(Guid tablePublicId, IEnumerable<(Guid? RolePublicId, Guid? EditFormPublicId, Guid? AddFormPublicId, Guid? ViewFormPublicId)> overrides, CancellationToken ct = default)
     {
         await using var connection = await ConnectionFactory.CreateAsync(ct);
         await connection.OpenAsync(ct);
@@ -1088,7 +1091,7 @@ public class FormRepository : TenantRepositoryBase, IFormRepository
             foreach (var o in overrides)
             {
                 await connection.ExecuteAsync(new CommandDefinition(InsertRoleFormOverrideSql,
-                    new { tablePublicId, rolePublicId = o.RolePublicId, editFormPublicId = o.EditFormPublicId, addFormPublicId = o.AddFormPublicId, createdBy = QueryContext.UserId },
+                    new { tablePublicId, rolePublicId = o.RolePublicId, editFormPublicId = o.EditFormPublicId, addFormPublicId = o.AddFormPublicId, viewFormPublicId = o.ViewFormPublicId, createdBy = QueryContext.UserId },
                     transaction: transaction, cancellationToken: ct));
             }
             await transaction.CommitAsync(ct);

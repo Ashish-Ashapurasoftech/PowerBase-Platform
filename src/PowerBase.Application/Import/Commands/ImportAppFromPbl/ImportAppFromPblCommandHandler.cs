@@ -2972,8 +2972,10 @@ public class ImportAppFromPblCommandHandler
         return result;
     }
 
-    /// <summary>Quickbase "role defaults": which form each role (or everyone) edits and adds with. Only matters where a table has more than one
-    /// form, so single-form tables are left alone. Everyone's edit form also becomes the table's default form.</summary>
+    /// <summary>Quickbase "role defaults": which form each role (or everyone) views, edits and adds with. Only matters where a table has more
+    /// than one form, so single-form tables are left alone. Everyone's edit form also becomes the table's default form. A role whose View form
+    /// is "Default" follows the Everyone row, so it is given Everyone's view form (or, without one, Everyone's edit form) rather than left to
+    /// view with its own edit form.</summary>
     private async Task ApplyFormRoleDefaultsAsync(
         PblDocument document, Dictionary<string, CreatedFormLayout> createdFormLayouts, Dictionary<string, string> tableNameByRef,
         Dictionary<string, AppTable> tableByName, Dictionary<string, Guid> roleIdsByRef, List<ImportSkippedItem> skipped, CancellationToken ct)
@@ -2989,7 +2991,10 @@ public class ImportAppFromPblCommandHandler
 
             Guid? FormId(string? formRef) => formRef is not null && createdFormLayouts.TryGetValue(formRef, out var layout) ? layout.FormPublicId : null;
 
-            var overrides = new List<(Guid? RolePublicId, Guid? EditFormPublicId, Guid? AddFormPublicId)>();
+            var everyone = group.FirstOrDefault(d => d.RoleRef is null);
+            var everyoneView = everyone is null ? null : FormId(everyone.ViewFormRef) ?? FormId(everyone.EditFormRef);
+
+            var overrides = new List<(Guid? RolePublicId, Guid? EditFormPublicId, Guid? AddFormPublicId, Guid? ViewFormPublicId)>();
             foreach (var d in group)
             {
                 Guid? roleId = null;
@@ -3004,8 +3009,10 @@ public class ImportAppFromPblCommandHandler
                 }
                 var edit = FormId(d.EditFormRef);
                 var add = FormId(d.AddFormRef);
-                if (edit is null && add is null) continue;
-                overrides.Add((roleId, edit, add));
+                var view = FormId(d.ViewFormRef);
+                if (edit is null && add is null && view is null) continue;
+                if (view is null && roleId is not null) view = everyoneView;
+                overrides.Add((roleId, edit, add, view));
             }
 
             try

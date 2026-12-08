@@ -160,7 +160,8 @@ public class ImportFixPlanMappingTests
                   Properties:
                     RoleDefaults:
                       Everyone:
-                        ViewForm: Default
+                        ViewForm: !Ref
+                          FormV2: $FormV2_Short
                         EditForm: !Ref
                           FormV2: $FormV2_Main
                         AddForm: !Ref
@@ -192,6 +193,16 @@ public class ImportFixPlanMappingTests
         var clerk = defaults.Single(d => d.RoleRef == "$Role_Clerk");
         clerk.EditFormRef.Should().Be("$Table_Files::$FormV2_Short");
         clerk.AddFormRef.Should().BeNull();
+    }
+
+    [Fact]
+    public void FormRoleDefaults_ViewForm_IsCarried()
+    {
+        var result = QblToPblConverter.Convert(QblSerializer.Deserialize(TwoFormsApp));
+
+        var defaults = result.Document.FormRoleDefaults;
+        defaults.Single(d => d.RoleRef is null).ViewFormRef.Should().Be("$Table_Files::$FormV2_Short");
+        defaults.Single(d => d.RoleRef == "$Role_Clerk").ViewFormRef.Should().BeNull();
     }
 
     private const string CommentedIdApp = """

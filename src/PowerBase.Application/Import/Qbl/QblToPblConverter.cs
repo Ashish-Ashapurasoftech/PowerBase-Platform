@@ -2884,7 +2884,7 @@ public static class QblToPblConverter
     /// imported) and a <c>Resources</c> child holding the actual form nodes. Only
     /// <c>QB::FormV2</c> nodes are returned — the legacy <c>QB::Form</c> representation
     /// (confirmed to describe the same form, just older) is intentionally skipped.</summary>
-    /// <summary>The table's <c>Forms.Properties.RoleDefaults</c>: for Everyone and for each role, the form to edit and to add with. "Default" and
+    /// <summary>The table's <c>Forms.Properties.RoleDefaults</c>: for Everyone and for each role, the form to view, edit and add with. "Default" and
     /// "UseRoleSettings" are not choices and are left out.</summary>
     private static IEnumerable<PblFormRoleDefault> ConvertFormRoleDefaults(QblResourceNode tableNode, string tableRef)
     {
@@ -2899,13 +2899,15 @@ public static class QblToPblConverter
             string? FormRef(string key) => choice.GetValueOrDefault(key) is QblRef r && r["FormV2"] is { } formRef ? Qualify(tableRef, formRef) : null;
             var edit = FormRef("EditForm");
             var add = FormRef("AddForm");
-            if (edit is null && add is null) continue;
+            var view = FormRef("ViewForm");
+            if (edit is null && add is null && view is null) continue;
             yield return new PblFormRoleDefault
             {
                 TableRef = tableRef,
                 RoleRef = string.Equals(roleKey, "Everyone", StringComparison.Ordinal) ? null : roleKey,
                 EditFormRef = edit,
                 AddFormRef = add,
+                ViewFormRef = view,
             };
         }
     }
@@ -4463,6 +4465,15 @@ public static class QblToPblConverter
                 }
             }
             return messageAction;
+        }
+
+        // "Set field to another field's live value" where Quickbase lost that field (Value: !BadRef "Referenced field was deleted"):
+        // the action is broken in Quickbase and copies nothing. Read as a plain value it came out empty and became "Clear value",
+        // which wiped the target every time the rule ran.
+        if (isChangeValue && actionNode.Properties.TryGetValue("Value", out var rawLostValue) && rawLostValue is QblBadRef)
+        {
+            issues.Add(Warning("QBL_FORM_RULE_ACTION_VALUE_UNRESOLVABLE", $"Form rule '{ruleName}' action copies a field that was deleted in Quickbase; skipped.", ruleRef));
+            return null;
         }
 
         // "Set field to another field's live value" — PowerBase copies it at run time.
