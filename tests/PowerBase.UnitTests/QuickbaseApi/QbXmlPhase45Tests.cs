@@ -16,7 +16,7 @@ public class QbXmlPhase45Tests
     {
         QbXmlUserActions.AccessLevel(Role("Administrator")).Should().Be((1, "Administrator"));
         QbXmlUserActions.AccessLevel(Role("Manager", "roles:manage")).Should().Be((1, "Administrator"));
-        QbXmlUserActions.AccessLevel(Role("Lead", "users:invite")).Should().Be((2, "Basic Access with Sharing"));
+        QbXmlUserActions.AccessLevel(Role("Lead", "users:invite")).Should().Be((2, "Basic Access with Share"));
         QbXmlUserActions.AccessLevel(Role("Viewer")).Should().Be((3, "Basic Access"));
         QbXmlUserActions.AccessLevel(null).Should().Be((3, "Basic Access"));
     }
