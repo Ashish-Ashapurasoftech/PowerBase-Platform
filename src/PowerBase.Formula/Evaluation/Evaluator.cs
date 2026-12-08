@@ -113,7 +113,7 @@ internal sealed class Evaluator
         switch (b.Op)
         {
             case BinaryOp.Concat:
-                return FormulaValue.Text(ValueConvert.ToTextString(l, opt) + ValueConvert.ToTextString(r, opt));
+                return FormulaValue.Text(ValueConvert.ToTextString(l, opt.TimeZone, opt.DateFormat) + ValueConvert.ToTextString(r, opt.TimeZone, opt.DateFormat));
             case BinaryOp.Add:
             case BinaryOp.Subtract:
             case BinaryOp.Multiply:
@@ -257,7 +257,7 @@ internal sealed class Evaluator
         if (idValue.IsNull) return FormulaValue.Null(FormulaType.Null);
 
         if (!FieldValueCall.TryGetFieldNumber(idValue, out var fid))
-            throw new FormulaEvaluationException($"{FieldValueCall.Name}: {ValueConvert.ToTextString(idValue)} isn't a field ID (use a number like 14 or text like \"fid_14\").");
+            throw new FormulaEvaluationException($"{FieldValueCall.Name}: {ValueConvert.ToTextString(idValue, TimeZoneInfo.Utc)} isn't a field ID (use a number like 14 or text like \"fid_14\").");
 
         if (opt.FieldTypes is null) return FormulaValue.Null(FormulaType.Null); // this host can't resolve a field named at run time
 

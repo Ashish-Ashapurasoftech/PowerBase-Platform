@@ -21,13 +21,16 @@ internal static class PipelineCreateRecordRules
     {
         // A Snapshot field is filled by the system when the record is created; a step may not map a value into it.
         SnapshotWriteGuard.EnsureNotSuppliedOnCreate(fields, values);
+        TimeZoneInfo? appZone = null;   // read once, and only when a Date default needs "today"
         foreach (var field in fields)
         {
             if (field.IsSystem || field.IsDeleted || !field.Fid.HasValue || PhysicalNaming.IsComputedTypeCode(field.TypeCode)) continue;
             if (SnapshotWriteGuard.IsReadOnlySnapshot(field)) continue;
             if (values.ContainsKey(field.Fid.Value)) continue;
             if (string.IsNullOrWhiteSpace(field.DefaultValue)) continue;
-            var (apply, value) = await ResolveDefaultAsync(field, currentUserId, services, ct);
+            if (field.TypeCode == "Date" && appZone is null && services.GetService<IAppRepository>() is { } apps)
+                appZone = AppTimeZone.ResolveOrUtc((await apps.GetByIdAsync(table.AppId, ct)).TimeZoneId);
+            var (apply, value) = await ResolveDefaultAsync(field, currentUserId, services, appZone, ct);
             if (apply) values[field.Fid.Value] = value;
         }
 
@@ -43,6 +46,12 @@ internal static class PipelineCreateRecordRules
         IServiceProvider services, System.Data.IDbTransaction? transaction, CancellationToken ct)
         => await ValidateAsync(table, fields, values, records, tables, fieldRepo, services, transaction,
             await GetDateFormatAsync(table, services, ct), isDuplicate: null, ct);
+
+    /// <summary>The app's time zone (UTC when the app or its repository is not available): a zone-less Date &amp; Time a step writes is this zone's wall clock.</summary>
+    public static async Task<TimeZoneInfo> GetAppZoneAsync(AppTable table, IServiceProvider services, CancellationToken ct)
+        => services.GetService<IAppRepository>() is { } apps
+            ? AppTimeZone.ResolveOrUtc((await apps.GetByIdAsync(table.AppId, ct)).TimeZoneId)
+            : TimeZoneInfo.Utc;
 
     /// <summary>The app's Date Formatting, which the format check reads. A caller validating many records of one table looks it up once.</summary>
     public static async Task<string?> GetDateFormatAsync(AppTable table, IServiceProvider services, CancellationToken ct)
@@ -65,7 +74,8 @@ internal static class PipelineCreateRecordRules
             await CustomDataRuleValidator.ValidateAsync(table, fields, values, tables, fieldRepo, records, engine, ct);
     }
 
-    private static async Task<(bool Apply, object? Value)> ResolveDefaultAsync(AppField field, long currentUserId, IServiceProvider services, CancellationToken ct)
+    private static async Task<(bool Apply, object? Value)> ResolveDefaultAsync(
+        AppField field, long currentUserId, IServiceProvider services, TimeZoneInfo? appZone, CancellationToken ct)
     {
         var raw = field.DefaultValue!;
         switch (field.TypeCode)
@@ -73,9 +83,10 @@ internal static class PipelineCreateRecordRules
             case "Boolean":
                 return (true, string.Equals(raw, "true", StringComparison.OrdinalIgnoreCase));
             // powerflowextraRd: a Date field's "true" default is "today" (Quickbase DefaultIsToday) and a Date / Time field's is "now"
-            // (DefaultIsNow); the record form fills it in the browser, a PowerFlow fills it here, in UTC as Quickbase Pipelines does.
+            // (DefaultIsNow); the record form fills it in the browser, a PowerFlow fills it here. "Today" is the app zone's date (UTC when the
+            // app has none); "now" is the instant.
             case "Date" when string.Equals(raw, "true", StringComparison.OrdinalIgnoreCase):
-                return (true, DateTime.UtcNow.Date);
+                return (true, appZone is null ? DateTime.UtcNow.Date : AppTimeZone.LocalToday(appZone));
             case "DateTime" when string.Equals(raw, "true", StringComparison.OrdinalIgnoreCase):
                 return (true, DateTime.UtcNow);
             case "NumericRange":

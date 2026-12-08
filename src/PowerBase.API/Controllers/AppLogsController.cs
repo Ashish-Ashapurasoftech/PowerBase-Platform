@@ -38,7 +38,7 @@ public class AppLogsController : ControllerBase
             return BadRequest("Date range cannot exceed 15 days.");
 
         var (items, total, currentPage, size) = await _handler.ListAsync(new ListAppLogsQuery(
-            appId, from, to?.Date.AddDays(1).AddTicks(-1), email, entityType, action, tableId, recordNumber, page, pageSize), ct);
+            appId, from, to, email, entityType, action, tableId, recordNumber, page, pageSize), ct);
         return Ok(new ApiListResponse<AppLogResponse>(items.Select(e => AppLogResponse.From(e, withDetails: false)).ToList(), total, currentPage, size));
     }
 

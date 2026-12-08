@@ -194,7 +194,7 @@ public sealed class QbXmlUserActions
         var details = (await _roles.ListDetailsByAppIdAsync(await _apps.GetIdByPublicIdAsync(appId, ct), ct)).ToDictionary(r => r.PublicId);
         var numbers = await Common.QbRoleNumbers.ForAppAsync(_roles, await _apps.GetIdByPublicIdAsync(appId, ct), ct);
 
-        var zone = Common.QbTimeZone.OfApp((await _apps.GetByPublicIdAsync(appId, ct)).Formatting);
+        var zone = Common.QbTimeZone.ForApp(await _apps.GetByPublicIdAsync(appId, ct));
         var users = new XElement("users");
         foreach (var group in rows.Where(r => !r.IsFromGroup).GroupBy(r => r.UserPublicId))
         {

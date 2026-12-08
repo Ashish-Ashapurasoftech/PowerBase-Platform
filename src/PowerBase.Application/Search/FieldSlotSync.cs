@@ -202,7 +202,26 @@ public static class FieldSlotSync
 /// </summary>
 public static class SearchWideMigration
 {
-    public const int PageSize = 500;
+    /// <summary>Records per page of a table-wide read done by the admin backfill, and by a paging message queued before pages were read by
+    /// id (those continue by position, which only means the same thing with the size they were queued with).</summary>
+    public const int BackfillPageSize = 500;
+
+    /// <summary>Default records per page of a field job or table move. A page rewrites every record in full, so a smaller page is only a few
+    /// seconds of work: a long batch of them does not outlive its message locks, and a job's progress moves often enough for the relay to
+    /// see it is alive.</summary>
+    public const int DefaultPageSize = 100;
+
+    private static int _pageSize = DefaultPageSize;
+
+    /// <summary>Records per page of a field job or table move (<c>Search:Indexer:PageSize</c>). Each page's read and the check "was it a full
+    /// page, so is there another" use the same value, so changing it never skips or repeats a record: a message carries the id it
+    /// continues after, not a page number.</summary>
+    public static int PageSize => Volatile.Read(ref _pageSize);
+
+    /// <summary>Sets <see cref="PageSize"/> once at start-up. Values outside 10..500 are brought into that range.</summary>
+    public static void ConfigurePageSize(int size) => Volatile.Write(ref _pageSize, ClampPageSize(size));
+
+    public static int ClampPageSize(int size) => Math.Clamp(size, 10, BackfillPageSize);
 
     /// <summary>Starts the copy if the table has more eligible fields than the shared index takes and has not been moved. Returns whether it started one.</summary>
     public static async Task<bool> StartIfNeededAsync(

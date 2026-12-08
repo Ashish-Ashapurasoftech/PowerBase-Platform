@@ -42,7 +42,7 @@ public sealed class StartImportRunHandler(
         var source = isFile ? null : await tables.GetByIdAsync(def.SourceTableId ?? 0, ct);
         var config = ImportConfigMapper.ToConfig(def, source?.PublicId ?? Guid.Empty);
         if (notifyOverride is not null) config.NotifyEmails = ImportNotify.Normalize(notifyOverride);
-        // The browser's own time zone, so a Date and Time column shows as written (see ImportDefinitionConfig.RunTimeZone); a run with no browser (a schedule, the API) has none.
+        // The browser's own time zone is noted on the run but no longer decides how a Date and Time column is read: that is the mapping's zone, else the app's.
         if (ImportDateFormats.ZoneOf(clientTimeZone) is not null) config.RunTimeZone = clientTimeZone!.Trim();
         // A scheduled run of an import that only reads what changed since its last finished run says from when (nothing, and so everything, for the first run or
         // after an edit). A run somebody starts by hand always reads every record: they asked for it now.
@@ -243,7 +243,7 @@ public sealed class CancelImportRunHandler(IAppAccessService access, IImportRunR
 
 /// <summary>The current user's runs that are active, and those that finished since they last asked: one small query that lets the
 /// app tell them a run finished wherever they are in it, and stop asking once nothing is active.</summary>
-public sealed class ListMyImportRunsHandler(IImportRunRepository runs, IQueryContext user)
+public sealed class ListMyImportRunsHandler(IImportRunRepository runs, IQueryContext user, IMetadataCache? cache = null)
 {
     private const int Take = 20;
     private static readonly TimeSpan MaxLookBack = TimeSpan.FromHours(1);
@@ -253,7 +253,42 @@ public sealed class ListMyImportRunsHandler(IImportRunRepository runs, IQueryCon
         // A browser that was closed for a day should not announce yesterday's runs: look back an hour at most.
         var floor = DateTime.UtcNow - MaxLookBack;
         DateTime? since = completedSince is { } requested ? (requested > floor ? requested : floor) : null;
+
+        // Every page load asks, and almost every user has no run at all: that answer is kept. As soon as the user has a run
+        // (active or finished within the hour) every question goes to the database, exactly as before, so progress and the
+        // "finished" notice are never delayed.
+        if (cache is not null && await QuietAnswerAsync(cache, ct) is { } quiet) return quiet;
+
         var (serverTime, list) = await runs.ListForUserAsync(user.UserId, since, Take, ct);
         return new ImportRunNotices(serverTime, list);
     }
+
+    /// <summary>"Nothing active, nothing finished within the look-back" for this user, or null when they have a run (or the cache
+    /// has nothing to say). The entry is dropped by <c>IImportRunRepository.CreateAsync</c> before a run is created, so the next ask
+    /// sees the new run; one that exists when the entry is read makes it "has runs", which is never trusted to be empty.</summary>
+    private async Task<ImportRunNotices?> QuietAnswerAsync(IMetadataCache metadata, CancellationToken ct)
+    {
+        var beacon = await metadata.GetOrAddAsync(user.TenantId, MetadataCacheGroups.ImportRuns, $"beacon:{user.UserId}", async () =>
+        {
+            var (serverTime, list) = await runs.ListForUserAsync(user.UserId, DateTime.UtcNow - MaxLookBack, Take, ct);
+            return new ImportRunBeacon { AnyRuns = list.Count > 0, DatabaseTime = serverTime, ReadAtUtc = DateTime.UtcNow };
+        });
+        if (beacon.AnyRuns) return null;
+
+        // The client sends this clock back as "finished since": keep it the DATABASE's clock (run completion times are stamped by the
+        // database), moved on by the time that passed here since it was read. Never ahead of the truth: a clock that is early only
+        // widens the next question, and the client ignores a run it has already announced.
+        var elapsed = DateTime.UtcNow - beacon.ReadAtUtc;
+        if (elapsed < TimeSpan.Zero) elapsed = TimeSpan.Zero;
+        return new ImportRunNotices(beacon.DatabaseTime + elapsed, Array.Empty<ImportRunNotice>());
+    }
+}
+
+/// <summary>What the cache keeps for <c>import-runs/mine</c>: whether the user had any run to tell about when it was read, and the
+/// database clock at that moment.</summary>
+public sealed class ImportRunBeacon
+{
+    public bool AnyRuns { get; set; }
+    public DateTime DatabaseTime { get; set; }
+    public DateTime ReadAtUtc { get; set; }
 }

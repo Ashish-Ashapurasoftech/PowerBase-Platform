@@ -75,6 +75,43 @@ public static class MigrationRunner
         return applied;
     }
 
+    /// <summary>
+    /// Read-only: reports which scripts in <paramref name="migrationsFolder"/> have not been applied to the
+    /// database behind <paramref name="connectionString"/>. Never creates <c>dbo._migrations</c> and never
+    /// runs a script, so it is safe to point at any environment.
+    /// </summary>
+    public static async Task<MigrationStatus> GetStatusAsync(
+        string connectionString,
+        string migrationsFolder,
+        CancellationToken ct = default,
+        int commandTimeoutSeconds = 30)
+    {
+        var scriptNames = Directory
+            .GetFiles(migrationsFolder, "*.sql")
+            .Select(f => Path.GetFileName(f))
+            .ToList();
+
+        await using var connection = new SqlConnection(connectionString);
+        await connection.OpenAsync(ct);
+
+        await using var exists = new SqlCommand(
+            "SELECT CASE WHEN EXISTS (SELECT 1 FROM sys.tables WHERE name = '_migrations' AND schema_id = SCHEMA_ID('dbo')) THEN 1 ELSE 0 END",
+            connection) { CommandTimeout = commandTimeoutSeconds };
+        var trackingTableExists = (int)(await exists.ExecuteScalarAsync(ct))! == 1;
+
+        var applied = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (trackingTableExists)
+        {
+            await using var read = new SqlCommand("SELECT ScriptName FROM dbo._migrations", connection)
+            { CommandTimeout = commandTimeoutSeconds };
+            await using var reader = await read.ExecuteReaderAsync(ct);
+            while (await reader.ReadAsync(ct))
+                applied.Add(reader.GetString(0));
+        }
+
+        return MigrationStatus.Compute(scriptNames, applied, trackingTableExists);
+    }
+
     private static async Task EnsureMigrationsTableAsync(SqlConnection connection, int commandTimeout, CancellationToken ct)
     {
         await using var cmd = new SqlCommand(EnsureTableSql, connection) { CommandTimeout = commandTimeout };

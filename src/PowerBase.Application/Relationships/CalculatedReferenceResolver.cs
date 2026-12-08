@@ -29,11 +29,30 @@ public static class CalculatedReferenceResolver
         {
             if (f.TypeCode != "Reference" || !f.Fid.HasValue) continue;
             var s = FormulaTypeMap.ParseReferenceSettings(f.Settings);
-            if (s is null || string.IsNullOrWhiteSpace(s.FormulaExpression) || s.ParentTableId is null) continue;
+            if (!IsCalculated(s) || s!.ParentTableId is null) continue;
             (found ??= []).Add((f, s));
         }
         return found ?? (IReadOnlyList<(AppField, ReferenceSettings)>)[];
     }
+
+    /// <summary>True for a calculated Reference's settings: its parent is worked out from a formula
+    /// (<see cref="ReferenceSettings.FormulaExpression"/>) or from a child Lookup's value (<see cref="ReferenceSettings.SourceLookupFid"/>).</summary>
+    public static bool IsCalculated(ReferenceSettings? settings) =>
+        settings is not null && (!string.IsNullOrWhiteSpace(settings.FormulaExpression) || settings.SourceLookupFid is not null);
+
+    /// <summary>True when <paramref name="field"/> is a calculated Reference (see <see cref="IsCalculated(ReferenceSettings?)"/>).</summary>
+    public static bool IsCalculatedField(AppField? field) =>
+        field?.TypeCode == "Reference" && IsCalculated(FormulaTypeMap.ParseReferenceSettings(field.Settings));
+
+    /// <summary>The Lookup a Lookup-made calculated Reference reads, when it still exists and pulls through a stored Reference.</summary>
+    private static AppField? SourceLookupOf(ReferenceSettings settings, IReadOnlyList<AppField> fields) =>
+        settings.SourceLookupFid is int fid ? fields.FirstOrDefault(f => f.Fid == fid && f.TypeCode == "Lookup" && !f.IsDeleted) : null;
+
+    /// <summary>Whether a write of <paramref name="writtenFids"/> can change the Lookup's value: it sets the Reference the Lookup
+    /// pulls through (or the Lookup itself, which a client may send and which is then ignored).</summary>
+    private static bool LookupInputWritten(AppField lookup, IReadOnlyCollection<long> writtenFids) =>
+        writtenFids.Contains(lookup.Fid!.Value)
+        || (FormulaTypeMap.ParseLookupSettings(lookup.Settings)?.ReferenceFid is int refFid && writtenFids.Contains(refFid));
 
     /// <summary>The submitted values without those for calculated References: a user, form or API call cannot choose the
     /// parent of a calculated Reference, so what they send for it is dropped before the write is checked.</summary>
@@ -64,6 +83,7 @@ public static class CalculatedReferenceResolver
         FormulaEngine engine,
         CancellationToken ct,
         ReferenceFilterUsers? users = null,
+        TimeZoneInfo? timeZone = null,
         string? dateFormat = null)
     {
         var result = new Dictionary<long, object?>();
@@ -74,26 +94,45 @@ public static class CalculatedReferenceResolver
         var aliasSchema = await AppTableAliasSchema.BuildAsync(tableRepo, table.AppId, ct);
         var crossTable = new CrossTableQueryContext(tableRepo, fieldRepo, recordRepo, table);
         var context = new CrossTableRecordContext(new StructuredValueContext(new ValuesRecordContext(values), fields), crossTable);
-        var options = new EvaluationOptions { TableId = table.PublicId.ToString(), UtcNow = DateTime.UtcNow, DateFormat = dateFormat };
+        var options = new EvaluationOptions { TableId = table.PublicId.ToString(), UtcNow = DateTime.UtcNow, TimeZone = timeZone ?? TimeZoneInfo.Utc, DateFormat = dateFormat };
 
         foreach (var (field, settings) in calculated)
         {
             var fid = (long)field.Fid!.Value;
-            var expected = FormulaTypeMap.ParseExpected(settings.FormulaResultType) ?? FormulaType.Text;
-            var compiled = engine.Compile(settings.FormulaExpression!, schema, expected, aliasSchema);
-            if (compiled.HasErrors) continue;
-
-            if (writtenFids is not null
-                && !compiled.UsesDynamicFieldReference
-                && !compiled.ReferencedFieldIds.Any(writtenFids.Contains)
-                && !ControllingFieldWritten(settings, fields, writtenFids))
-                continue;
-
             string? keyText;
-            try { keyText = KeyText(FormulaRawValue.ToRaw(engine.Evaluate(compiled, context, options))); }
-            catch (FormulaEvaluationException) { continue; }
+            if (settings.SourceLookupFid is not null)
+            {
+                // Made from a Lookup: the key is the Lookup's value — the source field on the parent its own Reference points at.
+                if (SourceLookupOf(settings, fields) is not { } lookup) continue;
+                if (writtenFids is not null && !LookupInputWritten(lookup, writtenFids) && !ControllingFieldWritten(settings, fields, writtenFids))
+                    continue;
+                var lookupValue = await LookupValueAsync(lookup, fields, values, tableRepo, fieldRepo, recordRepo, null, ct);
+                if (!lookupValue.Known) continue;
+                keyText = KeyText(lookupValue.Value);
+            }
+            else
+            {
+                var expected = FormulaTypeMap.ParseExpected(settings.FormulaResultType) ?? FormulaType.Text;
+                var compiled = engine.Compile(settings.FormulaExpression!, schema, expected, aliasSchema);
+                if (compiled.HasErrors) continue;
 
-            if (string.IsNullOrWhiteSpace(keyText)) { result[fid] = null; continue; }
+                if (writtenFids is not null
+                    && !compiled.UsesDynamicFieldReference
+                    && !compiled.ReferencedFieldIds.Any(writtenFids.Contains)
+                    && !ControllingFieldWritten(settings, fields, writtenFids))
+                    continue;
+
+                try { keyText = KeyText(FormulaRawValue.ToRaw(engine.Evaluate(compiled, context, options))); }
+                catch (FormulaEvaluationException) { continue; }
+            }
+
+            var originalFid = OriginalFieldOf(settings, fields)?.Fid;
+            if (string.IsNullOrWhiteSpace(keyText))
+            {
+                result[fid] = null;
+                if (originalFid is int blankOriginal) result[blankOriginal] = null;
+                continue;
+            }
 
             var parent = await tableRepo.GetByIdAsync(settings.ParentTableId!.Value, ct);
             var rel = settings.RelationshipId is long relId && relRepo is not null ? await relRepo.GetByIdAsync(relId, ct) : null;
@@ -106,6 +145,9 @@ public static class CalculatedReferenceResolver
                     parentId = null;
             }
             result[fid] = parentId;
+            // No parent: the formula's value is kept in the hidden "(original)" field, so the grid shows it (as Quickbase shows the
+            // formula's value) and the re-link job can link the record once a parent with that key is added.
+            if (originalFid is int o) result[o] = parentId is null ? keyText : null;
         }
         return result;
     }
@@ -180,8 +222,7 @@ public static class CalculatedReferenceResolver
 
     private static readonly IReadOnlyDictionary<long, object?> NoOverrides = new Dictionary<long, object?>();
 
-    private static bool IsCalculated(AppField field) =>
-        field.TypeCode == "Reference" && !string.IsNullOrWhiteSpace(FormulaTypeMap.ParseReferenceSettings(field.Settings)?.FormulaExpression);
+    private static bool IsCalculated(AppField field) => IsCalculatedField(field);
 
     /// <summary>True when a write sets one of the filter's controlling fields (or, for a controlling Lookup, the Reference
     /// it pulls through): the parent must be judged again even when the formula's result doesn't change.</summary>
@@ -244,13 +285,25 @@ public static class CalculatedReferenceResolver
         FormulaEngine engine,
         CancellationToken ct,
         ReferenceFilterUsers? users = null,
+        Dictionary<long, string>? keyTextByRow = null,
+        TimeZoneInfo? timeZone = null,
         string? dateFormat = null)
     {
         var parentIdByRow = new Dictionary<long, long?>(rows.Count);
-        var expected = FormulaTypeMap.ParseExpected(settings.FormulaResultType) ?? FormulaType.Text;
-        var aliasSchema = await AppTableAliasSchema.BuildAsync(tableRepo, table.AppId, ct);
-        var compiled = engine.Compile(settings.FormulaExpression!, new AppFieldSchema(fields), expected, aliasSchema);
-        if (compiled.HasErrors) return parentIdByRow;
+        // Made from a Lookup: each row's key is the Lookup's value (read once per parent of the Lookup's own Reference).
+        var lookup = settings.SourceLookupFid is not null ? SourceLookupOf(settings, fields) : null;
+        if (settings.SourceLookupFid is not null && lookup is null) return parentIdByRow;
+        var lookupRefFid = lookup is null ? null : FormulaTypeMap.ParseLookupSettings(lookup.Settings)?.ReferenceFid;
+        var lookupRefField = lookupRefFid is int lrf ? fields.FirstOrDefault(f => f.Fid == lrf) : null;
+        var lookupValues = new Dictionary<string, (bool Known, object? Value)>();
+        CompiledFormula? compiled = null;
+        if (lookup is null)
+        {
+            var expected = FormulaTypeMap.ParseExpected(settings.FormulaResultType) ?? FormulaType.Text;
+            var aliasSchema = await AppTableAliasSchema.BuildAsync(tableRepo, table.AppId, ct);
+            compiled = engine.Compile(settings.FormulaExpression!, new AppFieldSchema(fields), expected, aliasSchema);
+            if (compiled.HasErrors) return parentIdByRow;
+        }
 
         var parent = await tableRepo.GetByIdAsync(settings.ParentTableId!.Value, ct);
         var rel = settings.RelationshipId is long relId && relRepo is not null ? await relRepo.GetByIdAsync(relId, ct) : null;
@@ -259,7 +312,7 @@ public static class CalculatedReferenceResolver
 
         var fidToColumn = fields.Where(f => f.Fid.HasValue).ToDictionary(f => (long)f.Fid!.Value, f => PhysicalNaming.GetPhysicalColumnName(f));
         var crossTable = new CrossTableQueryContext(tableRepo, fieldRepo, recordRepo, table);
-        var options = new EvaluationOptions { TableId = table.PublicId.ToString(), UtcNow = DateTime.UtcNow, DateFormat = dateFormat };
+        var options = new EvaluationOptions { TableId = table.PublicId.ToString(), UtcNow = DateTime.UtcNow, TimeZone = timeZone ?? TimeZoneInfo.Utc, DateFormat = dateFormat };
 
         // Each row's key (typed for the parent's key column), then one lookup per batch of distinct keys.
         var typedKeyByRow = new Dictionary<long, object>();
@@ -269,14 +322,27 @@ public static class CalculatedReferenceResolver
             var rowId = Convert.ToInt64(idValue);
             parentIdByRow[rowId] = null;
 
-            var context = new CrossTableRecordContext(new StructuredValueContext(new RowRecordContext(row, fidToColumn), fields), crossTable);
             string? keyText;
-            try { keyText = KeyText(FormulaRawValue.ToRaw(engine.Evaluate(compiled, context, options))); }
-            catch (FormulaEvaluationException) { continue; }
+            if (lookup is not null)
+            {
+                if (lookupRefField is null) continue;
+                var refValue = row.TryGetValue(PhysicalNaming.GetPhysicalColumnName(lookupRefField), out var rv) && rv is not DBNull ? rv : null;
+                var lookupValue = await LookupValueAsync(lookup, fields, new Dictionary<long, object?> { [lookupRefFid!.Value] = refValue },
+                    tableRepo, fieldRepo, recordRepo, lookupValues, ct);
+                if (!lookupValue.Known) continue;
+                keyText = KeyText(lookupValue.Value);
+            }
+            else
+            {
+                var context = new CrossTableRecordContext(new StructuredValueContext(new RowRecordContext(row, fidToColumn), fields), crossTable);
+                try { keyText = KeyText(FormulaRawValue.ToRaw(engine.Evaluate(compiled!, context, options))); }
+                catch (FormulaEvaluationException) { continue; }
+            }
+            if (keyTextByRow is not null && !string.IsNullOrWhiteSpace(keyText)) keyTextByRow[rowId] = keyText;
             if (KeyFieldResolver.ConvertToColumnType(key, keyText) is { } typed) typedKeyByRow[rowId] = typed;
         }
 
-        var parentIdByKey = new Dictionary<object, long>();
+        var parentIdByKey = new Dictionary<object, long>(KeyValueComparer.Instance);
         foreach (var batch in typedKeyByRow.Values.Distinct().Chunk(1000))
             foreach (var (typedKey, parentId) in await recordRepo.GetIdsByColumnValuesAsync(parent, KeyFieldResolver.ColumnName(key), batch, ct))
                 parentIdByKey.TryAdd(typedKey, parentId);
@@ -345,7 +411,12 @@ public static class CalculatedReferenceResolver
         foreach (var (field, settings) in calculated)
         {
             var fid = (long)field.Fid!.Value;
-            if (writtenFids is not null && !writtenFids.Contains(fid))
+            if (writtenFids is not null && !writtenFids.Contains(fid) && settings.SourceLookupFid is not null)
+            {
+                if (SourceLookupOf(settings, fields) is not { } lookup
+                    || (!LookupInputWritten(lookup, writtenFids) && !ControllingFieldWritten(settings, fields, writtenFids))) continue;
+            }
+            else if (writtenFids is not null && !writtenFids.Contains(fid))
             {
                 var expected = FormulaTypeMap.ParseExpected(settings.FormulaResultType) ?? FormulaType.Text;
                 var compiled = engine.Compile(settings.FormulaExpression!, schema, expected, aliasSchema);
@@ -359,9 +430,11 @@ public static class CalculatedReferenceResolver
             {
                 var rows = await recordRepo.GetRowsByIdsAsync(table, fields, chunk, ct);
                 if (rows.Count == 0) continue;
+                var keyTexts = new Dictionary<long, string>();
                 var parentIdByRow = await ResolveRowsAsync(table, fields, settings, rows.Values.ToList(),
-                    tableRepo, fieldRepo, recordRepo, relRepo, engine, ct, users, dateFormat);
+                    tableRepo, fieldRepo, recordRepo, relRepo, engine, ct, users, keyTexts, dateFormat: dateFormat);
                 changed += await recordRepo.SetReferenceColumnAsync(table, field, parentIdByRow, ct);
+                await WriteOriginalsAsync(table, OriginalFieldOf(settings, fields), parentIdByRow, keyTexts, recordRepo, ct);
             }
             if (changed > 0)
                 await PowerBase.Application.Search.SearchFieldReindex.RequestAsync(publisher, queryContext, table, field, ct, fieldJobs);
@@ -370,12 +443,35 @@ public static class CalculatedReferenceResolver
         return total;
     }
 
+    /// <summary>The calculated Reference's hidden "(original)" field (<see cref="ReferenceSettings.OriginalFid"/>), when it has one.</summary>
+    public static AppField? OriginalFieldOf(ReferenceSettings settings, IReadOnlyList<AppField> fields) =>
+        settings.OriginalFid is int fid ? fields.FirstOrDefault(f => f.Fid == fid && !f.IsDeleted) : null;
+
+    /// <summary>Keeps the "(original)" field of rows worked out in bulk in step with their formula: the formula's value where no
+    /// parent was found, blank where one was (or the formula returned nothing). Encrypted like any stored value of the field.</summary>
+    public static async Task<int> WriteOriginalsAsync(
+        AppTable table, AppField? original, IReadOnlyDictionary<long, long?> parentIdByRow, IReadOnlyDictionary<long, string> keyTextByRow,
+        IRecordRepository recordRepo, CancellationToken ct)
+    {
+        if (original is null || parentIdByRow.Count == 0) return 0;
+        var plain = new Dictionary<long, string>();
+        foreach (var (rowId, parentId) in parentIdByRow)
+            if (parentId is null && keyTextByRow.TryGetValue(rowId, out var text)) plain[rowId] = text;
+        var stored = plain.Count == 0 ? plain : await recordRepo.EncryptColumnTextsAsync(table, original, plain, ct);
+        var values = parentIdByRow.Keys.ToDictionary(id => id, id => stored.TryGetValue(id, out var v) ? v : null);
+        return await recordRepo.SetTextColumnAsync(table, original, values, ct);
+    }
+
     /// <summary>The formula's result as the culture-independent key text used to look a parent up.</summary>
     private static string? KeyText(object? raw) => raw switch
     {
         null => null,
         DateTime d => d.TimeOfDay == TimeSpan.Zero ? d.ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture) : d.ToString("yyyy-MM-ddTHH:mm:ss", System.Globalization.CultureInfo.InvariantCulture),
         DateOnly d => d.ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture),
+        // A formula timestamp arrives as UTC text with a Z (FormulaRawValue); the key column holds the instant as UTC, so the key is that
+        // same wall clock without the Z, as it was before timestamps carried one.
+        string t when t.Length == 20 && t[^1] == 'Z' && DateTime.TryParseExact(t, "yyyy-MM-dd'T'HH:mm:ss'Z'", System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.None, out var instant)
+            => instant.TimeOfDay == TimeSpan.Zero ? instant.ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture) : instant.ToString("yyyy-MM-ddTHH:mm:ss", System.Globalization.CultureInfo.InvariantCulture),
         // A stored Number reads back as DECIMAL(18,4) (2.0000): without trailing zeros, so it matches a Record ID# key (2) or a
         // Text key ("2") the same way the value typed into a form does.
         decimal m => m.ToString("0.############################", System.Globalization.CultureInfo.InvariantCulture),
@@ -398,4 +494,19 @@ public static class CalculatedReferenceResolver
         var matches = await recordRepo.GetIdsByColumnValuesAsync(parent, KeyFieldResolver.ColumnName(key), [typed], ct);
         return matches.Count > 0 ? matches.Values.First() : null;
     }
+}
+
+/// <summary>Compares two parent key values as the database's key match does: text ignoring case (SQL Server's default
+/// collation, and how a single save finds its parent), anything else (numbers, dates) by value.</summary>
+internal sealed class KeyValueComparer : IEqualityComparer<object>
+{
+    public static readonly KeyValueComparer Instance = new();
+
+    public new bool Equals(object? x, object? y) => x is string a && y is string b
+        ? string.Equals(a.Trim(), b.Trim(), StringComparison.OrdinalIgnoreCase)
+        : object.Equals(x, y);
+
+    public int GetHashCode(object obj) => obj is string s
+        ? StringComparer.OrdinalIgnoreCase.GetHashCode(s.Trim())
+        : obj.GetHashCode();
 }

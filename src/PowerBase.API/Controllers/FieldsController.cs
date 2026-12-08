@@ -35,6 +35,7 @@ public class FieldsController : ControllerBase
     private readonly RestoreFieldVersionCommandHandler _restoreVersionHandler;
     private readonly ListFieldVersionsQueryHandler _listVersionsHandler;
     private readonly GetFieldVersionDetailQueryHandler _getVersionDetailHandler;
+    private readonly PowerBase.Application.Compute.IMaterializedFieldState? _materialized;
 
     public FieldsController(
         CreateFieldCommandHandler createHandler,
@@ -47,7 +48,8 @@ public class FieldsController : ControllerBase
         GetFieldQueryHandler getHandler,
         RestoreFieldVersionCommandHandler restoreVersionHandler,
         ListFieldVersionsQueryHandler listVersionsHandler,
-        GetFieldVersionDetailQueryHandler getVersionDetailHandler)
+        GetFieldVersionDetailQueryHandler getVersionDetailHandler,
+        PowerBase.Application.Compute.IMaterializedFieldState? materialized = null)
     {
         _createHandler = createHandler;
         _bulkCreateHandler = bulkCreateHandler;
@@ -60,6 +62,7 @@ public class FieldsController : ControllerBase
         _restoreVersionHandler = restoreVersionHandler;
         _listVersionsHandler = listVersionsHandler;
         _getVersionDetailHandler = getVersionDetailHandler;
+        _materialized = materialized;
     }
 
     /// <summary>Add a field to a table (also runs ALTER TABLE on the physical data table).</summary>
@@ -111,11 +114,13 @@ public class FieldsController : ControllerBase
         [FromQuery] string sortBy = "label",
         [FromQuery] string sortDirection = "asc",
         [FromQuery] string? filter = null,
+        [FromServices] PowerBase.Application.Compute.IMaterializedFieldState materialized = null!,
         CancellationToken ct = default)
     {
         var sortDesc = string.Equals(sortDirection, "desc", StringComparison.OrdinalIgnoreCase);
         var result = await _listHandler.HandleAsync(new ListFieldsQuery(tableId, pageNumber, pageSize, search, sortBy, sortDesc, filter), ct);
-        var items = result.Items.Select(MapToListItemResponse).ToList();
+        var runtimeFieldIds = await materialized.RuntimeFieldIdsAsync(ct);   // never-stored fields are not sortable (D2)
+        var items = result.Items.Select(f => MapToListItemResponse(f, runtimeFieldIds)).ToList();
         return Ok(new ApiListResponse<FieldListItemResponse>(items, result.Total, result.Page, result.PageSize));
     }
 
@@ -133,11 +138,13 @@ public class FieldsController : ControllerBase
         [FromQuery] string sortBy = "label",
         [FromQuery] string sortDirection = "asc",
         [FromQuery] string? filter = null,
+        [FromServices] PowerBase.Application.Compute.IMaterializedFieldState materialized = null!,
         CancellationToken ct = default)
     {
         var sortDesc = string.Equals(sortDirection, "desc", StringComparison.OrdinalIgnoreCase);
         var result = await _listAllHandler.HandleAsync(new ListAllFieldsQuery(tableId, search, sortBy, sortDesc, filter), ct);
-        var items = result.Items.Select(MapToListItemResponse).ToList();
+        var runtimeFieldIds = await materialized.RuntimeFieldIdsAsync(ct);   // never-stored fields are not sortable (D2)
+        var items = result.Items.Select(f => MapToListItemResponse(f, runtimeFieldIds)).ToList();
         return Ok(new ApiListResponse<FieldListItemResponse>(items, items.Count, 1, items.Count));
     }
 
@@ -151,7 +158,7 @@ public class FieldsController : ControllerBase
     {
         var result = await _getHandler.HandleAsync(new GetFieldQuery(tableId, publicId), ct);
         return Ok(new ApiResponse<FieldDetailResponse>(
-            MapToDetailResponse(result.Field, result.HasRecords, result.IsKeyField, result.RelationshipKeyUsages)));
+            MapToDetailResponse(result.Field, result.HasRecords, result.IsKeyField, result.RelationshipKeyUsages, await StoredReadyAsync(result.Field, ct))));
     }
 
     /// <summary>List every supported field type configuration (reference data — not tenant- or table-scoped).</summary>
@@ -184,7 +191,9 @@ public class FieldsController : ControllerBase
             request.IsFilterable, request.IsReportable, request.IsAuditable,
             request.IsUnique, request.IsEncrypted, request.IsAutoFill, request.Settings, request.CommitMessage,
             request.SnapshotSourceFid, request.SnapshotEditable, IsSharedValues: request.IsSharedValues,
-            InitializeSnapshotForExisting: request.InitializeSnapshotForExisting, HelpText: request.HelpText), ct);
+            InitializeSnapshotForExisting: request.InitializeSnapshotForExisting,
+            CheckExistingForDuplicates: request.CheckExistingForDuplicates,
+            HelpText: request.HelpText), ct);
         return NoContent();
     }
 
@@ -471,7 +480,7 @@ public class FieldsController : ControllerBase
         IsAutoFill = r.IsAutoFill,
     };
 
-    private static FieldListItemResponse MapToListItemResponse(AppFieldListItemDto f) => new()
+    private static FieldListItemResponse MapToListItemResponse(AppFieldListItemDto f, IReadOnlySet<long> runtimeFieldIds) => new()
     {
         Id = f.Id,
         PublicId = f.PublicId,
@@ -483,7 +492,7 @@ public class FieldsController : ControllerBase
         CalculatedResultType = f.CalculatedResultType,
         IsRequired = f.IsRequired,
         IsSearchable = f.IsSearchable,
-        IsSortable = f.IsSortable,
+        IsSortable = f.IsSortable && !runtimeFieldIds.Contains(f.Id),
         IsFilterable = f.IsFilterable,
         IsReportable = f.IsReportable,
         IsAuditable = f.IsAuditable,
@@ -498,7 +507,14 @@ public class FieldsController : ControllerBase
         IsKeyField = f.IsKeyField,
     };
 
-    private static FieldDetailResponse MapToDetailResponse(AppField f, bool hasRecords, bool isKeyField, IReadOnlyList<string>? relationshipKeyUsages) => new()
+    /// <summary>Formula fields only: the stored column is built and may be read now (switched on, Ready, compute on for the tenant), from the
+    /// same live, seconds-fresh state the reports use — not from the field metadata cache, which the compute worker does not refresh.</summary>
+    private async Task<bool?> StoredReadyAsync(AppField f, CancellationToken ct) =>
+        !PowerBase.Application.Fields.Common.UniqueFormulaGuard.IsFormula(f.TypeCode) ? null
+        : _materialized is not null && (await _materialized.ReadyFieldIdsAsync(ct)).Contains(f.Id);
+
+    private static FieldDetailResponse MapToDetailResponse(AppField f, bool hasRecords, bool isKeyField, IReadOnlyList<string>? relationshipKeyUsages,
+        bool? storedReady = null) => new()
     {
         Id = f.Id,
         PublicId = f.PublicId,
@@ -526,6 +542,7 @@ public class FieldsController : ControllerBase
         HasRecords = hasRecords,
         IsKeyField = isKeyField,
         RelationshipKeyUsages = relationshipKeyUsages ?? [],
+        StoredReady = storedReady,
     };
 
     private static FieldVersionListItemResponse MapToVersionListItemResponse(

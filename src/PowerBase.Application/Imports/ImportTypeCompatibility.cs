@@ -75,8 +75,10 @@ public static class ImportTypeCompatibility
     }
 
     /// <summary>Parses the fixed value typed for a field into the type that field stores. The same value is then written to
-    /// every row, so a value the field cannot hold is refused when the import is saved, not row by row.</summary>
-    public static bool TryParseStatic(string text, AppField destination, out object? value, out string? error)
+    /// every row, so a value the field cannot hold is refused when the import is saved, not row by row. A Date &amp; Time typed without a zone
+    /// ("2026-03-09T14:30") is the wall clock of <paramref name="zone"/> (the destination app's), as it is everywhere a person types one; a value with
+    /// a Z or an offset is that exact instant; with no zone given it is read as UTC.</summary>
+    public static bool TryParseStatic(string text, AppField destination, out object? value, out string? error, TimeZoneInfo? zone = null)
     {
         value = null;
         error = null;
@@ -116,6 +118,11 @@ public static class ImportTypeCompatibility
         }
         if (code == "DateTime")
         {
+            if (zone is not null && PowerBase.Domain.ValueObjects.AppTimeZone.TryParseInstant(text.Trim(), zone, out var instant))
+            {
+                value = DateTime.SpecifyKind(instant, DateTimeKind.Utc);
+                return true;
+            }
             if (DateTime.TryParse(text.Trim(), CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out var dateTime)) { value = dateTime; return true; }
             error = $"'{text}' is not a date and time. Use the form 2026-03-09 14:30.";
             return false;

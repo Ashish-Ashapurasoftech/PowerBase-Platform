@@ -6,7 +6,9 @@ using PowerBase.Application.Common.Models;
 namespace PowerBase.Application.Common.Interfaces;
 
 /// <summary>A field job still running (or stopped): which field, which column to empty, and how far it has got.</summary>
-public sealed record SearchFieldJobEntry(long Id, long TableId, long AppId, IndexAction Action, long FieldId, string? Slot, string? EndSlot, long AfterId);
+/// <see cref="Parked"/>: the job ran out of attempts and waits for the daily sweep. Nothing moves it, so it does not hold up the table
+/// (quick search, other fields); its own field is still incomplete in the index.
+public sealed record SearchFieldJobEntry(long Id, long TableId, long AppId, IndexAction Action, long FieldId, string? Slot, string? EndSlot, long AfterId, bool Parked = false);
 
 /// <summary>
 /// meta.SearchFieldJob: field changes still on their way to every record in the search index. A job is recorded before its first message
@@ -25,6 +27,10 @@ public interface ISearchFieldJobs
 
     /// <summary>Removes the job after its last page, if it is still at <paramref name="fromAfterId"/>. False when another run got there first.</summary>
     Task<bool> CompleteAsync(long jobId, long fromAfterId, CancellationToken ct = default);
+
+    /// <summary>Where each of the given jobs is now (job id to AfterId); a job that is not in the result is gone. Null when the job table
+    /// does not exist in this tenant's database, so nothing can be said. One query per few hundred jobs.</summary>
+    Task<IReadOnlyDictionary<long, long>?> GetPositionsAsync(IReadOnlyCollection<long> jobIds, CancellationToken ct = default);
 
     /// <summary>Takes up to <paramref name="max"/> jobs whose progress has not moved for <paramref name="stalledAfter"/>, under the attempt
     /// limit, and counts the attempt (so they are not taken again at once).</summary>

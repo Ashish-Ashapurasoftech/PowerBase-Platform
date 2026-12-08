@@ -53,7 +53,7 @@ public class LinkExpirationEndToEndTests
         _writeService.ApplyAsync(
             Arg.Any<AppTable>(), Arg.Any<IReadOnlyList<AppField>>(), Arg.Any<Guid>(),
             Arg.Any<IReadOnlyDictionary<long, object?>>(), Arg.Any<string>(), Arg.Any<string>(), Arg.Any<CancellationToken>(),
-            Arg.Any<IDbTransaction?>(), false, Arg.Any<Action<SearchIndexMessage>?>())
+            Arg.Any<IDbTransaction?>(), false, Arg.Any<Action<SearchIndexMessage>?>(), Arg.Any<IReadOnlyDictionary<string, object?>?>(), Arg.Any<Guid?>(), Arg.Any<bool>(), Arg.Any<bool>())
             .Returns(ci => Task.FromResult(ci.Arg<IReadOnlyDictionary<long, object?>>()));
     }
 
@@ -121,7 +121,7 @@ public class LinkExpirationEndToEndTests
         await _writeService.DidNotReceive().ApplyAsync(
             Arg.Any<AppTable>(), Arg.Any<IReadOnlyList<AppField>>(), Arg.Any<Guid>(),
             Arg.Any<IReadOnlyDictionary<long, object?>>(), Arg.Any<string>(), Arg.Any<string>(), Arg.Any<CancellationToken>(),
-            Arg.Any<IDbTransaction?>(), false, Arg.Any<Action<SearchIndexMessage>?>());
+            Arg.Any<IDbTransaction?>(), false, Arg.Any<Action<SearchIndexMessage>?>(), Arg.Any<IReadOnlyDictionary<string, object?>?>(), Arg.Any<Guid?>(), Arg.Any<bool>(), Arg.Any<bool>());
     }
 
     [Theory]

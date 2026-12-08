@@ -90,6 +90,10 @@ public sealed class QbXmlController : ControllerBase
     private static ContentResult Xml(string xml, int status) => new() { Content = AsciiEntities(xml), ContentType = "text/xml; charset=utf-8", StatusCode = status };
 
     /// <summary>Quickbase XML writes every non-ASCII character as a decimal character reference (live realm: "Ü" → "&amp;#220;").</summary>
+    /// <remarks>
+    /// This matches a Unicode (UTF-8) Quickbase app. A legacy Windows-1252 app (e.g. the realm's "Test" app, 2026-12-08) instead stores
+    /// unmappable characters as "?" and writes 1252 codes ("“" → "&amp;#147;"); PowerBase keeps full Unicode like a UTF-8 app.
+    /// </remarks>
     public static string AsciiEntities(string xml)
     {
         if (xml.All(c => c < 128)) return xml;

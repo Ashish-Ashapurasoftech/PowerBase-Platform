@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Text.Json;
+using PowerBase.Application.Common.Caching;
 using PowerBase.Application.Common.Formatting;
 using PowerBase.Application.Common.Interfaces;
 using PowerBase.Application.Formulas;
@@ -18,6 +19,11 @@ namespace PowerBase.Application.Relationships.Queries;
 /// Table report of the parent table or on one lookup field of the relationship (see <see cref="RecordPickerRules"/>).</summary>
 public class GetParentOptionsQueryHandler
 {
+    /// <summary>A parent table with more records than this lists its first records by record number, not A–Z: sorting a table this
+    /// size to hand back one page of 50 takes seconds (1.6 M rows: 1–6 s, sometimes past the 30 s limit), while the first rows by Id
+    /// are read in milliseconds. The search box still filters (its matches also come in record-number order). Smaller tables stay A–Z.</summary>
+    public const int UnsortedPickerMinRecords = 100_000;
+
     private readonly IAppTableRepository _tableRepo;
     private readonly IAppFieldRepository _fieldRepo;
     private readonly IRelationshipRepository _relRepo;
@@ -30,6 +36,21 @@ public class GetParentOptionsQueryHandler
     private readonly IReportRepository? _reportRepo;
     private readonly IUserRepository? _userRepo;
     private readonly IAppUserRepository? _appUserRepo;
+    private readonly Compute.IMaterializedFieldState? _materialized;
+    private readonly Records.IQueryPlanGuard? _queryGuard;
+    private readonly IAppRepository? _appRepo;
+
+    /// <summary>The app's time zone, which decides what "today" means in a dropdown's relative-date filter (UTC when unknown).</summary>
+    private async Task<TimeZoneInfo> ZoneAsync(long appId, CancellationToken ct) =>
+        _appRepo is null ? TimeZoneInfo.Utc : PowerBase.Domain.ValueObjects.AppTimeZone.ResolveOrUtc((await _appRepo.GetByIdAsync(appId, ct)).TimeZoneId);
+
+    private async Task<IReadOnlySet<long>?> ReadyFieldIdsAsync(CancellationToken ct) =>
+        _materialized is null ? null : await _materialized.ReadyFieldIdsAsync(ct);
+
+    /// <summary>The parent fields the role and report filters are resolved against in SQL: Ready stored Formula / Lookup / Summary
+    /// fields as their c_{fid} stand-ins (a filter on them is then SQL), the fields themselves otherwise. Null = the default.</summary>
+    private async Task<IReadOnlyList<AppField>?> FilterFieldsAsync(IReadOnlyList<AppField> parentFields, CancellationToken ct) =>
+        await ReadyFieldIdsAsync(ct) is { Count: > 0 } ready ? Compute.MaterializedReadFields.Substitute(parentFields, ready) : null;
 
     public GetParentOptionsQueryHandler(
         IAppTableRepository tableRepo,
@@ -43,8 +64,14 @@ public class GetParentOptionsQueryHandler
         IFormRepository? formRepo = null,
         IReportRepository? reportRepo = null,
         IUserRepository? userRepo = null,
-        IAppUserRepository? appUserRepo = null)
+        IAppUserRepository? appUserRepo = null,
+        Compute.IMaterializedFieldState? materialized = null,
+        Records.IQueryPlanGuard? queryGuard = null,
+        IAppRepository? appRepo = null)
     {
+        _appRepo = appRepo;
+        _queryGuard = queryGuard;
+        _materialized = materialized;
         _queryContext = queryContext;
         _enforcer = enforcer;
         _formRepo = formRepo;
@@ -64,8 +91,10 @@ public class GetParentOptionsQueryHandler
         IReadOnlyDictionary<int, string?>? filterValues = null,
         string? selectedRecordId = null,
         Guid? elementId = null,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        int skip = 0)
     {
+        skip = Math.Max(0, skip);
         var rel = await _relRepo.GetByPublicIdAsync(relationshipPublicId, ct)
             ?? throw new NotFoundException("Relationship", relationshipPublicId);
 
@@ -113,6 +142,8 @@ public class GetParentOptionsQueryHandler
             if (primaryLabelField is not null && !CanSee(primaryLabelField)) primaryLabelField = null;
         }
 
+        await KeepOutOfAnswerCacheWhenSensitiveAsync(parent, choice, labelFields, primaryLabelField, displayKey, ct);
+
         // The reference column always stores the parent row Id, so the picker always submits it
         // (option.Id). SearchForReferenceAsync already returns the row Id as text; a Set Key / Display Key only
         // supplies ReferenceOption.KeyValue (and the one column when no picker field is configured).
@@ -124,7 +155,7 @@ public class GetParentOptionsQueryHandler
         var filters = await ReferenceFilterResolver.BuildAsync(
             FormulaTypeMap.ParseReferenceSettings(referenceField?.Settings), childFields, parentFields,
             filterValues ?? new Dictionary<int, string?>(), _tableRepo, _fieldRepo, ct, _queryContext.UserId, _relRepo, _recordRepo,
-            _userRepo is null ? null : new ReferenceFilterUsers(_userRepo, _appUserRepo, _queryContext.UserEmail, _queryContext.UserName));
+            _userRepo is null ? null : new ReferenceFilterUsers(_userRepo, _appUserRepo, _queryContext.UserEmail, _queryContext.UserName, await ZoneAsync(parent.AppId, ct)));
 
         // Offer only the parent records the user's role may view: the picker must not reveal records hidden by
         // the parent table's Custom Rules / Own records scope (or any record of a table the role cannot view).
@@ -153,10 +184,22 @@ public class GetParentOptionsQueryHandler
                 }
                 else
                 {
-                    // Fall back to ViewableRowIds for formula rules
-                    onlyRowIds = await Records.ViewableRowIds.ResolveAsync(
-                        access, parent, parentFields, _recordRepo, _relationalProjector, _formulaProjector, ct);
-                    if (onlyRowIds is { Count: 0 }) return new GetParentOptionsResult(headers, []);
+                    // A rule on calculated fields: SQL through the stored columns when they are Ready (every parent row, any table
+                    // size), else a complete id list worked out in memory, or a refusal — never the first rows only.
+                    var scope = await Records.ViewableRowIds.ResolveScopeAsync(
+                        access, parent, parentFields, _recordRepo, _relationalProjector, _formulaProjector, ct, await ReadyFieldIdsAsync(ct), _queryGuard);
+                    switch (scope.Kind)
+                    {
+                        case Records.ViewRowScopeKind.None:
+                            return new GetParentOptionsResult(headers, []);
+                        case Records.ViewRowScopeKind.Sql:
+                            roleFilter = scope.Filter;
+                            restrictToCreatedBy = scope.RestrictToCreatedBy;
+                            break;
+                        case Records.ViewRowScopeKind.Ids:
+                            onlyRowIds = scope.Ids;
+                            break;
+                    }
                 }
             }
         }
@@ -173,36 +216,56 @@ public class GetParentOptionsQueryHandler
         var hasComputed = labelFields.Any(IsComputedLabel) || (primaryLabelField is not null && IsComputedLabel(primaryLabelField));
         IReadOnlyList<ReferenceOption> options;
 
-        if (!hasComputed)
+        // Paged: one page of effectiveTake options from position skip, read as effectiveTake + 1 so the client knows whether
+        // scrolling can load more (hasMore). The search runs in the database (the repository also handles encrypted labels).
+        var filterFields = await FilterFieldsAsync(parentFields, ct);
+        // A big parent table is not sorted (see UnsortedPickerMinRecords). The exact counter is read (one indexed row of meta.AppTable):
+        // parent.RecordCount comes from the metadata cache and may be a day old. A report-based picker with its own sort keeps it.
+        var unsorted = plan?.Sort is not { Count: > 0 }
+            && await _tableRepo.GetRecordCountAsync(parent.Id, ct) > UnsortedPickerMinRecords;
+        var hasMore = false;
+        if (!hasComputed || string.IsNullOrWhiteSpace(search))
         {
             options = await _recordRepo.SearchForReferenceAsync(
-                parent, labelFields, search, effectiveTake, primaryLabelField, ct, filters, onlyRowIds,
+                parent, labelFields, hasComputed ? null : search, effectiveTake + 1, primaryLabelField, ct, filters, onlyRowIds,
                 roleFilter: roleFilter, restrictToCreatedBy: restrictToCreatedBy, timeoutSeconds: 30, allParentFields: parentFields,
-                extraFilter: plan?.Filter, orderBy: plan?.Sort, keyField: displayKey);
+                extraFilter: plan?.Filter, orderBy: plan?.Sort, keyField: displayKey, filterFields: filterFields, skip: skip,
+                unsorted: unsorted);
+            hasMore = options.Count > effectiveTake;
+            if (hasMore) options = options.Take(effectiveTake).ToList();
+            // A computed label (Formula/Lookup/Summary) is worked out for the page's rows after the SQL read.
+            if (hasComputed) await FillComputedLabelsAsync(parent, parentFields, labelFields, primaryLabelField, options, ct);
         }
         else
         {
-            // A computed label (Formula/Lookup/Summary) has no SQL column, so it can't be searched in
-            // SQL: fetch the (capped) page unfiltered, compute the labels, then filter in memory.
-            var hasSearch = !string.IsNullOrWhiteSpace(search);
-            options = await _recordRepo.SearchForReferenceAsync(
-                parent, labelFields, null, hasSearch ? 200 : effectiveTake, primaryLabelField, ct, filters, onlyRowIds,
-                roleFilter: roleFilter, restrictToCreatedBy: restrictToCreatedBy, timeoutSeconds: 30, allParentFields: parentFields,
-                extraFilter: plan?.Filter, orderBy: plan?.Sort, keyField: displayKey);
-            await FillComputedLabelsAsync(parent, parentFields, labelFields, primaryLabelField, options, ct);
-
-            if (hasSearch)
+            // Searching a computed label: it has no SQL column, so the parent rows are read in batches, their labels worked
+            // out and the matches collected until the page is full. Every row is looked at if needed (before: only the first
+            // 200 rows were searched), and only one batch is in memory at a time.
+            const int batch = 200;
+            var matches = new List<ReferenceOption>();
+            var toSkip = skip;
+            for (var offset = 0; ; offset += batch)
             {
-                options = options
-                    .Where(o => new[] { o.Value1, o.Value2, o.Value3 }
-                        .Any(v => v is not null && v.Contains(search!, StringComparison.OrdinalIgnoreCase)))
-                    .Take(effectiveTake)
-                    .ToList();
+                var rows = await _recordRepo.SearchForReferenceAsync(
+                    parent, labelFields, null, batch, primaryLabelField, ct, filters, onlyRowIds,
+                    roleFilter: roleFilter, restrictToCreatedBy: restrictToCreatedBy, timeoutSeconds: 30, allParentFields: parentFields,
+                    extraFilter: plan?.Filter, orderBy: plan?.Sort, keyField: displayKey, filterFields: filterFields, skip: offset,
+                    unsorted: unsorted);
+                await FillComputedLabelsAsync(parent, parentFields, labelFields, primaryLabelField, rows, ct);
+                foreach (var o in rows.Where(o => new[] { o.Value1, o.Value2, o.Value3, o.Label }
+                             .Any(v => v is not null && v.Contains(search!, StringComparison.OrdinalIgnoreCase))))
+                {
+                    if (toSkip > 0) { toSkip--; continue; }
+                    matches.Add(o);
+                }
+                if (matches.Count > effectiveTake || rows.Count < batch) break;
             }
+            hasMore = matches.Count > effectiveTake;
+            options = matches.Take(effectiveTake).ToList();
         }
 
-        // If a previously selected record is outside the current page, resolve it securely:
-        if (!string.IsNullOrWhiteSpace(selectedRecordId) && !options.Any(o => string.Equals(o.Id, selectedRecordId, StringComparison.OrdinalIgnoreCase)))
+        // If a previously selected record is outside the current page, resolve it securely (first page only):
+        if (skip == 0 && !string.IsNullOrWhiteSpace(selectedRecordId) && !options.Any(o => string.Equals(o.Id, selectedRecordId, StringComparison.OrdinalIgnoreCase)))
         {
             var selectedOption = await ResolveSelectedRecordOptionAsync(
                 parent, parentFields, labelFields, primaryLabelField, selectedRecordId, filters, roleRowIds, roleFilter, restrictToCreatedBy, displayKey, ct);
@@ -225,7 +288,31 @@ public class GetParentOptionsQueryHandler
             }
         }
 
-        return new GetParentOptionsResult(headers, options);
+        return new GetParentOptionsResult(headers, options, hasMore);
+    }
+
+    /// <summary>
+    /// The options of the default picker may be kept in the shared answer cache (<see cref="IDataAnswerCache"/>, Redis), asked again by the same
+    /// user with nothing changed in the tables they read. Not these, which keep out by marking the open read scope (null when no cache is
+    /// learning from this call) incomplete: a picker on a report or a lookup field (the report's filter, columns and sort are not part of
+    /// any version), and one that lists decrypted values (encrypted values never rest in plain text outside the database). A user's name is
+    /// looked up in the user directory, which no table version sees, so those only get the short lifetime.
+    /// </summary>
+    private async Task KeepOutOfAnswerCacheWhenSensitiveAsync(
+        AppTable parent, RecordPickerRules.Choice choice, IReadOnlyList<AppField> labelFields, AppField? primaryLabelField, AppField? displayKey, CancellationToken ct)
+    {
+        if (ReportReadScope.Current is not { } read) return;
+        if (choice.Mode is { Length: > 0 } mode && !string.Equals(mode, RecordPickerModes.Default, StringComparison.OrdinalIgnoreCase))
+        {
+            read.MarkIncomplete();
+            return;
+        }
+
+        var shown = labelFields.Concat(primaryLabelField is null ? [] : [primaryLabelField]).Concat(displayKey is null ? [] : [displayKey]).ToList();
+        // Without the app there is no telling whether the whole app is encrypted: assume it is.
+        var appEncrypted = _appRepo is null || (await _appRepo.GetByIdAsync(parent.AppId, ct)).IsEncrypted;
+        if (shown.Any(f => EncryptedRowFilter.IsEncrypted(f, appEncrypted))) read.MarkIncomplete();
+        if (shown.Any(f => f.TypeCode is "User" or "MultiUser")) read.MarkShortLived();
     }
 
     /// <summary>The columns, filter and sort a form element's record picker choice stands for.</summary>
@@ -313,7 +400,8 @@ public class GetParentOptionsQueryHandler
                 tree, fieldLookup, _queryContext.UserId, new Dictionary<Guid, long>(), _userRepo, ct,
                 _appUserRepo, parent.AppId, _queryContext.UserEmail, _queryContext.UserName);
         }
-        tree = RunReportQueryHandler.ResolveDateValueModeConditions(tree);
+        tree = RunReportQueryHandler.ResolveDateValueModeConditions(tree, await ZoneAsync(parent.AppId, ct),
+            parentFields.Where(f => f.Fid.HasValue).GroupBy(f => (long)f.Fid!.Value).ToDictionary(g => g.Key, g => g.First()));
 
         // Conditions on physical fields run in SQL; conditions on Formula/Lookup/Summary fields have no column, so the rows
         // passing the whole tree are worked out in memory (the same path a role's Custom Rules take).
@@ -339,8 +427,12 @@ public class GetParentOptionsQueryHandler
                     ViewFilter = tree,
                     VisibleFields = parentFields,
                 };
-                filterRowIds = await Records.ViewableRowIds.ResolveAsync(
-                    byTree, parent, parentFields, _recordRepo, _relationalProjector, _formulaProjector, ct);
+                var scope = await Records.ViewableRowIds.ResolveScopeAsync(
+                    byTree, parent, parentFields, _recordRepo, _relationalProjector, _formulaProjector, ct, await ReadyFieldIdsAsync(ct), _queryGuard);
+                // Through Ready stored columns the report's filter is SQL (resolved against the stand-ins, see FilterFieldsAsync);
+                // otherwise the complete id list of the rows passing it — an empty list when none does.
+                if (scope.Kind == Records.ViewRowScopeKind.Sql) filter = scope.Filter;
+                else filterRowIds = scope.Kind == Records.ViewRowScopeKind.Ids ? scope.Ids : [];
             }
         }
 
@@ -381,7 +473,7 @@ public class GetParentOptionsQueryHandler
         var results = await _recordRepo.SearchForReferenceAsync(
             parent, labelFields, null, 1, primaryLabelField, ct, selectedClause, onlyRowIds,
             roleFilter: roleFilter, restrictToCreatedBy: restrictToCreatedBy, timeoutSeconds: 30, allParentFields: parentFields,
-            keyField: keyField);
+            keyField: keyField, filterFields: await FilterFieldsAsync(parentFields, ct));
 
         var opt = results.FirstOrDefault(o => string.Equals(o.Id, selectedRecordId, StringComparison.OrdinalIgnoreCase));
         if (opt != null && (labelFields.Any(IsComputedLabel) || (primaryLabelField != null && IsComputedLabel(primaryLabelField))))
@@ -416,6 +508,7 @@ public class GetParentOptionsQueryHandler
         var relational = await _relationalProjector.ProjectAsync(parent, parentFields, rows, ct);
         var computed = _formulaProjector.Project(parentFields, rows, relational, parent);
         var appFormatting = new AppFormattingSettings();
+        var appZone = await ZoneAsync(parent.AppId, ct);
 
         string? Compute(AppField field, IReadOnlyDictionary<long, object?> values)
         {
@@ -423,7 +516,7 @@ public class GetParentOptionsQueryHandler
                 ? field.TypeCode["Formula_".Length..] switch { "Bool" => "Boolean", var t => t }
                 : "Text";
             return values.TryGetValue(field.Fid!.Value, out var raw) && raw is not null
-                ? DisplayValueFormatter.Format(raw, typeCode, field.Settings, appFormatting)
+                ? DisplayValueFormatter.Format(raw, typeCode, field.Settings, appFormatting, zone: appZone)
                 : null;
         }
 

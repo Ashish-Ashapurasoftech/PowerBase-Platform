@@ -116,10 +116,11 @@ public class TablesController : ControllerBase
     [ProducesResponseType(typeof(ApiResponse<TableResponse>), StatusCodes.Status200OK)]
     [ProducesResponseType(StatusCodes.Status401Unauthorized)]
     [ProducesResponseType(StatusCodes.Status404NotFound)]
-    public async Task<IActionResult> Get(Guid publicId, CancellationToken ct)
+    public async Task<IActionResult> Get(Guid publicId, [FromServices] PowerBase.Application.Compute.IMaterializedFieldState materialized, CancellationToken ct)
     {
         var result = await _getHandler.HandleAsync(new GetTableQuery(publicId), ct);
-        return Ok(new ApiResponse<TableResponse>(MapToResponse(result)));
+        // A runtime field (never stored) is not sortable (runtime field cache plan, D2): the header click and the sort pickers skip it.
+        return Ok(new ApiResponse<TableResponse>(MapToResponse(result, await materialized.RuntimeFieldIdsAsync(ct))));
     }
 
     /// <summary>Get a table's Advanced Settings page data — the table's own editable properties
@@ -227,10 +228,10 @@ public class TablesController : ControllerBase
         RecordCount = t.RecordCount,
         IsShowInBar = t.IsShowInBar,
         CreatedOn = t.CreatedOn,
-        Fields = t.Fields.Select(f => MapFieldToResponse(f)).ToList(),
+        Fields = t.Fields.Select(f => MapFieldToResponse(f, null)).ToList(),
     };
 
-    private static TableResponse MapToResponse(GetTableResult r) => new()
+    private static TableResponse MapToResponse(GetTableResult r, IReadOnlySet<long>? runtimeFieldIds = null) => new()
     {
         PublicId = r.Table.PublicId,
         Name = r.Table.Name,
@@ -248,7 +249,7 @@ public class TablesController : ControllerBase
         IsShowInBar = r.Table.IsShowInBar,
         IsAutoSaveOnLeave = r.Table.IsAutoSaveOnLeave,
         CreatedOn = r.Table.CreatedOn,
-        Fields = r.Fields.Select(f => MapFieldToResponse(f, r.SummarySourceSettings.GetValueOrDefault(f.Id),
+        Fields = r.Fields.Select(f => MapFieldToResponse(f, runtimeFieldIds, r.SummarySourceSettings.GetValueOrDefault(f.Id),
             r.ReferenceKeys?.GetValueOrDefault(f.Id))).ToList(),
     };
 
@@ -320,7 +321,7 @@ public class TablesController : ControllerBase
     private static int? ResolveKeyFieldFid(long? keyFieldId, IReadOnlyList<AppField> fields) =>
         keyFieldId is null ? null : fields.FirstOrDefault(f => f.Id == keyFieldId.Value)?.Fid;
 
-    private static FieldResponse MapFieldToResponse(AppField f, string? summarySourceSettings = null,
+    private static FieldResponse MapFieldToResponse(AppField f, IReadOnlySet<long>? runtimeFieldIds, string? summarySourceSettings = null,
         PowerBase.Application.Tables.Queries.GetTable.ReferenceKey? referenceKey = null) => new()
     {
         Id = f.Id,
@@ -333,7 +334,7 @@ public class TablesController : ControllerBase
         DefaultValue = f.DefaultValue,
         IsRequired = f.IsRequired,
         IsSearchable = f.IsSearchable,
-        IsSortable = f.IsSortable,
+        IsSortable = f.IsSortable && runtimeFieldIds?.Contains(f.Id) != true,
         IsFilterable = f.IsFilterable,
         IsReportable = f.IsReportable,
         IsAuditable = f.IsAuditable,

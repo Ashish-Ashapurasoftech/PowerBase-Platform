@@ -49,6 +49,9 @@ public static class FieldSettingsReferenceExtractor
                 // A calculated Reference: the fields its formula reads to work out the parent.
                 if (!string.IsNullOrWhiteSpace(referenceSettings?.FormulaExpression))
                     collector.AddAll(table.FieldsReadBy(engine, referenceSettings.FormulaExpression).Where(id => id != field.Id), FieldReferenceUsages.Formula);
+                // A calculated Reference made from a Lookup: that Lookup is the relationship's reference field.
+                if (referenceSettings?.SourceLookupFid is int sourceLookupFid)
+                    collector.Add(table.IdOfFid(sourceLookupFid), FieldReferenceUsages.RelationshipReference);
                 break;
             }
             default:

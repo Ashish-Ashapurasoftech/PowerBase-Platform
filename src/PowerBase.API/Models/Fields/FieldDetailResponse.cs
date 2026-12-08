@@ -42,4 +42,8 @@ public class FieldDetailResponse
     /// <summary>The relationships that use this field as their parent key, as "Employees → Department". Together
     /// with <see cref="IsKeyField"/> this says why Unique can't be turned off on the Field Detail page.</summary>
     public IReadOnlyList<string> RelationshipKeyUsages { get; init; } = [];
+
+    /// <summary>Formula fields only (null otherwise): the stored column c_{fid} is built and Ready. A unique formula is checked on that column,
+    /// so the Field Detail page offers Unique only once this is true (an already-unique formula stays editable).</summary>
+    public bool? StoredReady { get; init; }
 }

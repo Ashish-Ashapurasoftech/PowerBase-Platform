@@ -20,6 +20,10 @@ namespace PowerBase.Application.Reports.Queries.RunReport;
 /// </summary>
 public static class ReferenceDisplayFilter
 {
+    /// <summary>The runtime-filter sub-field ("fid__rid:value") that marks a Reference value as the parent's Record ID#: it
+    /// becomes an exact match on the stored column (<see cref="FilterCondition.ByRecordId"/>), never on the display key.</summary>
+    public const string RecordIdSubField = "rid";
+
     /// <summary>The rewritten tree and the stand-in key lookups it reads (to add to the fields the query knows), or null when
     /// nothing in <paramref name="tree"/> filters such a Reference.</summary>
     public static (FilterGroup Tree, IReadOnlyList<AppField> StandIns)? Rewrite(
@@ -63,7 +67,8 @@ public static class ReferenceDisplayFilter
         var literal = c.ValueMode is null || string.Equals(c.ValueMode, "literal", StringComparison.OrdinalIgnoreCase);
         var hasKey = moved.TryGetValue(c.FieldId, out var standIn);
         var hasOriginal = originals.TryGetValue(c.FieldId, out var originalFid);
-        if (!literal || (!hasKey && !hasOriginal)) return new FilterNode { Condition = Clone(c, c.FieldId) };
+        // A parent's Record ID# (Report Link / embedded child report scope) matches the stored column only.
+        if (c.ByRecordId || !literal || (!hasKey && !hasOriginal)) return new FilterNode { Condition = Clone(c, c.FieldId) };
 
         // Linked rows: the parent's key when it shows one, else the stored value itself.
         var linkedValue = Clone(c, hasKey ? standIn : c.FieldId);
@@ -91,5 +96,6 @@ public static class ReferenceDisplayFilter
     private static FilterCondition Clone(FilterCondition c, long fieldId) => new()
     {
         FieldId = fieldId, Operator = c.Operator, Value = c.Value, SubField = c.SubField, ValueMode = c.ValueMode, ValueFieldId = c.ValueFieldId,
+        ByRecordId = c.ByRecordId,
     };
 }

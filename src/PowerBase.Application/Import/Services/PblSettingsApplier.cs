@@ -320,9 +320,8 @@ public class PblSettingsApplier
                     Currency = new CurrencyFormatSettings { Symbol = f.CurrencySymbol, Position = f.CurrencyPosition },
                     // App-level numbers always use two decimal places; Standard grouping is the fallback pattern.
                     Number = new NumberFormatSettings { DecimalPlaces = 2, ThousandSeparator = f.ThousandSeparator, DisplayPattern = "Standard" },
-                    // The time zone the source named, else whatever the app already has.
-                    Date = new DateFormatSettings { FormatString = f.DateFormat, Separator = "-",
-                        TimeZone = f.TimeZone ?? AppFormattingSettings.GetTimeZone(existing.Formatting) },
+                    // The time zone itself travels in UpdateAppCommand.TimeZoneId below (the app keeps its own when the source names none).
+                    Date = new DateFormatSettings { FormatString = f.DateFormat, Separator = "-", TimeZone = existing.TimeZoneId },
                 };
             }
 
@@ -341,7 +340,8 @@ public class PblSettingsApplier
             }
 
             await _updateAppHandler.HandleAsync(new UpdateAppCommand(
-                appPublicId, existing.Name, existing.Description, existing.Icon, existing.Color, formatting, security, existing.IsEncrypted), ct);
+                appPublicId, existing.Name, existing.Description, existing.Icon, existing.Color, formatting, security, existing.IsEncrypted,
+                TimeZoneId: pbl.Formatting?.TimeZone), ct);
         }
         catch (Exception ex) when (ex is DomainException)
         {

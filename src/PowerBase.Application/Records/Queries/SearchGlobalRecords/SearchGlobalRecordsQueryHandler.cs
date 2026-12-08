@@ -1,4 +1,7 @@
+using PowerBase.Application.Common.Configurations;
 using PowerBase.Application.Common.Interfaces;
+using PowerBase.Application.Relationships;
+using PowerBase.Application.Reports;
 using PowerBase.Application.Search;
 using PowerBase.Domain.Constants;
 using PowerBase.Domain.Entities;
@@ -16,12 +19,13 @@ namespace PowerBase.Application.Records.Queries.SearchGlobalRecords;
 /// </summary>
 public class SearchGlobalRecordsQueryHandler
 {
+    // The numbers below are appsettings.json DataProviders:Limits:GlobalSearch... (defaults 100 / 1000 / 200).
     /// <summary>Candidates asked of the index per round.</summary>
-    internal const int CandidateBatch = 100;
+    private int CandidateBatch => _searchService.Limit(DataLimit.GlobalSearchCandidateBatch);
     /// <summary>The most candidates one search looks at (the index's window when it merges several indexes): a page past what they hold is empty.</summary>
-    internal const int MaxCandidates = 1000;
+    private int MaxCandidates => _searchService.Limit(DataLimit.GlobalSearchMaxCandidates);
     /// <summary>Records with an unconfirmed change that are checked in SQL on every search.</summary>
-    internal const int PendingLimit = 200;
+    private int PendingLimit => _searchService.Limit(DataLimit.GlobalSearchPendingLimit);
     public const int MaxPageSize = 50;
 
     private readonly IAzureSearchService _searchService;
@@ -32,6 +36,7 @@ public class SearchGlobalRecordsQueryHandler
     private readonly IRecordRepository _recordRepo;
     private readonly IRolePermissionEnforcer _enforcer;
     private readonly ISearchOutbox? _outbox;
+    private readonly PowerBase.Application.Compute.IMaterializedFieldState? _materialized;
 
     public SearchGlobalRecordsQueryHandler(
         IAzureSearchService searchService,
@@ -41,8 +46,10 @@ public class SearchGlobalRecordsQueryHandler
         IAppFieldRepository fieldRepo,
         IRecordRepository recordRepo,
         IRolePermissionEnforcer enforcer,
-        ISearchOutbox? outbox = null)
+        ISearchOutbox? outbox = null,
+        PowerBase.Application.Compute.IMaterializedFieldState? materialized = null)
     {
+        _materialized = materialized;
         _searchService = searchService;
         _queryContext = queryContext;
         _appRepo = appRepo;
@@ -67,6 +74,13 @@ public class SearchGlobalRecordsQueryHandler
         var tables = new Dictionary<long, TableContext?>();
         var found = new List<SearchGlobalRecordsResultItem>();
         var seen = new HashSet<Guid>();
+
+        // DataProviders:GlobalSearch = Sql: the index is not asked; SQL finds the candidates, table by table (see SearchSqlAsync).
+        if (!_searchService.UsesAzureAi(DataFeature.GlobalSearch))
+        {
+            found = await SearchSqlAsync(request.SearchText, request.AppId, wanted, tables, cancellationToken);
+            return new SearchGlobalRecordsResult(found.Skip(skip).Take(pageSize).ToList(), found.Count, page, pageSize);
+        }
 
         // 1. Records with a change the index has not confirmed: it may not hold them yet, or hold an older copy. SQL decides them (one read
         // per table), newest first.
@@ -125,6 +139,80 @@ public class SearchGlobalRecordsQueryHandler
         return tables[tableId] = context;
     }
 
+    /// <summary>The fields this user may see (the readable ones: no computed field has a value to match on), and of those the ones the search looks in.
+    /// An unrestricted user sees every field. A Ready stored Lookup / Summary / Formula (decision Q7) is matched on its c_ value, as a
+    /// stand-in of its value type — only when this user may see the field, like any other.</summary>
+    private async Task<(List<AppField> Visible, List<AppField> Searchable)> VisibleFieldsAsync(TableContext context, CancellationToken ct)
+    {
+        var ready = _materialized is null ? new HashSet<long>() : await _materialized.ReadyFieldIdsAsync(ct);
+        var visible = PowerBase.Application.Compute.MaterializedReadFields.Substitute(context.Access.Unrestricted ? context.Fields : context.Access.VisibleFields, ready)
+            .Where(f => f.Fid.HasValue && !PhysicalNaming.IsComputedTypeCode(f.TypeCode)).ToList();
+        // The fields the index searches, cut down to those this user may see.
+        var searchable = visible.Where(f => f.IsSearchable && SearchSlotResolver.IsIndexableType(f.TypeCode)).ToList();
+        return (visible, searchable);
+    }
+
+    /// <summary>Field types that have no text a "contains" can match (the quick search of reports leaves them out too).</summary>
+    private static readonly HashSet<string> NoTextTypes = new(StringComparer.OrdinalIgnoreCase)
+        { "Boolean", "Time", "File", "Attachment", "Signature", "DateRange", "NumericRange" };
+
+    /// <summary>
+    /// The search answered by SQL alone (DataProviders:GlobalSearch = Sql): every table of the tenant (or of one app) this user may see,
+    /// at most <see cref="DataLimit.GlobalSearchSqlMaxTables"/> of them, gives up to <see cref="DataLimit.GlobalSearchSqlPerTable"/> records whose
+    /// searchable fields contain the text; each is then checked like an index candidate (<see cref="VerifyAsync"/>). There is no ranking: records
+    /// come table by table. An encrypted field holds ciphertext, so SQL cannot find text in it (the index can).
+    /// </summary>
+    private async Task<List<SearchGlobalRecordsResultItem>> SearchSqlAsync(
+        string search, long? appId, int wanted, Dictionary<long, TableContext?> tables, CancellationToken ct)
+    {
+        var found = new List<SearchGlobalRecordsResultItem>();
+        var maxTables = _searchService.Limit(DataLimit.GlobalSearchSqlMaxTables);
+        var perTable = _searchService.Limit(DataLimit.GlobalSearchSqlPerTable);
+
+        IReadOnlyList<App> apps;
+        if (appId.HasValue)
+        {
+            try { apps = [await _appRepo.GetByIdAsync(appId.Value, ct)]; }
+            catch (NotFoundException) { return found; }
+        }
+        else
+        {
+            apps = await _appRepo.ListAllAsync(ct);
+        }
+
+        var looked = 0;
+        foreach (var app in apps)
+        {
+            foreach (var listed in await _tableRepo.ListByAppAsync(app.Id, ct))
+            {
+                if (looked++ >= maxTables || found.Count >= wanted) return found;
+
+                var context = await TableAsync(listed.Id, tables, ct);
+                if (context == null || !context.Access.CanView) continue;
+
+                var (_, searchable) = await VisibleFieldsAsync(context, ct);
+                var sqlFields = searchable
+                    .Where(f => !NoTextTypes.Contains(f.TypeCode) && !EncryptedRowFilter.IsEncrypted(f, context.App.IsEncrypted))
+                    .ToList();
+                if (sqlFields.Count == 0) continue;
+
+                var filter = new FilterGroup
+                {
+                    Logic = "or",
+                    Nodes = sqlFields.Select(f => new FilterNode
+                    {
+                        Condition = new FilterCondition { FieldId = f.Fid!.Value, Operator = "contains", Value = search },
+                    }).ToList(),
+                };
+                var rows = await _recordRepo.ListAsync(context.Table, sqlFields, 1, perTable, filter,
+                    restrictToCreatedBy: context.Access.RestrictToCreatedBy, ct: ct);
+                var ids = rows.Select(r => r.TryGetValue("PublicId", out var id) && id is Guid g ? g : Guid.Empty).Where(g => g != Guid.Empty).ToList();
+                if (ids.Count > 0) found.AddRange(await VerifyAsync(context.Table.Id, ids, search, tables, ct));
+            }
+        }
+        return found;
+    }
+
     /// <summary>The records of one table that this user may see and that match the search in fields this user may see, in the order asked.</summary>
     private async Task<IReadOnlyList<SearchGlobalRecordsResultItem>> VerifyAsync(
         long tableId, IReadOnlyList<Guid> recordIds, string search, Dictionary<long, TableContext?> tables, CancellationToken ct)
@@ -132,11 +220,7 @@ public class SearchGlobalRecordsQueryHandler
         var context = await TableAsync(tableId, tables, ct);
         if (context == null || !context.Access.CanView) return [];
 
-        // An unrestricted user sees every field.
-        var visible = (context.Access.Unrestricted ? context.Fields : context.Access.VisibleFields)
-            .Where(f => f.Fid.HasValue && !PhysicalNaming.IsComputedTypeCode(f.TypeCode)).ToList();
-        // The fields the index searches, cut down to those this user may see.
-        var searchable = visible.Where(f => f.IsSearchable && SearchSlotResolver.IsIndexableType(f.TypeCode)).ToList();
+        var (visible, searchable) = await VisibleFieldsAsync(context, ct);
         if (searchable.Count == 0) return [];
 
         // Live records only, decrypted, in the order asked.

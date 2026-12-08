@@ -24,6 +24,7 @@ on:
       - develop
     paths:
       - 'database/migrations/**'
+      - '.github/workflows/db-migrations.yml'
 
 permissions:
   contents: read

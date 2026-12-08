@@ -454,7 +454,8 @@ public class ImportAppFromPblCommandHandlerTests
         var report = await sut.HandleAsync(new ImportAppFromPblCommand(PblWithFormulaAndReport));
 
         report.FieldsCreated.Should().Be(3); // Qty, Price, Total
-        report.Skipped.Should().BeEmpty();
+        // This sample PBL names no Quickbase app or table ids, so the import notes that; nothing else may be skipped.
+        report.Skipped.Should().OnlyContain(s => s.Code == "QB_APP_ID_MISSING" || s.Code == "QB_TABLE_ID_MISSING");
         report.FormulaTranslations.Should().ContainSingle(f => f.Name == "Total" && f.Status == "Clean");
 
         await _fieldRepo.Received(1).CreateAsync(

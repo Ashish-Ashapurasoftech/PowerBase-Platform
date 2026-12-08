@@ -52,6 +52,21 @@ public class AppFieldRepository : TenantRepositoryBase, IAppFieldRepository
         ORDER BY af.AppTableId, af.Id
         """;
 
+    // The "Fields" column of the manage-tables listing: live, non-hidden fields per live table. Same rule the listing's old
+    // correlated sub-query used, in one grouped read for the whole app.
+    private const string CountVisibleByTableSql = """
+        SELECT af.AppTableId AS TableId, COUNT(1) AS [Count]
+        FROM meta.AppField af
+        JOIN meta.AppTable t ON t.Id = af.AppTableId
+        WHERE t.AppId = @appId
+          AND t.IsDeleted = 0
+          AND af.IsDeleted = 0
+          AND af.IsHidden = 0
+        GROUP BY af.AppTableId
+        """;
+
+    private sealed class TableFieldCountRow { public long TableId { get; set; } public int Count { get; set; } }
+
     private const string ListByTableWithSlotSql = $"""
         SELECT {SelectColumns}, af.SearchSlot
         FROM meta.AppField af
@@ -72,14 +87,14 @@ public class AppFieldRepository : TenantRepositoryBase, IAppFieldRepository
 
     // Every field of the table, deleted ones included: a slot held by a deleted field must stay reserved.
     private const string ListAllForSlotSql = """
-        SELECT af.Id, af.AppTableId, af.Fid, af.IsDeleted, af.IsSearchable, af.IsFilterable, af.SearchSlot, ft.Code AS TypeCode
+        SELECT af.Id, af.AppTableId, af.Fid, af.IsDeleted, af.IsSearchable, af.IsFilterable, af.SearchSlot, ft.Code AS TypeCode, af.Settings
         FROM meta.AppField af
         JOIN core.FieldType ft ON ft.Id = af.FieldTypeId
         WHERE af.AppTableId = @tableId
         """;
 
     private const string ListAllForSlotsSql = """
-        SELECT af.Id, af.AppTableId, af.Fid, af.IsDeleted, af.IsSearchable, af.IsFilterable, af.SearchSlot, af.SearchSlotEnd, ft.Code AS TypeCode
+        SELECT af.Id, af.AppTableId, af.Fid, af.IsDeleted, af.IsSearchable, af.IsFilterable, af.SearchSlot, af.SearchSlotEnd, ft.Code AS TypeCode, af.Settings
         FROM meta.AppField af
         JOIN core.FieldType ft ON ft.Id = af.FieldTypeId
         WHERE af.AppTableId = @tableId
@@ -213,14 +228,25 @@ public class AppFieldRepository : TenantRepositoryBase, IAppFieldRepository
         ) THEN 1 ELSE 0 END AS BIT)
         """;
 
-    private const string InsertSql = """
+    // Decision Q4 (see ComputedFieldSearch): a Lookup / Summary / Formula is always Searchable and Filterable. Every write of those flags
+    // below applies it in SQL too, so a path that does not go through a handler (an import, a type change) cannot store them off.
+    // Same rule as PhysicalNaming.IsMaterializableTypeCode; lft is core.FieldType.
+    private const string ComputedFieldTypeSql = "(lft.Code IN ('Lookup', 'Summary', 'Formula') OR lft.Code LIKE 'Formula[_]%')";
+    private const string NewFieldLockedSql =
+        $"@isHidden = 0 AND @isSystem = 0 AND EXISTS (SELECT 1 FROM core.FieldType lft WHERE lft.Id = @fieldTypeId AND {ComputedFieldTypeSql})";
+    private const string RowLockedSql =
+        $"meta.AppField.IsHidden = 0 AND meta.AppField.IsSystem = 0 AND EXISTS (SELECT 1 FROM core.FieldType lft WHERE lft.Id = meta.AppField.FieldTypeId AND {ComputedFieldTypeSql})";
+
+    private const string InsertSql = $"""
         INSERT INTO meta.AppField
             (AppTableId, FieldTypeId, Name, Label, Description, HelpText, IsRequired, DefaultValue,
              IsSystem, PhysicalColumnName, IsSearchable, IsSortable, IsFilterable, IsReportable, IsAuditable, IsEncrypted, IsAutoFill, IsHidden,
              Fid, Settings, DisplayOrder, IsDeleted, CreatedOn, CreatedBy)
         OUTPUT INSERTED.Id, INSERTED.PublicId
         VALUES (@tableId, @fieldTypeId, @name, @label, @description, @helpText, @isRequired, @defaultValue,
-                @isSystem, @physicalColumnName, @isSearchable, @isSortable, @isFilterable, @isReportable, @isAuditable, @isEncrypted, @isAutoFill, @isHidden,
+                @isSystem, @physicalColumnName,
+                CASE WHEN {NewFieldLockedSql} THEN 1 ELSE @isSearchable END, @isSortable,
+                CASE WHEN {NewFieldLockedSql} THEN 1 ELSE @isFilterable END, @isReportable, @isAuditable, @isEncrypted, @isAutoFill, @isHidden,
                 @fid, @settings, @displayOrder, 0, SYSUTCDATETIME(), @createdBy)
         """;
 
@@ -243,15 +269,21 @@ public class AppFieldRepository : TenantRepositoryBase, IAppFieldRepository
         UPDATE meta.AppField SET Settings = @settings, ModifiedOn = SYSUTCDATETIME(), ModifiedBy = @modifiedBy WHERE Id = @id
         """;
 
-    private const string SetSearchableReportableSql = """
-        UPDATE meta.AppField SET IsSearchable = @isSearchable, IsReportable = @isReportable, ModifiedOn = SYSUTCDATETIME(), ModifiedBy = @modifiedBy WHERE Id = @id
+    private const string SetSearchableReportableSql = $"""
+        UPDATE meta.AppField SET IsSearchable = CASE WHEN {RowLockedSql} THEN 1 ELSE @isSearchable END, IsReportable = @isReportable,
+            ModifiedOn = SYSUTCDATETIME(), ModifiedBy = @modifiedBy WHERE Id = @id
         """;
 
     // TypeCode is not a physical column on meta.AppField — it's derived via the ft.Code join in
-    // SelectColumns, so changing type is just a FieldTypeId swap.
-    private const string UpdateFieldTypeSql = """
+    // SelectColumns, so changing type is just a FieldTypeId swap. A field that becomes a Lookup / Summary / Formula is made Searchable
+    // and Filterable (decision Q4); one that stops being one keeps its flags.
+    private const string UpdateFieldTypeSql = $"""
         UPDATE meta.AppField
         SET FieldTypeId = @fieldTypeId, Settings = @settings, IsRequired = @isRequired,
+            IsSearchable = CASE WHEN meta.AppField.IsHidden = 0 AND meta.AppField.IsSystem = 0
+                AND EXISTS (SELECT 1 FROM core.FieldType lft WHERE lft.Id = @fieldTypeId AND {ComputedFieldTypeSql}) THEN 1 ELSE IsSearchable END,
+            IsFilterable = CASE WHEN meta.AppField.IsHidden = 0 AND meta.AppField.IsSystem = 0
+                AND EXISTS (SELECT 1 FROM core.FieldType lft WHERE lft.Id = @fieldTypeId AND {ComputedFieldTypeSql}) THEN 1 ELSE IsFilterable END,
             ModifiedOn = SYSUTCDATETIME(), ModifiedBy = @modifiedBy
         WHERE Id = @id
         """;
@@ -269,12 +301,12 @@ public class AppFieldRepository : TenantRepositoryBase, IAppFieldRepository
     // forced false, Settings stripped). Excluding IsSystem rows here used to be redundant
     // defense-in-depth for a save path system fields never took; now it just silently matches zero
     // rows and the handler reports a false "Field not found" for every system-field save.
-    private const string UpdateFieldSql = """
+    private const string UpdateFieldSql = $"""
         UPDATE meta.AppField
         SET Label = @label, Description = @description,
             IsRequired = @isRequired, DefaultValue = @defaultValue,
-            IsSearchable = @isSearchable, IsSortable = @isSortable,
-            IsFilterable = @isFilterable, IsReportable = @isReportable, IsAuditable = @isAuditable,
+            IsSearchable = CASE WHEN {RowLockedSql} THEN 1 ELSE @isSearchable END, IsSortable = @isSortable,
+            IsFilterable = CASE WHEN {RowLockedSql} THEN 1 ELSE @isFilterable END, IsReportable = @isReportable, IsAuditable = @isAuditable,
             IsUnique = @isUnique,
             IsEncrypted = @isEncrypted,
             IsAutoFill = @isAutoFill,
@@ -352,19 +384,58 @@ public class AppFieldRepository : TenantRepositoryBase, IAppFieldRepository
     private const string FieldsCacheGroup = MetadataCacheGroups.Fields;
 
     private readonly IMetadataCache _cache;
+    /// <summary>Stored columns (c_{fid}): a definition change stops the columns that read the field from being used until rebuilt.</summary>
+    private readonly PowerBase.Application.Compute.IMaterializedFieldState? _materialized;
 
-    public AppFieldRepository(ITenantConnectionFactory connectionFactory, IQueryContext queryContext, IMetadataCache cache)
+    public AppFieldRepository(ITenantConnectionFactory connectionFactory, IQueryContext queryContext, IMetadataCache cache,
+        PowerBase.Application.Compute.IMaterializedFieldState? materialized = null)
         : base(connectionFactory, queryContext)
     {
         _cache = cache;
+        _materialized = materialized;
     }
 
-    /// <summary>Drops the cached field lists of this tenant. Called BEFORE each write below (see <see cref="IMetadataCache.Invalidate"/>).</summary>
-    private void FieldsChanging(bool inTransaction = false)
+    /// <summary>Design 12B: after a change to what a field IS (settings, type, deletion, encryption), every stored column built from it —
+    /// its own, and every Lookup / Summary reading it — goes back to "not built" and is rebuilt by the worker; reads use the dynamic path
+    /// meanwhile. In the change's own transaction when it has one.</summary>
+    private Task InvalidateMaterializedAsync(IReadOnlyCollection<long> fieldIds, IDbTransaction? transaction, CancellationToken ct) =>
+        _materialized is null || fieldIds.Count == 0 ? Task.CompletedTask : _materialized.InvalidateAsync(fieldIds, transaction, ct);
+
+    private async Task<IReadOnlyList<long>> FieldIdsAsync(IEnumerable<Guid> publicIds, long tableId, IDbTransaction? transaction, CancellationToken ct)
     {
-        _cache.Invalidate(QueryContext.TenantId, FieldsCacheGroup, inTransaction);
+        if (_materialized is null) return [];
+        const string sql = "SELECT Id FROM meta.AppField WHERE PublicId IN @publicIds AND AppTableId = @tableId";
+        if (transaction is not null)
+            return (await transaction.Connection!.QueryAsync<long>(new CommandDefinition(sql, new { publicIds, tableId }, transaction, cancellationToken: ct))).AsList();
+        await using var connection = await ConnectionFactory.CreateAsync(ct);
+        return (await connection.QueryAsync<long>(new CommandDefinition(sql, new { publicIds, tableId }, cancellationToken: ct))).AsList();
+    }
+
+    /// <summary>Drops the cached field lists of this tenant. Called BEFORE each write below (see <see cref="IMetadataCache.Invalidate"/>).
+    /// A write that knows its table says so: the cached report answers that read other tables keep their keys (see <see cref="CacheScope"/>).
+    /// Without a table (<c>default</c>) every cached answer of the tenant leaves, as before.</summary>
+    private void FieldsChanging(CacheScope scope = default, bool inTransaction = false)
+    {
+        _cache.Invalidate(QueryContext.TenantId, FieldsCacheGroup, scope, inTransaction);
+        _cache.Invalidate(QueryContext.TenantId, MetadataCacheGroups.Relationships, scope, inTransaction);
         // The role field-access maps are read through a join on meta.AppField.
-        _cache.Invalidate(QueryContext.TenantId, MetadataCacheGroups.Access, inTransaction);
+        _cache.Invalidate(QueryContext.TenantId, MetadataCacheGroups.Access, scope, inTransaction);
+        // So are the cached form layouts (FormRepository.GetLayoutAsync) and the grid-edit rule lists. Forms is not scoped: the record picker's
+        // answers ask for it and are keyed on the form's table, which is not the table the picker reads.
+        _cache.Invalidate(QueryContext.TenantId, MetadataCacheGroups.Forms, inTransaction);
+    }
+
+    private static CacheScope TableScope(long tableId) => tableId > 0 ? CacheScope.Tables(tableId) : default;
+
+    /// <summary>The table of a field, for a write that is given only the field's id (its table never changes). No scope when the field is
+    /// not found: the write is then an ordinary one. In the write's own transaction when it has one (another connection would wait for it).</summary>
+    private async Task<CacheScope> ScopeOfFieldAsync(long fieldId, IDbTransaction? transaction, CancellationToken ct)
+    {
+        const string sql = "SELECT AppTableId FROM meta.AppField WHERE Id = @fieldId";
+        if (transaction is not null)
+            return TableScope(await transaction.Connection!.QuerySingleOrDefaultAsync<long?>(new CommandDefinition(sql, new { fieldId }, transaction, cancellationToken: ct)) ?? 0);
+        await using var connection = await ConnectionFactory.CreateAsync(ct);
+        return TableScope(await connection.QuerySingleOrDefaultAsync<long?>(new CommandDefinition(sql, new { fieldId }, cancellationToken: ct)) ?? 0);
     }
 
     public async Task<AppField> GetByIdInTableAsync(long fieldId, long tableId, CancellationToken ct = default)
@@ -385,10 +456,29 @@ public class AppFieldRepository : TenantRepositoryBase, IAppFieldRepository
 
     public async Task<IReadOnlyList<AppField>> ListByAppAsync(long appId, CancellationToken ct = default)
     {
-        await using var connection = await ConnectionFactory.CreateAsync(ct);
-        var results = await connection.QueryAsync<AppField>(
-            new CommandDefinition(ListByAppSql, new { appId }, cancellationToken: ct));
-        return results.AsList();
+        // Same group as ListByTableAsync: every field write drops it first (FieldsChanging), and so do the services that rewrite
+        // field rows directly (column conversion, encryption cleanup). Each caller gets its own copies.
+        var cached = await _cache.GetOrAddAsync<IReadOnlyList<AppField>>(QueryContext.TenantId, FieldsCacheGroup, $"app:{appId}", async () =>
+        {
+            await using var connection = await ConnectionFactory.CreateAsync(ct);
+            var results = await connection.QueryAsync<AppField>(
+                new CommandDefinition(ListByAppSql, new { appId }, cancellationToken: ct));
+            return results.AsList();
+        });
+        return cached.Select(f => f.Clone()).ToList();
+    }
+
+    public async Task<IReadOnlyDictionary<long, int>> CountVisibleByTableAsync(long appId, CancellationToken ct = default)
+    {
+        // Same group as the field lists, so every field write (add, delete, hide/show, conversion, encryption) drops it first.
+        // A table with no visible field has no entry: the caller reads that as 0.
+        return await _cache.GetOrAddAsync<IReadOnlyDictionary<long, int>>(QueryContext.TenantId, FieldsCacheGroup, $"visiblecount:{appId}", async () =>
+        {
+            await using var connection = await ConnectionFactory.CreateAsync(ct);
+            var rows = await connection.QueryAsync<TableFieldCountRow>(
+                new CommandDefinition(CountVisibleByTableSql, new { appId }, cancellationToken: ct));
+            return rows.ToDictionary(r => r.TableId, r => r.Count);
+        });
     }
 
     private async Task<IReadOnlyList<AppField>> LoadFieldsByTableAsync(long tableId, CancellationToken ct)
@@ -407,7 +497,7 @@ public class AppFieldRepository : TenantRepositoryBase, IAppFieldRepository
 
     public async Task<int> EnsureSearchSlotsAsync(long tableId, CancellationToken ct = default)
     {
-        FieldsChanging(inTransaction: true); // the slots are allocated in a transaction of its own
+        FieldsChanging(TableScope(tableId), inTransaction: true); // the slots are allocated in a transaction of its own
         await using var connection = await ConnectionFactory.CreateAsync(ct);
         await connection.OpenAsync(ct);
         var columns = await GetSlotColumnsAsync(connection, ct);
@@ -479,7 +569,7 @@ public class AppFieldRepository : TenantRepositoryBase, IAppFieldRepository
     public async Task<int> ReleaseDeletedFieldSlotAsync(long tableId, long fid, string slot, CancellationToken ct = default)
     {
         if (PowerBase.Application.Search.SearchSlotResolver.IsWideSlot(slot)) return 0;
-        FieldsChanging();
+        FieldsChanging(TableScope(tableId));
         await using var connection = await ConnectionFactory.CreateAsync(ct);
         var columns = await GetSlotColumnsAsync(connection, ct);
         if (columns is SlotColumns.None or SlotColumns.Unknown) return 0;
@@ -498,7 +588,7 @@ public class AppFieldRepository : TenantRepositoryBase, IAppFieldRepository
 
     public async Task MarkTableWideAsync(long tableId, CancellationToken ct = default)
     {
-        FieldsChanging();
+        FieldsChanging(TableScope(tableId));
         await using var connection = await ConnectionFactory.CreateAsync(ct);
         var columns = await GetSlotColumnsAsync(connection, ct);
         if (columns is SlotColumns.None or SlotColumns.Unknown) return;
@@ -671,7 +761,7 @@ public class AppFieldRepository : TenantRepositoryBase, IAppFieldRepository
 
     public async Task<(long Id, Guid PublicId)> CreateAsync(AppField field, CancellationToken ct = default)
     {
-        FieldsChanging();
+        FieldsChanging(TableScope(field.AppTableId));
         await using var connection = await ConnectionFactory.CreateAsync(ct);
         var row = await connection.QuerySingleAsync(
             new CommandDefinition(InsertSql, new
@@ -707,7 +797,7 @@ public class AppFieldRepository : TenantRepositoryBase, IAppFieldRepository
 
     public async Task UpdatePhysicalColumnNameAsync(long id, string physicalColumnName, CancellationToken ct = default)
     {
-        FieldsChanging();
+        FieldsChanging(await ScopeOfFieldAsync(id, null, ct));
         await using var connection = await ConnectionFactory.CreateAsync(ct);
         await connection.ExecuteAsync(
             new CommandDefinition(UpdatePhysicalColumnNameSql, new { id, physicalColumnName }, cancellationToken: ct));
@@ -715,7 +805,7 @@ public class AppFieldRepository : TenantRepositoryBase, IAppFieldRepository
 
     public async Task SetSnapshotConfigAsync(long id, int? sourceFid, bool editable, CancellationToken ct = default, IDbTransaction? transaction = null)
     {
-        FieldsChanging(transaction is not null);
+        FieldsChanging(await ScopeOfFieldAsync(id, transaction, ct), transaction is not null);
         var command = new CommandDefinition(SetSnapshotConfigSql, new { id, sourceFid, editable }, transaction, cancellationToken: ct);
         if (transaction is not null)
         {
@@ -737,7 +827,7 @@ public class AppFieldRepository : TenantRepositoryBase, IAppFieldRepository
 
     public async Task SetSharedValuesAsync(long id, bool isSharedValues, CancellationToken ct = default, IDbTransaction? transaction = null)
     {
-        FieldsChanging(transaction is not null);
+        FieldsChanging(inTransaction: transaction is not null);   // not scoped: shared values are read across tables
         var command = new CommandDefinition(SetSharedValuesSql, new { id, isSharedValues }, transaction, cancellationToken: ct);
         if (transaction is not null)
         {
@@ -750,7 +840,7 @@ public class AppFieldRepository : TenantRepositoryBase, IAppFieldRepository
 
     public async Task SetHelpTextAsync(long id, string? helpText, CancellationToken ct = default, IDbTransaction? transaction = null)
     {
-        FieldsChanging(transaction is not null);
+        FieldsChanging(await ScopeOfFieldAsync(id, transaction, ct), transaction is not null);
         var command = new CommandDefinition(SetHelpTextSql, new { id, helpText }, transaction, cancellationToken: ct);
         if (transaction is not null)
         {
@@ -763,15 +853,16 @@ public class AppFieldRepository : TenantRepositoryBase, IAppFieldRepository
 
     public async Task UpdateSettingsAsync(long id, string? settings, CancellationToken ct = default)
     {
-        FieldsChanging();
+        FieldsChanging(await ScopeOfFieldAsync(id, null, ct));
         await using var connection = await ConnectionFactory.CreateAsync(ct);
         await connection.ExecuteAsync(
             new CommandDefinition(UpdateSettingsSql, new { id, settings, modifiedBy = QueryContext.UserId }, cancellationToken: ct));
+        await InvalidateMaterializedAsync([id], null, ct);
     }
 
     public async Task SetSearchableReportableAsync(long id, bool isSearchable, bool isReportable, CancellationToken ct = default)
     {
-        FieldsChanging();
+        FieldsChanging(await ScopeOfFieldAsync(id, null, ct));
         await using var connection = await ConnectionFactory.CreateAsync(ct);
         await connection.ExecuteAsync(
             new CommandDefinition(SetSearchableReportableSql, new { id, isSearchable, isReportable, modifiedBy = QueryContext.UserId }, cancellationToken: ct));
@@ -779,16 +870,17 @@ public class AppFieldRepository : TenantRepositoryBase, IAppFieldRepository
 
     public async Task UpdateFieldTypeAsync(long id, long fieldTypeId, string? settings, bool isRequired, CancellationToken ct = default)
     {
-        FieldsChanging();
+        FieldsChanging(await ScopeOfFieldAsync(id, null, ct));
         await using var connection = await ConnectionFactory.CreateAsync(ct);
         await connection.ExecuteAsync(
             new CommandDefinition(UpdateFieldTypeSql,
                 new { id, fieldTypeId, settings, isRequired, modifiedBy = QueryContext.UserId }, cancellationToken: ct));
+        await InvalidateMaterializedAsync([id], null, ct);
     }
 
     public async Task RevertToNumberFieldAsync(long fieldId, CancellationToken ct = default)
     {
-        FieldsChanging();
+        FieldsChanging(await ScopeOfFieldAsync(fieldId, null, ct));
         await using var connection = await ConnectionFactory.CreateAsync(ct);
         
         // core.FieldType (tenant DB — see database/migrations/tenant/002_core_fieldtype.sql) has no
@@ -812,14 +904,20 @@ public class AppFieldRepository : TenantRepositoryBase, IAppFieldRepository
                 """,
                 new { fieldId, numberTypeId, modifiedBy = QueryContext.UserId },
                 cancellationToken: ct));
+        await InvalidateMaterializedAsync([fieldId], null, ct);
     }
 
 
     public async Task<AppField?> GetByPublicIdAsync(Guid publicId, CancellationToken ct = default)
     {
-        await using var connection = await ConnectionFactory.CreateAsync(ct);
-        return await connection.QuerySingleOrDefaultAsync<AppField>(
-            new CommandDefinition(GetByPublicIdSql, new { publicId }, cancellationToken: ct));
+        // A field that does not exist is not cached (null is never stored).
+        var cached = await _cache.GetOrAddAsync<AppField?>(QueryContext.TenantId, FieldsCacheGroup, $"pub:{publicId}", async () =>
+        {
+            await using var connection = await ConnectionFactory.CreateAsync(ct);
+            return await connection.QuerySingleOrDefaultAsync<AppField>(
+                new CommandDefinition(GetByPublicIdSql, new { publicId }, cancellationToken: ct));
+        });
+        return cached?.Clone();
     }
 
     public async Task<int> UpdateAsync(Guid publicId, long tableId, string? label, string? description,
@@ -827,7 +925,7 @@ public class AppFieldRepository : TenantRepositoryBase, IAppFieldRepository
         bool isFilterable, bool isReportable, bool isAuditable, bool isUnique, bool isEncrypted, bool isAutoFill, string? settings,
         CancellationToken ct = default, IDbTransaction? transaction = null)
     {
-        FieldsChanging(transaction is not null);
+        FieldsChanging(TableScope(tableId), transaction is not null);
         var parameters = new
         {
             publicId, tableId, label, description,
@@ -836,41 +934,78 @@ public class AppFieldRepository : TenantRepositoryBase, IAppFieldRepository
             modifiedBy = QueryContext.UserId,
         };
 
-        // No index column is added on update either (see CreateAsync): the field's slot is allocated by the search sync that follows.
-        if (transaction is not null)
-            return await transaction.Connection!.ExecuteAsync(new CommandDefinition(UpdateFieldSql, parameters, transaction, cancellationToken: ct));
+        // Stored columns care only about what the field IS: a label or flag edit must not throw away a built column.
+        (long Id, string? Settings, bool IsEncrypted, bool IsUnique)? before = null;
+        if (_materialized is not null)
+        {
+            const string beforeSql = "SELECT Id, Settings, IsEncrypted, IsUnique FROM meta.AppField WHERE PublicId = @publicId AND AppTableId = @tableId AND IsDeleted = 0";
+            if (transaction is not null)
+                before = await transaction.Connection!.QuerySingleOrDefaultAsync<(long, string?, bool, bool)?>(
+                    new CommandDefinition(beforeSql, new { publicId, tableId }, transaction, cancellationToken: ct));
+            else
+            {
+                await using var beforeConnection = await ConnectionFactory.CreateAsync(ct);
+                before = await beforeConnection.QuerySingleOrDefaultAsync<(long, string?, bool, bool)?>(
+                    new CommandDefinition(beforeSql, new { publicId, tableId }, cancellationToken: ct));
+            }
+        }
 
-        await using var connection = await ConnectionFactory.CreateAsync(ct);
-        return await connection.ExecuteAsync(new CommandDefinition(UpdateFieldSql, parameters, cancellationToken: ct));
+        // No index column is added on update either (see CreateAsync): the field's slot is allocated by the search sync that follows.
+        int affected;
+        if (transaction is not null)
+            affected = await transaction.Connection!.ExecuteAsync(new CommandDefinition(UpdateFieldSql, parameters, transaction, cancellationToken: ct));
+        else
+        {
+            await using var connection = await ConnectionFactory.CreateAsync(ct);
+            affected = await connection.ExecuteAsync(new CommandDefinition(UpdateFieldSql, parameters, cancellationToken: ct));
+        }
+
+        if (affected > 0 && before is { } b && (!string.Equals(b.Settings, settings, StringComparison.Ordinal) || b.IsEncrypted != isEncrypted || b.IsUnique != isUnique))
+            await InvalidateMaterializedAsync([b.Id], transaction, ct);
+        return affected;
     }
 
     public async Task<int> DeleteAsync(Guid publicId, long tableId, CancellationToken ct = default, IDbTransaction? transaction = null)
     {
-        FieldsChanging(transaction is not null);
+        FieldsChanging(TableScope(tableId), transaction is not null);
         var parameters = new { publicId, tableId, deletedBy = QueryContext.UserId };
+        var ids = await FieldIdsAsync([publicId], tableId, transaction, ct);
+        int affected;
         if (transaction is not null)
         {
-            return await transaction.Connection!.ExecuteAsync(
+            affected = await transaction.Connection!.ExecuteAsync(
                 new CommandDefinition(SoftDeleteFieldSql, parameters, transaction, cancellationToken: ct));
         }
-        await using var connection = await ConnectionFactory.CreateAsync(ct);
-        return await connection.ExecuteAsync(
-            new CommandDefinition(SoftDeleteFieldSql, parameters, cancellationToken: ct));
+        else
+        {
+            await using var connection = await ConnectionFactory.CreateAsync(ct);
+            affected = await connection.ExecuteAsync(
+                new CommandDefinition(SoftDeleteFieldSql, parameters, cancellationToken: ct));
+        }
+        if (affected > 0) await InvalidateMaterializedAsync(ids, transaction, ct);
+        return affected;
     }
 
     public async Task<int> BulkDeleteAsync(IEnumerable<Guid> publicIds, long tableId, CancellationToken ct = default, IDbTransaction? transaction = null)
     {
         if (!publicIds.Any()) return 0;
-        FieldsChanging(transaction is not null);
+        FieldsChanging(TableScope(tableId), transaction is not null);
         var parameters = new { publicIds, tableId, deletedBy = QueryContext.UserId };
+        var ids = await FieldIdsAsync(publicIds, tableId, transaction, ct);
+        int affected;
         if (transaction is not null)
         {
-            return await transaction.Connection!.ExecuteAsync(
+            affected = await transaction.Connection!.ExecuteAsync(
                 new CommandDefinition(SoftBulkDeleteFieldsSql, parameters, transaction, cancellationToken: ct));
         }
-        await using var connection = await ConnectionFactory.CreateAsync(ct);
-        return await connection.ExecuteAsync(
-            new CommandDefinition(SoftBulkDeleteFieldsSql, parameters, cancellationToken: ct));
+        else
+        {
+            await using var connection = await ConnectionFactory.CreateAsync(ct);
+            affected = await connection.ExecuteAsync(
+                new CommandDefinition(SoftBulkDeleteFieldsSql, parameters, cancellationToken: ct));
+        }
+        if (affected > 0) await InvalidateMaterializedAsync(ids, transaction, ct);
+        return affected;
     }
 
     public async Task<FieldUsageDto> GetFieldUsageAsync(long tableId, long fieldId, int fid, long appId, CancellationToken ct = default)

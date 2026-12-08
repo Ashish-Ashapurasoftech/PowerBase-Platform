@@ -53,4 +53,10 @@ public sealed class EvaluationOptions
     public string? DateFormat { get; init; }
 
     public static EvaluationOptions Default => new();
+
+    /// <summary>Told every time a formula reads the clock (<c>Now()</c>, <c>Today()</c>). The host sets it once; whoever keeps what a formula
+    /// produced for later (the report result cache) uses it to know that the answer moves with time. Null = nobody listens.</summary>
+    public static Action? ClockObserver { get; set; }
+
+    internal static void ClockRead() => ClockObserver?.Invoke();
 }

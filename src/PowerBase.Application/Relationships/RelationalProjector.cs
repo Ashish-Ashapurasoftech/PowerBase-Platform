@@ -1,9 +1,16 @@
+using System.Collections.Concurrent;
+using Microsoft.Extensions.Logging;
 using System.Text.Json;
+using PowerBase.Application.Common.Configurations;
+using PowerBase.Application.Common.Diagnostics;
 using PowerBase.Application.Common.Formatting;
 using PowerBase.Application.Common.Interfaces;
 using PowerBase.Application.Formulas;
+using PowerBase.Application.Records;
 using PowerBase.Application.Reports;
 using PowerBase.Application.Reports.Queries.RunReport;
+using PowerBase.Application.Reports.Queries.RunReport.OData;
+using PowerBase.Application.Search;
 using PowerBase.Domain.Constants;
 using PowerBase.Domain.Entities;
 using PowerBase.Domain.FieldSettings;
@@ -30,13 +37,13 @@ public sealed class RelationalProjector : IRelationalProjector
 
     /// <summary>Picked users' long ids by public id, looked up once per projector for every
     /// summary's matching criteria (see ResolveCriteriaValuesAsync).</summary>
-    private readonly Dictionary<Guid, long> _userIdsByPublicId = new();
+    private readonly ConcurrentDictionary<Guid, long> _userIdsByPublicId = new();
 
     /// <summary>Each app's display formatting, loaded once per projector (scoped per request) the
     /// first time a Combined Text summary needs it — keyed by AppId, since one scope (e.g. a
     /// pipeline copy) can project tables from more than one app.</summary>
-    private readonly Dictionary<long, Domain.ValueObjects.AppFormattingSettings> _appFormatting = new();
-    private readonly Dictionary<long, App> _apps = new();
+    private readonly ConcurrentDictionary<long, Domain.ValueObjects.AppFormattingSettings> _appFormatting = new();
+    private readonly ConcurrentDictionary<long, App> _apps = new();
 
     private readonly IFormulaProjector _formulaProjector;
 
@@ -49,11 +56,22 @@ public sealed class RelationalProjector : IRelationalProjector
     /// <summary>How many parent tables deep lookups of computed fields are being projected right now.</summary>
     private int _lookupDepth;
 
+    private readonly PowerBase.Application.Compute.IMaterializedFieldState? _materialized;
+    private readonly ILogger<RelationalProjector>? _logger;
+    private readonly IAzureSearchService? _searchService;
+    private readonly ISearchOutbox? _searchOutbox;
+
     public RelationalProjector(
         IAppTableRepository tableRepo, IAppFieldRepository fieldRepo, IRecordRepository recordRepo,
         IRelationshipRepository relRepo, IAppRepository appRepo, IUserRepository userRepo,
-        IFormulaProjector formulaProjector, IQueryContext queryContext)
+        IFormulaProjector formulaProjector, IQueryContext queryContext,
+        PowerBase.Application.Compute.IMaterializedFieldState? materialized = null, ILogger<RelationalProjector>? logger = null,
+        IAzureSearchService? searchService = null, ISearchOutbox? searchOutbox = null)
     {
+        _searchService = searchService;
+        _searchOutbox = searchOutbox;
+        _logger = logger;
+        _materialized = materialized;
         _queryContext = queryContext;
         _formulaProjector = formulaProjector;
         _tableRepo = tableRepo;
@@ -73,16 +91,79 @@ public sealed class RelationalProjector : IRelationalProjector
         var referenceFields = fields.Where(f => f.TypeCode == "Reference" && f.Fid.HasValue).ToList();
         var lookupFields = fields.Where(f => f.TypeCode == "Lookup" && f.Fid.HasValue).ToList();
         var summaryFields = fields.Where(f => f.TypeCode == "Summary" && f.Fid.HasValue).ToList();
-        if ((referenceFields.Count == 0 && lookupFields.Count == 0 && summaryFields.Count == 0) || rows.Count == 0)
+        // Ready formulas are seeded from c_ too (FormulaProjector keeps a value the seed already holds instead of working it out).
+        var formulaFields = _materialized is null ? []
+            : fields.Where(f => f.Fid.HasValue && FormulaTypeMap.IsFormulaComputed(f.TypeCode, f.Settings)).ToList();
+        if ((referenceFields.Count == 0 && lookupFields.Count == 0 && summaryFields.Count == 0 && formulaFields.Count == 0) || rows.Count == 0)
             return rows.Select(_ => EmptyMap).ToList();
 
         var maps = new Dictionary<long, object?>[rows.Count];
         for (var i = 0; i < rows.Count; i++) maps[i] = new Dictionary<long, object?>();
 
-        await ProjectReferencesAndLookupsAsync(table, referenceFields, lookupFields, rows, maps, ct);
+        // A Ready stored Lookup / Summary / Formula is shown from its c_ column (one query for the whole page) instead of being worked out
+        // again: a summary otherwise reads its child rows on every read. Those fields are then left out of the dynamic work below.
+        var stored = await StageProfile.TimeAsync("rel.a stored values check",
+            () => FillStoredValuesAsync(table, lookupFields.Concat(summaryFields).Concat(formulaFields).ToList(), rows, maps, ct));
+        if (stored.Count > 0)
+        {
+            lookupFields = lookupFields.Where(f => !stored.Contains(f.Fid!.Value)).ToList();
+            summaryFields = summaryFields.Where(f => !stored.Contains(f.Fid!.Value)).ToList();
+        }
+
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        using (StageProfile.Begin("rel.b references and lookups (all parents)"))
+            await ProjectReferencesAndLookupsAsync(table, referenceFields, lookupFields, rows, maps, ct);
+        var referencesMs = clock.ElapsedMilliseconds;
+        if (rows.Count > 2000)
+            _logger?.LogWarning("[RelationalProjector] table {TableId}: {References} references + {Lookups} lookups of {Rows} rows done in {Ms} ms; now {Summaries} summaries",
+                table.Id, referenceFields.Count, lookupFields.Count, rows.Count, referencesMs, summaryFields.Count);
         await ProjectSummariesAsync(table, summaryFields, rows, maps, ct);
+        if (clock.ElapsedMilliseconds > 2000)
+            _logger?.LogWarning("[RelationalProjector] table {TableId}: rows={Rows}, {References} references + {Lookups} lookups took {ReferencesMs} ms, {Summaries} summaries took {SummariesMs} ms",
+                table.Id, rows.Count, referenceFields.Count, lookupFields.Count, referencesMs, summaryFields.Count, clock.ElapsedMilliseconds - referencesMs);
 
         return maps;
+    }
+
+    /// <summary>Text is stored as a 400-character sort key: a value that long may have been cut, so that field is worked out instead.</summary>
+    private const int StoredTextLength = 400;
+
+    /// <summary>
+    /// Fills <paramref name="maps"/> from the stored c_ columns of the Ready fields among <paramref name="candidates"/> and returns their Fids.
+    /// A field is left to the dynamic path when its stored text may be cut (400 characters) or a row is missing from the read.
+    /// </summary>
+    private async Task<IReadOnlySet<int>> FillStoredValuesAsync(AppTable table, IReadOnlyList<AppField> candidates,
+        IReadOnlyList<IReadOnlyDictionary<string, object?>> rows, Dictionary<long, object?>[] maps, CancellationToken ct)
+    {
+        var none = new HashSet<int>();
+        if (_materialized is null || candidates.Count == 0 || PowerBase.Application.Compute.StoredReadExclusion.IsEverything) return none;
+        var ready = await _materialized.ReadyFieldIdsAsync(ct);
+        // The field the compute worker is working out right now is never read from its own (old) column.
+        var computing = PowerBase.Application.Compute.StoredReadExclusion.FieldId;
+        var fields = candidates.Where(f => ready.Contains(f.Id) && f.Fid.HasValue && f.Id != computing).ToList();
+        if (fields.Count == 0) return none;
+
+        var ids = new long[rows.Count];
+        for (var i = 0; i < rows.Count; i++)
+            if (!TryGetLong(rows[i], "Id", out ids[i])) return none;   // rows without an Id (a preview): work everything out
+
+        var values = await _materialized.ReadStoredValuesAsync(table.Id, fields.Select(f => f.Fid!.Value).ToList(), ids.Distinct().ToList(), ct);
+        if (values.Count == 0) return none;
+
+        var filled = new HashSet<int>();
+        foreach (var field in fields)
+        {
+            var fid = field.Fid!.Value;
+            var fullText = PowerBase.Application.Compute.MaterializedReadFields.IsFullTextStored(field);
+            var usable = true;
+            for (var i = 0; i < rows.Count && usable; i++)
+                usable = values.TryGetValue(ids[i], out var row) && row.TryGetValue(fid, out var v)
+                    && (fullText || !(v is string s && s.Length >= StoredTextLength));
+            if (!usable) continue;
+            for (var i = 0; i < rows.Count; i++) maps[i][fid] = values[ids[i]][fid];
+            filled.Add(fid);
+        }
+        return filled;
     }
 
     private async Task ProjectReferencesAndLookupsAsync(
@@ -109,7 +190,7 @@ public sealed class RelationalProjector : IRelationalProjector
         Dictionary<int, Relationship> relsByRefFid = new();
         if (refs.Count > 0)
         {
-            var childRels = await _relRepo.ListByChildTableAsync(childTable.Id, ct);
+            var childRels = await StageProfile.TimeAsync("rel.c child relationships (metadata)", () => _relRepo.ListByChildTableAsync(childTable.Id, ct));
             relsById = childRels.ToDictionary(r => r.Id);
             relsByRefFid = childRels.GroupBy(r => r.ReferenceFid).ToDictionary(g => g.Key, g => g.First());
         }
@@ -119,13 +200,24 @@ public sealed class RelationalProjector : IRelationalProjector
             .Distinct()
             .ToList();
 
-        foreach (var parentTableId in parentTableIds)
+        async Task<(
+            List<(AppField Field, LookupSettings? Settings)> TableLookups,
+            List<(AppField Field, ReferenceSettings? Settings)> TableRefs,
+            Dictionary<int, AppField> ParentFieldsByFid,
+            Dictionary<int, AppField?> DisplayKeyByRefFid,
+            Dictionary<(int RowIndex, int RefFid), long?> ResolvedParentId,
+            IReadOnlyDictionary<long, IReadOnlyDictionary<string, object?>> ParentRows,
+            IReadOnlyDictionary<long, IReadOnlyDictionary<long, object?>> ParentComputed)> LoadParentAsync(long parentTableId)
         {
             var tableLookups = lookups.Where(l => l.Settings!.SourceTableId!.Value == parentTableId).ToList();
             var tableRefs = refs.Where(r => r.Settings!.ParentTableId!.Value == parentTableId).ToList();
-            
-            var parentTable = await _tableRepo.GetByIdAsync(parentTableId, ct);
-            var parentFields = await _fieldRepo.ListByTableAsync(parentTableId, ct);
+
+            var parentTableTask = _tableRepo.GetByIdAsync(parentTableId, ct);
+            var parentFieldsTask = _fieldRepo.ListByTableAsync(parentTableId, ct);
+            using (StageProfile.Begin("rel.d parent table + fields (metadata wait)"))
+                await Task.WhenAll(parentTableTask, parentFieldsTask);
+            var parentTable = parentTableTask.Result;
+            var parentFields = parentFieldsTask.Result;
             var parentFieldsByFid = parentFields.Where(f => f.Fid.HasValue).ToDictionary(f => f.Fid!.Value);
 
             // Resolve each reference field's display key once (null ⇒ Record ID#, stored row Id shows as-is).
@@ -156,16 +248,52 @@ public sealed class RelationalProjector : IRelationalProjector
                     if (pid is long id) parentIds.Add(id);
                 }
             }
-            var parentRows = await _recordRepo.GetRowsByIdsAsync(parentTable,
-                ParentFieldsRead(parentFields, parentFieldsByFid, tableLookups.Select(l => l.Settings!.SourceFid!.Value), displayKeyByRefFid.Values),
-                parentIds, ct);
+            if (parentIds.Count == 0)
+            {
+                return (tableLookups, tableRefs, parentFieldsByFid, displayKeyByRefFid, resolvedParentId,
+                    new Dictionary<long, IReadOnlyDictionary<string, object?>>(),
+                    new Dictionary<long, IReadOnlyDictionary<long, object?>>());
+            }
 
-            // A lookup of a Formula / Lookup / Summary has no column on the parent row, so the parent
-            // rows are projected first (relational, then formulas — like a normal record read) and
-            // those computed values are what the lookup pulls down. Nested lookups recurse here, capped
-            // at LookupChain.MaxLength so a cycle of relationships can't loop forever.
-            var parentComputed = await ProjectComputedSourcesAsync(parentTable, parentFields, parentFieldsByFid, tableLookups.Select(l => l.Settings!.SourceFid!.Value), parentRows, ct);
+            var sourceFids = tableLookups.Select(l => l.Settings!.SourceFid!.Value).ToList();
+            var aiAndSql = await StageProfile.TimeAsync("rel.e parent rows via AI Search",
+                () => TryLoadParentViaAiSearchAsync(
+                    parentTable, parentFields, parentFieldsByFid, sourceFids, displayKeyByRefFid.Values, parentIds, ct));
 
+            IReadOnlyDictionary<long, IReadOnlyDictionary<string, object?>> parentRows;
+            IReadOnlyDictionary<long, IReadOnlyDictionary<long, object?>> parentComputed;
+            if (aiAndSql is { } hydrated)
+            {
+                parentRows = hydrated.ParentRows;
+                parentComputed = hydrated.PreHydratedComputed.Values.Any(m => m.Count > 0)
+                    ? await MergeParentComputedSourcesAsync(parentTable, parentFields, parentFieldsByFid, sourceFids, parentRows, hydrated.PreHydratedComputed, ct)
+                    : await ProjectComputedSourcesAsync(parentTable, parentFields, parentFieldsByFid, sourceFids, parentRows, ct);
+            }
+            else
+            {
+                parentRows = await StageProfile.TimeAsync("rel.f parent rows from SQL",
+                    () => _recordRepo.GetRowsByIdsAsync(parentTable,
+                        ParentFieldsRead(parentFields, parentFieldsByFid, sourceFids, displayKeyByRefFid.Values),
+                        parentIds, ct));
+
+                // A lookup of a Formula / Lookup / Summary has no column on the parent row, so the parent
+                // rows are projected first (relational, then formulas — like a normal record read) and
+                // those computed values are what the lookup pulls down. Nested lookups recurse here, capped
+                // at LookupChain.MaxLength so a cycle of relationships can't loop forever.
+                parentComputed = await ProjectComputedSourcesAsync(parentTable, parentFields, parentFieldsByFid, sourceFids, parentRows, ct);
+            }
+            return (tableLookups, tableRefs, parentFieldsByFid, displayKeyByRefFid, resolvedParentId, parentRows, parentComputed);
+        }
+
+        var parentResults = parentTableIds.Count switch
+        {
+            0 => [],
+            1 => [await LoadParentAsync(parentTableIds[0])],
+            _ => await Task.WhenAll(parentTableIds.Select(LoadParentAsync)),
+        };
+
+        foreach (var (tableLookups, tableRefs, parentFieldsByFid, displayKeyByRefFid, resolvedParentId, parentRows, parentComputed) in parentResults)
+        {
             // Now map the values.
             for (var i = 0; i < rows.Count; i++)
             {
@@ -199,7 +327,7 @@ public sealed class RelationalProjector : IRelationalProjector
                     }
                     maps[i][field.Fid!.Value] = value;
                 }
-                
+
                 // 2. References — surface the display-key value (Id → readable) for each reference
                 //    field. When the display key is Record ID# (null) the stored row Id already shows,
                 //    so there is nothing to project.
@@ -245,6 +373,125 @@ public sealed class RelationalProjector : IRelationalProjector
         return parentFields.Where(read.Contains).ToList();
     }
 
+    private async Task<(
+        IReadOnlyDictionary<long, IReadOnlyDictionary<string, object?>> ParentRows,
+        IReadOnlyDictionary<long, Dictionary<long, object?>> PreHydratedComputed)?> TryLoadParentViaAiSearchAsync(
+        AppTable parentTable, IReadOnlyList<AppField> parentFields, IReadOnlyDictionary<int, AppField> parentFieldsByFid,
+        IReadOnlyList<int> sourceFids, IEnumerable<AppField?> displayKeys, HashSet<long> parentIds, CancellationToken ct)
+    {
+        if (_searchService is null || !_searchService.UsesAzureAi(DataFeature.Lookup) || _searchOutbox is null
+            || parentIds.Count == 0 || parentIds.Count > _searchService.Limit(DataLimit.RelationshipMaxParents)
+            || !parentFieldsByFid.TryGetValue(3, out var idField))
+            return null;
+
+        var isWide = SearchSlotResolver.IsWideTable(parentFields);
+        var slotMap = SearchSlotResolver.BuildSlotMap(parentFields);
+        if (!AiSearchRecordHydrator.CanHydrate(idField, slotMap, isWide, out var idSlot, out _, out _))
+            return null;
+
+        // If any looked-up computed source on parent is NOT hydrated from AI Search, ParentFieldsRead expands to all parent fields;
+        // otherwise keep only the directly needed fields so AI Search hydrates them without touching SQL.
+        var directFields = new HashSet<AppField>(ReferenceEqualityComparer.Instance);
+        var needsFullParentForUnindexedFormula = false;
+        foreach (var fid in sourceFids)
+        {
+            if (!parentFieldsByFid.TryGetValue(fid, out var src)) continue;
+            if (PhysicalNaming.IsComputedTypeCode(src.TypeCode)
+                && !AiSearchRecordHydrator.CanHydrate(src, slotMap, isWide, out _, out _, out _))
+            {
+                needsFullParentForUnindexedFormula = true;
+                break;
+            }
+            directFields.Add(src);
+        }
+        IReadOnlyList<AppField> fieldsToRead;
+        if (needsFullParentForUnindexedFormula)
+        {
+            fieldsToRead = parentFields;
+        }
+        else
+        {
+            foreach (var dk in displayKeys)
+                if (dk is not null) directFields.Add(dk);
+            fieldsToRead = parentFields.Where(directFields.Contains).ToList();
+        }
+
+        var plan = AiSearchRecordHydrator.Plan(fieldsToRead, parentFields, needRecordIdForRemainingProjections: true, needAuditColumns: false);
+        if (plan.AiFields.Count == 0) return null;
+
+        try
+        {
+            var pending = await _searchOutbox.ListPendingRecordsAsync(parentTable.Id, 1, ct);
+            if (pending is null || pending.Count > 0 || !await _searchService.IsHealthyAsync(ct)) return null;
+
+            var idClauses = string.Join(" or ", parentIds.Select(id => $"{idSlot} eq {id}"));
+            var targetIndex = isWide ? SearchSlotResolver.GetTableIndexName(parentTable.Id) : null;
+            var aiDocs = await _searchService.SearchDocumentsByFilterAsync(
+                _queryContext.TenantId, parentTable.Id, $"({idClauses})", plan.SelectSlots, parentIds.Count, targetIndex, ct);
+            if (aiDocs is null) return null;
+            // The index may hold only some of the table's rows (a table whose first indexing has not finished, with nothing pending in the
+            // outbox): a parent it lacks would come back blank, and every lookup through it would be blank. Any parent missing → SQL.
+            if (aiDocs.Count < parentIds.Count) return null;
+
+            IReadOnlyDictionary<long, IReadOnlyDictionary<string, object?>>? sqlById = null;
+            if (plan.MissingSqlFields.Count > 0)
+            {
+                sqlById = await _recordRepo.GetRowsByIdsAsync(parentTable, plan.MissingSqlFields, parentIds, ct);
+            }
+
+            var parentRows = new Dictionary<long, IReadOnlyDictionary<string, object?>>(aiDocs.Count);
+            var preHydrated = new Dictionary<long, Dictionary<long, object?>>(aiDocs.Count);
+            var (hydratedRows, computedSeeds) = AiSearchRecordHydrator.BuildRows(plan, aiDocs, sqlRows: null);
+            for (var i = 0; i < hydratedRows.Count; i++)
+            {
+                if (!TryGetLong(hydratedRows[i], "Id", out var rowId)) continue;
+                if (sqlById is not null && sqlById.TryGetValue(rowId, out var sqlRow))
+                {
+                    var merged = new Dictionary<string, object?>(hydratedRows[i], StringComparer.OrdinalIgnoreCase);
+                    foreach (var kv in sqlRow) merged[kv.Key] = kv.Value;
+                    parentRows[rowId] = merged;
+                }
+                else
+                {
+                    parentRows[rowId] = hydratedRows[i];
+                }
+                preHydrated[rowId] = computedSeeds[i];
+            }
+            return (parentRows, preHydrated);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger?.LogDebug(ex, "[RelationalProjector] AI Search parent hydration fallback to SQL for table {TableId}", parentTable.Id);
+            return null;
+        }
+    }
+
+    private async Task<IReadOnlyDictionary<long, IReadOnlyDictionary<long, object?>>> MergeParentComputedSourcesAsync(
+        AppTable parentTable, IReadOnlyList<AppField> parentFields, IReadOnlyDictionary<int, AppField> parentFieldsByFid,
+        IReadOnlyList<int> sourceFids, IReadOnlyDictionary<long, IReadOnlyDictionary<string, object?>> parentRows,
+        IReadOnlyDictionary<long, Dictionary<long, object?>> preHydratedComputed, CancellationToken ct)
+    {
+        var remainingSourceFids = sourceFids
+            .Where(fid => parentFieldsByFid.TryGetValue(fid, out var f) && PhysicalNaming.IsComputedTypeCode(f.TypeCode)
+                && !preHydratedComputed.Values.Any(m => m.ContainsKey(fid)))
+            .ToList();
+        var projected = remainingSourceFids.Count > 0
+            ? await ProjectComputedSourcesAsync(parentTable, parentFields, parentFieldsByFid, remainingSourceFids, parentRows, ct)
+            : new Dictionary<long, IReadOnlyDictionary<long, object?>>();
+
+        var result = new Dictionary<long, IReadOnlyDictionary<long, object?>>(parentRows.Count);
+        foreach (var id in parentRows.Keys)
+        {
+            var map = new Dictionary<long, object?>();
+            if (projected.TryGetValue(id, out var p))
+                foreach (var kv in p) map[kv.Key] = kv.Value;
+            if (preHydratedComputed.TryGetValue(id, out var pre))
+                foreach (var kv in pre) map[kv.Key] = kv.Value;
+            result[id] = map;
+        }
+        return result;
+    }
+
     /// <summary>Computed values (by parent row Id → field Fid) of the parent rows a lookup reads a
     /// Formula / Lookup / Summary from. Empty when no lookup reads a computed field, or the chain is
     /// already <see cref="LookupChain.MaxLength"/> deep (those lookups stay blank).</summary>
@@ -261,6 +508,7 @@ public sealed class RelationalProjector : IRelationalProjector
 
         var ids = parentRows.Keys.ToList();
         var rowList = ids.Select(id => parentRows[id]).ToList();
+        using var nestedScope = StageProfile.Begin("rel.g nested projection of parent computed sources");
         _lookupDepth++;
         try
         {
@@ -308,8 +556,32 @@ public sealed class RelationalProjector : IRelationalProjector
         IReadOnlyDictionary<long, AppField> tableFieldsByFid = new Dictionary<long, AppField>();
         IReadOnlyDictionary<long, AppField>? tableReferenceKeys = null;
 
+        // What every summary of this read will ask of the same child table (target, sort, criteria): the first in-memory summary
+        // decrypts those columns for all the other summaries too, so a table of a million children is not read again and again with
+        // one more column each time (see DecryptedChildRowsAsync).
+        var otherReads = new Dictionary<(long ChildTableId, int RefFid), HashSet<long>>();
+        foreach (var other in summaryFields)
+        {
+            if (FormulaTypeMap.ParseSummarySettings(other.Settings) is not { ChildTableId: long otherChild, ReferenceFid: int otherRef } os) continue;
+            if (!otherReads.TryGetValue((otherChild, otherRef), out var wanted)) otherReads[(otherChild, otherRef)] = wanted = [];
+            if (os.TargetFid is int otherTarget) wanted.Add(otherTarget);
+            if (os.SortFid is int otherSort) wanted.Add(otherSort);
+            foreach (var id in SummaryEncryptionGuard.ConditionFieldIds(ParseFilter(os.FilterTree))) wanted.Add(id);
+        }
+
+        // A summary that takes long is logged by name once the next one starts (or the loop ends).
+        var summaryClock = System.Diagnostics.Stopwatch.StartNew();
+        AppField? lapField = null;
+        void Lap()
+        {
+            if (lapField is not null && summaryClock.ElapsedMilliseconds > 1000)
+                _logger?.LogWarning("[RelationalProjector] summary {Fid} ({Type}) over {Rows} rows took {Ms} ms", lapField.Fid, lapField.Settings is { Length: > 0 } ? FormulaTypeMap.ParseSummarySettings(lapField.Settings)?.Function : null, rows.Count, summaryClock.ElapsedMilliseconds);
+            summaryClock.Restart();
+        }
         foreach (var field in summaryFields)
         {
+            Lap();
+            lapField = field;
             var s = FormulaTypeMap.ParseSummarySettings(field.Settings);
             // Canonical casing: rows imported before names were normalized may say "sum".
             var function = SummaryFunctions.Normalize(s?.Function);
@@ -363,6 +635,9 @@ public sealed class RelationalProjector : IRelationalProjector
             }
             var inMemory = SummaryEncryptionGuard.ReadsEncrypted(app, childFields, refFid, s.TargetFid, sortFid, filter, tableFields)
                 || SummaryEncryptionGuard.ReadsComputed(childFields, sortFid, filter, lookupSources);
+            if (rows.Count > 2000)
+                _logger?.LogWarning("[RelationalProjector] summary {Fid} ({Function}, child table {ChildTable}) starts: inMemory={InMemory}, readsComputed={ReadsComputed}",
+                    field.Fid, function, childId, inMemory, SummaryEncryptionGuard.ReadsComputed(childFields, sortFid, filter, lookupSources));
 
             // Criteria comparing to a parent field that has since been deleted or turned into one
             // with no comparable value would silently drop that condition in SQL and match too many
@@ -416,14 +691,19 @@ public sealed class RelationalProjector : IRelationalProjector
                 inMemory = inMemory || keys.Sources.Values.Any(key => SummaryEncryptionGuard.IsEncrypted(app, key));
             }
             // A condition on a looked-up User field resolves its picked user like one on the child's own.
-            filter = await ResolveCriteriaValuesAsync(filter, SummaryLookupSources.WithSourceTypes(childFieldsByFid, criteriaLookupSources), ct);
+            filter = await ResolveCriteriaValuesAsync(filter, SummaryLookupSources.WithSourceTypes(childFieldsByFid, criteriaLookupSources),
+                PowerBase.Domain.ValueObjects.AppTimeZone.ResolveOrUtc(app?.TimeZoneId), ct);
             var parentScope = new ParentFieldScope(table.Id, refFid, tableFieldsByFid) { ComputedValues = computedParentValues };
             // A Formula / child Summary target — or a lookup of one ("Dept - Min of Salary") — has no column: it is
             // worked out per child record and its values aggregated in memory, as the type that field returns.
             var formulaTarget = s.TargetFid is int formulaFid && childFieldsByFid.TryGetValue(formulaFid, out var tf)
                 && (SummaryComputedTargets.IsComputedTarget(tf) || SummaryLookupSources.ReadsComputedSource(tf, lookupSources)) ? tf : null;
             var agg = inMemory
-                ? await AggregateInMemoryAsync(app, table, tableFields, childTable, criteriaFields, criteriaLookupSources, function, refFid, s, sortFid, parentKeyValues, filter, computedParentValues, ct)
+                ? await AggregateInMemoryAsync(app, table, tableFields, childTable, criteriaFields, criteriaLookupSources, function, refFid, s, sortFid, parentKeyValues, filter, computedParentValues,
+                    otherReads.GetValueOrDefault((childId, refFid)), ct)
+                : await TryAggregateChildSummaryViaAiSearchAsync(childTable, criteriaFields, childFieldsByFid, refFid, function, s, parentKeyValues, filter, ct)
+                    is { } aiAgg
+                ? aiAgg
                 : formulaTarget is not null
                 ? await AggregateFormulaAsync(app, childTable, childFields, childFieldsByFid, lookupSources, formulaTarget,
                     SummaryLookupSources.ComputedValueKind(formulaTarget, lookupSources) ?? SummaryComputedTargets.ResultKind(formulaTarget),
@@ -449,6 +729,7 @@ public sealed class RelationalProjector : IRelationalProjector
                 else maps[i][field.Fid!.Value] = isCount ? 0 : isExists ? false : null;
             }
         }
+        Lap();
     }
 
     /// <summary>A parent key's canonical text — numbers by value (42L, 42.0000m → "42"), anything
@@ -486,10 +767,238 @@ public sealed class RelationalProjector : IRelationalProjector
         IReadOnlyDictionary<long, AppField> lookupSources, AppField target, string? resultKind, string function, int refFid,
         SummarySettings s, IReadOnlyCollection<object> parentKeyValues, FilterGroup? filter, ParentFieldScope parentScope, CancellationToken ct)
     {
-        var rows = await _recordRepo.ListRowsByReferenceAsync(childTable, childFields, refFid, parentKeyValues, filter, childFieldsByFid, parentScope, ct);
+        var rows = await TryListFilteredChildrenViaAiSearchAsync(childTable, childFields, childFieldsByFid, refFid, parentKeyValues, filter, ct)
+            ?? await _recordRepo.ListRowsByReferenceAsync(childTable, childFields, refFid, parentKeyValues, filter, childFieldsByFid, parentScope, ct);
         var refCol = PhysicalNaming.ColumnName(refFid);
         return await AggregateFormulaRowsAsync(app, childTable, childFields, childFieldsByFid, lookupSources, target, resultKind, function, s, rows,
             row => row.TryGetValue(refCol, out var p) ? p : null, ct);
+    }
+
+    /// <summary>When a summary's Reference, optional filter, and optional target field are all stored in Azure AI Search
+    /// (with zero pending outbox writes), queries AI Search directly for just those slots and aggregates per parent in memory,
+    /// avoiding SQL queries on the child table.</summary>
+    private async Task<IReadOnlyDictionary<object, object?>?> TryAggregateChildSummaryViaAiSearchAsync(
+        AppTable childTable, IReadOnlyList<AppField> childFields, IReadOnlyDictionary<long, AppField> childFieldsByFid,
+        int refFid, string function, SummarySettings s, IReadOnlyCollection<object> parentKeyValues, FilterGroup? filter, CancellationToken ct)
+    {
+        if (_searchService is null || !_searchService.UsesAzureAi(DataFeature.Summary) || _searchOutbox is null
+            || parentKeyValues.Count == 0 || parentKeyValues.Count > _searchService.Limit(DataLimit.RelationshipMaxParents)
+            || !string.IsNullOrWhiteSpace(s.TargetSubField)
+            || HasParentFieldCondition(filter)
+            || function is not (SummaryFunctions.Count or SummaryFunctions.DistinctCount or SummaryFunctions.Exists
+                or SummaryFunctions.Sum or SummaryFunctions.Avg or SummaryFunctions.Min or SummaryFunctions.Max)
+            || !childFieldsByFid.TryGetValue(refFid, out var refField)
+            || !SearchSlotResolver.IsSearchEligible(refField))
+            return null;
+
+        var isWide = SearchSlotResolver.IsWideTable(childFields);
+        var refSlot = SearchSlotResolver.ResolveSlotName(refField, childFields);
+        if (!isWide && refSlot.StartsWith("f_", StringComparison.Ordinal)) return null;
+
+        AppField? targetField = null;
+        string? targetSlot = null;
+        string? targetEffectiveType = null;
+        string? resultKind = null;
+        if (s.TargetFid is int targetFid)
+        {
+            if (!childFieldsByFid.TryGetValue(targetFid, out targetField)) return null;
+            var slotMap = SearchSlotResolver.BuildSlotMap(childFields);
+            if (!AiSearchRecordHydrator.CanHydrate(targetField, slotMap, isWide, out targetSlot, out targetEffectiveType, out _))
+                return null;
+
+            resultKind = SummaryComputedTargets.ResultKind(targetField) ?? SummaryComputedTargets.KindOfValueType(targetEffectiveType);
+            if (function is SummaryFunctions.Sum or SummaryFunctions.Avg && resultKind is not "Number") return null;
+            if (function is SummaryFunctions.Min or SummaryFunctions.Max && resultKind is not ("Number" or "Date" or "DateTime")) return null;
+        }
+        else if (function is SummaryFunctions.DistinctCount or SummaryFunctions.Sum or SummaryFunctions.Avg or SummaryFunctions.Min or SummaryFunctions.Max)
+        {
+            return null;
+        }
+
+        string? filterOdata = null;
+        if (filter is not null)
+        {
+            if (!ODataFilterBuilder.CanExpress(filter, childFields)) return null;
+            filterOdata = ODataFilterBuilder.Build(filter, childFields);
+            if (string.IsNullOrWhiteSpace(filterOdata)) return null;
+        }
+
+        try
+        {
+            var pending = await _searchOutbox.ListPendingRecordsAsync(childTable.Id, 1, ct);
+            if (pending is null || pending.Count > 0 || !await _searchService.IsHealthyAsync(ct)) return null;
+
+            var parentFilter = BuildAiParentFilter(refField, refSlot, parentKeyValues);
+            if (parentFilter is null) return null;
+
+            var combinedOdata = filterOdata is null
+                ? parentFilter
+                : $"{parentFilter} and ({filterOdata})";
+            var selectSlots = targetSlot is null ? new[] { refSlot } : new[] { refSlot, targetSlot };
+            var targetIndex = isWide ? SearchSlotResolver.GetTableIndexName(childTable.Id) : null;
+
+            var aiDocs = await _searchService.SearchDocumentsByFilterAsync(
+                _queryContext.TenantId, childTable.Id, combinedOdata, selectSlots, _searchService.Limit(DataLimit.RelationshipMaxDocuments), targetIndex, ct);
+            if (aiDocs is null) return null;
+
+            var grouped = new Dictionary<string, List<object?>>(StringComparer.Ordinal);
+            foreach (var doc in aiDocs)
+            {
+                if (!doc.Values.TryGetValue(refSlot, out var rawParent) || NormalizeParentKey(rawParent) is not { } pKey)
+                    continue;
+                if (!grouped.TryGetValue(pKey, out var list))
+                {
+                    list = [];
+                    grouped[pKey] = list;
+                }
+                if (targetField is not null && targetSlot is not null)
+                {
+                    doc.Values.TryGetValue(targetSlot, out var rawVal);
+                    list.Add(AiSearchRecordHydrator.ConvertSlotValue(targetField, targetEffectiveType!, rawVal));
+                }
+                else
+                {
+                    list.Add(1);
+                }
+            }
+
+            var result = new Dictionary<object, object?>(grouped.Count);
+            foreach (var (pKey, values) in grouped)
+            {
+                if (function == SummaryFunctions.Count)
+                {
+                    result[pKey] = targetField is null
+                        ? values.Count
+                        : values.Count(v => v is not null && !(v is string str && string.IsNullOrWhiteSpace(str)));
+                }
+                else if (function == SummaryFunctions.Exists)
+                {
+                    result[pKey] = targetField is null
+                        ? values.Count > 0
+                        : values.Any(v => v is not null && !(v is string str && string.IsNullOrWhiteSpace(str)));
+                }
+                else
+                {
+                    var v = SummaryComputedTargets.Aggregate(function, resultKind ?? "Text", values, null, null);
+                    if (v is not null || function == SummaryFunctions.DistinctCount)
+                        result[pKey] = v;
+                }
+            }
+            return result;
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger?.LogDebug(ex, "[RelationalProjector] AI Search child summary fallback to SQL for table {TableId}", childTable.Id);
+            return null;
+        }
+    }
+
+    private static string? BuildAiParentFilter(AppField refField, string refSlot, IReadOnlyCollection<object> parentKeyValues)
+    {
+        var refIsNumeric = SearchSlotResolver.IsNumeric(SearchSlotResolver.SlotTypeCode(refField));
+        var parentClauses = new List<string>(parentKeyValues.Count);
+        foreach (var pk in parentKeyValues)
+        {
+            if (NormalizeParentKey(pk) is not { } k) return null;
+            if (refIsNumeric)
+            {
+                if (!long.TryParse(k, System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out var idVal))
+                    return null;
+                parentClauses.Add($"{refSlot} eq {idVal}");
+            }
+            else
+            {
+                parentClauses.Add($"{refSlot} eq '{k.Replace("'", "''", StringComparison.Ordinal)}'");
+            }
+        }
+        return parentClauses.Count == 0 ? null : $"({string.Join(" or ", parentClauses)})";
+    }
+
+    /// <summary>When a summary has a child filter whose fields and Reference column are all in Azure AI Search (and the child table's
+    /// index has no pending outbox writes), queries AI Search first and hydrates/fetches only missing child columns by PublicId.</summary>
+    private async Task<IReadOnlyList<IReadOnlyDictionary<string, object?>>?> TryListFilteredChildrenViaAiSearchAsync(
+        AppTable childTable, IReadOnlyList<AppField> childFields, IReadOnlyDictionary<long, AppField> childFieldsByFid,
+        int refFid, IReadOnlyCollection<object> parentKeyValues, FilterGroup? filter, CancellationToken ct)
+    {
+        if (_searchService is null || !_searchService.UsesAzureAi(DataFeature.Summary) || _searchOutbox is null
+            || filter is null || parentKeyValues.Count == 0 || parentKeyValues.Count > _searchService.Limit(DataLimit.RelationshipMaxParents)
+            || HasParentFieldCondition(filter)
+            || !childFieldsByFid.TryGetValue(refFid, out var refField)
+            || !SearchSlotResolver.IsSearchEligible(refField))
+            return null;
+
+        var isWide = SearchSlotResolver.IsWideTable(childFields);
+        var refSlot = SearchSlotResolver.ResolveSlotName(refField, childFields);
+        if (!isWide && refSlot.StartsWith("f_", StringComparison.Ordinal)) return null;
+        if (!ODataFilterBuilder.CanExpress(filter, childFields)) return null;
+
+        var filterOdata = ODataFilterBuilder.Build(filter, childFields);
+        if (string.IsNullOrWhiteSpace(filterOdata)) return null;
+
+        try
+        {
+            var pending = await _searchOutbox.ListPendingRecordsAsync(childTable.Id, 1, ct);
+            if (pending is null || pending.Count > 0 || !await _searchService.IsHealthyAsync(ct)) return null;
+
+            var parentFilter = BuildAiParentFilter(refField, refSlot, parentKeyValues);
+            if (parentFilter is null) return null;
+
+            var combinedOdata = $"{parentFilter} and ({filterOdata})";
+            var targetIndex = isWide ? SearchSlotResolver.GetTableIndexName(childTable.Id) : null;
+
+            // Fast path: hydrate child fields directly from AI Search documents and query SQL only for missing columns.
+            var plan = AiSearchRecordHydrator.Plan(childFields, childFields, needRecordIdForRemainingProjections: true, needAuditColumns: false);
+            if (plan.AiFields.Count > 0)
+            {
+                var aiDocs = await _searchService.SearchDocumentsByFilterAsync(
+                    _queryContext.TenantId, childTable.Id, combinedOdata, plan.SelectSlots, _searchService.Limit(DataLimit.RelationshipMaxDocuments), targetIndex, ct);
+                if (aiDocs is not null)
+                {
+                    if (aiDocs.Count == 0) return [];
+                    var docIds = aiDocs.Select(d => d.PublicId).ToList();
+                    var partialSql = plan.NeedsSqlFetch
+                        ? await _recordRepo.ListColumnsByPublicIdsAsync(childTable, plan.MissingSqlFields, docIds,
+                            includeRecordId: plan.NeedSqlRecordId, includeAuditColumns: false, ct)
+                        : null;
+                    var (hydratedRows, _) = AiSearchRecordHydrator.BuildRows(plan, aiDocs, partialSql);
+                    return hydratedRows;
+                }
+            }
+
+            var (aiIds, aiTotal) = await _searchService.SearchRecordsByFilterPagedAsync(
+                _queryContext.TenantId, childTable.Id, combinedOdata, 1, _searchService.Limit(DataLimit.RelationshipMaxDocuments), targetIndex, ct);
+            if (aiTotal == 0) return [];
+
+            IReadOnlyList<Guid> matchedIds;
+            if (aiTotal <= aiIds.Count)
+            {
+                matchedIds = aiIds;
+            }
+            else if (aiTotal <= InMemoryReadLimit.Rows)
+            {
+                var streamed = new List<Guid>((int)aiTotal);
+                await foreach (var p in _searchService.SearchRecordIdsByFilterPagedAsync(_queryContext.TenantId, childTable.Id, combinedOdata, null, targetIndex, ct))
+                {
+                    streamed.AddRange(p.Ids);
+                    if (streamed.Count >= InMemoryReadLimit.Rows) break;
+                }
+                if (streamed.Count < aiTotal) return null;
+                matchedIds = streamed;
+            }
+            else
+            {
+                return null;
+            }
+
+            return plan.AiFields.Count > 0 && plan.MissingSqlFields.Count < childFields.Count
+                ? await _recordRepo.ListColumnsByPublicIdsAsync(childTable, childFields, matchedIds, ct: ct)
+                : await _recordRepo.ListByPublicIdsAsync(childTable, childFields, matchedIds, ct);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger?.LogDebug(ex, "[RelationalProjector] AI Search child subquery fallback to SQL for table {TableId}", childTable.Id);
+            return null;
+        }
     }
 
     /// <summary>The part of a formula summary after the matching children are in hand: evaluate the formula on
@@ -571,7 +1080,8 @@ public sealed class RelationalProjector : IRelationalProjector
             var ids = values.SelectMany(v => DisplayValueFormatter.UserIds(v, typeCode)).Distinct().ToList();
             if (ids.Count > 0) userNames = await _userRepo.GetNamesByIdsAsync(ids, ct);
         }
-        return v => DisplayValueFormatter.Format(v, typeCode, settings, appFormatting, userNames: userNames);
+        var zone = PowerBase.Domain.ValueObjects.AppTimeZone.ResolveOrUtc(app.TimeZoneId);
+        return v => DisplayValueFormatter.Format(v, typeCode, settings, appFormatting, userNames: userNames, zone: zone);
     }
 
     /// <summary>Decrypted child rows by (child table, reference Fid), loaded once per projector (scoped per request) so
@@ -586,15 +1096,25 @@ public sealed class RelationalProjector : IRelationalProjector
         App app, AppTable parentTable, IReadOnlyList<AppField>? parentFields, AppTable childTable,
         IReadOnlyList<AppField> childFields, IReadOnlyDictionary<long, AppField> lookupSources,
         string function, int refFid, SummarySettings s, int? sortFid, IReadOnlyCollection<object> parentKeyValues,
-        FilterGroup? filter, IReadOnlyDictionary<long, IReadOnlyDictionary<long, object?>>? computedParentValues, CancellationToken ct)
+        FilterGroup? filter, IReadOnlyDictionary<long, IReadOnlyDictionary<long, object?>>? computedParentValues,
+        IReadOnlyCollection<long>? alsoReadForOtherSummaries, CancellationToken ct)
     {
         var parentKeys = parentKeyValues.Select(NormalizeParentKey).OfType<string>().ToHashSet();
         var readFids = new List<long>();
         if (s.TargetFid.HasValue) readFids.Add(s.TargetFid.Value);
         if (sortFid.HasValue) readFids.Add(sortFid.Value);
         readFids.AddRange(SummaryEncryptionGuard.ConditionFieldIds(filter));
-        var childRows = await DecryptedChildRowsAsync(app, childTable, childFields, ChildFieldsRead(childFields, lookupSources, refFid, readFids),
-            refFid, parentKeyValues, parentKeys, ct);
+
+        // The columns the other summaries of this read ask of the same children are decrypted now, in the same pass — unless that
+        // would widen the read a lot (a summary that reads a formula makes it every column), then each keeps its own narrow read.
+        var ownColumns = ChildFieldsRead(childFields, lookupSources, refFid, readFids);
+        var columnsToRead = ownColumns;
+        if (alsoReadForOtherSummaries is { Count: > 0 })
+        {
+            var union = ChildFieldsRead(childFields, lookupSources, refFid, readFids.Concat(alsoReadForOtherSummaries).Distinct().ToList());
+            if (union.Count <= ownColumns.Count + 8) columnsToRead = union;
+        }
+        var childRows = await DecryptedChildRowsAsync(app, childTable, childFields, columnsToRead, refFid, parentKeyValues, parentKeys, ct);
 
         var tableFields = childFields;
         (childRows, childFields) = await ResolveLookupValuesAsync(childRows, childFields, lookupSources, readFids, ct);
@@ -629,7 +1149,11 @@ public sealed class RelationalProjector : IRelationalProjector
         Func<string, FilterGroup?>? filterFor = null;
         if (HasParentFieldCondition(filter) && parentFields is not null)
         {
-            var parentRows = await _recordRepo.GetRowsByIdsAsync(parentTable, parentFields, RowIds(parentKeyValues), ct);
+            // Only the parent fields the criteria compare to: every parent of the page is read and decrypted for this summary, and the
+            // table can hold hundreds of fields (Clients: 378, for each of 15,000 parents, once per summary).
+            var comparedParentFids = SummaryEncryptionGuard.ParentConditionFieldIds(filter).ToHashSet();
+            var comparedParentFields = parentFields.Where(f => f.Fid is int pf && comparedParentFids.Contains(pf)).ToList();
+            var parentRows = await _recordRepo.GetRowsByIdsAsync(parentTable, comparedParentFields, RowIds(parentKeyValues), ct);
             var parentById = new Dictionary<string, IReadOnlyDictionary<string, object?>>();
             foreach (var r in parentRows.Values)
                 if (r.TryGetValue("Id", out var pid) && EncryptedSummaryAggregator.NormalizeKey(pid) is { } pk) parentById[pk] = r;
@@ -719,10 +1243,11 @@ public sealed class RelationalProjector : IRelationalProjector
     /// Combined Text sort, the criteria fields and the reference each lookup among them pulls its value through — not every
     /// column of the child table, each of which is decrypted for every child of the page's parents. All of them when it
     /// reads a Formula / Summary, or a lookup of one, which is worked out per child record from whatever fields it reads.</summary>
-    private static IReadOnlyList<AppField> ChildFieldsRead(
+    private IReadOnlyList<AppField> ChildFieldsRead(
         IReadOnlyList<AppField> childFields, IReadOnlyDictionary<long, AppField> lookupSources, int refFid, IEnumerable<long> readFids)
     {
         var read = new HashSet<long> { refFid };
+        var formulas = new List<long>();
         foreach (var fid in readFids)
         {
             if (childFields.FirstOrDefault(f => f.Fid == fid) is not { } field) continue;
@@ -731,8 +1256,23 @@ public sealed class RelationalProjector : IRelationalProjector
                 if (SummaryLookupSources.ReadsComputedSource(field, lookupSources)) return childFields;
                 if (SummaryLookupSources.Settings(field)?.ReferenceFid is int lookupRefFid) read.Add(lookupRefFid);
             }
-            else if (PhysicalNaming.IsComputedTypeCode(field.TypeCode)) return childFields;
+            else if (SummaryComputedTargets.IsFormula(field)) formulas.Add(fid);
+            else if (PhysicalNaming.IsComputedTypeCode(field.TypeCode)) { /* a child Summary is worked out from the child's Id, always read */ }
             read.Add(fid);
+        }
+        // A formula the criteria / target read: only the columns it reads (transitively), never every column of a table that can
+        // have millions of rows and hundreds of encrypted columns. Unknown dependencies: read everything, as before.
+        if (formulas.Count > 0)
+        {
+            var deps = _formulaProjector.GetFormulaDependencies(childFields, formulas);
+            if (deps is null) return childFields;
+            read.UnionWith(deps);
+            // A lookup the formula reads needs its reference column on the row.
+            foreach (var dep in childFields.Where(f => f.Fid is int d && deps.Contains(d) && SummaryLookupSources.IsLookup(f)))
+            {
+                if (SummaryLookupSources.ReadsComputedSource(dep, lookupSources)) return childFields;
+                if (SummaryLookupSources.Settings(dep)?.ReferenceFid is int depRef) read.Add(depRef);
+            }
         }
         return childFields.Where(f => f.Fid is int fid && read.Contains(fid)).ToList();
     }
@@ -902,13 +1442,13 @@ public sealed class RelationalProjector : IRelationalProjector
     /// read, so "this week" keeps moving. "is the current user" resolves to whoever is reading
     /// the summary (so two users can see different values); with no known user it matches nobody.</summary>
     private async Task<FilterGroup?> ResolveCriteriaValuesAsync(
-        FilterGroup? filter, IReadOnlyDictionary<long, AppField> childFieldsByFid, CancellationToken ct)
+        FilterGroup? filter, IReadOnlyDictionary<long, AppField> childFieldsByFid, TimeZoneInfo zone, CancellationToken ct)
     {
         if (filter is null) return null;
         var currentUserId = _queryContext.UserId > 0 ? _queryContext.UserId : -1;
         var resolved = await RunReportQueryHandler.ResolveUserFieldValuesAsync(
             filter, childFieldsByFid, currentUserId, _userIdsByPublicId, _userRepo, ct);
-        return RunReportQueryHandler.ResolveDateValueModeConditions(resolved);
+        return RunReportQueryHandler.ResolveDateValueModeConditions(resolved, zone, childFieldsByFid);
     }
 
     private static bool HasParentFieldCondition(FilterGroup? group) =>

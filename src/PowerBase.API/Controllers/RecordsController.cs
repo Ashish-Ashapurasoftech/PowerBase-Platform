@@ -81,8 +81,11 @@ public class RecordsController : ControllerBase
     [ProducesResponseType(StatusCodes.Status404NotFound)]
     public async Task<IActionResult> GetDistinct(Guid tableId, int fieldId, [FromQuery] int limit = 25, [FromQuery] string? subField = null, CancellationToken ct = default)
     {
-        var result = await _distinctHandler.HandleAsync(new GetDistinctFieldValuesQuery(tableId, fieldId, limit, subField), ct);
-        return Ok(new ApiResponse<DistinctValuesResponse>(result));
+        // Through the shared answer cache (see DataAnswerCaching): an answer lives until a table it read is written, or a permission,
+        // field or other metadata changes. The handler keeps answers it must not store (decrypted values) out by itself.
+        var question = System.Text.Json.JsonSerializer.Serialize(new object?[] { tableId, fieldId, limit, subField });
+        return await PowerBase.API.Services.DataAnswerCaching.OkAsync(this, "distinct", tableId, question, question,
+            async () => new ApiResponse<DistinctValuesResponse>(await _distinctHandler.HandleAsync(new GetDistinctFieldValuesQuery(tableId, fieldId, limit, subField), ct)), ct);
     }
 
     /// <summary>Insert a new record into a table.</summary>
@@ -115,7 +118,7 @@ public class RecordsController : ControllerBase
     {
         var result = await _listHandler.HandleAsync(new ListRecordsQuery(tableId, page, pageSize, filterFid, filterValue), ct);
         var items = result.Items.Select(MapToResponse).ToList();
-        return Ok(new ApiListResponse<RecordResponse>(items, result.TotalCount, result.Page, result.PageSize));
+        return Ok(new ApiListResponse<RecordResponse>(items, result.TotalCount, result.Page, result.PageSize, result.TotalCountIsCapped));
     }
 
     /// <summary>Get a single record by its public ID.</summary>

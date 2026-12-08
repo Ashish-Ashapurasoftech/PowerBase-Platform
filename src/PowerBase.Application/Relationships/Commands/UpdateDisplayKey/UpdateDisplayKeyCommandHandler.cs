@@ -66,6 +66,12 @@ public class UpdateDisplayKeyCommandHandler
             ?? parentFields.FirstOrDefault(f => f.IsSystem && f.Fid == 3)
             ?? parentFields.FirstOrDefault(f => f.Fid == 3);
 
+        var keyAfter = displayKeyFieldId is long dk ? parentFields.FirstOrDefault(f => f.Id == dk)
+            : KeyFieldResolver.ResolveDisplayKey(new Domain.Entities.Relationship { DisplayKeyFieldId = null }, parent, parentFields)
+              ?? parentFields.FirstOrDefault(f => f.IsSystem && f.Fid == 3) ?? parentFields.FirstOrDefault(f => f.Fid == 3);
+        if (keyAfter?.Id != oldKeyField?.Id)
+            await Fields.Common.UniqueFormulaKeyGuard.EnsureKeyChangeAllowedAsync([rel], _fieldRepo, "displayKeyFieldFid", ct);
+
         await _relRepo.UpdateDisplayKeyFieldAsync(rel.Id, displayKeyFieldId, ct);
         rel.DisplayKeyFieldId = displayKeyFieldId; // keep rel in sync so ResolveDisplayKey reflects the new state
         await _refIndexer.ReindexRelationshipAsync(rel.PublicId, ct); // Usage tab: the relationship's key field changed

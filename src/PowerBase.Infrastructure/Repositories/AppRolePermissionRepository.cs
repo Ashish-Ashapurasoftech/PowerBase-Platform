@@ -21,18 +21,52 @@ public class AppRolePermissionRepository : TenantRepositoryBase, IAppRolePermiss
 
     // ── Table-scoped builder permissions (Roles > Advanced Permissions > Table selection) ──
 
+    // The three reads below are cached PER ROLE (Access group), so they share entries: "may this role do X on table T" needs the role's
+    // codes and its exclusions, /permissions needs the same two lists, and the Roles screens read them again. Evaluated in memory.
+    // Dropped by: role permission writes (AppRoleRepository.SetPermissionsAsync, CapabilityRepository), SetTableExclusionsAsync, and
+    // table writes (AppTableRepository.TablesChanging — the rows carry the table's public id and deleted flag).
+
+    private const string GetRoleExclusionsSql = """
+        SELECT p.Code, x.AppTableId, t.PublicId AS TablePublicId, t.IsDeleted AS TableDeleted
+        FROM meta.AppRolePermissionTableExclusion x
+        JOIN meta.Permission p ON p.Id = x.PermissionId
+        JOIN meta.AppTable t   ON t.Id = x.AppTableId
+        WHERE x.AppRoleId = @appRoleId
+        """;
+
+    private const string GetRoleCodesSql = """
+        SELECT p.Code
+        FROM meta.AppRolePermission arp
+        JOIN meta.Permission p ON p.Id = arp.PermissionId
+        WHERE arp.AppRoleId = @appRoleId
+        """;
+
+    /// <summary>One role's exclusions as stored, soft-deleted tables included (<see cref="HasTablePermissionAsync"/> keeps counting an
+    /// exclusion of a deleted table, as its SQL always did; the listing leaves them out).</summary>
+    private async Task<IReadOnlyList<RoleExclusion>> ExclusionsOfRoleAsync(long appRoleId, CancellationToken ct) =>
+        await _cache.GetOrAddAsync<IReadOnlyList<RoleExclusion>>(QueryContext.TenantId, MetadataCacheGroups.Access, $"roleexcl:{appRoleId}", async () =>
+        {
+            await using var conn = await ConnectionFactory.CreateAsync(ct);
+            var rows = await conn.QueryAsync<RoleExclusion>(new CommandDefinition(GetRoleExclusionsSql, new { appRoleId }, cancellationToken: ct));
+            return rows.AsList();
+        });
+
+    private async Task<IReadOnlyList<string>> CodesOfRoleAsync(long appRoleId, CancellationToken ct) =>
+        await _cache.GetOrAddAsync<IReadOnlyList<string>>(QueryContext.TenantId, MetadataCacheGroups.Access, $"rolecodes:{appRoleId}", async () =>
+        {
+            await using var conn = await ConnectionFactory.CreateAsync(ct);
+            var rows = await conn.QueryAsync<string>(new CommandDefinition(GetRoleCodesSql, new { appRoleId }, cancellationToken: ct));
+            return rows.AsList();
+        });
+
     public async Task<IReadOnlyList<RoleTableExclusionRow>> GetTableExclusionsAsync(IReadOnlyCollection<long> appRoleIds, CancellationToken ct = default)
     {
         if (appRoleIds.Count == 0) return [];
-        await using var conn = await ConnectionFactory.CreateAsync(ct);
-        var rows = await conn.QueryAsync<RoleTableExclusionRow>(new CommandDefinition("""
-            SELECT x.AppRoleId, p.Code, x.AppTableId, t.PublicId AS TablePublicId
-            FROM meta.AppRolePermissionTableExclusion x
-            JOIN meta.Permission p ON p.Id = x.PermissionId
-            JOIN meta.AppTable t   ON t.Id = x.AppTableId AND t.IsDeleted = 0
-            WHERE x.AppRoleId IN @appRoleIds
-            """, new { appRoleIds }, cancellationToken: ct));
-        return rows.ToList();
+        var roleIds = appRoleIds.Distinct().ToList();
+        var perRole = await Task.WhenAll(roleIds.Select(async id => (RoleId: id, Rows: await ExclusionsOfRoleAsync(id, ct))));
+        return perRole
+            .SelectMany(r => r.Rows.Where(x => !x.TableDeleted).Select(x => new RoleTableExclusionRow(r.RoleId, x.Code, x.AppTableId, x.TablePublicId)))
+            .ToList();
     }
 
     public async Task SetTableExclusionsAsync(long appRoleId, IReadOnlyList<(string Code, long AppTableId)> rows, CancellationToken ct = default)
@@ -62,39 +96,42 @@ public class AppRolePermissionRepository : TenantRepositoryBase, IAppRolePermiss
     public async Task<IReadOnlyList<RolePermissionCodeRow>> GetRoleCodesAsync(IReadOnlyCollection<long> appRoleIds, CancellationToken ct = default)
     {
         if (appRoleIds.Count == 0) return [];
-        await using var conn = await ConnectionFactory.CreateAsync(ct);
-        var rows = await conn.QueryAsync<RolePermissionCodeRow>(new CommandDefinition("""
-            SELECT arp.AppRoleId, p.Code
-            FROM meta.AppRolePermission arp
-            JOIN meta.Permission p ON p.Id = arp.PermissionId
-            WHERE arp.AppRoleId IN @appRoleIds
-            """, new { appRoleIds }, cancellationToken: ct));
-        return rows.ToList();
+        var roleIds = appRoleIds.Distinct().ToList();
+        var perRole = await Task.WhenAll(roleIds.Select(async id => (RoleId: id, Codes: await CodesOfRoleAsync(id, ct))));
+        return perRole.SelectMany(r => r.Codes.Select(code => new RolePermissionCodeRow(r.RoleId, code))).ToList();
     }
 
     public async Task<IReadOnlyList<AppTableRef>> ListAppTablesAsync(long appId, CancellationToken ct = default)
     {
-        await using var conn = await ConnectionFactory.CreateAsync(ct);
-        var rows = await conn.QueryAsync<AppTableRef>(new CommandDefinition(
-            "SELECT Id, PublicId, Name FROM meta.AppTable WHERE AppId = @appId AND IsDeleted = 0",
-            new { appId }, cancellationToken: ct));
-        return rows.ToList();
+        // Table writes drop Access (TablesChanging): a created, renamed or deleted table is seen at once. Each caller gets its own list.
+        var cached = await _cache.GetOrAddAsync<IReadOnlyList<AppTableRef>>(QueryContext.TenantId, MetadataCacheGroups.Access, $"apptables:{appId}", async () =>
+        {
+            await using var conn = await ConnectionFactory.CreateAsync(ct);
+            var rows = await conn.QueryAsync<AppTableRef>(new CommandDefinition(
+                "SELECT Id, PublicId, Name FROM meta.AppTable WHERE AppId = @appId AND IsDeleted = 0",
+                new { appId }, cancellationToken: ct));
+            return rows.AsList();
+        });
+        return cached.ToList();
     }
 
     public async Task<bool> HasTablePermissionAsync(IReadOnlyCollection<long> appRoleIds, string code, long appTableId, CancellationToken ct = default)
     {
         if (appRoleIds.Count == 0) return false;
-        await using var conn = await ConnectionFactory.CreateAsync(ct);
-        return await conn.ExecuteScalarAsync<bool>(new CommandDefinition("""
-            SELECT CASE WHEN EXISTS (
-                SELECT 1
-                FROM meta.AppRolePermission arp
-                JOIN meta.Permission p ON p.Id = arp.PermissionId AND p.Code = @code
-                WHERE arp.AppRoleId IN @appRoleIds
-                  AND NOT EXISTS (SELECT 1 FROM meta.AppRolePermissionTableExclusion x
-                                  WHERE x.AppRoleId = arp.AppRoleId AND x.PermissionId = p.Id AND x.AppTableId = @appTableId)
-            ) THEN 1 ELSE 0 END
-            """, new { appRoleIds, code, appTableId }, cancellationToken: ct));
+        // Asked by every table-scoped builder permission check (AppAccessService). Same rule as before, from the cached per-role lists:
+        // one of the roles holds the code and does not exclude this table. Codes compare case-insensitively, as the SQL column did.
+        var roleIds = appRoleIds.Distinct().ToList();
+        var codes = roleIds.Select(id => CodesOfRoleAsync(id, ct)).ToList();
+        var exclusions = roleIds.Select(id => ExclusionsOfRoleAsync(id, ct)).ToList();
+        await Task.WhenAll(codes.Cast<Task>().Concat(exclusions));
+
+        for (var i = 0; i < roleIds.Count; i++)
+        {
+            if (!(await codes[i]).Contains(code, StringComparer.OrdinalIgnoreCase)) continue;
+            var excluded = (await exclusions[i]).Any(x => x.AppTableId == appTableId && string.Equals(x.Code, code, StringComparison.OrdinalIgnoreCase));
+            if (!excluded) return true;
+        }
+        return false;
     }
 
     // ── Table-level ──────────────────────────────────────────────────────────
@@ -130,10 +167,16 @@ public class AppRolePermissionRepository : TenantRepositoryBase, IAppRolePermiss
 
     public async Task<IReadOnlyList<TablePermissionRow>> GetTablePermissionsAsync(long appRoleId, CancellationToken ct = default)
     {
-        await using var conn = await ConnectionFactory.CreateAsync(ct);
-        var rows = await conn.QueryAsync<TablePermissionRow>(
-            new CommandDefinition(GetTablePermissionsSql, new { appRoleId }, cancellationToken: ct));
-        return rows.AsList();
+        // Per role, on every app entry (GET /apps/{id}/permissions). Joins AppTable (name, deleted): table writes drop Access too
+        // (AppTableRepository.TablesChanging). Rows are immutable records; each caller gets its own list.
+        var cached = await _cache.GetOrAddAsync<IReadOnlyList<TablePermissionRow>>(QueryContext.TenantId, MetadataCacheGroups.Access, $"tableperms:{appRoleId}", async () =>
+        {
+            await using var conn = await ConnectionFactory.CreateAsync(ct);
+            var rows = await conn.QueryAsync<TablePermissionRow>(
+                new CommandDefinition(GetTablePermissionsSql, new { appRoleId }, cancellationToken: ct));
+            return rows.AsList();
+        });
+        return cached.ToList();
     }
 
     public async Task SetTablePermissionsAsync(long appRoleId, IReadOnlyList<AppRoleTablePermission> rows, IDbTransaction? transaction = null, CancellationToken ct = default)
@@ -164,13 +207,15 @@ public class AppRolePermissionRepository : TenantRepositoryBase, IAppRolePermiss
 
     public async Task<AppRoleTablePermission?> GetTablePermissionAsync(long appRoleId, long appTableId, CancellationToken ct = default)
     {
-        var cached = await _cache.GetOrAddAsync<AppRoleTablePermission?>(QueryContext.TenantId, MetadataCacheGroups.Access, $"tableperm:{appRoleId}:{appTableId}", async () =>
+        // "No row" (a role that never got defaults for the table) is cached too: the cache stores nothing for a null answer, so the
+        // value is wrapped. Key "tableperm2" — the old "tableperm" entries held the bare row and must never be read as a wrapper.
+        var cached = await _cache.GetOrAddAsync(QueryContext.TenantId, MetadataCacheGroups.Access, $"tableperm2:{appRoleId}:{appTableId}", async () =>
         {
             await using var conn = await ConnectionFactory.CreateAsync(ct);
-            return await conn.QuerySingleOrDefaultAsync<AppRoleTablePermission>(
-                new CommandDefinition(GetTablePermissionSql, new { appRoleId, appTableId }, cancellationToken: ct));
+            return new CachedValue<AppRoleTablePermission?>(await conn.QuerySingleOrDefaultAsync<AppRoleTablePermission>(
+                new CommandDefinition(GetTablePermissionSql, new { appRoleId, appTableId }, cancellationToken: ct)));
         });
-        return cached?.Clone();
+        return cached.Value?.Clone();
     }
 
     // ── Field-level ──────────────────────────────────────────────────────────
@@ -202,10 +247,15 @@ public class AppRolePermissionRepository : TenantRepositoryBase, IAppRolePermiss
 
     public async Task<IReadOnlyList<FieldPermissionRow>> GetFieldPermissionsAsync(long appRoleId, long appTableId, CancellationToken ct = default)
     {
-        await using var conn = await ConnectionFactory.CreateAsync(ct);
-        var rows = await conn.QueryAsync<FieldPermissionRow>(
-            new CommandDefinition(GetFieldPermissionsSql, new { appRoleId, appTableId }, cancellationToken: ct));
-        return rows.AsList();
+        // Roles > Field permissions screen. Joins AppField (name, deleted): field writes drop Access (AppFieldRepository.FieldsChanging).
+        var cached = await _cache.GetOrAddAsync<IReadOnlyList<FieldPermissionRow>>(QueryContext.TenantId, MetadataCacheGroups.Access, $"fieldpermrows:{appRoleId}:{appTableId}", async () =>
+        {
+            await using var conn = await ConnectionFactory.CreateAsync(ct);
+            var rows = await conn.QueryAsync<FieldPermissionRow>(
+                new CommandDefinition(GetFieldPermissionsSql, new { appRoleId, appTableId }, cancellationToken: ct));
+            return rows.AsList();
+        });
+        return cached.ToList();
     }
 
     public async Task SetFieldPermissionsAsync(long appRoleId, long appTableId, IReadOnlyList<AppRoleFieldPermission> rows, IDbTransaction? transaction = null, CancellationToken ct = default)
@@ -255,10 +305,15 @@ public class AppRolePermissionRepository : TenantRepositoryBase, IAppRolePermiss
 
     public async Task<IReadOnlyList<FieldPermissionScopedRow>> GetAllFieldPermissionsAsync(long appRoleId, CancellationToken ct = default)
     {
-        await using var conn = await ConnectionFactory.CreateAsync(ct);
-        var rows = await conn.QueryAsync<FieldPermissionScopedRow>(
-            new CommandDefinition(GetAllFieldPermissionsSql, new { appRoleId }, cancellationToken: ct));
-        return rows.AsList();
+        // Joins AppField / AppTable: field writes drop Access (AppFieldRepository.FieldsChanging), table writes too.
+        var cached = await _cache.GetOrAddAsync<IReadOnlyList<FieldPermissionScopedRow>>(QueryContext.TenantId, MetadataCacheGroups.Access, $"fieldperms:{appRoleId}", async () =>
+        {
+            await using var conn = await ConnectionFactory.CreateAsync(ct);
+            var rows = await conn.QueryAsync<FieldPermissionScopedRow>(
+                new CommandDefinition(GetAllFieldPermissionsSql, new { appRoleId }, cancellationToken: ct));
+            return rows.AsList();
+        });
+        return cached.ToList();
     }
 
     private const string CountRolesWithNoneAccessForFieldSql = """
@@ -298,10 +353,14 @@ public class AppRolePermissionRepository : TenantRepositoryBase, IAppRolePermiss
 
     public async Task<IReadOnlyList<RecordFilterRow>> GetRecordFiltersAsync(long appRoleId, CancellationToken ct = default)
     {
-        await using var conn = await ConnectionFactory.CreateAsync(ct);
-        var rows = await conn.QueryAsync<RecordFilterRow>(
-            new CommandDefinition(GetRecordFiltersSql, new { appRoleId }, cancellationToken: ct));
-        return rows.AsList();
+        var cached = await _cache.GetOrAddAsync<IReadOnlyList<RecordFilterRow>>(QueryContext.TenantId, MetadataCacheGroups.Access, $"recordfilters:{appRoleId}", async () =>
+        {
+            await using var conn = await ConnectionFactory.CreateAsync(ct);
+            var rows = await conn.QueryAsync<RecordFilterRow>(
+                new CommandDefinition(GetRecordFiltersSql, new { appRoleId }, cancellationToken: ct));
+            return rows.AsList();
+        });
+        return cached.ToList();
     }
 
     public async Task SetRecordFiltersAsync(long appRoleId, IReadOnlyList<AppRoleRecordFilter> rows, IDbTransaction? transaction = null, CancellationToken ct = default)
@@ -329,26 +388,27 @@ public class AppRolePermissionRepository : TenantRepositoryBase, IAppRolePermiss
         await tx.CommitAsync(ct);
     }
 
-    public async Task<AppRoleRecordFilter?> GetRecordFilterAsync(long appRoleId, long appTableId, CancellationToken ct = default)
-    {
-        var cached = await _cache.GetOrAddAsync<AppRoleRecordFilter?>(QueryContext.TenantId, MetadataCacheGroups.Access, $"recordfilter:View:{appRoleId}:{appTableId}", async () =>
-        {
-            await using var conn = await ConnectionFactory.CreateAsync(ct);
-            return await conn.QuerySingleOrDefaultAsync<AppRoleRecordFilter>(
-                new CommandDefinition(GetRecordFilterSql, new { appRoleId, appTableId, kind = "View" }, cancellationToken: ct));
-        });
-        return cached?.Clone();
-    }
+    public async Task<AppRoleRecordFilter?> GetRecordFilterAsync(long appRoleId, long appTableId, CancellationToken ct = default) =>
+        await GetRecordFilterCachedAsync(appRoleId, appTableId, RecordFilterKinds.View, ct);
 
-    public async Task<AppRoleRecordFilter?> GetModifyRecordFilterAsync(long appRoleId, long appTableId, CancellationToken ct = default)
+    public async Task<AppRoleRecordFilter?> GetModifyRecordFilterAsync(long appRoleId, long appTableId, CancellationToken ct = default) =>
+        await GetRecordFilterCachedAsync(appRoleId, appTableId, RecordFilterKinds.Modify, ct);
+
+    private static class RecordFilterKinds { public const string View = "View"; public const string Modify = "Modify"; }
+
+    /// <summary>The role's Custom Rules row of one kind. Most roles have none, and the cache stores nothing for a null answer — so the
+    /// old bare-row entries made every record read ask SQL twice per role. The answer is wrapped to cache "no rules" as well. Key
+    /// "recordfilter2": the old "recordfilter" entries hold the bare row and must never be read as a wrapper (an empty wrapper would
+    /// mean "no rules" = wider access).</summary>
+    private async Task<AppRoleRecordFilter?> GetRecordFilterCachedAsync(long appRoleId, long appTableId, string kind, CancellationToken ct)
     {
-        var cached = await _cache.GetOrAddAsync<AppRoleRecordFilter?>(QueryContext.TenantId, MetadataCacheGroups.Access, $"recordfilter:Modify:{appRoleId}:{appTableId}", async () =>
+        var cached = await _cache.GetOrAddAsync(QueryContext.TenantId, MetadataCacheGroups.Access, $"recordfilter2:{kind}:{appRoleId}:{appTableId}", async () =>
         {
             await using var conn = await ConnectionFactory.CreateAsync(ct);
-            return await conn.QuerySingleOrDefaultAsync<AppRoleRecordFilter>(
-                new CommandDefinition(GetRecordFilterSql, new { appRoleId, appTableId, kind = "Modify" }, cancellationToken: ct));
+            return new CachedValue<AppRoleRecordFilter?>(await conn.QuerySingleOrDefaultAsync<AppRoleRecordFilter>(
+                new CommandDefinition(GetRecordFilterSql, new { appRoleId, appTableId, kind }, cancellationToken: ct)));
         });
-        return cached?.Clone();
+        return cached.Value?.Clone();
     }
 
     // ── Seeding helpers ──────────────────────────────────────────────────────────
@@ -410,3 +470,7 @@ public class AppRolePermissionRepository : TenantRepositoryBase, IAppRolePermiss
         await conn.ExecuteAsync(new CommandDefinition(SeedDefaultsForTableSql, new { appTableId, appId }, cancellationToken: ct));
     }
 }
+
+/// <summary>One stored table exclusion of a role (Roles > Advanced Permissions > Table selection), as held by the metadata cache.
+/// <see cref="TableDeleted"/> is kept so the rule "a deleted table's exclusion still excludes" survives the move to the cache.</summary>
+internal sealed record RoleExclusion(string Code, long AppTableId, Guid TablePublicId, bool TableDeleted);

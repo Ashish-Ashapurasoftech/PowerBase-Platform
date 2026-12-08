@@ -1,5 +1,6 @@
 using Microsoft.AspNetCore.Mvc;
 using PowerBase.API.Attributes;
+using PowerBase.Application.Common.Caching;
 using PowerBase.Application.Common.Interfaces;
 using PowerBase.API.Models;
 using PowerBase.API.Models.Records;
@@ -515,10 +516,88 @@ public class ReportsController : ControllerBase
     {
         var runtimeFilters = ParseDynamicFilters(dynamicFilters);
         // pageSummary: a Summary report returns just this page of groups (opt-in, see RunReportQuery.PageSummary).
-        var result = await _runHandler.HandleAsync(
+        return await RunWithResultCacheAsync(
             new RunReportQuery(publicId, page, pageSize, runtimeFilters, quickSearch, searchFieldIds, exactMatch, PageSummary: pageSummary), ct);
-        return Ok(new ApiResponse<ReportRunResponse>(ToRunResponse(result)));
     }
+
+    /// <summary>
+    /// Runs the report, through the shared result cache when it is on (doc 23 §5 / doc 34): a Summary, Chart, or Table answer (the handler sets MayCacheResult), asked again by the same user with
+    /// nothing changed (no data write in the tenant database, no metadata or permission change),
+    /// is sent back as the exact bytes sent the first time, for at most 60 s. Membership is checked by the attribute before this; the
+    /// key holds the user and every permission version, so another user or a changed permission never gets this answer.
+    /// </summary>
+    private async Task<IActionResult> RunWithResultCacheAsync(RunReportQuery query, CancellationToken ct)
+    {
+        var cache = HttpContext?.RequestServices.GetService(typeof(IReportResultCache)) as IReportResultCache;
+        // Next-page prefetch (ResultCache:Prefetch, off by default): resolved like the cache, so it costs nothing when it is off.
+        var prefetcher = cache is null ? null : HttpContext?.RequestServices.GetService(typeof(IReportPagePrefetcher)) as IReportPagePrefetcher;
+        var lookup = cache is null ? ReportResultLookup.None : await cache.LookupAsync(query.ReportPublicId, ResultQuestion(query), ResultShape(query), ct);
+        if (lookup.Body is not null)
+        {
+            // Answering a page that was read ahead keeps the pages after it ready.
+            prefetcher?.QueueAfterHit(query, lookup.Body);
+            return new FileContentResult(lookup.Body, "application/json; charset=utf-8");
+        }
+
+        // This very page is being read ahead right now (same key = same data version): wait for it instead of reading it a second time.
+        if (prefetcher is not null && lookup.Key is not null && prefetcher.InFlight(lookup.Key) is { } reading)
+        {
+            var answer = await WaitForAsync(reading, ct);
+            if (answer is not null)
+            {
+                CacheMetrics.ResultCache("prefetch-joined");
+                prefetcher.QueueAfterHit(query, answer);
+                return new FileContentResult(answer, "application/json; charset=utf-8");
+            }
+        }
+
+        // The run is made inside a read scope: with ResultCache:Scope = Table the cache learns from it which tables the answer depends on.
+        using var reads = lookup.DependencyKey is null ? null : ReportReadScope.Begin();
+        var result = await _runHandler.HandleAsync(query, ct);
+        // Runtime field cache (P7): the report's cached fields are still being built — "please wait", ask again (never cached).
+        if (result.PreparingPercent is int preparing)
+            return StatusCode(StatusCodes.Status202Accepted, new ApiResponse<object>(new { status = "preparing", progressPercent = preparing }));
+        var response = new ApiResponse<ReportRunResponse>(ToRunResponse(result));
+        if (cache is not null && (lookup.Key is not null || lookup.DependencyKey is not null))
+        {
+            if (result.MayCacheResult)
+            {
+                // The same serializer settings MVC writes the response with, so a cached answer is byte-for-byte what it sent.
+                var json = (HttpContext!.RequestServices.GetService(typeof(Microsoft.Extensions.Options.IOptions<Microsoft.AspNetCore.Mvc.JsonOptions>))
+                    as Microsoft.Extensions.Options.IOptions<Microsoft.AspNetCore.Mvc.JsonOptions>)?.Value.JsonSerializerOptions;
+                if (json is not null)
+                {
+                    var body = System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(response, json);
+                    cache.Store(lookup, body);
+                    if (result.CanPrefetchPages)
+                        prefetcher?.QueueAfterRun(query, result.Items.Count, result.TotalCount, result.TotalCountIsCapped, body.Length);
+                }
+            }
+            else cache.MarkNotCacheable(query.ReportPublicId);
+        }
+        return Ok(response);
+    }
+
+    /// <summary>The answer of a read-ahead this request joined; null when it failed, had none, or took longer than the wait allows
+    /// (the caller then reads the page itself).</summary>
+    private static async Task<byte[]?> WaitForAsync(Task<byte[]?> reading, CancellationToken ct)
+    {
+        try { return await reading.WaitAsync(TimeSpan.FromSeconds(30), ct); }
+        catch (TimeoutException) { return null; }
+        catch (Exception ex) when (ex is not OperationCanceledException) { return null; }
+    }
+
+    /// <summary>Every run parameter of the question, written out (JSON skips the runtime-filter tuples' fields).</summary>
+    public static string ResultQuestion(RunReportQuery query)
+    {
+        var filters = query.RuntimeFilters is null ? "" : string.Join(";", query.RuntimeFilters.Select(f => $"{f.FieldId}|{f.Value}|{f.SubField}"));
+        return string.Concat(filters, "\u0001", System.Text.Json.JsonSerializer.Serialize(query with { RuntimeFilters = null }));
+    }
+
+    /// <summary>The question without its page and "paging only" flags: every page of one list reads the same tables, so they share one
+    /// learned table list (<c>ResultCache:Scope = Table</c>).</summary>
+    public static string ResultShape(RunReportQuery query) =>
+        ResultQuestion(query with { Page = 1, SkipCount = false, SkipTotals = false });
 
     /// <summary>
     /// Execute a report with ad-hoc (not persisted) filtering/sorting/grouping — the Advanced
@@ -534,7 +613,7 @@ public class ReportsController : ControllerBase
     public async Task<IActionResult> RunPost(Guid publicId, [FromBody] RunReportRequest request, CancellationToken ct = default)
     {
         var runtimeFilters = ParseDynamicFilters(request.DynamicFilters);
-        var result = await _runHandler.HandleAsync(new RunReportQuery(
+        return await RunWithResultCacheAsync(new RunReportQuery(
             publicId,
             request.Page,
             request.PageSize,
@@ -551,8 +630,9 @@ public class ReportsController : ControllerBase
             request.AskAnswers,
             request.PageSummary,
             request.SummarySortKey,
-            request.SummarySortDesc), ct);
-        return Ok(new ApiResponse<ReportRunResponse>(ToRunResponse(result)));
+            request.SummarySortDesc,
+            request.SkipCount,
+            request.SkipTotals), ct);
     }
 
     /// <summary>
@@ -624,7 +704,7 @@ public class ReportsController : ControllerBase
         CompletedOn = r.CompletedOn,
     };
 
-    private static ReportRunResponse ToRunResponse(PagedReportRunResult result) => new()
+    internal static ReportRunResponse ToRunResponse(PagedReportRunResult result) => new()
     {
         Columns = result.Columns.Select(c => new ReportColumnDto
         {
@@ -643,6 +723,7 @@ public class ReportsController : ControllerBase
             Fields = r.Fields,
         }).ToList(),
         TotalCount = result.TotalCount,
+        TotalCountIsCapped = result.TotalCountIsCapped,
         Page = result.Page,
         PageSize = result.PageSize,
         IsDataMasked = result.IsDataMasked,
@@ -653,6 +734,7 @@ public class ReportsController : ControllerBase
             kv => new ReportColumnTotalDto { Sum = kv.Value.Sum, NonBlankCount = kv.Value.NonBlankCount, RowCount = kv.Value.RowCount }),
         InMemoryRowLimit = result.InMemoryRowLimit,
         TotalsIncomplete = result.TotalsIncomplete,
+        TotalsSkipped = result.TotalsSkipped,
         SummaryTotals = result.SummaryTotals,
         CrosstabSummary = result.CrosstabSummary,
     };

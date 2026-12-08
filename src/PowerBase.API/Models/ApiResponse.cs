@@ -17,10 +17,10 @@ public class ApiListResponse<T>
     public IReadOnlyList<T> Data { get; init; }
     public ApiListMeta Meta { get; init; }
 
-    public ApiListResponse(IReadOnlyList<T> data, int total, int page, int pageSize)
+    public ApiListResponse(IReadOnlyList<T> data, int total, int page, int pageSize, bool totalIsCapped = false)
     {
         Data = data;
-        Meta = new ApiListMeta { Total = total, Page = page, PageSize = pageSize };
+        Meta = new ApiListMeta { Total = total, Page = page, PageSize = pageSize, TotalCountIsCapped = totalIsCapped };
     }
 }
 
@@ -32,6 +32,8 @@ public class ApiMeta
 public class ApiListMeta : ApiMeta
 {
     public int Total { get; init; }
+    /// <summary>True when <see cref="Total"/> is a cap ("at least this many"): only with the <c>Reports:CountCap</c> option set.</summary>
+    public bool TotalCountIsCapped { get; init; }
     public int Page { get; init; }
     public int PageSize { get; init; }
 }

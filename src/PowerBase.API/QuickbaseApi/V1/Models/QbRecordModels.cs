@@ -52,6 +52,10 @@ public sealed class QbQueryRequest
     public JsonElement? SortBy { get; set; }
     public List<QbQueryGroupBy>? GroupBy { get; set; }
     public QbQueryOptions? Options { get; set; }
+    /// <summary>Internal (never read from JSON): the caller does not use metadata.totalRecords (XML API_DoQuery), so an in-memory
+    /// pass without a sort may stop as soon as it has skip + top matches instead of reading the rest of the table.</summary>
+    [System.Text.Json.Serialization.JsonIgnore]
+    public bool TotalNotNeeded { get; set; }
 }
 
 public sealed class QbQueryGroupBy

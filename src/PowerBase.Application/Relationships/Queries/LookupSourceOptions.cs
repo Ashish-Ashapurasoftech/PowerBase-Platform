@@ -84,7 +84,11 @@ public class GetLookupSourceOptionsQueryHandler
             }
 
             references.Add(new LookupReferenceOption(
-                rel.PublicId, rel.ReferenceFid, Display(reference), parent.PublicId, parent.Name,
+                rel.PublicId, rel.ReferenceFid,
+                // A hidden Reference made from a Lookup is shown as that Lookup (the reference field the user picked).
+                FormulaTypeMap.ParseReferenceSettings(reference.Settings)?.SourceLookupFid is int lookupFid
+                    && childFields.FirstOrDefault(f => f.Fid == lookupFid && !f.IsDeleted) is { } usedLookup ? Display(usedLookup) : Display(reference),
+                parent.PublicId, parent.Name,
                 values.OrderBy(v => v.Label, StringComparer.OrdinalIgnoreCase).ToList()));
         }
 

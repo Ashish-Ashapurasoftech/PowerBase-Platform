@@ -25,6 +25,10 @@ public interface IConnectedTableRepository
     Task<ConnectedTable?> GetByPublicIdAsync(Guid publicId, CancellationToken ct = default);
     Task<ConnectedTable?> GetByAppTableIdAsync(long appTableId, CancellationToken ct = default);
     Task<IReadOnlyList<ConnectedTable>> ListByAppAsync(long appId, CancellationToken ct = default);
+    /// <summary>For each live connected table of the app (oldest first): its destination table and the ids of its connected fields. What the
+    /// plug icons need and nothing that moves on its own (no status, no run times). From the metadata cache (ConnectedTables group, dropped
+    /// when a connected table is created or removed and when connected fields are added or removed): shared, never change it.</summary>
+    Task<IReadOnlyList<ConnectedMarkerSource>> ListMarkerSourcesAsync(long appId, CancellationToken ct = default);
     Task<IReadOnlyList<ConnectedTable>> ListDueAsync(DateTime nowUtc, int take, CancellationToken ct = default);
     /// <summary>The destination table ids of every live connected table: the read-only write filter's lookup set.</summary>
     Task<IReadOnlyList<(long Id, Guid PublicId)>> ListConnectedAppTablesAsync(CancellationToken ct = default);

@@ -87,6 +87,10 @@ public class SetKeyCommandHandler
             throw new ValidationException(new Dictionary<string, string[]> { ["fieldFid"] = ["This field is already the key."] });
         }
 
+        // A unique formula on a child that reads this table's key through a Reference would change all at once (UniqueFormulaKeyGuard).
+        await Fields.Common.UniqueFormulaKeyGuard.EnsureKeyChangeAllowedAsync(
+            (await _relRepo.ListByParentTableAsync(table.Id, ct)).Where(r => r.DisplayKeyFieldId is null), _fieldRepo, "fieldFid", ct);
+
         // A key field must be guaranteed unique + always populated (Record ID# already is both).
         if (newKeyField is not null)
         {

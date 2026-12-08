@@ -123,7 +123,7 @@ public sealed class InvokeButtonActionCommandHandler
             effective = await _writeService.ApplyAsync(
                 table, fields, command.RecordPublicId, writes,
                 AuditActions.ButtonInvoked, $"Button '{label}' invoked on {table.Name}", ct,
-                _uow.Transaction, false, message => indexMessage = message);
+                _uow.Transaction, false, message => indexMessage = message, showDuplicateRecordId: true);
 
             redirect = settings.Redirect is not null
                 ? (await _valueResolver.ResolveAsync(settings.Redirect, table, fields, row, FormulaType.Text, ct))?.ToString()

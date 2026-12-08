@@ -28,6 +28,7 @@ public static class CustomDataRuleValidator
         IRecordRepository recordRepo,
         FormulaEngine engine,
         CancellationToken ct,
+        TimeZoneInfo? timeZone = null,
         string? dateFormat = null)
     {
         // No-op unless the "Turn custom data rules on?" toggle is on — merely having rule text
@@ -47,7 +48,7 @@ public static class CustomDataRuleValidator
 
         var crossTable = new CrossTableQueryContext(tableRepo, fieldRepo, recordRepo, table);
         var context = new CrossTableRecordContext(new StructuredValueContext(new ValuesRecordContext(effectiveValues), fields), crossTable);
-        var options = new EvaluationOptions { TableId = table.PublicId.ToString(), DateFormat = dateFormat };
+        var options = new EvaluationOptions { TableId = table.PublicId.ToString(), TimeZone = timeZone ?? TimeZoneInfo.Utc, DateFormat = dateFormat };
 
         FormulaValue result;
         try { result = engine.Evaluate(compiled, context, options); }

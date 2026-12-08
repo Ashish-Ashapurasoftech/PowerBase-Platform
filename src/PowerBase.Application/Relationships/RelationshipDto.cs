@@ -14,6 +14,10 @@ public sealed class RelationshipDto
     public string ChildSingularLabel { get; init; } = string.Empty;
     public int ReferenceFid { get; init; }
     public string ReferenceFieldName { get; init; } = string.Empty;
+    /// <summary>Fid of the child Lookup used as this relationship's reference field (Quickbase: a lookup as the reference), or null.
+    /// <see cref="ReferenceFid"/> is then the hidden calculated Reference that holds the parent's Record ID, and
+    /// <see cref="ReferenceFieldName"/> is the Lookup's name.</summary>
+    public int? SourceLookupFid { get; init; }
     /// <summary>Fid of the reference proxy (a lookup of this relationship or a formula field on the child table), or
     /// null when there is none. Mirrors <see cref="Relationship.ProxyFieldId"/>.</summary>
     public int? ProxyFid { get; init; }
@@ -26,6 +30,11 @@ public sealed class RelationshipDto
     /// </summary>
     public int? DisplayKeyFid { get; init; }
     public IReadOnlyList<RelationshipFieldDto> Fields { get; init; } = [];
+    /// <summary>The hidden "Embedded for {Parent}" report on the child table that Report Links open (the first report of the
+    /// child table's picker list that belongs to this relationship), or null when there is none or the caller may not see it.
+    /// Only the by-table list fills it, and only for relationships where that table is the parent; the client then does not
+    /// have to read the child table's report picker once per relationship to find it.</summary>
+    public Guid? EmbeddedReportId { get; set; }
     /// <summary>Non-fatal notes for the caller, e.g. rows whose value had no parent match and were kept in a hidden "original" field.</summary>
     public IReadOnlyList<string> Warnings { get; init; } = [];
 }

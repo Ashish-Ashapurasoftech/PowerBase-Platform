@@ -52,7 +52,7 @@ public class InvokeButtonActionHandlerTests
         _writeService.ApplyAsync(
             Arg.Any<AppTable>(), Arg.Any<IReadOnlyList<AppField>>(), Arg.Any<Guid>(),
             Arg.Any<IReadOnlyDictionary<long, object?>>(), Arg.Any<string>(), Arg.Any<string>(), Arg.Any<CancellationToken>(),
-            Arg.Any<IDbTransaction?>(), false, Arg.Any<Action<SearchIndexMessage>?>())
+            Arg.Any<IDbTransaction?>(), false, Arg.Any<Action<SearchIndexMessage>?>(), Arg.Any<IReadOnlyDictionary<string, object?>?>(), Arg.Any<Guid?>(), Arg.Any<bool>(), Arg.Any<bool>())
             .Returns(ci => Task.FromResult(ci.Arg<IReadOnlyDictionary<long, object?>>()));
 
         _queryContext.IpAddress.Returns("203.0.113.7");
@@ -125,7 +125,7 @@ public class InvokeButtonActionHandlerTests
         _writeService.ApplyAsync(
             Arg.Any<AppTable>(), Arg.Any<IReadOnlyList<AppField>>(), Arg.Any<Guid>(),
             Arg.Any<IReadOnlyDictionary<long, object?>>(), Arg.Any<string>(), Arg.Any<string>(), Arg.Any<CancellationToken>(),
-            Arg.Any<IDbTransaction?>(), false, Arg.Any<Action<SearchIndexMessage>?>())
+            Arg.Any<IDbTransaction?>(), false, Arg.Any<Action<SearchIndexMessage>?>(), Arg.Any<IReadOnlyDictionary<string, object?>?>(), Arg.Any<Guid?>(), Arg.Any<bool>(), Arg.Any<bool>())
             .Returns(call =>
             {
                 Assert.Same(transaction, active);
@@ -201,7 +201,7 @@ public class InvokeButtonActionHandlerTests
         await _writeService.DidNotReceive().ApplyAsync(
             Arg.Any<AppTable>(), Arg.Any<IReadOnlyList<AppField>>(), Arg.Any<Guid>(),
             Arg.Any<IReadOnlyDictionary<long, object?>>(), Arg.Any<string>(), Arg.Any<string>(), Arg.Any<CancellationToken>(),
-            Arg.Any<IDbTransaction?>(), false, Arg.Any<Action<SearchIndexMessage>?>());
+            Arg.Any<IDbTransaction?>(), false, Arg.Any<Action<SearchIndexMessage>?>(), Arg.Any<IReadOnlyDictionary<string, object?>?>(), Arg.Any<Guid?>(), Arg.Any<bool>(), Arg.Any<bool>());
     }
 
     [Fact]
@@ -252,7 +252,7 @@ public class InvokeButtonActionHandlerTests
         await _writeService.DidNotReceive().ApplyAsync(
             Arg.Any<AppTable>(), Arg.Any<IReadOnlyList<AppField>>(), Arg.Any<Guid>(),
             Arg.Any<IReadOnlyDictionary<long, object?>>(), Arg.Any<string>(), Arg.Any<string>(), Arg.Any<CancellationToken>(),
-            Arg.Any<IDbTransaction?>(), false, Arg.Any<Action<SearchIndexMessage>?>());
+            Arg.Any<IDbTransaction?>(), false, Arg.Any<Action<SearchIndexMessage>?>(), Arg.Any<IReadOnlyDictionary<string, object?>?>(), Arg.Any<Guid?>(), Arg.Any<bool>(), Arg.Any<bool>());
     }
 
     [Fact]

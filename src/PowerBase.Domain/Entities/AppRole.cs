@@ -18,4 +18,7 @@ public class AppRole
     public DateTime CreatedOn { get; set; }
     public long CreatedBy { get; set; }
     public bool IsDeleted { get; set; }
+
+    /// <summary>A copy for callers of the shared metadata cache: the cached instance is handed to every request, so none may get it.</summary>
+    public AppRole Clone() => (AppRole)MemberwiseClone();
 }
