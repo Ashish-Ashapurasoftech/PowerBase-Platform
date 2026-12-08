@@ -14,7 +14,9 @@ namespace PowerBase.Infrastructure.Services;
 public sealed class SqlCacheVersionStore : ICacheVersionStore
 {
     // AgeMs on the database clock (the same clock for every instance), so "changed at least N seconds ago" never depends on a server's time.
-    private const string ReadSql = "SELECT Grp, V, DATEDIFF_BIG(MILLISECOND, ChangedOn, SYSUTCDATETIME()) AS AgeMs FROM meta.CacheVersion";
+    // Not the scoped rows (a name with MetadataCacheGroups.ScopeSign: one per table or app ever written, read by name for the tables and apps
+    // one answer depends on): a row per table would otherwise be read on every request.
+    private const string ReadSql = "SELECT Grp, V, DATEDIFF_BIG(MILLISECOND, ChangedOn, SYSUTCDATETIME()) AS AgeMs FROM meta.CacheVersion WHERE CHARINDEX(N'@', Grp) = 0";
 
     private const string BumpSql = """
         UPDATE meta.CacheVersion SET V = V + 1, ChangedOn = SYSUTCDATETIME() WHERE Grp = @grp;

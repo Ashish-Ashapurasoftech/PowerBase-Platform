@@ -464,7 +464,8 @@ public class ReportRepository : TenantRepositoryBase, IReportRepository
 
     public async Task<(long Id, Guid PublicId)> CreateAsync(Report report, CancellationToken ct = default)
     {
-        _cache.Invalidate(QueryContext.TenantId, MetadataCacheGroups.Access);
+        // Report-only: a new report must not take the cached answers of every other report with it (see IMetadataCache.InvalidateReportDefinitions).
+        _cache.InvalidateReportDefinitions(QueryContext.TenantId);
         await using var connection = await ConnectionFactory.CreateAsync(ct);
         var row = await connection.QuerySingleAsync(
             new CommandDefinition(InsertSql, new
@@ -522,7 +523,8 @@ public class ReportRepository : TenantRepositoryBase, IReportRepository
     public async Task<int> UpdateAsync(Guid publicId, string name, string? description,
         string visibility, string definition, CancellationToken ct = default)
     {
-        _cache.Invalidate(QueryContext.TenantId, MetadataCacheGroups.Access);
+        // Report-only: UpdateReportSql sets ModifiedOn, which the result cache keys this report's answers on.
+        _cache.InvalidateReportDefinitions(QueryContext.TenantId);
         await using var connection = await ConnectionFactory.CreateAsync(ct);
         return await connection.ExecuteAsync(
             new CommandDefinition(UpdateReportSql,
@@ -532,7 +534,7 @@ public class ReportRepository : TenantRepositoryBase, IReportRepository
 
     public async Task SetDefaultAsync(Guid tablePublicId, Guid reportPublicId, CancellationToken ct = default)
     {
-        _cache.Invalidate(QueryContext.TenantId, MetadataCacheGroups.Access, inTransaction: true);
+        _cache.InvalidateReportDefinitions(QueryContext.TenantId, inTransaction: true);   // both statements set ModifiedOn
         await using var connection = await ConnectionFactory.CreateAsync(ct);
         await connection.OpenAsync(ct);
         await using var transaction = await connection.BeginTransactionAsync(ct);
@@ -550,7 +552,8 @@ public class ReportRepository : TenantRepositoryBase, IReportRepository
     public async Task<int> DeleteAsync(Guid publicId, CancellationToken ct = default)
     {
         _cache.Invalidate(QueryContext.TenantId, MetadataCacheGroups.Ids);
-        _cache.Invalidate(QueryContext.TenantId, MetadataCacheGroups.Access);
+        // Report-only: a deleted report is no longer visible (GetVisibleReportAsync answers null), so its answers are never looked up again.
+        _cache.InvalidateReportDefinitions(QueryContext.TenantId);
         await using var connection = await ConnectionFactory.CreateAsync(ct);
         return await connection.ExecuteAsync(
             new CommandDefinition(SoftDeleteReportSql, new { publicId, deletedBy = QueryContext.UserId }, cancellationToken: ct));
@@ -558,7 +561,7 @@ public class ReportRepository : TenantRepositoryBase, IReportRepository
 
     public async Task UpdateFormOverridesAsync(Guid tablePublicId, IEnumerable<(Guid ReportPublicId, Guid? ViewEditFormPublicId)> overrides, CancellationToken ct = default)
     {
-        _cache.Invalidate(QueryContext.TenantId, MetadataCacheGroups.Access, inTransaction: true);
+        _cache.InvalidateReportDefinitions(QueryContext.TenantId, inTransaction: true);   // both override statements set ModifiedOn
         await using var connection = await ConnectionFactory.CreateAsync(ct);
         await connection.OpenAsync(ct);
         await using var transaction = await connection.BeginTransactionAsync(ct);
@@ -577,7 +580,8 @@ public class ReportRepository : TenantRepositoryBase, IReportRepository
 
     public async Task SetReportRolesAsync(long reportId, IEnumerable<long> roleIds, CancellationToken ct = default)
     {
-        _cache.Invalidate(QueryContext.TenantId, MetadataCacheGroups.Access, inTransaction: true);
+        // Report-only: who may open the report is checked on every lookup (GetVisibleReportAsync); no answer's content depends on it.
+        _cache.InvalidateReportDefinitions(QueryContext.TenantId, inTransaction: true);
         await using var connection = await ConnectionFactory.CreateAsync(ct);
         await connection.OpenAsync(ct);
         await using var transaction = await connection.BeginTransactionAsync(ct);

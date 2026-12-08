@@ -59,6 +59,20 @@ public class ReportResultCacheTableScopeTests : IDisposable
     private readonly Dictionary<string, string> _lastWrite = new() { ["data.t_1"] = "2026-12-03 10:00:00.000", ["data.t_2"] = "2026-12-03 10:00:00.000", ["data.t_3"] = "2026-12-03 10:00:00.000" };
     private long _ageMs = 60_000;
 
+    /// <summary>The scoped metadata version rows (<c>fl@t1</c>, <c>ap@a2</c>...) the fake database holds: version and age. Read for the tables of
+    /// a learned list and for their apps, as the production query does (an app's rows come with each table through <see cref="_appOfTable"/>).</summary>
+    private readonly Dictionary<string, (long V, long AgeMs)> _scopedRows = new();
+    private readonly Dictionary<long, long> _appOfTable = new() { [1] = 100, [2] = 100, [3] = 200 };
+
+    private TableVersions WithScoped(IReadOnlyList<string> tables, TableVersions versions)
+    {
+        var ids = ReportResultCache.TableIdsOf(tables);
+        var names = ids.SelectMany(MetadataCacheGroups.RowsOfTable)
+            .Concat(ids.Where(_appOfTable.ContainsKey).Select(id => _appOfTable[id]).Distinct().SelectMany(MetadataCacheGroups.RowsOfApp));
+        var (stamp, age) = ReportResultCache.CombineScoped(names.Where(_scopedRows.ContainsKey).Select(n => (n, _scopedRows[n].V, _scopedRows[n].AgeMs)));
+        return versions with { ScopedStamp = stamp, ScopedNewestAgeMs = age };
+    }
+
     public ReportResultCacheTableScopeTests()
     {
         ReportResultCache.ResetForTests();
@@ -66,19 +80,20 @@ public class ReportResultCacheTableScopeTests : IDisposable
     }
 
     private ReportResultCache Cache(int quarantineMs = 1500, string scope = ResultCacheOptions.TableScope, long tenant = 45, long user = 7, string stamp = "fields=1", string reportType = "Table",
-        int ttlSeconds = 60, int stableTtlSeconds = 60)
+        int ttlSeconds = 60, int stableTtlSeconds = 60, int scopedQuarantineMs = 30_000)
     {
         var qc = Substitute.For<IQueryContext>();
         qc.TenantId.Returns(tenant);
         qc.UserId.Returns(user);
         var metadata = Substitute.For<IMetadataCache>();
         metadata.VersionStampAsync(Arg.Any<long>()).Returns(stamp);
+        metadata.TableScopedStampAsync(Arg.Any<long>(), Arg.Any<IReadOnlyCollection<string>?>()).Returns(stamp);   // the table-scope path asks for this one
         var config = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?> { ["ReadReplica:Enabled"] = "false" }).Build();
-        return new ReportResultCache(new Tenant(), qc, metadata, new ResultCacheOptions { Enabled = true, Scope = scope, WriteQuarantineMs = quarantineMs, TtlSeconds = ttlSeconds, StableTtlSeconds = stableTtlSeconds },
+        return new ReportResultCache(new Tenant(), qc, metadata, new ResultCacheOptions { Enabled = true, Scope = scope, WriteQuarantineMs = quarantineMs, TtlSeconds = ttlSeconds, StableTtlSeconds = stableTtlSeconds, ScopedQuarantineMs = scopedQuarantineMs },
             config, NullLogger<ReportResultCache>.Instance, Reports(reportType), _redis)
         {
-            TableVersionProbe = (tables, _) => Task.FromResult<TableVersions?>(ReportResultCache.Combine(tables,
-                tables.Select(t => (t, _lastWrite.TryGetValue(t, out var w) ? w : null, (long?)_ageMs, (string?)"2026-12-01 00:00:00.000")))),
+            TableVersionProbe = (tables, _) => Task.FromResult<TableVersions?>(WithScoped(tables, ReportResultCache.Combine(tables,
+                tables.Select(t => (t, _lastWrite.TryGetValue(t, out var w) ? w : null, (long?)_ageMs, (string?)"2026-12-01 00:00:00.000"))))),
         };
     }
 
@@ -184,6 +199,63 @@ public class ReportResultCacheTableScopeTests : IDisposable
 
         _lastWrite["data.t_1"] = "2026-12-03 12:00:00.000";
         (await cache.LookupAsync(Report, "q", Shape)).Body.Should().BeNull("its own table was written");
+    }
+
+    // ---- why an answer was not kept (Server-Timing: result-cache) ------------------------------------------------------------------
+
+    [Fact]
+    public async Task A_run_that_cannot_be_tied_to_tables_says_why_in_the_requests_cache_outcomes()
+    {
+        var stats = CacheRequestStats.Begin();
+        var cache = Cache();
+        await RunAsync(cache, "why-1", "data.t_1");                                // table-learn, then table-learned (the list is per report and shape)
+        var lookup = await cache.LookupAsync(Report, "why-2", Shape);              // the list is known now: a miss
+        using (ReportReadScope.Begin())
+        {
+            ReportReadScope.Note("data.t_1");
+            RuntimeFieldCacheStore.NoteReadTables([0L]);                           // a ready cached field that reads "any table"
+            cache.Store(lookup, "{\"rows\":1}"u8.ToArray());
+        }
+
+        stats.ResultOutcomes.Should().Be("table-learn,table-learned,miss,skip-read-incomplete:runtime-field-reads-any-table");
+    }
+
+    [Fact]
+    public async Task A_run_that_read_no_data_table_is_a_different_outcome_from_one_that_could_not_be_told()
+    {
+        var stats = CacheRequestStats.Begin();
+        var cache = Cache();
+        var lookup = await cache.LookupAsync(Report, "why-3", Shape);
+        using (ReportReadScope.Begin()) cache.Store(lookup, "{\"rows\":1}"u8.ToArray());   // answered from the search index: no table read
+
+        stats.ResultOutcomes.Should().Be("table-learn,skip-read-set");
+    }
+
+    [Fact]
+    public void Only_the_first_reason_a_read_set_was_marked_incomplete_is_kept()
+    {
+        using (ReportReadScope.Begin())
+        {
+            ReportReadScope.Current!.IncompleteReason.Should().BeNull();
+            ReportReadScope.Current.MarkIncomplete();
+            ReportReadScope.Current.IncompleteReason.Should().BeNull("no reason was given");
+            ReportReadScope.Current.MarkIncomplete("first");
+            ReportReadScope.Current.MarkIncomplete("second");
+            ReportReadScope.Current.IncompleteReason.Should().Be("first");
+        }
+    }
+
+    [Fact]
+    public void Read_ahead_outcomes_are_not_the_requests_and_the_header_carries_the_rest()
+    {
+        var stats = CacheRequestStats.Begin();
+        CacheMetrics.ResultCache("prefetch-stored");
+        stats.ResultOutcomes.Should().BeNull();
+
+        CacheMetrics.ResultCache("hit");
+        var timing = new ServerTiming();
+        PowerBase.API.Middleware.ServerTimingMiddleware.AddCacheEntries(timing, stats);
+        timing.ToHeaderValue().Should().Be("result-cache;dur=0.0;desc=\"hit\"");
     }
 
     [Fact]
@@ -317,6 +389,123 @@ public class ReportResultCacheTableScopeTests : IDisposable
 
         _ageMs = 1500;  // exactly the quarantine: quiet
         (await cache.LookupAsync(Report, "q", Shape)).Key.Should().NotBeNull();
+    }
+
+    // ---- metadata writes scoped to tables and apps (step 3) --------------------------------------------------------------------------
+
+    [Fact]
+    public async Task A_metadata_write_to_a_table_the_answer_does_not_read_leaves_it_alone_and_one_to_a_table_it_reads_drops_it()
+    {
+        var cache = Cache();
+        await RunAsync(cache, "q", "data.t_1");
+        await RunAsync(cache, "q", "data.t_1");   // stored
+        (await cache.LookupAsync(Report, "q", Shape)).Body.Should().NotBeNull();
+
+        _scopedRows["fl@t3"] = (1, 60_000);   // a field, a form rule or a relationship of ANOTHER table, settled
+        _scopedRows["rl@t3"] = (4, 60_000);
+        _scopedRows["ap@a200"] = (2, 60_000); // and another app's variable
+        (await cache.LookupAsync(Report, "q", Shape)).Body.Should().NotBeNull("table 3 and its app are not what this answer reads");
+
+        _scopedRows["fl@t1"] = (1, 60_000);   // a field of its own table
+        var after = await cache.LookupAsync(Report, "q", Shape);
+        after.Key.Should().NotBeNull();
+        after.Body.Should().BeNull("a field of a table the answer reads changed");
+
+        await RunAsync(cache, "q", "data.t_1");   // stored under the new version
+        (await cache.LookupAsync(Report, "q", Shape)).Body.Should().NotBeNull();
+    }
+
+    [Theory]
+    [InlineData("tb@t1")]
+    [InlineData("rl@t2")]
+    [InlineData("ac@t1")]
+    [InlineData("ap@a100")]   // the app both tables belong to
+    [InlineData("vr@a100")]
+    public async Task Every_kind_of_scoped_row_of_a_read_table_or_its_app_changes_the_key(string row)
+    {
+        var cache = Cache();
+        await RunAsync(cache, "q", "data.t_1", "data.t_2");
+        await RunAsync(cache, "q", "data.t_1", "data.t_2");
+        var before = await cache.LookupAsync(Report, "q", Shape);
+        before.Body.Should().NotBeNull();
+
+        _scopedRows[row] = (1, 60_000);
+
+        var after = await cache.LookupAsync(Report, "q", Shape);
+        after.Key.Should().NotBeNull().And.NotBe(before.Key);
+        after.Body.Should().BeNull();
+    }
+
+    [Fact]
+    public async Task A_scoped_write_a_moment_ago_keeps_the_answer_from_being_stored_or_served_until_it_settles()
+    {
+        var cache = Cache();
+        await RunAsync(cache, "q", "data.t_1");
+        await RunAsync(cache, "q", "data.t_1");
+        (await cache.LookupAsync(Report, "q", Shape)).Body.Should().NotBeNull();
+
+        _scopedRows["fl@t1"] = (1, 5_000);   // 5 s ago: the write may still be open
+        var recent = await cache.LookupAsync(Report, "q", Shape);
+        recent.Key.Should().BeNull();
+        recent.Body.Should().BeNull();
+        recent.DependencyKey.Should().NotBeNull("the learned list is kept, only this answer is withheld");
+        recent.Tables.Should().Equal("data.t_1");
+
+        _scopedRows["fl@t1"] = (1, 30_000);  // exactly the scoped quarantine: settled
+        (await cache.LookupAsync(Report, "q", Shape)).Key.Should().NotBeNull();
+
+        // another table's recent scoped write does not hold this answer back
+        _scopedRows["fl@t1"] = (1, 60_000);
+        _scopedRows["fl@t3"] = (1, 100);
+        (await cache.LookupAsync(Report, "q", Shape)).Key.Should().NotBeNull();
+    }
+
+    [Fact]
+    public async Task The_scoped_quarantine_follows_its_option()
+    {
+        await RunAsync(Cache(), "q", "data.t_1");
+        _scopedRows["fl@t1"] = (1, 45_000);
+        (await Cache(scopedQuarantineMs: 60_000).LookupAsync(Report, "q", Shape)).Key.Should().BeNull("45 s is inside a 60 s quarantine");
+        (await Cache(scopedQuarantineMs: 30_000).LookupAsync(Report, "q", Shape)).Key.Should().NotBeNull();
+        (await Cache(scopedQuarantineMs: 0).LookupAsync(Report, "q", Shape)).Key.Should().NotBeNull("0 switches the scoped quarantine off");
+    }
+
+    [Fact]
+    public async Task A_data_answer_is_keyed_on_the_scoped_rows_of_the_tables_it_read_too()
+    {
+        var metadata = Substitute.For<IMetadataCache>();
+        metadata.TableScopedStampAsync(Arg.Any<long>(), Arg.Any<IReadOnlyCollection<string>?>()).Returns("fields=1");
+        var qc = Substitute.For<IQueryContext>();
+        qc.TenantId.Returns(45L);
+        qc.UserId.Returns(7L);
+        var cache = new ReportResultCache(new Tenant(), qc, metadata,
+            new ResultCacheOptions { Enabled = true, Scope = ResultCacheOptions.TableScope, WriteQuarantineMs = 1500, TtlSeconds = 60, StableTtlSeconds = 60 },
+            new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?> { ["ReadReplica:Enabled"] = "false" }).Build(),
+            NullLogger<ReportResultCache>.Instance, Substitute.For<IReportRepository>(), _redis)
+        {
+            TableVersionProbe = (tables, _) => Task.FromResult<TableVersions?>(WithScoped(tables, ReportResultCache.Combine(tables,
+                tables.Select(t => (t, (string?)"2026-12-03 10:00:00.000", (long?)60_000, (string?)"2026-12-01 00:00:00.000"))))),
+        };
+        var picker = (IDataAnswerCache)cache;
+        var subject = Guid.NewGuid();
+
+        var learn = await picker.LookupAsync("distinct", subject, "q", "s");
+        using (ReportReadScope.Begin())
+        {
+            ReportReadScope.Note("data.t_1");
+            cache.Store(learn, "{}"u8.ToArray());
+        }
+        var before = await picker.LookupAsync("distinct", subject, "q", "s");
+        before.Key.Should().NotBeNull();
+
+        _scopedRows["fl@t3"] = (1, 60_000);
+        (await picker.LookupAsync("distinct", subject, "q", "s")).Key.Should().Be(before.Key, "another table's field is not what the values read");
+
+        _scopedRows["fl@t1"] = (1, 60_000);
+        (await picker.LookupAsync("distinct", subject, "q", "s")).Key.Should().NotBe(before.Key);
+
+        _scopedRows["fl@t1"] = (2, 1_000);
+        (await picker.LookupAsync("distinct", subject, "q", "s")).Key.Should().BeNull("a write a moment ago withholds the answer");
     }
 
     [Fact]
@@ -518,6 +707,13 @@ public class ReportResultCacheTableScopeTests : IDisposable
             await using var db = new SqlConnection(cs);
             await db.OpenAsync();
             await db.ExecuteAsync("EXEC('CREATE SCHEMA data'); EXEC('CREATE TABLE data.t_1 (Id INT IDENTITY PRIMARY KEY, Amount INT)'); EXEC('CREATE TABLE data.t_2 (Id INT IDENTITY PRIMARY KEY, Amount INT)');");
+            // What the scoped version read needs: the shared versions and the tables' apps (tables 1 and 2 are in app 100, table 9 is in app 200).
+            await db.ExecuteAsync("""
+                EXEC('CREATE SCHEMA meta');
+                EXEC('CREATE TABLE meta.CacheVersion (Grp NVARCHAR(32) NOT NULL PRIMARY KEY, V BIGINT NOT NULL DEFAULT 0, ChangedOn DATETIME2(3) NOT NULL DEFAULT SYSUTCDATETIME())');
+                EXEC('CREATE TABLE meta.AppTable (Id BIGINT NOT NULL PRIMARY KEY, AppId BIGINT NOT NULL)');
+                INSERT meta.AppTable (Id, AppId) VALUES (1, 100), (2, 100), (9, 200);
+                """);
 
             // The SqlClient listener names the tables of a real command, inside a scope only.
             await db.ExecuteScalarAsync("SELECT COUNT(*) FROM data.t_2");
@@ -535,6 +731,7 @@ public class ReportResultCacheTableScopeTests : IDisposable
                 qc.UserId.Returns(7);
                 var metadata = Substitute.For<IMetadataCache>();
                 metadata.VersionStampAsync(Arg.Any<long>()).Returns("fields=1");
+                metadata.TableScopedStampAsync(Arg.Any<long>(), Arg.Any<IReadOnlyCollection<string>?>()).Returns("fields=1");
                 var cache = new ReportResultCache(new RealTenant(cs), qc, metadata, new ResultCacheOptions { Enabled = true, Scope = ResultCacheOptions.TableScope },
                     new ConfigurationBuilder().Build(), NullLogger<ReportResultCache>.Instance, Reports("Table"), _redis);
                 var lookup = await cache.LookupAsync(Report, "q", Shape);
@@ -563,7 +760,32 @@ public class ReportResultCacheTableScopeTests : IDisposable
             await db.ExecuteAsync("UPDATE data.t_1 SET Amount = 2");   // its own table
             await Task.Delay(1700);
             ReportResultCache.ResetForTests();
-            (await Read("data.t_1")).Stamp.Should().NotBe(before.Stamp);
+            var afterOwnWrite = await Read("data.t_1");
+            afterOwnWrite.Stamp.Should().NotBe(before.Stamp);
+
+            // Scoped metadata versions (settled 40 s ago): another table and another app leave the key alone; its own table and its own app move it.
+            Task Settled(string grp) => db.ExecuteAsync("INSERT meta.CacheVersion (Grp, V, ChangedOn) VALUES (@grp, 1, DATEADD(SECOND, -40, SYSUTCDATETIME()))", new { grp });
+            await Settled("fl@t9");
+            await Settled("rl@t9");
+            await Settled("ap@a200");
+            await Settled("vr@a200");
+            ReportResultCache.ResetForTests();
+            (await Read("data.t_1")).Stamp.Should().Be(afterOwnWrite.Stamp, "table 9 and app 200 are not what this answer reads");
+
+            await Settled("vr@a100");   // a variable of the app of table 1
+            ReportResultCache.ResetForTests();
+            var afterAppVariable = await Read("data.t_1");
+            afterAppVariable.Stamp.Should().NotBe(afterOwnWrite.Stamp);
+
+            await Settled("tb@t1");   // the table's own metadata
+            ReportResultCache.ResetForTests();
+            var afterTable = await Read("data.t_1");
+            afterTable.Stamp.Should().NotBe(afterAppVariable.Stamp);
+
+            // A scoped write a moment ago withholds the answer (it may still be open).
+            await db.ExecuteAsync("INSERT meta.CacheVersion (Grp, V) VALUES (N'fl@t1', 1)");
+            ReportResultCache.ResetForTests();
+            (await Read("data.t_1")).Stamp.Should().Be("none");
         }
         finally
         {

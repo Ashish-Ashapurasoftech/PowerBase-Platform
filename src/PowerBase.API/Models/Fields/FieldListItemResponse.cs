@@ -13,6 +13,8 @@ public class FieldListItemResponse
     /// <summary>Reference, Lookup and Summary only: the type the field is shown as (its settings' resultTypeCode), so the
     /// grid can name it "Currency (Lookup)" without the settings. Null for other fields and for one that saved no type.</summary>
     public string? ResultTypeCode { get; init; }
+    /// <summary>A calculated Reference's formula type (Number, Text, Date, DateTime); null otherwise. Display only.</summary>
+    public string? CalculatedResultType { get; init; }
     public bool IsRequired { get; init; }
     public bool IsSearchable { get; init; }
     public bool IsSortable { get; init; }

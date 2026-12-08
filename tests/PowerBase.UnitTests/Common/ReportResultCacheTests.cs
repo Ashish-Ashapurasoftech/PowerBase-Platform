@@ -48,7 +48,15 @@ public class ReportResultCacheTests
     private static ReportResultCache Cache(string cs, IDistributedCache? l2, IMetadataCache? versions = null, bool enabled = true,
         bool replicas = false, long tenant = 45, long user = 7) =>
         new(new Tenant(cs), User(tenant, user), versions ?? Versions(), new ResultCacheOptions { Enabled = enabled }, Config(replicas),
-            NullLogger<ReportResultCache>.Instance, Substitute.For<IReportRepository>(), l2);
+            NullLogger<ReportResultCache>.Instance, Reports(), l2);
+
+    /// <summary>Every report id is a visible report (a lookup stops at a report the user cannot see, and the key holds the report's own row).</summary>
+    private static IReportRepository Reports()
+    {
+        var reports = Substitute.For<IReportRepository>();
+        reports.GetVisibleReportAsync(Arg.Any<Guid>(), Arg.Any<CancellationToken>()).Returns(new PowerBase.Domain.Entities.Report { ReportType = "Summary" });
+        return reports;
+    }
 
     private static MemoryDistributedCache Redis() => new(Options.Create(new MemoryDistributedCacheOptions()));
 

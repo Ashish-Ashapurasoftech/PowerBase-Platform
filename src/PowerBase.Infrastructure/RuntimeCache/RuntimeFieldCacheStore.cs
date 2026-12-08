@@ -116,7 +116,7 @@ public sealed class RuntimeFieldCacheStore : TenantRepositoryBase, IRuntimeField
     {
         foreach (var id in readTableIds.Distinct())
         {
-            if (id == 0) PowerBase.Application.Common.Caching.ReportReadScope.Current?.MarkIncomplete();
+            if (id == 0) PowerBase.Application.Common.Caching.ReportReadScope.Current?.MarkIncomplete("runtime-field-reads-any-table");
             else PowerBase.Application.Common.Caching.ReportReadScope.Note(PowerBase.Domain.Constants.PhysicalNaming.FullTableName(id));
         }
     }

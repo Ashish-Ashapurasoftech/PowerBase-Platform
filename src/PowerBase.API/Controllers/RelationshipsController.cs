@@ -287,9 +287,9 @@ public class RelationshipsController : ControllerBase
         return Ok(new ApiResponse<LookupSourceOptionsDto>(result));
     }
 
-    /// <summary>Switch a Reference between "chosen by the user" and "calculated by a formula". A blank expression makes it a
-    /// normal Reference (records keep their parents); a formula makes it calculated and gives every record the parent the
-    /// formula points at, replacing what was picked.</summary>
+    /// <summary>Make a Reference calculated by a formula (of the chosen formula type): gives every record the parent the
+    /// formula points at, replacing what was picked. A blank expression is rejected; going back to a normal Reference is
+    /// Change Type to a regular type.</summary>
     [HttpPut("tables/{tableId:guid}/fields/{fieldId:guid}/reference-formula")]
     [RequireAppPermission(PermissionCodes.FieldsUpdate, AppAccessResolver.ByTableId)]
     [ProducesResponseType(typeof(ApiResponse<UpdateReferenceFormulaResult>), StatusCodes.Status200OK)]
@@ -298,7 +298,7 @@ public class RelationshipsController : ControllerBase
     public async Task<IActionResult> UpdateReferenceFormula(Guid tableId, Guid fieldId, [FromBody] UpdateReferenceFormulaRequest request, CancellationToken ct)
     {
         var result = await _updateReferenceFormula.HandleAsync(
-            new UpdateReferenceFormulaCommand(tableId, fieldId, request.Expression, request.CommitMessage), ct);
+            new UpdateReferenceFormulaCommand(tableId, fieldId, request.Expression, request.CommitMessage, request.TargetTypeCode), ct);
         return Ok(new ApiResponse<UpdateReferenceFormulaResult>(result));
     }
 

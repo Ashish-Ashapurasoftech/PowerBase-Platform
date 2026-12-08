@@ -31,6 +31,7 @@ public class ExportReportQueryHandler
     private readonly Microsoft.Extensions.Logging.ILogger<ExportReportQueryHandler>? _logger;
     private readonly IQueryPlanGuard? _queryGuard;
     private readonly IAppRepository? _appRepo;
+    private readonly IAppUserRepository? _appUserRepo;
 
     /// <summary>Rows per page when the whole export is plain SQL (no calculated filter or sort left): paged, never capped.</summary>
     public const int SqlExportPageSize = 5000;
@@ -52,8 +53,10 @@ public class ExportReportQueryHandler
         ISummaryResourceMonitor? summaryMonitor = null,
         Microsoft.Extensions.Logging.ILogger<ExportReportQueryHandler>? logger = null,
         IQueryPlanGuard? queryGuard = null,
-        IAppRepository? appRepo = null)
+        IAppRepository? appRepo = null,
+        IAppUserRepository? appUserRepo = null)
     {
+        _appUserRepo = appUserRepo;
         _appRepo = appRepo;
         _queryGuard = queryGuard;
         _summaryWorkers = summaryWorkers;
@@ -98,7 +101,8 @@ public class ExportReportQueryHandler
             access = ReportFormulaFields.WithVisible(access, reportFormulaFields);
         }
 
-        var filterTree = definition.FilterTree;
+        // A saved empty group (left behind after removing the last Static Filter) is "no filter", same as null.
+        var filterTree = FilterGroup.NullIfEmpty(definition.FilterTree);
         if (filterTree == null && definition.Filters.Count > 0)
         {
             filterTree = new FilterGroup
@@ -109,6 +113,20 @@ public class ExportReportQueryHandler
                     Condition = new FilterCondition { FieldId = f.FieldId, Operator = f.Operator, Value = f.Value }
                 }).ToList()
             };
+        }
+
+        // The same resolution a report run applies to the saved tree (RunReportQueryHandler.BuildFilterTreeAsync), so the file holds
+        // exactly the rows the report shows: "is the current user" and picked User values become the stored user ids, and relative dates
+        // ("today", "past 7 days", "during this month") become real dates / instants in the app's time zone, freshly now.
+        if (filterTree != null)
+        {
+            var fieldsByFid = allFields.Where(f => f.Fid.HasValue).GroupBy(f => (long)f.Fid!.Value).ToDictionary(g => g.Key, g => g.First());
+            filterTree = await RunReport.RunReportQueryHandler.ResolveUserFieldValuesAsync(filterTree, fieldsByFid, _queryContext.UserId,
+                new Dictionary<Guid, long>(), _userRepo, ct, _appUserRepo, table.AppId, _queryContext.UserEmail, _queryContext.UserName);
+            var appZone = _appRepo is null
+                ? TimeZoneInfo.Utc
+                : AppTimeZone.ResolveOrUtc((await _appRepo.GetByIdAsync(table.AppId, ct)).TimeZoneId);
+            filterTree = RunReport.RunReportQueryHandler.ResolveDateValueModeConditions(filterTree, appZone, fieldsByFid);
         }
 
         // Caller's extra "fieldId:value" filters (e.g. an embedded child grid's parent scope),

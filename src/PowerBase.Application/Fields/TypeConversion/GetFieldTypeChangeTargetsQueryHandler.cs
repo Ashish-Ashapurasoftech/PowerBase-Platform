@@ -1,4 +1,5 @@
 using PowerBase.Application.Common.Interfaces;
+using PowerBase.Domain.Entities;
 
 namespace PowerBase.Application.Fields.TypeConversion;
 
@@ -25,19 +26,37 @@ public sealed class GetFieldTypeChangeTargetsQueryHandler
         var constraints = await _analyzer.GetConstraintsAsync(table, field, ct);
         var catalog = await _fieldTypeRepo.ListAllAsync(ct);
 
-        var allowed = FieldTypeConversionMatrix.GetAllowedTargets(field.TypeCode, constraints).ToDictionary(c => c.TargetTypeCode);
-        var targets = catalog
-            .Where(t => allowed.ContainsKey(t.Code))
-            .Select(t => new FieldTypeChangeTargetDto(
-                t.Code, t.DisplayName, t.Category, t.Icon, allowed[t.Code].Kind.ToString()!, allowed[t.Code].Loss.ToString()!))
-            .ToList();
+        var targets = BuildTargets(field.TypeCode, constraints, catalog);
 
         var currentName = catalog.FirstOrDefault(t => t.Code == field.TypeCode)?.DisplayName ?? field.TypeCode;
         string? reason = null;
-        if (targets.Count == 0)
+        if (!targets.Any(t => t.BlockedReason is null))
             reason = FieldTypeConversionMatrix.Check(field.TypeCode, "Text", constraints).BlockedReason
                      ?? "This field's type can't be changed.";
 
-        return new FieldTypeChangeTargetsDto(field.TypeCode, currentName, targets.Count > 0, reason, targets);
+        return new FieldTypeChangeTargetsDto(field.TypeCode, currentName, targets.Any(t => t.BlockedReason is null), reason, targets);
+    }
+
+    /// <summary>The dropdown entries in catalog order. Most fields list only the types they may become; a relationship's
+    /// Reference field lists every type the matrix checks, the ones it can't become carrying their reason.</summary>
+    public static List<FieldTypeChangeTargetDto> BuildTargets(
+        string sourceTypeCode, FieldConversionConstraints constraints, IEnumerable<FieldType> catalog)
+    {
+        var includeBlocked = constraints.Role == RelationshipRole.Reference
+            && !constraints.IsSystemField && constraints.RoleBlockedReason is null;
+        var checks = FieldTypeConversionMatrix.AllSupportedTypes
+            .Select(t => FieldTypeConversionMatrix.Check(sourceTypeCode, t, constraints))
+            .Where(c => c.IsAllowed || includeBlocked)
+            .ToDictionary(c => c.TargetTypeCode);
+        return catalog
+            .Where(t => checks.ContainsKey(t.Code))
+            .Select(t =>
+            {
+                var c = checks[t.Code];
+                return c.IsAllowed
+                    ? new FieldTypeChangeTargetDto(t.Code, t.DisplayName, t.Category, t.Icon, c.Kind.ToString()!, c.Loss.ToString()!)
+                    : new FieldTypeChangeTargetDto(t.Code, t.DisplayName, t.Category, t.Icon, "None", "None", c.BlockedReason);
+            })
+            .ToList();
     }
 }

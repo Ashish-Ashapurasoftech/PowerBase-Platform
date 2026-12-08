@@ -166,6 +166,10 @@ public sealed class DependencyGraph
                 else
                 {
                     inputs.AddRange(reads.Where(f => f != field.Fid).Select(f => new FieldKey(table, (int)f)));
+                    // A new row gets its formula value whatever the formula reads, as a Lookup or Summary does (above). Without this a
+                    // formula that reads nothing (Today(), URLRoot()) or only Record ID# (the "Add {child}" link) is never named by what
+                    // a create writes, and its stored column stays empty for every row made after the first build.
+                    inputs.Add(FieldKey.Rows(table));
                     // A unique formula reading a Reference whose parent has a custom key sees that key value (ReferenceFormulaValue):
                     // editing the key on the parent, or deleting the parent, changes it, as for a Lookup.
                     if (field.IsUnique && schema is not null)

@@ -154,7 +154,9 @@ public class SharedMetadataCacheTests
         Instance(versions).FlushTenant(Tenant);
         versions.Rows.Keys.Where(k => k.Item1 == Tenant).Select(k => k.Item2).Should().BeEquivalentTo(
             [MetadataCacheGroups.Fields, MetadataCacheGroups.Tables, MetadataCacheGroups.Apps, MetadataCacheGroups.Relationships, MetadataCacheGroups.Access, MetadataCacheGroups.Ids,
-             MetadataCacheGroups.Forms, MetadataCacheGroups.Variables, MetadataCacheGroups.FieldTypes, MetadataCacheGroups.ConnectedTables, MetadataCacheGroups.ImportRuns]);
+             MetadataCacheGroups.Forms, MetadataCacheGroups.Variables, MetadataCacheGroups.FieldTypes, MetadataCacheGroups.ConnectedTables, MetadataCacheGroups.ImportRuns, MetadataCacheGroups.AccessStamp,
+             MetadataCacheGroups.AccessScopedStamp, MetadataCacheGroups.FieldsStamp, MetadataCacheGroups.TablesStamp, MetadataCacheGroups.RelationshipsStamp,
+             MetadataCacheGroups.AppsStamp, MetadataCacheGroups.VariablesStamp]);
     }
 
     [Fact]

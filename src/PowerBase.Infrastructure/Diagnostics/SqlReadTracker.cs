@@ -77,7 +77,7 @@ public static class SqlReadTracker
                 if (e.Key != CommandBefore || ReportReadScope.Current is not { } set || e.Value is null) return;
                 if (CommandProps.GetOrAdd(e.Value.GetType(), t => t.GetProperty("Command"))?.GetValue(e.Value) is not SqlCommand command)
                 {
-                    set.MarkIncomplete();   // a payload this code does not understand: do not trust the set
+                    set.MarkIncomplete("sql-payload-unknown");   // a payload this code does not understand: do not trust the set
                     return;
                 }
                 foreach (var table in TablesIn(command.CommandText)) set.Add(table);
@@ -86,7 +86,7 @@ public static class SqlReadTracker
             {
                 // Tracking must never disturb the statement it observes; but a statement that could not be read may have named a table,
                 // so the set can no longer be trusted and the answer is not cached.
-                ReportReadScope.Current?.MarkIncomplete();
+                ReportReadScope.Current?.MarkIncomplete("sql-statement-unreadable");
             }
         }
 

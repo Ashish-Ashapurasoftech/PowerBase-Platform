@@ -347,6 +347,17 @@ public class Phase3RulesAndGraphTests
         DependencyGraph.Build(GraphSchema()).AffectedBy(Emp, [], rowsChanged: true).Should().Contain(new FieldKey(Dept, 21));
 
     [Fact]
+    public void A_new_row_makes_a_formula_stale_even_when_it_reads_no_field_the_create_wrote()
+    {
+        // 31 = Today()-style formula (reads nothing), 32 = "Add child" link (reads only Record ID#, fid 3), 33 = reads a field the create wrote (8).
+        var schema = Schema(F(Emp, 31, "Formula_Date"), F(Emp, 32, "Formula_Url"), F(Emp, 33, "Formula_Text"));
+        IReadOnlyCollection<long>? Reads(AppField f) => f.Fid switch { 31 => [], 32 => [3L], 33 => [8L], _ => [] };
+        // A create of a row that supplied fields 6 and 8 (what RecordRepository writes to the compute outbox).
+        DependencyGraph.Build(schema, Reads).AffectedBy(Emp, [6, 8], rowsChanged: true)
+            .Should().Contain([new FieldKey(Emp, 31), new FieldKey(Emp, 32), new FieldKey(Emp, 33)]);
+    }
+
+    [Fact]
     public void Deleting_a_parent_blanks_the_lookup() =>
         DependencyGraph.Build(GraphSchema()).AffectedBy(Dept, [], rowsChanged: true).Should().Contain(new FieldKey(Emp, 20));
 

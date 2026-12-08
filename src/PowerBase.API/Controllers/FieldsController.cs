@@ -489,6 +489,7 @@ public class FieldsController : ControllerBase
         Description = f.Description,
         TypeCode = f.TypeCode,
         ResultTypeCode = f.ResultTypeCode,
+        CalculatedResultType = f.CalculatedResultType,
         IsRequired = f.IsRequired,
         IsSearchable = f.IsSearchable,
         IsSortable = f.IsSortable && !runtimeFieldIds.Contains(f.Id),

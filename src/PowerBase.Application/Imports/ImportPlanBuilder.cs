@@ -214,7 +214,7 @@ public sealed class ImportPlanBuilder(
             mappings.Add(m.Source switch
             {
                 ImportMappingSource.Dynamic => ResolveDynamic(m, dest, sourceWithVirtuals, anySourceType: file is not null || (m.SourceFid is { } sf && ImportVirtual.IsVirtualFid(sf)), zone),
-                ImportMappingSource.Static => ResolveStatic(m, dest, dest.Fid == mergeKey?.Fid),
+                ImportMappingSource.Static => ResolveStatic(m, dest, dest.Fid == mergeKey?.Fid, zone),
                 ImportMappingSource.Formula => ResolveFormula(m, dest, sourceSchema),
                 _ => throw Invalid($"'{ImportTypeCompatibility.DisplayName(dest)}' has an unknown value source.")
             });
@@ -556,13 +556,13 @@ public sealed class ImportPlanBuilder(
 
     /// <summary>A fixed value goes to every row, so it is parsed once here. It cannot be the match key (every row would
     /// then match the same record).</summary>
-    private static ResolvedMapping ResolveStatic(ImportFieldMapping m, AppField dest, bool isKey)
+    private static ResolvedMapping ResolveStatic(ImportFieldMapping m, AppField dest, bool isKey, TimeZoneInfo zone)
     {
         var name = ImportTypeCompatibility.DisplayName(dest);
         if (isKey) throw Invalid($"'{name}' is the field records are matched on, so it cannot be a fixed value: every row would match the same record.");
         if (dest.IsUnique) throw Invalid($"'{name}' must be unique, so it cannot be a fixed value: every row would get the same value.");
         if (string.IsNullOrWhiteSpace(m.StaticValue)) throw Invalid($"Enter the fixed value for '{name}'.");
-        if (!ImportTypeCompatibility.TryParseStatic(m.StaticValue, dest, out var value, out var error)) throw Invalid($"'{name}': {error}");
+        if (!ImportTypeCompatibility.TryParseStatic(m.StaticValue, dest, out var value, out var error, zone)) throw Invalid($"'{name}': {error}");
         if (ImportFieldFormat.For(dest)?.Check(value) is { } formatError) throw Invalid(formatError);
         return new ResolvedMapping { Destination = dest, Kind = ImportMappingSource.Static, Constant = value, StaticText = m.StaticValue };
     }

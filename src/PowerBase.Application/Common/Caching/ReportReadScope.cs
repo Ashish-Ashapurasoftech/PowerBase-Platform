@@ -26,7 +26,17 @@ public sealed class ReportReadSet
     /// <summary>True when a statement could not be read: the set may miss a table and must not be used to cache an answer.</summary>
     public bool Incomplete => _incomplete;
 
-    public void MarkIncomplete() => _incomplete = true;
+    private string? _incompleteReason;
+
+    /// <summary>Why the set cannot be trusted (the first reason given), for the <c>Server-Timing</c> header and the logs; null when none was given.</summary>
+    public string? IncompleteReason => _incompleteReason;
+
+    /// <param name="reason">A short token saying why (kebab-case, no spaces): only the first one is kept.</param>
+    public void MarkIncomplete(string? reason = null)
+    {
+        _incomplete = true;
+        if (reason is not null) Interlocked.CompareExchange(ref _incompleteReason, reason, null);
+    }
 
     /// <summary>A snapshot, sorted, so the same reads always give the same list.</summary>
     public IReadOnlyList<string> Tables => [.. _tables.Keys.Order(StringComparer.Ordinal)];

@@ -46,6 +46,18 @@ public sealed class CacheRequestStats
     public static void Sql(long startTimestamp) => Add(c => { Interlocked.Increment(ref c._sqlCount); Interlocked.Add(ref c._sqlTicks, Stopwatch.GetTimestamp() - startTimestamp); });
     public static void Bypass() => Add(c => Interlocked.Increment(ref c._bypassCount));
 
+    private readonly List<string> _resultOutcomes = [];
+    /// <summary>What the report result cache did for this request, in order (<c>table-learn,skip-read-incomplete:runtime-field-reads-any-table</c>):
+    /// sent as <c>result-cache</c> in the <c>Server-Timing</c> header, so a report that is never cached says why without the portal. Null when
+    /// the cache had nothing to say (it is off, or the request is not a report run). Read-ahead outcomes are left out: they are not this request's.</summary>
+    public string? ResultOutcomes
+    {
+        get { lock (_resultOutcomes) return _resultOutcomes.Count == 0 ? null : string.Join(',', _resultOutcomes); }
+    }
+
+    /// <summary>One report-result-cache outcome for the current request (at most 6 are kept).</summary>
+    public static void ResultOutcome(string outcome) => Add(c => { lock (c._resultOutcomes) if (c._resultOutcomes.Count < 6) c._resultOutcomes.Add(outcome); });
+
     private long _tenantConnections, _controlConnections;
     /// <summary>SQL connections the request created (each repository call opens its own, so this is close to its SQL round trips),
     /// cached or not: the number to compare before and after a caching change.</summary>

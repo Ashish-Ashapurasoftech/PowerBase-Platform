@@ -349,7 +349,11 @@ public class MetadataCacheL2Tests
         var before = await Stamp();
         before.Should().NotBeNull();
 
-        versions.Rows["access"] = (6, 60_000);   // a role permission changed (long enough ago to be settled)
+        versions.Rows[MetadataCacheGroups.Access] = (6, 100);   // a report was created or edited: Access drops its entries but is not part of the stamp,
+        (await Stamp()).Should().Be(before);                    // not even while it has just moved (a report write is no reason to stop caching answers)
+
+        versions.Rows[MetadataCacheGroups.Access] = (6, 60_000);
+        versions.Rows[MetadataCacheGroups.AccessStamp] = (1, 60_000);   // a role permission changed (long enough ago to be settled)
         var afterRoleChange = await Stamp();
         afterRoleChange.Should().NotBe(before);
 
@@ -383,6 +387,38 @@ public class MetadataCacheL2Tests
 
         versions.Rows[MetadataCacheGroups.ImportRuns] = (2, 100);       // and another one just now: still no effect on the stamp
         (await Stamp()).Should().Be(before);
+    }
+
+    /// <summary>Sessions, API tokens and preferences are GLOBAL groups: one logout, token write or sidebar toggle by any user used to move the
+    /// stamp of every tenant and empty every cached report answer for a few seconds. None of them is part of an answer.</summary>
+    [Fact]
+    public async Task Logouts_token_writes_and_preference_saves_never_move_the_stamp_nor_hold_it_back()
+    {
+        var versions = new AgedVersions();
+        versions.Rows["fields"] = (3, 60_000);
+        var l2 = new MemoryDistributedCache(Options.Create(new MemoryDistributedCacheOptions()));
+
+        async Task<string?> Stamp()
+        {
+            using var _ = CacheVersionScope.Begin();
+            return await Quarantined(versions, l2).VersionStampAsync(Tenant);
+        }
+
+        var before = await Stamp();
+        before.Should().NotBeNull();
+
+        foreach (var group in new[] { MetadataCacheGroups.Sessions, MetadataCacheGroups.UserTokens, MetadataCacheGroups.UserPreferences })
+        {
+            versions.Rows[group] = (1, 60_000);   // written (long enough ago to be settled)
+            (await Stamp()).Should().Be(before, group);
+
+            versions.Rows[group] = (2, 100);       // and again just now: still no effect, and no quarantine
+            (await Stamp()).Should().Be(before, group);
+        }
+
+        // What an answer does depend on still moves it: the sign-in identity (name, email, active, system role).
+        versions.Rows[MetadataCacheGroups.Users] = (1, 60_000);
+        (await Stamp()).Should().NotBe(before);
     }
 
     [Fact]

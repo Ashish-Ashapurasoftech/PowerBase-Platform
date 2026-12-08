@@ -39,25 +39,10 @@ public sealed class QbFileService
 
     public sealed record Version(int Number, string Path, string? FileName, JsonElement Entry);
 
-    /// <summary>The stored versions of a File value: revisions (oldest first), then the current file.</summary>
-    public static IReadOnlyList<Version> Versions(object? value)
-    {
-        var text = value as string ?? value?.ToString();
-        if (string.IsNullOrWhiteSpace(text)) return Array.Empty<Version>();
-        JsonElement root;
-        try { root = JsonDocument.Parse(text).RootElement.Clone(); }
-        catch (JsonException) { return Array.Empty<Version>(); }
-        if (root.ValueKind == JsonValueKind.Array) root = root.EnumerateArray().FirstOrDefault();
-        if (root.ValueKind != JsonValueKind.Object) return Array.Empty<Version>();
-        var entries = new List<JsonElement>();
-        if (root.TryGetProperty("revisions", out var revs) && revs.ValueKind == JsonValueKind.Array) entries.AddRange(revs.EnumerateArray());
-        entries.Add(root);
-        string? S(JsonElement e, string n) => e.TryGetProperty(n, out var p) && p.ValueKind == JsonValueKind.String ? p.GetString() : null;
-        return entries.Select((e, i) => new Version(
-                e.TryGetProperty("revisionNumber", out var n) && n.ValueKind == JsonValueKind.Number && n.TryGetInt32(out var rn) ? rn : i + 1,
-                S(e, "path") ?? string.Empty, S(e, "name"), e))
-            .Where(v => v.Path.Length > 0).ToList();
-    }
+    /// <summary>The stored versions of a File value: revisions (oldest first), then the current file (shared with the
+    /// attachment link download, <see cref="RecordFileVersions"/>).</summary>
+    public static IReadOnlyList<Version> Versions(object? value) =>
+        RecordFileVersions.Parse(value).Select(v => new Version(v.Number, v.Path, v.FileName, v.Entry)).ToList();
 
     /// <summary>The requested version: 0 (download: any number below 1) = the current file. Quickbase's texts (live realm,
     /// 2026-12-04): download "The file doesn't exist or has been deleted", delete "Version not found.".</summary>
