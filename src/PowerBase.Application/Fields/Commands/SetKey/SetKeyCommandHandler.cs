@@ -13,13 +13,14 @@ namespace PowerBase.Application.Fields.Commands.SetKey;
 /// report show for records of this table. It does <b>not</b> change how relationships store their
 /// link: a child's Reference column always holds the parent's internal row Id, which never
 /// changes, so switching the key field can never break an existing reference. Eligible key
-/// fields are stored scalar types (Text/Number/Currency/Percent/Rating/Date); the field is forced
+/// fields are stored scalar types (Text/Number/Currency/Percent/Rating/Date) plus User (Quickbase allows a
+/// table keyed on a person, e.g. User Settings); the field is forced
 /// unique + always-populated to match Record ID#.
 /// </summary>
 public class SetKeyCommandHandler
 {
     private static readonly HashSet<string> EligibleScalarTypes =
-        ["Text", "Number", "Currency", "Percent", "Rating", "Date"];
+        ["Text", "Number", "Currency", "Percent", "Rating", "Date", "User"];
     private const int RecordIdFid = 3;
 
     private readonly IAppTableRepository _tableRepo;
