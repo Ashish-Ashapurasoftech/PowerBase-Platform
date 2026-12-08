@@ -1434,12 +1434,20 @@ public static class QblPipelineConverter
                     // Quickbase's Make Request outputs: the HTTP status, the body text and the response headers, read from the
                     // request's metadata as the editor does ({{steps.x._metadata.status_code}}); "json.<key>" is a field of the
                     // JSON response, which PowerFlows keeps as the step's output ({{steps.x.<key>}}).
+                    // Webhooks / Quickbase channel: URL, Status, Content, Headers, Elapsed, JSON. HTTP channel: Request url, Request
+                    // headers, Status code, Status reason, Headers, Body (the parsed response: "body.<key>" is a field of it).
                     var mapped = keys switch
                     {
-                        ["status"] => "_metadata.status_code",
-                        ["content"] or ["body"] => "_metadata.body.text",
+                        ["status"] or ["status_code"] => "_metadata.status_code",
+                        ["status_reason"] => "_metadata.status_message",
+                        ["content"] => "_metadata.content",
+                        ["body"] => "_metadata.body.text",
+                        ["url"] or ["request_url"] => "_metadata.request_url",
+                        ["elapsed"] => "_metadata.elapsed",
+                        ["json"] => "_metadata.json",
+                        ["request_headers", ..] => "_metadata.request_headers" + string.Concat(keys.Skip(1).Select(k => "." + k)),
                         ["headers", ..] => "_metadata.response_headers" + string.Concat(keys.Skip(1).Select(k => "." + k)),
-                        ["json", .. var rest] when rest.Length > 0 => string.Join('.', rest),
+                        ["json" or "body", .. var rest] when rest.Length > 0 => string.Join('.', rest),
                         _ => null,
                     };
                     if (mapped is null)
@@ -2428,52 +2436,42 @@ public static class QblPipelineConverter
                     PowerBaseRequest();
             }
 
-            /// <summary>Quickbase "Make Request" on the Webhooks channel (a full URL, no account) → the editor's HTTP mode: the URL's
-            /// origin is the base URL and the rest the path; headers are kept as step headers. No HTTP account is created.</summary>
+            /// <summary>Quickbase "Make Request" on the Webhooks channel (a full URL, no account) → the editor's Webhooks mode, field
+            /// for field: URL, Method, Content type, Headers (Name / Value, one header per line), Body, and the channel's own
+            /// Authentication / Username / Password / Token URL / OAuth credentials placement / SSL / agent options. No account.</summary>
             private void WebhookRequest()
             {
-                Config["requestMode"] = "http";
-                Config["authType"] = "No Authentication";
-                Config["errorsOption"] = "automatic";
-                Config["expectedPayloadType"] = "JSON";
-                Config["schemaSampleType"] = "JSON sample";
-                Config["validateResponsePayload"] = "Yes";
-                Config["accountName"] = string.Empty;
+                Config["requestMode"] = "webhooks";
                 RequestMethod();
-                if (Setting("Body") is { } body) Config["body"] = Text(body, "Body");
-                if (Setting("Content_Type") is { } contentType) Config["contentType"] = contentType.ToString();
-
+                Config["body"] = Setting("Body") is { } body ? Text(body, "Body") : string.Empty;
+                Config["contentType"] = Setting("Content_Type") is { } contentType ? Text(contentType, "Content type") : string.Empty;
                 var url = Setting("Url")?.ToString()?.Trim();
-                if (url is not null && Uri.TryCreate(url, UriKind.Absolute, out var absolute) && absolute.Scheme is "http" or "https")
+                Config["url"] = url is null ? string.Empty : Text(url, "URL");
+                if (url is null)
+                    Incomplete("PIPELINE_INPUT_MISSING", "The request URL is not in the file; set it before turning the PowerFlow on.");
+                else if (Uri.TryCreate(url, UriKind.Absolute, out var absolute) && absolute.Host.EndsWith("quickbase.com", StringComparison.OrdinalIgnoreCase))
+                    Incomplete("PIPELINE_REQUEST_URL_QUICKBASE", $"The request URL '{url}' calls the Quickbase API, which PowerBase's API does not mirror; it was kept as is. Change it before turning the PowerFlow on.");
+                var headers = RequestHeaders().Select(h => (object?)new Dictionary<string, object?>(StringComparer.Ordinal) { ["name"] = h.Name, ["value"] = h.Value }).ToList();
+                Config["headersList"] = headers.Count > 0 ? headers : new List<object?> { new Dictionary<string, object?>(StringComparer.Ordinal) { ["name"] = "", ["value"] = "" } };
+                var authentication = Setting("Authentication")?.ToString()?.Trim();
+                if (!string.IsNullOrEmpty(authentication))
                 {
-                    Config["baseUrl"] = absolute.GetLeftPart(UriPartial.Authority);
-                    Config["path"] = Text(url[Config["baseUrl"]!.ToString()!.Length..].TrimStart('/'), "URL");
-                    if (absolute.Host.EndsWith("quickbase.com", StringComparison.OrdinalIgnoreCase))
-                        Incomplete("PIPELINE_REQUEST_URL_QUICKBASE", $"The request URL '{url}' calls the Quickbase API, which PowerBase's API does not mirror; it was kept as is. Change it before turning the PowerFlow on.");
-                    else
-                    {
-                        // Quickbase's Webhooks channel needs no account (its own headers carry any credentials): the importer
-                        // creates the same — an HTTP account without authentication for this address, named after its host.
-                        Config["accountName"] = absolute.Host;
-                        Config[AUTO_HTTP_ACCOUNT] = true;
-                        reader.Note(source, "PIPELINE_HTTP_ACCOUNT_CREATED", $"An HTTP account '{absolute.Host}' without authentication was created for {Config["baseUrl"]} (Quickbase's Webhooks channel uses no account; the step's own headers are kept).", changesExecution: false);
-                    }
+                    if (MakeRequestDefinition.WebhookAuthentications.Contains(authentication)) Config["authentication"] = authentication;
+                    else Incomplete("PIPELINE_INPUT_INVALID", $"Authentication '{authentication}' cannot be used; choose it before turning the PowerFlow on.");
                 }
-                else
-                {
-                    // A URL built from step values ({{a.url}}) has no fixed origin: kept whole as the path.
-                    Config["baseUrl"] = string.Empty;
-                    Config["path"] = url is null ? string.Empty : Text(url, "URL");
-                    Incomplete(url is null ? "PIPELINE_INPUT_MISSING" : "PIPELINE_INPUT_INVALID",
-                        url is null ? "The request URL is not in the file; set it before turning the PowerFlow on."
-                                    : $"The request URL '{url}' has no fixed address; set the base URL before turning the PowerFlow on.");
-                }
-
-                var headers = RequestHeaders().Select(h => (object?)new Dictionary<string, object?>(StringComparer.Ordinal) { ["key"] = h.Name, ["value"] = h.Value }).ToList();
-                Config["stepHeaders"] = headers.Count > 0 ? headers : new List<object?> { new Dictionary<string, object?>(StringComparer.Ordinal) { ["key"] = "", ["value"] = "" } };
-                if (!Config.ContainsKey(AUTO_HTTP_ACCOUNT))
-                    Incomplete("PIPELINE_HTTP_CONNECTION_MISSING", "This request has no HTTP account in Quickbase; name and save one for its base URL in the step before turning the PowerFlow on.");
+                if (Setting("Username") is { } username) Config["username"] = Text(username, "Username");
+                if (Setting("Password") is { } password) Config["password"] = Text(password, "Password");
+                if (Setting("Token_Url") is { } tokenUrl) Config["tokenUrl"] = Text(tokenUrl, "Token URL");
+                var placement = Setting("Oauth_Credentials_Placement")?.ToString()?.Trim();
+                Config["oauthCredentialsPlacement"] = placement is "header" or "body" or "both" ? placement : "both";
+                Config["disableSsl"] = YesNo(Setting("Disable_Ssl_Verification"));
+                Config["proxyViaAgent"] = YesNo(Setting("Proxy_Via_Agent"));
+                if (Config["proxyViaAgent"] as string == "Yes")
+                    reader.Note(source, "PIPELINE_REQUEST_AGENT", "The request goes through Quickbase's On Premises Agent, which PowerFlows does not have: it is sent directly.", changesExecution: true);
             }
+
+            private static string YesNo(object? value) =>
+                value is bool b ? (b ? "Yes" : "No") : string.Equals(value?.ToString()?.Trim(), "true", StringComparison.OrdinalIgnoreCase) || string.Equals(value?.ToString()?.Trim(), "yes", StringComparison.OrdinalIgnoreCase) ? "Yes" : "No";
 
             /// <summary>Quickbase request headers: a "Name" and a "Value" text, one header per line.</summary>
             private List<(string Name, object Value)> RequestHeaders()

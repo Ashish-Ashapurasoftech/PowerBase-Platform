@@ -1230,6 +1230,44 @@ public partial class PipelineEngine : IPipelineEngine
                 }
                 throw;
             }
+            catch (Exception stepEx) when (stepEx.Data[BranchOutputKey(step.Id)] is string branchOutput)
+            {
+                // A condition whose branch failed: the condition succeeded; the failing step inside it carries the error.
+                stepEx.Data.Remove(BranchOutputKey(step.Id));
+                stepRun.Status = "Success";
+                stepRun.CompletedOn = DateTime.UtcNow;
+                stepRun.TransactionOutcome = "NotApplicable";
+                snapshots.Add(new RawStepAuditSnapshot
+                {
+                    Step = step,
+                    StepRun = stepRun,
+                    RawInputJson = stepRun.InputContext,
+                    RawOutputJson = branchOutput,
+                    Status = "Success",
+                    StartedOn = stepRun.StartedOn,
+                    CompletedOn = stepRun.CompletedOn.Value
+                });
+                using (var suppressScope = new TransactionScope(TransactionScopeOption.Suppress, TransactionScopeAsyncFlowOption.Enabled))
+                {
+                    await _pipelineRepo.UpdateStepRunAsync(new PipelineStepRun
+                    {
+                        Id = stepRun.Id,
+                        PipelineRunId = stepRun.PipelineRunId,
+                        StepId = stepRun.StepId,
+                        Status = "Success",
+                        StartedOn = stepRun.StartedOn,
+                        CompletedOn = stepRun.CompletedOn,
+                        InputContext = stepRun.InputContext,
+                        OutputContext = SerializeAndSanitizeAuditString(branchOutput),
+                        LogMessage = "Step executed. Status: Success.",
+                        ExecutionPath = stepRun.ExecutionPath,
+                        SequenceNumber = stepRun.SequenceNumber,
+                        TransactionOutcome = stepRun.TransactionOutcome
+                    }, ct);
+                    suppressScope.Complete();
+                }
+                throw;
+            }
             catch (Exception stepEx)
             {
                 _logger.LogError("Pipeline step {StepId} ({Subtype}) failed: {Reason}",
@@ -1289,6 +1327,8 @@ public partial class PipelineEngine : IPipelineEngine
             }
         }
     }
+
+    private static string BranchOutputKey(long stepId) => "PowerFlowConditionBranchOutput:" + stepId;
 
     private static int NextStepSequence(Dictionary<string, object> contextDict)
     {
@@ -1530,7 +1570,9 @@ public partial class PipelineEngine : IPipelineEngine
         if (config.IsPowerBase && string.IsNullOrWhiteSpace(config.ConnectionPublicId ?? config.Connection))
             throw new PipelineNonRetryableException("PowerBase requests require a connected account.");
         // Redirects must never forward connection credentials to another endpoint.
-        using var client = _httpClientFactory.CreateClient("PipelineMakeRequest");
+        // "Disable SSL Certificate Validation" (Webhooks / Quickbase channel): a client that accepts any server certificate.
+        var insecure = string.Equals(config.DisableSsl, "Yes", StringComparison.OrdinalIgnoreCase);
+        using var client = _httpClientFactory.CreateClient(insecure ? "PipelineMakeRequestInsecure" : "PipelineMakeRequest");
         client.Timeout = TimeSpan.FromMinutes(5);
         var executor = new MakeRequestExecutor((request, token) => config.IsPowerBase
             ? services.GetRequiredService<IPipelineApiRequestDispatcher>().SendAsync(request, services, token)
@@ -1551,7 +1593,13 @@ public partial class PipelineEngine : IPipelineEngine
             request_headers = result.RequestHeaders,
             url_params = result.RequestUrlParams ?? new Dictionary<string, object?>(),
             body_params = result.RequestBodyParams ?? new Dictionary<string, object?>(),
-            body = new { text = result.OutputJson }
+            body = new { text = result.OutputJson },
+            // Quickbase's own output names: URL, Status, Content (the response text), Headers, Elapsed, JSON.
+            url = result.RequestUrl,
+            status = result.StatusCode,
+            content = result.Body,
+            elapsed = result.Elapsed,
+            json = result.Json == null ? (object?)null : JsonSerializer.Deserialize<JsonElement>(result.Json)
         };
         await RecordResponseFieldNamesAsync(step, result.OutputJson, ct);
         return result.OutputJson;
@@ -2843,9 +2891,20 @@ public partial class PipelineEngine : IPipelineEngine
             }
 
             var branch = isMatched ? "children" : "elsechildren";
-            await ExecuteSiblingStepsAsync(runId, allSteps, step.Id, branch, contextDict, stepsDict, snapshots, $"{executionPath}/{branch}", ct);
+            var conditionOutput = JsonSerializer.Serialize(new { Matched = isMatched, EvaluatedBranch = branch });
+            try
+            {
+                await ExecuteSiblingStepsAsync(runId, allSteps, step.Id, branch, contextDict, stepsDict, snapshots, $"{executionPath}/{branch}", ct);
+            }
+            catch (Exception branchEx)
+            {
+                // The condition itself was evaluated: a step inside the branch failed and has its own Failed entry.
+                // The history shows the condition as it ran (matched / branch), as Quickbase does, not as failed.
+                branchEx.Data[BranchOutputKey(step.Id)] = conditionOutput;
+                throw;
+            }
 
-            return JsonSerializer.Serialize(new { Matched = isMatched, EvaluatedBranch = branch });
+            return conditionOutput;
         }
         else if (subtype == "handle-errors")
         {
@@ -7376,6 +7435,8 @@ public partial class PipelineEngine : IPipelineEngine
         return obj;
     }
 
+    private static readonly HashSet<string> NotSensitiveKeys = new(StringComparer.OrdinalIgnoreCase) { "LeftToken", "RightToken", "TokenUrl", "token_url" };
+
     private static bool IsSensitiveKey(string key)
     {
         var sensitiveKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
@@ -7384,6 +7445,8 @@ public partial class PipelineEngine : IPipelineEngine
             "password", "passwd", "token", "access_token", "refresh_token", 
             "api-key", "api_key", "x-api-key", "client-secret", "client_secret", "secret"
         };
+        // Names that only contain "token": a Condition's rule tokens ({{steps.a.field}}) and a Token URL are shown in the history.
+        if (NotSensitiveKeys.Contains(key)) return false;
         return sensitiveKeys.Any(sk => key.Contains(sk, StringComparison.OrdinalIgnoreCase));
     }
 

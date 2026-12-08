@@ -1893,6 +1893,8 @@ public class PipelineAuditFormatter : IPipelineAuditFormatter
         }
     }
 
+    private static readonly HashSet<string> NotSensitiveKeys = new(StringComparer.OrdinalIgnoreCase) { "LeftToken", "RightToken", "TokenUrl", "token_url" };
+
     private static bool IsSensitiveKey(string key)
     {
         var sensitiveKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
@@ -1901,6 +1903,8 @@ public class PipelineAuditFormatter : IPipelineAuditFormatter
             "password", "passwd", "token", "access_token", "refresh_token", 
             "api-key", "api_key", "x-api-key", "client-secret", "client_secret", "secret"
         };
+        // Names that only contain "token": a Condition's rule tokens ({{steps.a.field}}) and a Token URL are shown in the history.
+        if (NotSensitiveKeys.Contains(key)) return false;
         return sensitiveKeys.Any(sk => key.Contains(sk, StringComparison.OrdinalIgnoreCase));
     }
 

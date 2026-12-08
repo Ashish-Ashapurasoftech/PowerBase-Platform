@@ -140,7 +140,7 @@ public class SavePipelineStepsCommandValidator : AbstractValidator<SavePipelineS
                 {
                     var request = MakeRequestDefinition.Read(step.ConfigJson ?? "{}");
                     request.Validate();
-                    if (!request.IsPowerBase && !request.HttpConnectionId.HasValue)
+                    if (!request.IsPowerBase && !request.IsWebhooks && !request.HttpConnectionId.HasValue)
                         context.AddFailure("Steps", $"Make Request '{step.RefId}': Connect the HTTP account before saving a validated step.");
                 }
                 catch (Exception ex) { context.AddFailure("Steps", $"Make Request '{step.RefId}': {ex.Message}"); }

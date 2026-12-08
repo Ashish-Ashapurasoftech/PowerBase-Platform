@@ -666,7 +666,7 @@ public class QblPipelineMoreStepsTests
     }
 
     [Fact]
-    public void WebhooksMakeRequest_IsAnHttpRequestWithItsUrlBodyAndHeaders()
+    public void WebhooksMakeRequest_IsAWebhooksRequestWithItsUrlBodyAndHeaders()
     {
         var pipeline = Convert(Trigger(), """
                   - Type: QB::PipelineStep::Webhooks
@@ -686,20 +686,18 @@ public class QblPipelineMoreStepsTests
 
         var request = Step(pipeline, "ref_ab");
         request.Subtype.Should().Be("make-request");
-        request.Config["requestMode"].Should().Be("http");
+        request.Config["requestMode"].Should().Be("webhooks");
         request.Config["method"].Should().Be("POST");
-        request.Config["baseUrl"].Should().Be("https://signature.example.com");
-        request.Config["path"].Should().Be("api/files?x=1");
+        request.Config["url"].Should().Be("https://signature.example.com/api/files?x=1");
         request.Config["contentType"].Should().Be("application/json");
         request.Config["body"].Should().Be("{\"id\": 1}");
-        ((List<object?>)request.Config["stepHeaders"]!).Cast<Dictionary<string, object?>>().Select(h => $"{h["key"]}={h["value"]}")
+        ((List<object?>)request.Config["headersList"]!).Cast<Dictionary<string, object?>>().Select(h => $"{h["name"]}={h["value"]}")
             .Should().Equal("Authorization=Token abc", "X-Realm=ysl");
-        // Quickbase's Webhooks channel has no account: the importer creates one without authentication for this base URL.
+        // Quickbase's Webhooks channel has no account, and neither does the step: nothing to connect.
         request.IsComplete.Should().BeTrue();
-        request.Config["accountName"].Should().Be("signature.example.com");
-        request.Config.Should().ContainKey(QblPipelineConverter.AUTO_HTTP_ACCOUNT);
-        pipeline.Issues.Should().Contain(i => i.Code == "PIPELINE_HTTP_ACCOUNT_CREATED");
-        pipeline.Issues.Should().NotContain(i => i.Code == "PIPELINE_HTTP_CONNECTION_MISSING");
+        request.Config.Should().NotContainKey(QblPipelineConverter.AUTO_HTTP_ACCOUNT);
+        request.Config["disableSsl"].Should().Be("No");
+        pipeline.Issues.Should().NotContain(i => i.Code == "PIPELINE_HTTP_CONNECTION_MISSING" || i.Code == "PIPELINE_HTTP_ACCOUNT_CREATED");
         pipeline.Issues.Should().NotContain(i => i.Code == "PIPELINE_STEP_UNSUPPORTED" || i.Code == "PIPELINE_SETTING_NOT_IMPORTED");
     }
 
@@ -744,7 +742,7 @@ public class QblPipelineMoreStepsTests
         var rule = Rules(Flatten(pipeline.Steps).Single(s => s.Subtype == "if-else").Config["ruleGroups"]).Single();
         Text(rule["left"]).Should().Be("{{steps.ref_ab._metadata.status_code}}");
         rule["op"].Should().Be("not-equals");
-        Mapping(Step(pipeline, "ref_ac"), "Employee Name").Should().Be("{{steps.ref_ab._metadata.body.text}} / {{steps.ref_ab.message}}");
+        Mapping(Step(pipeline, "ref_ac"), "Employee Name").Should().Be("{{steps.ref_ab._metadata.content}} / {{steps.ref_ab.message}}");
         pipeline.Issues.Should().NotContain(i => i.Code == "PIPELINE_REFERENCE_CLEARED");
     }
 

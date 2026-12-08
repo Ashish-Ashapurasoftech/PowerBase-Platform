@@ -223,6 +223,14 @@ builder.Services.AddHttpClient("PipelineMakeRequest").ConfigurePrimaryHttpMessag
     ConnectTimeout = TimeSpan.FromSeconds(10),
     AutomaticDecompression = System.Net.DecompressionMethods.GZip | System.Net.DecompressionMethods.Deflate
 });
+// Make Request with "Disable SSL Certificate Validation" = Yes (a service with a self-signed certificate, as in Quickbase).
+builder.Services.AddHttpClient("PipelineMakeRequestInsecure").ConfigurePrimaryHttpMessageHandler(() => new SocketsHttpHandler
+{
+    AllowAutoRedirect = false,
+    ConnectTimeout = TimeSpan.FromSeconds(10),
+    AutomaticDecompression = System.Net.DecompressionMethods.GZip | System.Net.DecompressionMethods.Deflate,
+    SslOptions = new System.Net.Security.SslClientAuthenticationOptions { RemoteCertificateValidationCallback = (_, _, _, _) => true }
+});
 builder.Services.AddSingleton<PowerBase.Application.Pipelines.IPipelineApiRequestDispatcher, PowerBase.API.Pipelines.PowerBaseApiRequestDispatcher>();
 builder.Services.AddDataProtection();
 builder.Services.AddScoped<PowerBase.API.Pipelines.RequestConnectionService>();
