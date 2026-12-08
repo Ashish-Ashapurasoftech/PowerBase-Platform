@@ -198,7 +198,11 @@ public sealed class QbXmlUserActions
         var users = new XElement("users");
         foreach (var group in rows.Where(r => !r.IsFromGroup).GroupBy(r => r.UserPublicId))
         {
-            var user = await UserByPublicIdAsync(group.Key, ct);
+            // A role row whose user no longer exists (deleted account) is left out instead of failing the whole list
+            // (2026-12-08: one such row made API_UserRoles answer errcode 21 on a live app).
+            User user;
+            try { user = await _users.GetByPublicIdAsync(group.Key, ct); }
+            catch (NotFoundException) { continue; }
             var roles = new XElement("roles");
             foreach (var r in group) roles.Add(RoleElement(r.RolePublicId, r.RoleName, details.GetValueOrDefault(r.RolePublicId), numbers: numbers));
             users.Add(new XElement("user", new XAttribute("type", "user"), new XAttribute("id", user.PublicId),

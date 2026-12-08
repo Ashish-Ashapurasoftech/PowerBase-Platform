@@ -115,10 +115,15 @@ public sealed partial class QbRecordService
         // Quickbase orders a choice field by its choice list and a blank number just above 0. SQL cannot, so such a sort is done
         // in memory — for tables up to QB_ORDER_MAX_ROWS rows (bigger ones keep the plain SQL order).
         // Counted only when a sort field really needs Quickbase order (choice / blank-number / checkbox), and counted once.
+        // The SQL path only needs each match's Id / PublicId (values are read per returned record below), so its COUNT and
+        // page queries carry just the filter and sort fields: every other column — above all a SQL formula expression —
+        // would otherwise be computed for every row before sorting (2026-12-08: Date Modified sort on 1.14M rows timed out).
+        var scanFids = filterFids.Concat(sort.Select(s => s.FieldId)).ToHashSet();
+        var scanFields = ScanFields(sqlFields, scanFids);
         int? counted = null;
         if (!inMemory && sort.Any(s => byFid.TryGetValue(s.FieldId, out var sf) && QbOrderKind(sf) != 0))
         {
-            counted = await _records.CountAsync(table, sqlFields, filterTree, access.RestrictToCreatedBy, ct);
+            counted = await _records.CountAsync(table, scanFields, filterTree, access.RestrictToCreatedBy, ct);
             if (counted <= QB_ORDER_MAX_ROWS) inMemory = true;
         }
 
@@ -126,13 +131,13 @@ public sealed partial class QbRecordService
         List<(long Rid, Guid PublicId)> page;
         if (!inMemory)
         {
-            total = counted ?? await _records.CountAsync(table, sqlFields, filterTree, access.RestrictToCreatedBy, ct);
+            total = counted ?? await _records.CountAsync(table, scanFields, filterTree, access.RestrictToCreatedBy, ct);
             page = new();
             var sqlPage = skip / QUERY_PAGE_SIZE + 1;
             var offset = skip % QUERY_PAGE_SIZE;
             while (page.Count < take && (sqlPage - 1) * QUERY_PAGE_SIZE < total)
             {
-                var rows = await _records.ListAsync(table, sqlFields, sqlPage, QUERY_PAGE_SIZE, filterTree, sort.Count > 0 ? sort : null,
+                var rows = await _records.ListAsync(table, scanFields, sqlPage, QUERY_PAGE_SIZE, filterTree, sort.Count > 0 ? sort : null,
                     access.RestrictToCreatedBy, ct);
                 page.AddRange(rows.Skip(offset).Select(RowKey).Take(take - page.Count));
                 offset = 0;
@@ -230,6 +235,10 @@ public sealed partial class QbRecordService
             },
         };
     }
+
+    /// <summary>The fields a SQL count / id-page query reads: only those its filter or sort names (built-ins are columns).</summary>
+    public static IReadOnlyList<AppField> ScanFields(IReadOnlyList<AppField> sqlFields, IReadOnlySet<long> fids) =>
+        sqlFields.Where(f => f.Fid is { } fid && fids.Contains(fid)).ToList();
 
     private static (long Rid, Guid PublicId) RowKey(IReadOnlyDictionary<string, object?> row) =>
         (Convert.ToInt64(row["Id"], CultureInfo.InvariantCulture), row["PublicId"] is Guid g ? g : Guid.Parse(row["PublicId"]!.ToString()!));
