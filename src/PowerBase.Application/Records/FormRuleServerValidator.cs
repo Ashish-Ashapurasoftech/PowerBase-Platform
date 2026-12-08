@@ -102,6 +102,8 @@ public static class FormRuleServerValidator
         string? dateFormat = null)
     {
         var violations = new List<RecordConstraintViolation>();
+        // A Quickbase-compatible API write: Quickbase never runs form rules on API calls (see FormRuleBypass).
+        if (FormRuleBypass.IsActive) return violations;
 
         // Grid Edit is the ONLY caller that can ever narrow or skip this check — isGridEditSave is
         // set exclusively by the report grid's own inline save (see UpdateRecordRequest.IsGridEditSave).

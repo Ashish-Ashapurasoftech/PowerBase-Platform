@@ -53,7 +53,10 @@ public sealed class QbXmlController : ControllerBase
                 throw new QbXmlException(QbXmlErrors.NO_SUCH_OPERATION, "No Such Operation", "This operation does not exist. Please check the URL.");
             if (_identity.UserId <= 0 || _identity.TenantId <= 0)
                 throw NoIdentity(req);
-            var response = await _dispatcher.DispatchAsync(req, ct);
+            QbXmlResponse response;
+            // Quickbase never runs form rules on an API call (live realm 2026-12-08): none of the writes below checks them.
+            using (Application.Records.FormRuleBypass.Begin())
+                response = await _dispatcher.DispatchAsync(req, ct);
             if (response.Html is { } html)
                 return new ContentResult { Content = html, ContentType = "text/html; charset=utf-8", StatusCode = 200 };
             if (response.Raw is { } raw) return Xml(raw, 200);
