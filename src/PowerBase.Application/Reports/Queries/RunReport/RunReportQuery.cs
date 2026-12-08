@@ -37,4 +37,10 @@ public record RunReportQuery(
     /// <summary>With PageSummary: ad-hoc sort by a Summary column's Key (e.g. "agg0_5", "0"), applied to
     /// every group before the page is cut, so paging and sorting agree.</summary>
     string? SummarySortKey = null,
-    bool SummarySortDesc = false);
+    bool SummarySortDesc = false,
+    /// <summary>The caller already has the match count for this exact question (only the page changed): skip the COUNT query and
+    /// answer TotalCount = -1 (keep yours).</summary>
+    bool SkipCount = false,
+    /// <summary>The caller already has the column totals for this exact question (only the page changed): skip TotalsOverAllMatchesAsync
+    /// and answer TotalsSkipped = true (keep yours).</summary>
+    bool SkipTotals = false);

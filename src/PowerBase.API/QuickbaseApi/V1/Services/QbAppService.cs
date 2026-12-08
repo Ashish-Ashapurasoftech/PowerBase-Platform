@@ -61,7 +61,7 @@ public sealed class QbAppService
                 ["mustBeRealmApproved"] = security.OnlyApprovedUsersAccess,
                 ["useIPFilter"] = security.OnlyApprovedIpAddressesAccess,
             },
-            ["timeZone"] = QbTimeZone.QbLabel(app.Formatting),
+            ["timeZone"] = QbTimeZone.QbLabel(app),
             ["updated"] = Iso(app.ModifiedOn ?? app.CreatedOn),
         };
         // Quickbase lists "variables" only when the app has some.

@@ -26,5 +26,8 @@ public record UpdateFieldRequest(
     bool InitializeSnapshotForExisting = false,
     /// <summary>Shared values: this field's record values may be the source of another field's choices. Null = unchanged.</summary>
     bool? IsSharedValues = null,
+    /// <summary>"Check existing entries for duplicate values" (with IsUnique). True: existing repeats refuse Unique. False: only new
+    /// entries must be unique. Null: strict when Unique is being turned on, otherwise no check.</summary>
+    bool? CheckExistingForDuplicates = null,
     /// <summary>Help text shown with the field (Quickbase "fieldHelp"). Null = leave unchanged; "" clears it.</summary>
     string? HelpText = null);

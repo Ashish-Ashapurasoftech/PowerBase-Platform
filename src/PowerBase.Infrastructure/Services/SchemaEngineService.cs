@@ -478,6 +478,226 @@ public class SchemaEngineService : ISchemaEngineService
             """, cancellationToken: ct));
     }
 
+    /// <summary>Leaves room under SQL Server's 1,024 columns per table for the fields users still add.</summary>
+    internal const int MaterializedColumnHeadroomLimit = 1000;
+
+    public async Task<bool> EnsureMaterializedColumnAsync(long tableId, int fid, string sqlType, CancellationToken ct = default)
+    {
+        if (!Compute.SqlColumnType.IsAllowed(sqlType))
+            throw new ArgumentException($"'{sqlType}' is not a type a stored column may have.", nameof(sqlType));
+
+        var physicalTable = PhysicalNaming.FullTableName(tableId);
+        var column = PhysicalNaming.MaterializedColumnName(fid);
+        await using var connection = await _connectionFactory.CreateAsync(ct);
+        await connection.OpenAsync(ct);
+
+        var existing = await Compute.SqlColumnType.ReadAsync(connection, physicalTable, column, ct: ct);
+        if (existing == sqlType) return true;
+
+        if (existing is null)
+        {
+            var columns = await connection.ExecuteScalarAsync<int>(new CommandDefinition(
+                "SELECT COUNT(*) FROM sys.columns WHERE object_id = OBJECT_ID(@physicalTable)", new { physicalTable }, cancellationToken: ct));
+            if (columns >= MaterializedColumnHeadroomLimit) return false;
+        }
+
+        // Another type: the stored values are worthless for the new type, so the column is replaced (empty) and rebuilt by the worker.
+        // Several fields of one table are built side by side, so their ALTER TABLEs on that table are taken one at a time (a table-wide
+        // application lock inside the transaction) and a deadlock with other work on the table is simply tried again.
+        var sql = $"""
+            SET XACT_ABORT ON;
+            BEGIN TRAN;
+            DECLARE @r INT;
+            EXEC @r = sp_getapplock @Resource = @lockName, @LockMode = 'Exclusive', @LockOwner = 'Transaction', @LockTimeout = {DdlLockTimeoutMs};
+            IF @r < 0 THROW 50001, 'Timed out waiting for the stored-column DDL lock of the table.', 1;
+            DROP INDEX IF EXISTS IX_{PhysicalNaming.TableName(tableId)}_{column} ON {physicalTable};
+            DROP INDEX IF EXISTS UX_{PhysicalNaming.TableName(tableId)}_{column} ON {physicalTable};
+            IF COL_LENGTH('{physicalTable}', '{column}') IS NOT NULL
+                ALTER TABLE {physicalTable} DROP COLUMN {column};
+            ALTER TABLE {physicalTable} ADD {column} {sqlType} NULL;
+            COMMIT;
+            """;
+        for (var attempt = 1; ; attempt++)
+        {
+            try
+            {
+                await connection.ExecuteAsync(new CommandDefinition(sql, new { lockName = $"pb_ddl_{PhysicalNaming.TableName(tableId)}" },
+                    commandTimeout: DdlCommandTimeoutSeconds, cancellationToken: ct));
+                return true;
+            }
+            catch (Microsoft.Data.SqlClient.SqlException ex) when (ex.Number == 1205 && attempt < 5)
+            {
+                await Task.Delay(TimeSpan.FromMilliseconds(250 * attempt), ct);
+            }
+        }
+    }
+
+    /// <summary>An ADD on a big wide table can rewrite the table (minutes): the DDL lock and command wait that long instead of failing.</summary>
+    internal const int DdlLockTimeoutMs = 1_200_000;
+    internal const int DdlCommandTimeoutSeconds = 1_800;
+
+    public async Task<int> EnsureMaterializedColumnsAsync(long tableId, IReadOnlyList<(int Fid, string SqlType)> columns, CancellationToken ct = default)
+    {
+        var wanted = columns.Where(c => Compute.SqlColumnType.IsAllowed(c.SqlType)).DistinctBy(c => c.Fid).ToList();
+        if (wanted.Count == 0) return 0;
+
+        var physicalTable = PhysicalNaming.FullTableName(tableId);
+        var json = System.Text.Json.JsonSerializer.Serialize(
+            wanted.Select(c => new { name = PhysicalNaming.MaterializedColumnName(c.Fid), type = c.SqlType }));
+        // Inside the table's DDL lock: only the columns still missing are added, all in one ALTER TABLE, and no more than the headroom
+        // under the 1,024-column limit allows (the rest stay for the per-field path, which marks them Not allowed).
+        var sql = $"""
+            SET XACT_ABORT ON;
+            BEGIN TRAN;
+            DECLARE @r INT;
+            EXEC @r = sp_getapplock @Resource = @lockName, @LockMode = 'Exclusive', @LockOwner = 'Transaction', @LockTimeout = {DdlLockTimeoutMs};
+            IF @r < 0 THROW 50001, 'Timed out waiting for the stored-column DDL lock of the table.', 1;
+            DECLARE @room INT = @limit - (SELECT COUNT(*) FROM sys.columns WHERE object_id = OBJECT_ID(@table));
+            DECLARE @add NVARCHAR(MAX) = N'', @n INT = 0;
+            SELECT TOP (CASE WHEN @room > 0 THEN @room ELSE 0 END) @add = @add + N', ' + QUOTENAME(c.name) + N' ' + c.type + N' NULL', @n = @n + 1
+            FROM OPENJSON(@json) WITH (name SYSNAME '$.name', type NVARCHAR(40) '$.type') c
+            WHERE COL_LENGTH(@table, c.name) IS NULL;
+            IF @n > 0
+            BEGIN
+                DECLARE @ddl NVARCHAR(MAX) = N'ALTER TABLE {physicalTable} ADD ' + STUFF(@add, 1, 2, N'') + N';';
+                EXEC sp_executesql @ddl;
+            END
+            COMMIT;
+            SELECT @n;
+            """;
+        await using var connection = await _connectionFactory.CreateAsync(ct);
+        await connection.OpenAsync(ct);
+        for (var attempt = 1; ; attempt++)
+        {
+            try
+            {
+                return await connection.ExecuteScalarAsync<int>(new CommandDefinition(sql,
+                    new { lockName = $"pb_ddl_{PhysicalNaming.TableName(tableId)}", table = physicalTable, json, limit = MaterializedColumnHeadroomLimit },
+                    commandTimeout: DdlCommandTimeoutSeconds, cancellationToken: ct));
+            }
+            catch (SqlException ex) when (ex.Number == 1205 && attempt < 5)
+            {
+                await Task.Delay(TimeSpan.FromMilliseconds(250 * attempt), ct);
+            }
+        }
+    }
+
+    public async Task DropMaterializedColumnAsync(long tableId, int fid, CancellationToken ct = default)
+    {
+        var physicalTable = PhysicalNaming.FullTableName(tableId);
+        var column = PhysicalNaming.MaterializedColumnName(fid);
+        await using var connection = await _connectionFactory.CreateAsync(ct);
+        await connection.OpenAsync(ct);
+        await connection.ExecuteAsync(new CommandDefinition($"""
+            DROP INDEX IF EXISTS IX_{PhysicalNaming.TableName(tableId)}_{column} ON {physicalTable};
+            DROP INDEX IF EXISTS UX_{PhysicalNaming.TableName(tableId)}_{column} ON {physicalTable};
+            IF COL_LENGTH('{physicalTable}', '{column}') IS NOT NULL
+                ALTER TABLE {physicalTable} DROP COLUMN {column};
+            """, cancellationToken: ct));
+    }
+
+    public async Task<IReadOnlyList<string>> EnsureMaterializedUniqueIndexAsync(long tableId, int fid, CancellationToken ct = default)
+    {
+        var physicalTable = PhysicalNaming.FullTableName(tableId);
+        var column = PhysicalNaming.MaterializedColumnName(fid);
+        var indexName = $"UX_{PhysicalNaming.TableName(tableId)}_{column}";
+        await using var connection = await _connectionFactory.CreateAsync(ct);
+        await connection.OpenAsync(ct);
+
+        var exists = await connection.ExecuteScalarAsync<int>(new CommandDefinition(
+            "SELECT COUNT(*) FROM sys.indexes WHERE object_id = OBJECT_ID(@physicalTable) AND name = @indexName",
+            new { physicalTable, indexName }, cancellationToken: ct)) > 0;
+        if (exists) return [];
+
+        var duplicates = (await connection.QueryAsync<string>(new CommandDefinition($"""
+            SELECT TOP (5) CAST({column} AS NVARCHAR(400))
+            FROM {physicalTable}
+            WHERE IsDeleted = 0 AND {column} IS NOT NULL
+            GROUP BY {column}
+            HAVING COUNT(*) > 1
+            """, commandTimeout: 600, cancellationToken: ct))).AsList();
+        if (duplicates.Count > 0) return duplicates;
+
+        try
+        {
+            await connection.ExecuteAsync(new CommandDefinition($"""
+                CREATE UNIQUE NONCLUSTERED INDEX {indexName} ON {physicalTable} ({column})
+                    WHERE IsDeleted = 0 AND {column} IS NOT NULL;
+                """, commandTimeout: 600, cancellationToken: ct));
+        }
+        catch (SqlException ex) when (ex.Number is 1505 or 2601)
+        {
+            return ["(a value saved while the index was being created)"];   // a duplicate arrived between the check and the index
+        }
+        return [];
+    }
+
+    public async Task DropMaterializedUniqueIndexAsync(long tableId, int fid, CancellationToken ct = default)
+    {
+        var physicalTable = PhysicalNaming.FullTableName(tableId);
+        var indexName = $"UX_{PhysicalNaming.TableName(tableId)}_{PhysicalNaming.MaterializedColumnName(fid)}";
+        await using var connection = await _connectionFactory.CreateAsync(ct);
+        await connection.OpenAsync(ct);
+        await connection.ExecuteAsync(new CommandDefinition($"DROP INDEX IF EXISTS {indexName} ON {physicalTable};", cancellationToken: ct));
+    }
+
+    internal static string MaterializedIndexName(long tableId, int fid) =>
+        $"IX_{PhysicalNaming.TableName(tableId)}_{PhysicalNaming.MaterializedColumnName(fid)}";
+
+    /// <summary>The CREATE INDEX for a stored column's sort / filter index (the same filter as the table's other indexes).</summary>
+    internal static string CreateMaterializedIndexSql(long tableId, int fid, bool online) =>
+        $"CREATE NONCLUSTERED INDEX {MaterializedIndexName(tableId, fid)} ON {PhysicalNaming.FullTableName(tableId)} ({PhysicalNaming.MaterializedColumnName(fid)})" +
+        $" WHERE IsDeleted = 0{(online ? " WITH (ONLINE = ON)" : "")};";
+
+    public async Task<bool> EnsureMaterializedIndexAsync(long tableId, int fid, CancellationToken ct = default)
+    {
+        var physicalTable = PhysicalNaming.FullTableName(tableId);
+        var indexName = MaterializedIndexName(tableId, fid);
+        await using var connection = await _connectionFactory.CreateAsync(ct);
+        await connection.OpenAsync(ct);
+
+        var exists = await connection.ExecuteScalarAsync<int>(new CommandDefinition(
+            "SELECT COUNT(*) FROM sys.indexes WHERE object_id = OBJECT_ID(@physicalTable) AND name = @indexName",
+            new { physicalTable, indexName }, cancellationToken: ct)) > 0;
+        if (exists) return false;
+
+        try
+        {
+            await connection.ExecuteAsync(new CommandDefinition(CreateMaterializedIndexSql(tableId, fid, online: true), commandTimeout: 3600, cancellationToken: ct));
+        }
+        catch (SqlException ex) when (ex.Number == 1712)
+        {
+            // "Online index operations can only be performed in Enterprise edition" (local Express / Standard): build it offline.
+            await connection.ExecuteAsync(new CommandDefinition(CreateMaterializedIndexSql(tableId, fid, online: false), commandTimeout: 3600, cancellationToken: ct));
+        }
+        catch (SqlException ex) when (ex.Number == 1913)
+        {
+            return false;   // another worker created it between the check and the CREATE
+        }
+        return true;
+    }
+
+    public async Task DropMaterializedIndexAsync(long tableId, int fid, CancellationToken ct = default)
+    {
+        await using var connection = await _connectionFactory.CreateAsync(ct);
+        await connection.OpenAsync(ct);
+        await connection.ExecuteAsync(new CommandDefinition(
+            $"DROP INDEX IF EXISTS {MaterializedIndexName(tableId, fid)} ON {PhysicalNaming.FullTableName(tableId)};", cancellationToken: ct));
+    }
+
+    public async Task<IReadOnlySet<int>> ListMaterializedIndexesAsync(long tableId, CancellationToken ct = default)
+    {
+        var physicalTable = PhysicalNaming.FullTableName(tableId);
+        var prefix = $"IX_{PhysicalNaming.TableName(tableId)}_c_";
+        await using var connection = await _connectionFactory.CreateAsync(ct);
+        await connection.OpenAsync(ct);
+        var names = await connection.QueryAsync<string>(new CommandDefinition(
+            "SELECT name FROM sys.indexes WHERE object_id = OBJECT_ID(@physicalTable) AND name LIKE @pattern",
+            new { physicalTable, pattern = prefix.Replace("_", "[_]") + "%" }, cancellationToken: ct));
+        return names.Select(n => int.TryParse(n[prefix.Length..], out var fid) ? fid : (int?)null)
+            .Where(f => f.HasValue).Select(f => f!.Value).ToHashSet();
+    }
+
     public async Task ScaleNumericColumnForPercentAsync(AppTable table, AppField field, bool toPercent, CancellationToken ct = default)
     {
         var physicalTable = PhysicalNaming.FullTableName(table.Id);

@@ -70,11 +70,12 @@ internal static class SummaryFormulaEvaluator
         return plan;
     }
 
-    /// <summary>Copies of <paramref name="rows"/> with one extra value per formula (key <see cref="SummaryFormulaFields.RowKey"/>).</summary>
-    public static IReadOnlyList<Row> Apply(IReadOnlyList<Row> rows, Plan plan)
+    /// <summary>Copies of <paramref name="rows"/> with one extra value per formula (key <see cref="SummaryFormulaFields.RowKey"/>).
+    /// <paramref name="zone"/> is the app's time zone, which "today" and the date parts a summary formula reads are in (UTC when null).</summary>
+    public static IReadOnlyList<Row> Apply(IReadOnlyList<Row> rows, Plan plan, TimeZoneInfo? zone = null)
     {
         if (plan.IsEmpty) return rows;
-        var options = EvaluationOptions.Default;
+        var options = new EvaluationOptions { TimeZone = zone ?? TimeZoneInfo.Utc };
         var result = new List<Row>(rows.Count);
         foreach (var row in rows)
         {

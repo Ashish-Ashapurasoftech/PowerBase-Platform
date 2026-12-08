@@ -44,4 +44,12 @@ public class RunReportRequest
     /// <summary>With PageSummary: sort the groups by this Summary column Key before paging.</summary>
     public string? SummarySortKey { get; set; }
     public bool SummarySortDesc { get; set; }
+
+    /// <summary>Only the page changed since the last run with the same filters and sort: the client keeps its count, the server skips the
+    /// COUNT query and answers totalCount = -1.</summary>
+    public bool SkipCount { get; set; }
+
+    /// <summary>Only the page changed since the last run with the same filters and sort: the client keeps its column totals, the server
+    /// skips the Totals aggregate query and answers totalsSkipped = true.</summary>
+    public bool SkipTotals { get; set; }
 }

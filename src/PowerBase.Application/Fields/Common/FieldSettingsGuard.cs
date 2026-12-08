@@ -94,19 +94,26 @@ public class FieldSettingsGuard
         }
     }
 
-    /// <summary>A Unique field cannot have duplicate values, including when repairing an
-    /// earlier save that persisted metadata without successfully creating the index.</summary>
-    public async Task ValidateUniqueTransitionAsync(AppTable table, AppField existing, string label, bool isUnique, CancellationToken ct)
+    /// <summary>
+    /// Checks the existing values of a field that is (or stays) Unique. Returns true when they repeat.
+    /// <paramref name="checkExisting"/> is Quickbase's "Check existing entries for duplicate values": when it is on, repeats refuse the
+    /// change. When it is off, only new entries must be unique: repeats already saved are kept, and the caller must not build the unique
+    /// index (it cannot exist over them) — new values are still checked on every save (RecordConstraintValidator).
+    /// </summary>
+    public async Task<bool> ValidateUniqueTransitionAsync(AppTable table, AppField existing, string label, bool isUnique, CancellationToken ct,
+        bool checkExisting = true)
     {
-        if (!isUnique) return;
+        if (!isUnique) return false;
 
-        if (await _recordRepo.HasDuplicatesAsync(table, existing, ct))
+        var hasDuplicates = await _recordRepo.HasDuplicatesAsync(table, existing, ct);
+        if (hasDuplicates && checkExisting)
         {
             throw new ValidationException(new Dictionary<string, string[]>
             {
                 ["IsUnique"] = [$"Cannot make '{label}' unique — duplicate values already exist. Remove duplicates first."]
             });
         }
+        return hasDuplicates;
     }
 
     /// <summary>A key must stay unique: Unique can't be turned off on the table's key field or on a field a

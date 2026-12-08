@@ -71,10 +71,10 @@ public class AuthController : ControllerBase
     [ProducesResponseType(StatusCodes.Status401Unauthorized)]
     public async Task<IActionResult> GetMyPreferences(CancellationToken ct)
     {
-        var user = await _getMyPreferencesHandler.HandleAsync(new GetMyPreferencesQuery(), ct);
-        var preferences = string.IsNullOrEmpty(user.Preferences)
+        var json = await _getMyPreferencesHandler.HandleAsync(new GetMyPreferencesQuery(), ct);
+        var preferences = string.IsNullOrEmpty(json)
             ? new UserPreferencesSettings()
-            : JsonSerializer.Deserialize<UserPreferencesSettings>(user.Preferences, PreferencesJsonOptions) ?? new UserPreferencesSettings();
+            : JsonSerializer.Deserialize<UserPreferencesSettings>(json, PreferencesJsonOptions) ?? new UserPreferencesSettings();
         return Ok(new ApiResponse<UserPreferencesSettings>(preferences));
     }
 
@@ -173,6 +173,10 @@ public class AuthController : ControllerBase
         {
             var tenantId = queryContext.TenantId > 0 ? queryContext.TenantId : (long?)null;
             await auditRepository.RevokeSessionAsync(jwtId, queryContext.UserId, tenantId, "logout", ct);
+            // Runtime field cache (P8): the user's own cached values go soon, in the background, unless another session of theirs is live.
+            if (tenantId is long t && HttpContext?.RequestServices.GetService(typeof(PowerBase.Application.RuntimeCache.IRuntimeCacheQueue))
+                    is PowerBase.Application.RuntimeCache.IRuntimeCacheQueue runtimeQueue)
+                runtimeQueue.UserLoggedOut(t, queryContext.UserId);
         }
         return NoContent();
     }

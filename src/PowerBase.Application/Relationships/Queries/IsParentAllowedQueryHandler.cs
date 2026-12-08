@@ -18,6 +18,8 @@ public class IsParentAllowedQueryHandler
     private readonly IUserRepository? _userRepo;
     private readonly IAppUserRepository? _appUserRepo;
 
+    private readonly IAppRepository? _appRepo;
+
     public IsParentAllowedQueryHandler(
         IAppTableRepository tableRepo,
         IAppFieldRepository fieldRepo,
@@ -25,8 +27,10 @@ public class IsParentAllowedQueryHandler
         IRecordRepository recordRepo,
         IQueryContext queryContext,
         IUserRepository? userRepo = null,
-        IAppUserRepository? appUserRepo = null)
+        IAppUserRepository? appUserRepo = null,
+        IAppRepository? appRepo = null)
     {
+        _appRepo = appRepo;
         _tableRepo = tableRepo;
         _fieldRepo = fieldRepo;
         _relRepo = relRepo;
@@ -61,7 +65,8 @@ public class IsParentAllowedQueryHandler
         var clauses = await ReferenceFilterResolver.BuildAsync(
             settings, childFields, parentFields,
             filterValues ?? new Dictionary<int, string?>(), _tableRepo, _fieldRepo, ct, _queryContext.UserId, _relRepo, _recordRepo,
-            _userRepo is null ? null : new ReferenceFilterUsers(_userRepo, _appUserRepo, _queryContext.UserEmail, _queryContext.UserName));
+            _userRepo is null ? null : new ReferenceFilterUsers(_userRepo, _appUserRepo, _queryContext.UserEmail, _queryContext.UserName,
+                _appRepo is null ? null : PowerBase.Domain.ValueObjects.AppTimeZone.ResolveOrUtc((await _appRepo.GetByIdAsync(parent.AppId, ct)).TimeZoneId)));
         if (clauses.Count == 0) return true;   // nothing applicable without form values
 
         return await _recordRepo.MatchesReferenceFilterAsync(parent, parentRowId, clauses, ct);

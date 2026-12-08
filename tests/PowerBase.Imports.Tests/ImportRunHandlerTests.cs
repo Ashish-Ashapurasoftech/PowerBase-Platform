@@ -191,4 +191,109 @@ public class ImportRunHandlerTests
 
         asked.Should().Be(since);
     }
+
+    // ---- the cached "nothing to tell" answer ----
+
+    /// <summary>Runs the factory once per key and keeps the answer until the group is dropped; records the drops.</summary>
+    private sealed class HoldingCache : IMetadataCache
+    {
+        private readonly Dictionary<(long, string, string), object> _held = new();
+        public int FactoryRuns;
+        public Task<T> GetOrAddAsync<T>(long tenantId, string group, string key, Func<Task<T>> factory) where T : class
+        {
+            if (_held.TryGetValue((tenantId, group, key), out var value)) return Task.FromResult((T)value);
+            FactoryRuns++;
+            return Load();
+            async Task<T> Load() { var made = await factory(); _held[(tenantId, group, key)] = made; return made; }
+        }
+        public void Invalidate(long tenantId, string group, bool inTransaction = false) =>
+            _held.Keys.Where(k => k.Item1 == tenantId && k.Item2 == group).ToList().ForEach(k => _held.Remove(k));
+        public void FlushTenant(long tenantId) => _held.Clear();
+    }
+
+    private static ImportRunNotice Notice(string status) =>
+        new(Guid.NewGuid(), "Nightly", Guid.NewGuid(), Guid.NewGuid(), status, 50, 10, 5, 0, 0, 0, null);
+
+    [Fact]
+    public async Task A_user_with_no_runs_is_answered_from_the_cache_after_the_first_ask()
+    {
+        var dbClock = new DateTime(2026, 3, 9, 12, 0, 0, DateTimeKind.Utc);
+        _runs.ListForUserAsync(Starter, Arg.Any<DateTime?>(), 20, Arg.Any<CancellationToken>())
+            .Returns((dbClock, (IReadOnlyList<ImportRunNotice>)new List<ImportRunNotice>()));
+        var cache = new HoldingCache();
+        var sut = new ListMyImportRunsHandler(_runs, User(Starter), cache);
+
+        var first = await sut.HandleAsync(null, default);
+        var second = await sut.HandleAsync(DateTime.UtcNow.AddMinutes(-1), default);
+        var third = await sut.HandleAsync(null, default);
+
+        first.Runs.Should().BeEmpty();
+        second.Runs.Should().BeEmpty();
+        third.Runs.Should().BeEmpty();
+        await _runs.Received(1).ListForUserAsync(Starter, Arg.Any<DateTime?>(), 20, Arg.Any<CancellationToken>());
+        cache.FactoryRuns.Should().Be(1);
+    }
+
+    [Fact]
+    public async Task The_clock_given_back_is_the_databases_moved_on_never_the_servers_own()
+    {
+        // A database clock far behind this machine's: the answer must stay on the database's clock, as a run's completion time is.
+        var dbClock = DateTime.UtcNow.AddMinutes(-7);
+        _runs.ListForUserAsync(Starter, Arg.Any<DateTime?>(), 20, Arg.Any<CancellationToken>())
+            .Returns((dbClock, (IReadOnlyList<ImportRunNotice>)new List<ImportRunNotice>()));
+        var sut = new ListMyImportRunsHandler(_runs, User(Starter), new HoldingCache());
+
+        await sut.HandleAsync(null, default);
+        await Task.Delay(30);
+        var cached = await sut.HandleAsync(null, default);
+
+        cached.ServerTime.Should().BeOnOrAfter(dbClock.AddMilliseconds(25)).And.BeBefore(dbClock.AddSeconds(5));
+    }
+
+    [Fact]
+    public async Task A_user_with_an_active_run_always_goes_to_the_database_so_progress_is_never_delayed()
+    {
+        var active = Notice("running");
+        _runs.ListForUserAsync(Starter, Arg.Any<DateTime?>(), 20, Arg.Any<CancellationToken>())
+            .Returns((DateTime.UtcNow, (IReadOnlyList<ImportRunNotice>)new List<ImportRunNotice> { active }));
+        var sut = new ListMyImportRunsHandler(_runs, User(Starter), new HoldingCache());
+
+        var first = await sut.HandleAsync(null, default);
+        var second = await sut.HandleAsync(null, default);
+
+        first.Runs.Should().ContainSingle();
+        second.Runs.Should().ContainSingle();
+        // one read to fill the cache entry, then one per ask: two asks = three database reads, never an answer made up from the cache
+        await _runs.Received(3).ListForUserAsync(Starter, Arg.Any<DateTime?>(), 20, Arg.Any<CancellationToken>());
+    }
+
+    [Fact]
+    public async Task A_run_created_after_a_quiet_answer_is_seen_on_the_next_ask()
+    {
+        var quiet = (DateTime.UtcNow, (IReadOnlyList<ImportRunNotice>)new List<ImportRunNotice>());
+        var busy = (DateTime.UtcNow, (IReadOnlyList<ImportRunNotice>)new List<ImportRunNotice> { Notice("queued") });
+        _runs.ListForUserAsync(Starter, Arg.Any<DateTime?>(), 20, Arg.Any<CancellationToken>()).Returns(quiet);
+        var cache = new HoldingCache();
+        var sut = new ListMyImportRunsHandler(_runs, User(Starter), cache);
+        (await sut.HandleAsync(null, default)).Runs.Should().BeEmpty();
+
+        // what ImportRunRepository.CreateAsync does before it inserts, then the run exists
+        cache.Invalidate(1, MetadataCacheGroups.ImportRuns);
+        _runs.ListForUserAsync(Starter, Arg.Any<DateTime?>(), 20, Arg.Any<CancellationToken>()).Returns(busy);
+
+        (await sut.HandleAsync(null, default)).Runs.Should().ContainSingle(r => r.Status == "queued");
+    }
+
+    [Fact]
+    public async Task One_users_quiet_answer_is_not_used_for_another_user()
+    {
+        _runs.ListForUserAsync(Starter, Arg.Any<DateTime?>(), 20, Arg.Any<CancellationToken>())
+            .Returns((DateTime.UtcNow, (IReadOnlyList<ImportRunNotice>)new List<ImportRunNotice>()));
+        _runs.ListForUserAsync(6, Arg.Any<DateTime?>(), 20, Arg.Any<CancellationToken>())
+            .Returns((DateTime.UtcNow, (IReadOnlyList<ImportRunNotice>)new List<ImportRunNotice> { Notice("running") }));
+        var cache = new HoldingCache();
+
+        (await new ListMyImportRunsHandler(_runs, User(Starter), cache).HandleAsync(null, default)).Runs.Should().BeEmpty();
+        (await new ListMyImportRunsHandler(_runs, User(6), cache).HandleAsync(null, default)).Runs.Should().ContainSingle();
+    }
 }

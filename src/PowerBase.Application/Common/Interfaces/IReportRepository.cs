@@ -34,6 +34,10 @@ public interface IReportRepository
         Guid tablePublicId, int page, int pageSize, string? search, string sortBy, bool sortDesc, CancellationToken ct = default, bool includeHidden = false);
     /// <summary>Every report on the table the caller may pick for embedding — includes Hidden ones.</summary>
     Task<IReadOnlyList<PowerBase.Application.Common.Models.ReportPickerItemDto>> ListPickerByTableAsync(Guid tablePublicId, CancellationToken ct = default);
+    /// <summary>For each given relationship, the report the picker would list first (by name) that belongs to it — the hidden
+    /// "Embedded for {Parent}" report on the child table — under the same visibility rules as
+    /// <see cref="ListPickerByTableAsync"/>. A relationship with no such report visible to the caller is left out.</summary>
+    Task<IReadOnlyDictionary<Guid, Guid>> ListEmbeddedReportIdsAsync(IReadOnlyCollection<Guid> relationshipPublicIds, CancellationToken ct = default);
     /// <summary>Public ids of the live reports auto-created for a relationship (see Report.RelationshipId).</summary>
     Task<IReadOnlyList<Guid>> ListPublicIdsByRelationshipAsync(Guid relationshipPublicId, CancellationToken ct = default);
     Task<int> CountByTableAsync(Guid tablePublicId, string? search, CancellationToken ct = default, bool includeHidden = false);

@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Text.Json;
 using PowerBase.Application.Common.Formatting;
 using PowerBase.Domain.FieldSettings;
+using PowerBase.Domain.ValueObjects;
 
 namespace PowerBase.Application.Fields.TypeConversion;
 
@@ -54,7 +55,7 @@ public static class FieldValueConverter
             "Boolean" => ToBoolean(raw!, source),
             "Date" => ToDate(raw!, source, context, withTime: false),
             "DateTime" => ToDate(raw!, source, context, withTime: true),
-            "Time" => ToTime(raw!, source),
+            "Time" => ToTime(raw!, source, context),
             "Duration" => ToDuration(raw!, source, context),
             "Email" => ToEmail(raw!, source, context),
             "Phone" => ToPhone(raw!, source),
@@ -76,8 +77,11 @@ public static class FieldValueConverter
                 return TryDecimal(raw, out var n) && NumberText.TryFitStorage(n, out var stored) ? stored : null;
             case "Boolean":
                 return TryBool(raw, out var b) ? b : null;
-            case "Date" or "DateTime":
-                return TryDate(raw, out var d) ? (type == "Date" ? d.Date : d) : null;
+            case "Date":
+                return TryDate(raw, out var d) ? d.Date : null;
+            case "DateTime":
+                // A formula's timestamp is an instant (text with a Z): read as one, not as the server's local time.
+                return DisplayValueFormatter.TryInstant(raw, out var instant) ? instant : null;
             case "Time":
                 return raw is TimeSpan t ? t : TimeText.TryExtractFirst(TimeString(raw), out var parsed) ? parsed : null;
             case "Duration":
@@ -102,9 +106,14 @@ public static class FieldValueConverter
         {
             "Number" or "Currency" or "Percent" or "Rating" =>
                 TryDecimal(raw, out var n) ? n.ToString("0.##########", Inv) : AsString(raw),
-            "Date" or "DateTime" =>
+            "Date" =>
                 TryDate(raw, out var d)
-                    ? DisplayValueFormatter.FormatDate(d, source == "DateTime", null, context.AppFormatting, DateTime.Today)
+                    ? DisplayValueFormatter.FormatDate(d, false, null, context.AppFormatting, AppTimeZone.LocalToday(context.TimeZone))
+                    : AsString(raw),
+            "DateTime" =>
+                DisplayValueFormatter.TryInstant(raw, out var stamp)
+                    ? DisplayValueFormatter.FormatDate(AppTimeZone.ToLocal(stamp, context.TimeZone), true, null, context.AppFormatting,
+                        AppTimeZone.LocalToday(context.TimeZone))
                     : AsString(raw),
             "Time" => DisplayValueFormatter.FormatTime(TimeString(raw), null),
             "Duration" =>
@@ -212,23 +221,31 @@ public static class FieldValueConverter
     {
         switch (source)
         {
-            case "Date" or "DateTime":
+            case "DateTime":
+                // An instant: the Date is the app zone's day at that moment, a Date & Time stays as it is.
+                if (!DisplayValueFormatter.TryInstant(raw, out var instant)) return null;
+                return withTime ? instant : AppTimeZone.ToLocal(instant, context.TimeZone).Date;
+            case "Date":
+                // A Date has no zone: as a Date & Time it is that day's midnight in the app's zone.
                 if (!TryDate(raw, out var d)) return null;
-                return withTime ? d : d.Date;
+                return withTime ? AppTimeZone.ToUtc(d.Date, context.TimeZone) : d.Date;
             case "Text" or "TextMultiLine" or "SingleSelect" or "RichText":
                 var text = source == "RichText" ? HtmlText.ToPlainText(AsString(raw)) : AsString(raw);
-                return DateText.TryExtractFirst(text, context.AppFormatting, withTime, out var parsed) ? parsed : null;
+                if (!DateText.TryExtractFirst(text, context.AppFormatting, withTime, out var parsed)) return null;
+                // Typed text is the app zone's wall clock.
+                return withTime ? AppTimeZone.ToUtc(parsed, context.TimeZone) : parsed;
             default:
                 return null;
         }
     }
 
-    private static object? ToTime(object raw, string source)
+    private static object? ToTime(object raw, string source, FieldValueConversionContext context)
     {
         switch (source)
         {
             case "DateTime":
-                return TryDate(raw, out var d) ? d.TimeOfDay : null;
+                // The wall clock time in the app's zone at that instant.
+                return DisplayValueFormatter.TryInstant(raw, out var instant) ? AppTimeZone.ToLocal(instant, context.TimeZone).TimeOfDay : null;
             case "Text" or "TextMultiLine" or "SingleSelect" or "RichText":
                 var text = source == "RichText" ? HtmlText.ToPlainText(AsString(raw)) : AsString(raw);
                 return TimeText.TryExtractFirst(text, out var t) ? t : null;

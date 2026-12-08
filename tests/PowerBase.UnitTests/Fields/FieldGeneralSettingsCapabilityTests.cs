@@ -54,11 +54,43 @@ public class FieldGeneralSettingsCapabilityTests
         cap.Should().Be(new FieldGeneralSettingsCapability.Capabilities(false, true, false));
     }
 
+    // Matches Quickbase's field properties page: a reference field offers "Must be unique" (one child per
+    // parent); lookup, summary and report link fields do not. Required/Default stay as they were.
     [Theory]
-    [InlineData("Reference")]
+    [InlineData("Reference", true, true, true)]
+    [InlineData("Lookup", true, false, true)]
+    [InlineData("Summary", true, false, true)]
+    [InlineData("ReportLink", true, false, true)]
+    public void Resolve_RelationshipTypes_MatchQuickbaseUniqueRule(string typeCode, bool required, bool unique, bool @default)
+    {
+        FieldGeneralSettingsCapability.Resolve(typeCode, settingsJson: null)
+            .Should().Be(new FieldGeneralSettingsCapability.Capabilities(required, unique, @default));
+    }
+
+    [Fact]
+    public void Validate_UniqueOnReference_IsAllowed()
+    {
+        var errors = FieldGeneralSettingsCapability.Validate(
+            "Reference", settingsJson: null, label: "Related Customer",
+            newIsRequired: true, newIsUnique: true, newDefaultValue: null);
+
+        errors.Should().BeEmpty();
+    }
+
+    [Theory]
     [InlineData("Lookup")]
     [InlineData("Summary")]
     [InlineData("ReportLink")]
+    public void Validate_UniqueOnLookupSummaryOrReportLink_ReturnsError(string typeCode)
+    {
+        var errors = FieldGeneralSettingsCapability.Validate(
+            typeCode, settingsJson: null, label: "Customer Name",
+            newIsRequired: false, newIsUnique: true, newDefaultValue: null);
+
+        errors.Should().ContainKey("IsUnique");
+    }
+
+    [Theory]
     [InlineData("ActionButton")]
     [InlineData("SomethingUnrecognized")]
     public void Resolve_TypesOutsideTheMatrix_ReturnsNull(string typeCode)

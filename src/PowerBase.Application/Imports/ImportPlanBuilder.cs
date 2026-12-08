@@ -132,13 +132,15 @@ public sealed class ImportPlanBuilder(
         // {{var_name}} in a filter or a fixed value is replaced by the variable's text, so everything below sees plain values. In a formula a variable is a
         // column like a virtual column (they are added to the virtual columns below), so it is typed by its result.
         runClock ??= DateTime.UtcNow;
+        // The import's formulas work in the time zone of the app the rows go into.
+        var zone = await DestinationZoneAsync(destinationTableId, ct);
         var variables = cfg.Variables;
         if (ImportVariables.Check(variables) is { } variableProblem) throw Invalid(variableProblem);
-        var (variableValues, variableError) = ImportVariables.Evaluate(variables, formulaEngine, FormulaOptionsForVariables(runClock.Value));
+        var (variableValues, variableError) = ImportVariables.Evaluate(variables, formulaEngine, FormulaOptionsForVariables(runClock.Value, zone));
         if (variableError is not null) throw Invalid(variableError);
         cfg = ImportVariables.Apply(cfg, variableValues);
         // A variable or a formula on either side of a condition is the same for every row: worked out once here, so the rest of the plan sees ordinary conditions.
-        cfg = ImportFilterOperands.Apply(cfg, formulaEngine, FormulaOptionsForVariables(runClock.Value));
+        cfg = ImportFilterOperands.Apply(cfg, formulaEngine, FormulaOptionsForVariables(runClock.Value, zone));
         if (file is not null) cfg = ImportFileRemap.Apply(cfg, file);
         if (string.IsNullOrWhiteSpace(cfg.Name)) throw Invalid("Give the import a name.");
         if (cfg.Name.Length > 200) throw Invalid("The import name is too long.");
@@ -211,8 +213,8 @@ public sealed class ImportPlanBuilder(
             }
             mappings.Add(m.Source switch
             {
-                ImportMappingSource.Dynamic => ResolveDynamic(m, dest, sourceWithVirtuals, anySourceType: file is not null || (m.SourceFid is { } sf && ImportVirtual.IsVirtualFid(sf)), cfg.RunTimeZone),
-                ImportMappingSource.Static => ResolveStatic(m, dest, dest.Fid == mergeKey?.Fid),
+                ImportMappingSource.Dynamic => ResolveDynamic(m, dest, sourceWithVirtuals, anySourceType: file is not null || (m.SourceFid is { } sf && ImportVirtual.IsVirtualFid(sf)), zone),
+                ImportMappingSource.Static => ResolveStatic(m, dest, dest.Fid == mergeKey?.Fid, zone),
                 ImportMappingSource.Formula => ResolveFormula(m, dest, sourceSchema),
                 _ => throw Invalid($"'{ImportTypeCompatibility.DisplayName(dest)}' has an unknown value source.")
             });
@@ -231,7 +233,9 @@ public sealed class ImportPlanBuilder(
         if (cfg.Conditions is { Nodes.Count: > 0 }) combined.Nodes.Add(new() { Group = cfg.Conditions });
         if (sourceAccess?.ViewFilter is not null) combined.Nodes.Add(new() { Group = sourceAccess.ViewFilter });
         if (cfg.ChangedSinceUtc is { } since && file is null) combined.Nodes.Add(new() { Group = CreatedOrChangedAfter(since) });
-        var resolved = combined.Nodes.Count == 0 ? null : await ResolveAsync(combined, sourceFields, ct);
+        // "Today" and "on this day" in the source's filter are the source table's app's: its zone (the destination's for a file).
+        var sourceZone = file is null && source.AppId != destination.AppId ? await AppZoneAsync(source.AppId, zone, ct) : zone;
+        var resolved = combined.Nodes.Count == 0 ? null : await ResolveAsync(combined, sourceFields, sourceZone, ct);
         // A file's rows are never filtered by SQL: every condition on a file's columns is checked on each row as it is read.
         var rowFids = sourceFields.Where(f => f.Fid.HasValue && (file is not null || PhysicalNaming.IsComputedTypeCode(f.TypeCode) || f.IsEncrypted))
             .Select(f => (long)f.Fid!.Value).ToHashSet();
@@ -246,7 +250,7 @@ public sealed class ImportPlanBuilder(
         if (cfg.TableConditions is { Nodes.Count: > 0 })
         {
             ValidateConditions(cfg.TableConditions, visibleSource);
-            var own = await ResolveAsync(cfg.TableConditions, sourceFields, ct);
+            var own = await ResolveAsync(cfg.TableConditions, sourceFields, sourceZone, ct);
             tableFilter = new ImportRowFilter(own, sourceFields);
             CollectFids(own, tableFids);
         }
@@ -277,7 +281,7 @@ public sealed class ImportPlanBuilder(
             Mappings = mappings, ReferenceTargets = referenceTargets, ImportType = cfg.ImportType, MergeKey = mergeKey, Rules = rules, DuplicatePolicy = cfg.DuplicatePolicy, ErrorPolicy = cfg.ErrorPolicy,
             SourceFilter = sqlFilter, RowFilter = rowFilterTree is null ? null : new ImportRowFilter(rowFilterTree, sourceFields),
             SourceOwnerRestriction = sourceAccess?.RestrictToCreatedBy, File = file, ReadFields = readFields, NeedsProjection = needsProjection,
-            FormulaOptions = FormulaOptionsForRun(source, runClock), Virtuals = virtuals, TableFilter = tableFilter,
+            FormulaOptions = FormulaOptionsForRun(source, runClock, zone), Virtuals = virtuals, TableFilter = tableFilter,
             DateFormat = await DateFormatAsync(destination.AppId, ct), ColumnFormats = ColumnFormatsOf(mappings)
         };
     }
@@ -481,7 +485,7 @@ public sealed class ImportPlanBuilder(
         };
     }
 
-    private ResolvedMapping ResolveDynamic(ImportFieldMapping m, AppField dest, IReadOnlyList<AppField> visibleSource, bool anySourceType, string? runTimeZone = null)
+    private ResolvedMapping ResolveDynamic(ImportFieldMapping m, AppField dest, IReadOnlyList<AppField> visibleSource, bool anySourceType, TimeZoneInfo appZone)
     {
         var src = m.SourceFid.HasValue ? visibleSource.FirstOrDefault(f => f.Fid == m.SourceFid && !f.IsDeleted) : null;
         if (src is null) throw Invalid($"The source field for '{ImportTypeCompatibility.DisplayName(dest)}' is missing or not visible to you.");
@@ -495,8 +499,8 @@ public sealed class ImportPlanBuilder(
         {
             Destination = dest, Kind = ImportMappingSource.Dynamic, Source = src, SourceColumn = PhysicalNaming.GetPhysicalColumnName(src),
             DateFormat = needsDate ? m.DateFormat : null, TimeFormat = needsTime ? m.TimeFormat : null,
-            // The zone the mapping names, else that of the person running it: a Date and Time shows as written in their browser.
-            Zone = dest.TypeCode == "DateTime" ? ImportDateFormats.ZoneOf(m.TimeZone) ?? ImportDateFormats.ZoneOf(runTimeZone) : null
+            // The zone the mapping names, else the destination app's: a Date and Time shows as written in the app, wherever the person running the import is.
+            Zone = dest.TypeCode == "DateTime" ? ImportDateFormats.ZoneOf(m.TimeZone) ?? appZone : null
         };
     }
 
@@ -505,6 +509,25 @@ public sealed class ImportPlanBuilder(
         mappings.Where(m => m.Kind == ImportMappingSource.Dynamic && m.Source?.Fid is not null && (m.DateFormat is not null || m.TimeFormat is not null))
             .GroupBy(m => m.Source!.Fid!.Value)
             .ToDictionary(g => g.Key, g => new ImportColumnFormat(g.First().Destination.TypeCode, g.First().DateFormat, g.First().TimeFormat));
+
+    private async Task<TimeZoneInfo> AppZoneAsync(long appId, TimeZoneInfo fallback, CancellationToken ct)
+    {
+        if (apps is null) return fallback;
+        try { return PowerBase.Domain.ValueObjects.AppTimeZone.ResolveOrUtc(await apps.GetTimeZoneIdByIdAsync(appId, ct)); }
+        catch (NotFoundException) { return fallback; }
+    }
+
+    /// <summary>The time zone of the app the destination table is in; UTC when it cannot be read.</summary>
+    private async Task<TimeZoneInfo> DestinationZoneAsync(Guid destinationTableId, CancellationToken ct)
+    {
+        if (apps is null) return TimeZoneInfo.Utc;
+        try
+        {
+            var destination = await tables.GetByPublicIdAsync(destinationTableId, ct);
+            return PowerBase.Domain.ValueObjects.AppTimeZone.ResolveOrUtc(await apps.GetTimeZoneIdByIdAsync(destination.AppId, ct));
+        }
+        catch (NotFoundException) { return TimeZoneInfo.Utc; }
+    }
 
     /// <summary>The date format the destination's app is set to; null when it cannot be read (dates are then read month first).</summary>
     private async Task<string?> DateFormatAsync(long appId, CancellationToken ct)
@@ -533,13 +556,13 @@ public sealed class ImportPlanBuilder(
 
     /// <summary>A fixed value goes to every row, so it is parsed once here. It cannot be the match key (every row would
     /// then match the same record).</summary>
-    private static ResolvedMapping ResolveStatic(ImportFieldMapping m, AppField dest, bool isKey)
+    private static ResolvedMapping ResolveStatic(ImportFieldMapping m, AppField dest, bool isKey, TimeZoneInfo zone)
     {
         var name = ImportTypeCompatibility.DisplayName(dest);
         if (isKey) throw Invalid($"'{name}' is the field records are matched on, so it cannot be a fixed value: every row would match the same record.");
         if (dest.IsUnique) throw Invalid($"'{name}' must be unique, so it cannot be a fixed value: every row would get the same value.");
         if (string.IsNullOrWhiteSpace(m.StaticValue)) throw Invalid($"Enter the fixed value for '{name}'.");
-        if (!ImportTypeCompatibility.TryParseStatic(m.StaticValue, dest, out var value, out var error)) throw Invalid($"'{name}': {error}");
+        if (!ImportTypeCompatibility.TryParseStatic(m.StaticValue, dest, out var value, out var error, zone)) throw Invalid($"'{name}': {error}");
         if (ImportFieldFormat.For(dest)?.Check(value) is { } formatError) throw Invalid(formatError);
         return new ResolvedMapping { Destination = dest, Kind = ImportMappingSource.Static, Constant = value, StaticText = m.StaticValue };
     }
@@ -561,15 +584,17 @@ public sealed class ImportPlanBuilder(
     }
 
     /// <summary>How a variable's formula is calculated: with the run's clock and the person running it. There is no table, a variable being the import's.</summary>
-    private EvaluationOptions FormulaOptionsForVariables(DateTime runClock) => new()
+    private EvaluationOptions FormulaOptionsForVariables(DateTime runClock, TimeZoneInfo zone) => new()
     {
         UtcNow = runClock,
+        TimeZone = zone,
         CurrentUser = user.UserId > 0 ? new UserRef(user.UserId.ToString(System.Globalization.CultureInfo.InvariantCulture), user.UserEmail, user.UserName) : null
     };
 
-    private EvaluationOptions FormulaOptionsForRun(AppTable source, DateTime? runClock) => new()
+    private EvaluationOptions FormulaOptionsForRun(AppTable source, DateTime? runClock, TimeZoneInfo zone) => new()
     {
         UtcNow = runClock ?? DateTime.UtcNow,
+        TimeZone = zone,
         CurrentUser = user.UserId > 0
             ? new UserRef(user.UserId.ToString(System.Globalization.CultureInfo.InvariantCulture), user.UserEmail, user.UserName)
             : null,
@@ -753,9 +778,10 @@ public sealed class ImportPlanBuilder(
 
     /// <summary>Turns run-relative values into literals: today/yesterday/past-N-days, "is during …" ranges, "is current
     /// user" and picked users (sent as public ids, stored as row ids).</summary>
-    private async Task<FilterGroup> ResolveAsync(FilterGroup group, IReadOnlyList<AppField> sourceFields, CancellationToken ct)
+    private async Task<FilterGroup> ResolveAsync(FilterGroup group, IReadOnlyList<AppField> sourceFields, TimeZoneInfo zone, CancellationToken ct)
     {
-        var dated = RunReportQueryHandler.ResolveDateValueModeConditions(group)!;
+        var dated = RunReportQueryHandler.ResolveDateValueModeConditions(group, zone,
+            sourceFields.Where(f => f.Fid.HasValue).GroupBy(f => (long)f.Fid!.Value).ToDictionary(g => g.Key, g => g.First()))!;
         var userFids = sourceFields.Where(f => f.Fid.HasValue && f.TypeCode is "User" or "MultiUser").Select(f => (long)f.Fid!.Value).ToHashSet();
         return await ResolveUsersAsync(dated, userFids, new Dictionary<Guid, long>(), ct);
     }

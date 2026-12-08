@@ -93,7 +93,7 @@ public class UpdateRecordCommandHandler
                         table, fields, command.RecordPublicId, command.FieldValues,
                         AuditActions.Updated, $"Record modified in {table.Name}", ct, _uow.Transaction, false,
                         msg => indexMessage = msg, existingRecord: null, bypassFileReservation: false,
-                        reportId: command.ReportId, isGridEditSave: command.IsGridEditSave);
+                        reportId: command.ReportId, isGridEditSave: command.IsGridEditSave, showDuplicateRecordId: true);
                 }
                 else
                 {
@@ -101,7 +101,7 @@ public class UpdateRecordCommandHandler
                         table, fields, command.RecordPublicId, command.FieldValues,
                         AuditActions.Updated, $"Record modified in {table.Name}", ct, _uow.Transaction, false,
                         msg => indexMessage = msg, existingRecord: null, reportId: command.ReportId,
-                        isGridEditSave: command.IsGridEditSave);
+                        isGridEditSave: command.IsGridEditSave, showDuplicateRecordId: true);
                 }
             }
             else
@@ -110,7 +110,7 @@ public class UpdateRecordCommandHandler
                     table, fields, command.RecordPublicId, command.FieldValues,
                     AuditActions.Updated, $"Record modified in {table.Name}", ct, _uow.Transaction, false,
                     msg => indexMessage = msg, existingRecord: null, reportId: command.ReportId,
-                    isGridEditSave: command.IsGridEditSave);
+                    isGridEditSave: command.IsGridEditSave, showDuplicateRecordId: true);
             }
 
             // Queued now, run once this save commits (nothing is queued if it rolls back).

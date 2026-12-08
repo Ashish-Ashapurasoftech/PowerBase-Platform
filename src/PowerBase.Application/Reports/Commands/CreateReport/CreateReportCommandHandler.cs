@@ -23,6 +23,7 @@ public class CreateReportCommandHandler
     private readonly CreateReportCommandValidator _validator;
     private readonly IFieldReferenceIndexer _refIndexer;
     private readonly PowerBase.Application.Formulas.IFormulaExpressionValidator? _exprValidator;
+    private readonly PowerBase.Application.Compute.IMaterializedFieldState? _materialized;
 
     public CreateReportCommandHandler(
         IAppTableRepository tableRepo,
@@ -34,9 +35,11 @@ public class CreateReportCommandHandler
         IAuditRepository auditRepo,
         ReportConfigValidatorRegistry configValidatorRegistry,
         IFieldReferenceIndexer? refIndexer = null,
-        PowerBase.Application.Formulas.IFormulaExpressionValidator? exprValidator = null)
+        PowerBase.Application.Formulas.IFormulaExpressionValidator? exprValidator = null,
+        PowerBase.Application.Compute.IMaterializedFieldState? materialized = null)
     {
         _exprValidator = exprValidator;
+        _materialized = materialized;
         _refIndexer = refIndexer ?? NullFieldReferenceIndexer.Instance;
         _tableRepo = tableRepo;
         _fieldRepo = fieldRepo;
@@ -73,6 +76,11 @@ public class CreateReportCommandHandler
         // per-type validator below independently re-derives which fields are/aren't applicable —
         // it needs the full field list regardless of what the client happened to send.
         var tableFields = await _fieldRepo.ListByTableAsync(table.Id, ct);
+
+        // A sort on a runtime field (never stored) is dropped silently (runtime field cache plan, D2 / D6): an old report keeps saving.
+        if (_materialized is not null)
+            PowerBase.Application.RuntimeCache.RuntimeSortRule.StripFromSave(command.SortFields, command.TableSortGroup,
+                PowerBase.Application.RuntimeCache.RuntimeSortRule.Keys(tableFields, await _materialized.RuntimeFieldIdsAsync(ct)));
 
         var reportFormulas = (command.ReportFormulas ?? []).Select(f => new ReportFormula
         {

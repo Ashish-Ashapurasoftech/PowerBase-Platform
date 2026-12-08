@@ -498,13 +498,16 @@ public class AppUserRepository : TenantRepositoryBase, IAppUserRepository
 
     public async Task<AppUser?> GetByAppAndUserAsync(long appId, long userId, CancellationToken ct = default)
     {
-        var cached = await _cache.GetOrAddAsync<AppUser?>(QueryContext.TenantId, MetadataCacheGroups.Access, $"appuser:{appId}:{userId}", async () =>
+        // Read by the record-level enforcer on every record read. A user who is in the app only through a group has no AppUser row,
+        // and the cache stores nothing for a null answer: the answer is wrapped, so "no row" is cached too. Key "appuser2": the old
+        // "appuser" entries hold the bare row and must never be read as a wrapper.
+        var cached = await _cache.GetOrAddAsync(QueryContext.TenantId, MetadataCacheGroups.Access, $"appuser2:{appId}:{userId}", async () =>
         {
             await using var connection = await ConnectionFactory.CreateAsync(ct);
-            return await connection.QuerySingleOrDefaultAsync<AppUser>(
-                new CommandDefinition(GetByAppAndUserSql, new { appId, userId }, cancellationToken: ct));
+            return new CachedValue<AppUser?>(await connection.QuerySingleOrDefaultAsync<AppUser>(
+                new CommandDefinition(GetByAppAndUserSql, new { appId, userId }, cancellationToken: ct)));
         });
-        return cached?.Clone();
+        return cached.Value?.Clone();
     }
 
     public async Task<AppUser?> GetByPublicIdAsync(Guid publicId, CancellationToken ct = default)
@@ -523,7 +526,7 @@ public class AppUserRepository : TenantRepositoryBase, IAppUserRepository
 
     public async Task CreateAsync(AppUser appUser, IDbTransaction? transaction = null, CancellationToken ct = default)
     {
-        AccessChanging();
+        AccessChanging(transaction is not null);
         var parameters = new
         {
             publicId   = appUser.PublicId == Guid.Empty ? (Guid?)null : appUser.PublicId,
@@ -584,16 +587,27 @@ public class AppUserRepository : TenantRepositoryBase, IAppUserRepository
 
     public async Task<string?> GetUserRoleNameAsync(long appId, long userId, CancellationToken ct = default)
     {
-        await using var connection = await ConnectionFactory.CreateAsync(ct);
-        return await connection.ExecuteScalarAsync<string?>(
-            new CommandDefinition(GetUserRoleNameSql, new { appId, userId }, cancellationToken: ct));
+        // Asked on every app entry (GET /apps/{id}/permissions). "No role" is cached too: a role assignment writes Access first.
+        var cached = await _cache.GetOrAddAsync(QueryContext.TenantId, MetadataCacheGroups.Access, $"rolename:{appId}:{userId}", async () =>
+        {
+            await using var connection = await ConnectionFactory.CreateAsync(ct);
+            return new CachedValue<string?>(await connection.ExecuteScalarAsync<string?>(
+                new CommandDefinition(GetUserRoleNameSql, new { appId, userId }, cancellationToken: ct)));
+        });
+        return cached.Value;
     }
 
     public async Task<Guid?> GetUserRolePublicIdAsync(long appId, long userId, CancellationToken ct = default)
     {
-        await using var connection = await ConnectionFactory.CreateAsync(ct);
-        return await connection.ExecuteScalarAsync<Guid?>(
-            new CommandDefinition(GetUserRolePublicIdSql, new { appId, userId }, cancellationToken: ct));
+        // The user's highest-ranked role: asked when a form or a default report is resolved, and by every user / role management
+        // handler. "No role" is cached too; assignments, group and role writes drop Access first (same as GetUserRoleNameAsync).
+        var cached = await _cache.GetOrAddAsync(QueryContext.TenantId, MetadataCacheGroups.Access, $"rolepublicid:{appId}:{userId}", async () =>
+        {
+            await using var connection = await ConnectionFactory.CreateAsync(ct);
+            return new CachedValue<Guid?>(await connection.ExecuteScalarAsync<Guid?>(
+                new CommandDefinition(GetUserRolePublicIdSql, new { appId, userId }, cancellationToken: ct)));
+        });
+        return cached.Value;
     }
 
     public async Task<IReadOnlySet<string>> GetUserAppPermissionsAsync(long appId, long userId, CancellationToken ct = default)
@@ -638,10 +652,15 @@ public class AppUserRepository : TenantRepositoryBase, IAppUserRepository
 
     public async Task<IReadOnlyList<string>> GetUserAppRoleNamesAsync(long appId, long userId, CancellationToken ct = default)
     {
-        await using var connection = await ConnectionFactory.CreateAsync(ct);
-        var result = await connection.QueryAsync<string>(
-            new CommandDefinition(GetUserAppRoleNamesSql, new { appId, userId }, cancellationToken: ct));
-        return result.ToList();
+        // GET /apps/{id}/my-roles. Role renames and assignments write Access first (AppRoleRepository, this repository, GroupRepository).
+        var cached = await _cache.GetOrAddAsync<IReadOnlyList<string>>(QueryContext.TenantId, MetadataCacheGroups.Access, $"rolenames:{appId}:{userId}", async () =>
+        {
+            await using var connection = await ConnectionFactory.CreateAsync(ct);
+            var result = await connection.QueryAsync<string>(
+                new CommandDefinition(GetUserAppRoleNamesSql, new { appId, userId }, cancellationToken: ct));
+            return result.ToList();
+        });
+        return cached.ToList();
     }
 
     public async Task<PowerBase.Application.Groups.Queries.GetUserEffectivePermissions.UserEffectivePermissionsDto> GetUserEffectivePermissionsAsync(Guid userPublicId, CancellationToken ct = default)

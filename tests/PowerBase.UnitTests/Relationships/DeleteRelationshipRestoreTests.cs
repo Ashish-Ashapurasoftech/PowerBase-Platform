@@ -211,4 +211,50 @@ public class DeleteRelationshipRestoreTests
         await act.Should().NotThrowAsync();
         await _fieldRepo.Received(1).DeleteAsync(_reference.PublicId, SessionTableId, Arg.Any<CancellationToken>());
     }
+
+    // ── A calculated Reference's "(original)" field held only its formula's value: no orphan is left behind ───────────
+
+    private static readonly string CalculatedSettings =
+        $$"""{"relationshipId":{{RelId}},"parentTableId":{{ClientTableId}},"originalFid":9,"originalTypeCode":"Formula_Text","formulaExpression":"[fid_8|Client]","formulaResultType":"Text"}""";
+
+    [Fact]
+    public async Task Delete_CalculatedExistingReference_NotRestored_RevertsToNumber_AndDeletesItsOriginalField()
+    {
+        _rel.ReferenceFieldIsExisting = true;
+        _reference.Settings = CalculatedSettings;
+
+        await Handler().HandleAsync(new DeleteRelationshipCommand(_rel.PublicId, Force: true, Restore: OriginalFieldRestore.None));
+
+        await _fieldRepo.Received(1).RevertToNumberFieldAsync(_reference.Id, Arg.Any<CancellationToken>());
+        await _fieldRepo.Received(1).DeleteAsync(_original.PublicId, SessionTableId, Arg.Any<CancellationToken>());
+        await _fieldRepo.DidNotReceive().DeleteAsync(_reference.PublicId, Arg.Any<long>(), Arg.Any<CancellationToken>());
+    }
+
+    [Fact]
+    public async Task Delete_ConvertedTextReference_NotRestored_KeepsItsOriginalField()
+    {
+        // A Reference converted from a Text field: its "(original)" field holds text the user typed, so it is never removed here.
+        _rel.ReferenceFieldIsExisting = true;
+        _reference.Settings = $$"""{"relationshipId":{{RelId}},"parentTableId":{{ClientTableId}},"originalFid":9,"originalTypeCode":"Text"}""";
+
+        await Handler().HandleAsync(new DeleteRelationshipCommand(_rel.PublicId, Force: true, Restore: OriginalFieldRestore.None));
+
+        await _fieldRepo.Received(1).RevertToNumberFieldAsync(_reference.Id, Arg.Any<CancellationToken>());
+        await _fieldRepo.DidNotReceive().DeleteAsync(_original.PublicId, Arg.Any<long>(), Arg.Any<CancellationToken>());
+    }
+
+    [Fact]
+    public async Task Delete_CalculatedNewReferenceThatCannotBeRebuilt_DeletesItAndItsOriginalField()
+    {
+        _reference.Settings = $$"""{"relationshipId":{{RelId}},"parentTableId":{{ClientTableId}},"originalFid":9,"formulaExpression":"[fid_8|Client]","formulaResultType":"Text"}""";
+        GivenReferenceHoldsData();
+        _recordRepo.ListAllRowsDecryptedAsync(_sessions, Arg.Any<IReadOnlyList<AppField>>(), Arg.Any<CancellationToken>())
+            .Returns(new List<IReadOnlyDictionary<string, object?>>());
+        _schemaEngine.RestoreColumnFromReferenceAsync(default!, default!, default!, default).ReturnsForAnyArgs(false);
+
+        await Handler().HandleAsync(new DeleteRelationshipCommand(_rel.PublicId, Force: true));
+
+        await _fieldRepo.Received(1).DeleteAsync(_reference.PublicId, SessionTableId, Arg.Any<CancellationToken>());
+        await _fieldRepo.Received(1).DeleteAsync(_original.PublicId, SessionTableId, Arg.Any<CancellationToken>());
+    }
 }

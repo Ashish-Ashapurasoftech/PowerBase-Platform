@@ -79,7 +79,7 @@ public sealed partial class QbRecordService
         try
         {
             where = string.IsNullOrWhiteSpace(request.Where) ? null
-                : QbWhereParser.Parse(request.Where, knownFids, QbType, QbTimeZone.OfApp(appRow.Formatting));
+                : QbWhereParser.Parse(request.Where, knownFids, QbType, QbTimeZone.ForApp(appRow));
         }
         catch (QbApiException e) when (e.StatusCode == 400 && e.Description.StartsWith("Invalid query", StringComparison.Ordinal))
         {
@@ -160,7 +160,7 @@ public sealed partial class QbRecordService
                     }
                     computed.Add(values);
                 }
-                var matches = filterTree is null ? null : EncryptedRowFilter.MatchingIds(rows, fields, filterTree, computed).ToHashSet();
+                var matches = filterTree is null ? null : EncryptedRowFilter.MatchingIds(rows, fields, filterTree, computed, QbTimeZone.ForApp(appRow)).ToHashSet();
                 for (var i = 0; i < rows.Count; i++)
                 {
                     var key = RowKey(rows[i]);

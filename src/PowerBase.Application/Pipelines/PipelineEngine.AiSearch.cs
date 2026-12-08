@@ -72,8 +72,8 @@ public partial class PipelineEngine
         AppTable table, IReadOnlyList<AppField> fields, FilterGroup? filterTree, IRecordRepository recordRepo, CancellationToken ct, bool applyGates = true)
     {
         var azure = StepAzureSearch();
-        if (azure == null || !azure.IsGridSearchEnabled)
-            return new PipelineAiSearchPlan(null, "Azure AI Search is not enabled");
+        if (azure == null || !azure.UsesAzureAi(DataFeature.PipelineSearchRecords))
+            return new PipelineAiSearchPlan(null, "Azure AI Search is not enabled (DataProviders:PipelineSearchRecords)");
 
         var plan = PipelineAiSearchPlanner.Evaluate(filterTree, fields, new PipelineAiSearchPlanOptions(_options.AiSearchPatternOperators));
         if (!plan.UseAiSearch)

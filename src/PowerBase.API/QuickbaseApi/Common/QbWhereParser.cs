@@ -19,7 +19,7 @@ public static class QbWhereParser
         _types.Value = typeOf;
         _zone.Value = zone;
         FilterGroup tree;
-        try { tree = Parse(where, knownFids, typeOf); }
+        try { tree = ParseCore(where, knownFids, typeOf, zone); }
         finally { _types.Value = null; _zone.Value = null; }
         if (typeOf is null) return tree;
         ZoneTimestamps(tree, fid => typeOf(fid) == "timestamp", zone ?? TimeZoneInfo.Utc);
@@ -152,9 +152,10 @@ public static class QbWhereParser
         System.TimeZoneInfo.ConvertTimeToUtc(System.DateTime.SpecifyKind(wall, System.DateTimeKind.Unspecified), zone)
             .ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", System.Globalization.CultureInfo.InvariantCulture);
 
-    public static FilterGroup Parse(string where, ISet<int> knownFids) => Parse(where, knownFids, (Func<long, string?>?)null);
+    /// <param name="zone">The app's zone: "today", "yesterday" and the relative periods are that zone's dates (UTC when none is given).</param>
+    public static FilterGroup Parse(string where, ISet<int> knownFids, TimeZoneInfo? zone = null) => Parse(where, knownFids, null, zone);
 
-    private static FilterGroup Parse(string where, ISet<int> knownFids, Func<long, string?>? typeOf)
+    private static FilterGroup ParseCore(string where, ISet<int> knownFids, Func<long, string?>? typeOf, TimeZoneInfo? zone)
     {
         // Relative periods (IR/XIR) are allowed in a Quickbase where; _ask_ prompts are not (no user to ask).
         // Field 0 ("any field") looks at the text-like fields only (a checkbox would read 'zz' as unchecked).
@@ -165,7 +166,7 @@ public static class QbWhereParser
         if (!result.Succeeded)
             throw QbApiException.BadRequest($"Invalid query '{where}': {result.Problem}");
         // Resolve today / yesterday / IR periods to literal dates exactly like report runs do (existing helper, called not changed).
-        var tree = Application.Reports.Queries.RunReport.RunReportQueryHandler.ResolveDateValueModeConditions(Convert(result.Filter!))!;
+        var tree = Application.Reports.Queries.RunReport.RunReportQueryHandler.ResolveDateValueModeConditions(Convert(result.Filter!), zone)!;
         EndsWith(tree);
         ModifiedFallsBackToCreated(tree);
         return tree;

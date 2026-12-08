@@ -13,15 +13,25 @@ public class UpdatePipelineScheduleCommandHandler
 {
     private readonly IPipelineRepository _pipelineRepo;
     private readonly IQueryContext _queryContext;
+    private readonly IAppRepository? _appRepo;
 
-    public UpdatePipelineScheduleCommandHandler(IPipelineRepository pipelineRepo, IQueryContext queryContext)
+    public UpdatePipelineScheduleCommandHandler(IPipelineRepository pipelineRepo, IQueryContext queryContext, IAppRepository? appRepo = null)
     {
         _pipelineRepo = pipelineRepo;
         _queryContext = queryContext;
+        _appRepo = appRepo;
     }
 
     public async Task HandleAsync(UpdatePipelineScheduleCommand command, CancellationToken ct)
     {
+        // A schedule that names no time zone runs in the app's, so "9:00" is 9:00 as the people of the app read the clock.
+        if (string.IsNullOrWhiteSpace(command.TimeZone) && _appRepo is not null)
+        {
+            var owner = await _pipelineRepo.GetByPublicIdAsync(command.PipelinePublicId, ct);
+            if (owner is not null)
+                command = command.WithTimeZone(PowerBase.Domain.ValueObjects.AppTimeZone.Normalize(await _appRepo.GetTimeZoneIdByIdAsync(owner.AppId, ct)) ?? "UTC");
+        }
+
         var validator = new UpdatePipelineScheduleCommandValidator();
         var validation = await validator.ValidateAsync(command, ct);
         if (!validation.IsValid)

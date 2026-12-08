@@ -95,7 +95,7 @@ public sealed partial class QbXmlQueryActions
             .Append("\t<mgrID>").Append(Esc(mgrId)).Append("</mgrID>").Append(CRLF)
             .Append("\t<mgrName>").Append(Esc(mgrName)).Append("</mgrName>").Append(CRLF)
             .Append("\t<version>").Append(version).Append("</version>").Append(CRLF)
-            .Append("\t<time_zone>").Append(Esc(QbTimeZone.QbLabel(app.Formatting))).Append("</time_zone>").Append(CRLF)
+            .Append("\t<time_zone>").Append(Esc(QbTimeZone.QbLabel(app))).Append("</time_zone>").Append(CRLF)
             .Append("</qdbapi>").Append(CRLF);
         return new QbXmlResponse(req.Action) { Raw = sb.ToString() };
     }
@@ -147,7 +147,7 @@ public sealed partial class QbXmlQueryActions
             if (cut >= 0 && end > cut) body = body[..cut] + body[end..];
             return new QbXmlResponse(req.Action)
             {
-                Raw = head + "    <time_zone>" + Esc(QbTimeZone.QbLabel(app.Formatting)) + "</time_zone>" + CRLF
+                Raw = head + "    <time_zone>" + Esc(QbTimeZone.QbLabel(app)) + "</time_zone>" + CRLF
                     + "    <date_format>" + Esc(DateFormat(app.Formatting)) + "</date_format>" + CRLF + body,
             };
         }
@@ -156,7 +156,7 @@ public sealed partial class QbXmlQueryActions
         var a = await _apps.GetByPublicIdAsync(appId, ct);
         await _access.RequireMembershipByAppPublicIdAsync(appId, ct);
         var sb = new StringBuilder(Header(req.Action, req.Udata))
-            .Append("    <time_zone>").Append(Esc(QbTimeZone.QbLabel(a.Formatting))).Append("</time_zone>").Append(CRLF)
+            .Append("    <time_zone>").Append(Esc(QbTimeZone.QbLabel(a))).Append("</time_zone>").Append(CRLF)
             .Append("    <date_format>").Append(Esc(DateFormat(a.Formatting))).Append("</date_format>").Append(CRLF)
             .Append("    <table>").Append(CRLF)
             .Append("      <name>").Append(Esc(a.Name)).Append("</name>").Append(CRLF)
@@ -242,7 +242,7 @@ public sealed partial class QbXmlQueryActions
         var stamp = meta.ModifiedOn ?? meta.CreatedOn;
         var row = new Row(rid, Ms(stamp), cells, meta.Fields);
         var refTypes = await _referenceTypes.ForAsync(fields, ct);
-        var zone = QbTimeZone.OfApp(app.Formatting);
+        var zone = QbTimeZone.ForApp(app);
         var dateFormat = DateFormat(app.Formatting);
         var visible = result.Fields.Select(f => f.Id).ToHashSet();
 

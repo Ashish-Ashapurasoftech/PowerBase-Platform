@@ -100,7 +100,7 @@ public sealed class ImportRunProcessor(
         // False when the run was cancelled while it waited in the queue: it must stay cancelled.
         if (!await runs.MarkRunningAsync(run.Id, maxId, ct)) return;
         await audit.LogActivityAsync("ImportStarted", "ImportRun", run.PublicId.ToString(), null, plan.Destination.AppId, ct: ct);
-        var gate = await ImportDataRuleGate.CreateAsync(plan.Destination, plan.DestinationFields, tables, fieldRepo, records, formulaEngine, ct);
+        var gate = await ImportDataRuleGate.CreateAsync(plan.Destination, plan.DestinationFields, tables, fieldRepo, records, formulaEngine, ct, plan.FormulaOptions.TimeZone);
 
         try
         {

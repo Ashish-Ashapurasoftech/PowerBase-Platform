@@ -1,8 +1,11 @@
 using PowerBase.Application.Common.Interfaces;
 using PowerBase.Domain.Exceptions;
+using PowerBase.Domain.ValueObjects;
 
 namespace PowerBase.Application.AppLogs;
 
+/// <summary><paramref name="From"/> and <paramref name="To"/> are calendar days (the date part is used): the log is read from the start of
+/// the first day to the end of the last, as those days run in the app's time zone — the zone its times are shown in.</summary>
 public sealed record ListAppLogsQuery(
     Guid AppPublicId,
     DateTime? From,
@@ -40,8 +43,12 @@ public sealed class AppLogQueryHandler
         var pageSize = Math.Clamp(query.PageSize, 1, 200);
         var page = Math.Max(query.Page, 1);
 
+        var zone = AppTimeZone.ResolveOrUtc(await _apps.GetTimeZoneIdByIdAsync(appId, ct));
+        var from = query.From is { } f ? AppTimeZone.StartOfDayUtc(f.Date, zone) : (DateTime?)null;
+        var to = query.To is { } e ? AppTimeZone.StartOfDayUtc(e.Date.AddDays(1), zone).AddTicks(-1) : (DateTime?)null;
+
         var (items, total) = await _logs.QueryAsync(new AppLogFilter(
-            tenantId, appId, query.From, query.To, query.Email, query.EntityType, query.Action, tableId, query.RecordNumber, page, pageSize), ct);
+            tenantId, appId, from, to, query.Email, query.EntityType, query.Action, tableId, query.RecordNumber, page, pageSize), ct);
         return (items, total, page, pageSize);
     }
 

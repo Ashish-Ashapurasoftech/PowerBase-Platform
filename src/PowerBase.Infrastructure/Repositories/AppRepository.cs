@@ -13,7 +13,7 @@ namespace PowerBase.Infrastructure.Repositories;
 
 public class AppRepository : TenantRepositoryBase, IAppRepository
 {
-    private const string SelectColumns = "Id, PublicId, OwnerId, OwnerName, Name, Description, Icon, Color, Status, Formatting, SecurityOptions, IsEncrypted, Branding, LayoutSettings, IsDeleted, CreatedOn, CreatedBy, ModifiedOn, ModifiedBy, DeletedOn, DeletedBy, RowVersion";
+    private const string SelectColumns = "Id, PublicId, OwnerId, OwnerName, Name, Description, Icon, Color, Status, Formatting, TimeZoneId, SecurityOptions, IsEncrypted, Branding, LayoutSettings, IsDeleted, CreatedOn, CreatedBy, ModifiedOn, ModifiedBy, DeletedOn, DeletedBy, RowVersion";
 
     private const string GetByPublicIdSql = $"""
         SELECT {SelectColumns}
@@ -118,7 +118,7 @@ public class AppRepository : TenantRepositoryBase, IAppRepository
 
     private const string ListAllByUserSql = """
         SELECT DISTINCT a.Id, a.PublicId, a.OwnerId, a.OwnerName, a.Name, a.Description, a.Icon, a.Color,
-               a.Status, a.Formatting, a.SecurityOptions, a.IsEncrypted, a.IsDeleted, a.CreatedOn, a.CreatedBy, a.ModifiedOn, a.ModifiedBy,
+               a.Status, a.Formatting, a.TimeZoneId, a.SecurityOptions, a.IsEncrypted, a.IsDeleted, a.CreatedOn, a.CreatedBy, a.ModifiedOn, a.ModifiedBy,
                a.DeletedOn, a.DeletedBy, a.RowVersion
         FROM meta.App a
         WHERE a.IsDeleted = 0
@@ -157,10 +157,15 @@ public class AppRepository : TenantRepositoryBase, IAppRepository
         WHERE Id = @appId AND IsDeleted = 0
         """;
 
+    private const string GetTimeZoneIdByIdSql = """
+        SELECT TimeZoneId FROM meta.App
+        WHERE Id = @appId AND IsDeleted = 0
+        """;
+
     private const string InsertSql = """
-        INSERT INTO meta.App (OwnerId, OwnerName, Name, Description, Icon, Color, Status, Formatting, SecurityOptions, IsEncrypted, IsDeleted, CreatedOn, CreatedBy)
+        INSERT INTO meta.App (OwnerId, OwnerName, Name, Description, Icon, Color, Status, Formatting, TimeZoneId, SecurityOptions, IsEncrypted, IsDeleted, CreatedOn, CreatedBy)
         OUTPUT INSERTED.PublicId, INSERTED.Id
-        VALUES (@ownerId, @ownerName, @name, @description, @icon, @color, @status, @formatting, @securityOptions, @isEncrypted, 0, SYSUTCDATETIME(), @createdBy)
+        VALUES (@ownerId, @ownerName, @name, @description, @icon, @color, @status, @formatting, @timeZoneId, @securityOptions, @isEncrypted, 0, SYSUTCDATETIME(), @createdBy)
         """;
 
     private const string SetDefaultRoleSql = """
@@ -199,6 +204,21 @@ public class AppRepository : TenantRepositoryBase, IAppRepository
           AND IsDeleted = 0
         """;
 
+    /// <summary>Sets the zone and keeps the Formatting JSON's Date.TimeZone in step with it, merging into the JSON that is there
+    /// (every other formatting setting is left alone, a missing or unreadable JSON starts a new one).</summary>
+    private const string UpdateTimeZoneSql = """
+        UPDATE meta.App
+        SET TimeZoneId = @timeZoneId,
+            Formatting = JSON_MODIFY(
+                CASE WHEN ISJSON(Formatting) = 1 THEN Formatting ELSE N'{}' END,
+                '$.Date',
+                JSON_MODIFY(COALESCE(JSON_QUERY(CASE WHEN ISJSON(Formatting) = 1 THEN Formatting END, '$.Date'), N'{}'), '$.TimeZone', @timeZoneId)),
+            ModifiedOn = SYSUTCDATETIME(),
+            ModifiedBy = @modifiedBy
+        WHERE PublicId = @publicId
+          AND IsDeleted = 0
+        """;
+
     private const string SoftDeleteSql = """
         UPDATE meta.App
         SET IsDeleted = 1,
@@ -223,14 +243,29 @@ public class AppRepository : TenantRepositoryBase, IAppRepository
     private const string AppsCacheGroup = MetadataCacheGroups.Apps;
 
     /// <summary>Drops the cached apps of this tenant. Called BEFORE each write below (see <see cref="IMetadataCache.Invalidate"/>).</summary>
-    private void AppsChanging(bool inTransaction = false) => _cache.Invalidate(QueryContext.TenantId, AppsCacheGroup, inTransaction);
+    /// <remarks>A write that knows its app says so: the cached report answers that read tables of other apps keep their keys (see
+    /// <see cref="CacheScope"/>). Without it (<c>default</c>: an app being created, or one that was not found) every cached answer of the
+    /// tenant leaves, as before.</remarks>
+    private void AppsChanging(CacheScope scope = default, bool inTransaction = false) =>
+        _cache.Invalidate(QueryContext.TenantId, AppsCacheGroup, scope, inTransaction);
+
+    private static CacheScope AppScope(long appId) => appId > 0 ? CacheScope.App(appId) : default;
+
+    /// <summary>The scope of a write to the app with this public id; no scope (an ordinary write) when there is no such app. Read BEFORE the
+    /// write drops the Ids group (a delete does).</summary>
+    private async Task<CacheScope> ScopeOfAsync(Guid publicId, CancellationToken ct)
+    {
+        try { return AppScope(await GetIdByPublicIdAsync(publicId, ct)); }
+        catch (NotFoundException) { return default; }
+    }
 
     public async Task<App> GetByPublicIdAsync(Guid publicId, CancellationToken ct = default)
     {
-        await using var connection = await ConnectionFactory.CreateAsync(ct);
-        var app = await connection.QuerySingleOrDefaultAsync<App>(
-            new CommandDefinition(GetByPublicIdSql, new { publicId }, cancellationToken: ct));
-        return app ?? throw new NotFoundException("App", publicId);
+        // Public id → id (Ids group, a delete drops it), then the cached app by id (Apps group): the same columns and filters as
+        // GetByPublicIdSql. Unknown or deleted apps throw from either step and are never cached.
+        var id = await GetIdByPublicIdAsync(publicId, ct);
+        try { return await GetByIdAsync(id, ct); }
+        catch (NotFoundException) { throw new NotFoundException("App", publicId); }
     }
 
     public async Task<App> GetByIdAsync(long id, CancellationToken ct = default)
@@ -296,6 +331,13 @@ public class AppRepository : TenantRepositoryBase, IAppRepository
         return publicId ?? throw new NotFoundException("App", appId);
     }
 
+    public async Task<string?> GetTimeZoneIdByIdAsync(long appId, CancellationToken ct = default)
+    {
+        await using var connection = await ConnectionFactory.CreateAsync(ct);
+        return await connection.ExecuteScalarAsync<string?>(
+            new CommandDefinition(GetTimeZoneIdByIdSql, new { appId }, cancellationToken: ct));
+    }
+
     public async Task<Guid?> FindPublicIdByQbAppIdAsync(string qbAppId, CancellationToken ct = default)
     {
         await using var connection = await ConnectionFactory.CreateAsync(ct);
@@ -306,7 +348,7 @@ public class AppRepository : TenantRepositoryBase, IAppRepository
 
     public async Task<(Guid PublicId, long Id)> CreateAsync(App app, System.Data.IDbTransaction? transaction = null, CancellationToken ct = default)
     {
-        AppsChanging(transaction is not null);
+        AppsChanging(inTransaction: transaction is not null);
         var parameters = new
         {
             ownerId = app.OwnerId,
@@ -317,6 +359,7 @@ public class AppRepository : TenantRepositoryBase, IAppRepository
             color = app.Color,
             status = app.Status,
             formatting = app.Formatting,
+            timeZoneId = string.IsNullOrWhiteSpace(app.TimeZoneId) ? AppTimeZone.DefaultId : app.TimeZoneId,
             securityOptions = app.SecurityOptions,
             isEncrypted = app.IsEncrypted,
             createdBy = QueryContext.UserId,
@@ -402,7 +445,7 @@ public class AppRepository : TenantRepositoryBase, IAppRepository
 
     public async Task SetDefaultRoleAsync(long appId, long roleId, System.Data.IDbTransaction? transaction = null, CancellationToken ct = default)
     {
-        AppsChanging(transaction is not null);
+        AppsChanging(AppScope(appId), transaction is not null);
         var parameters = new { appId, roleId };
         if (transaction is not null)
         {
@@ -422,7 +465,7 @@ public class AppRepository : TenantRepositoryBase, IAppRepository
 
     public async Task<int> UpdateAsync(Guid publicId, string name, string? description, string? icon, string? color, string? formatting, string? securityOptions, bool isEncrypted, CancellationToken ct = default)
     {
-        AppsChanging();
+        AppsChanging(await ScopeOfAsync(publicId, ct));
         await using var connection = await ConnectionFactory.CreateAsync(ct);
         return await connection.ExecuteAsync(
             new CommandDefinition(UpdateSql, new
@@ -434,7 +477,7 @@ public class AppRepository : TenantRepositoryBase, IAppRepository
 
     public async Task<int> UpdateBrandingAsync(Guid publicId, string? branding, string? layoutSettings, CancellationToken ct = default)
     {
-        AppsChanging();
+        AppsChanging(await ScopeOfAsync(publicId, ct));
         await using var connection = await ConnectionFactory.CreateAsync(ct);
         return await connection.ExecuteAsync(
             new CommandDefinition(UpdateBrandingSql, new
@@ -442,6 +485,14 @@ public class AppRepository : TenantRepositoryBase, IAppRepository
                 publicId, branding, layoutSettings,
                 modifiedBy = QueryContext.UserId,
             }, cancellationToken: ct));
+    }
+
+    public async Task<int> UpdateTimeZoneAsync(Guid publicId, string timeZoneId, CancellationToken ct = default)
+    {
+        AppsChanging(await ScopeOfAsync(publicId, ct));
+        await using var connection = await ConnectionFactory.CreateAsync(ct);
+        return await connection.ExecuteAsync(
+            new CommandDefinition(UpdateTimeZoneSql, new { publicId, timeZoneId, modifiedBy = QueryContext.UserId }, cancellationToken: ct));
     }
 
     public async Task<long> GetDatabaseSizeBytesAsync(CancellationToken ct = default)
@@ -473,8 +524,9 @@ public class AppRepository : TenantRepositoryBase, IAppRepository
 
     public async Task DeleteAsync(Guid publicId, CancellationToken ct = default)
     {
+        var scope = await ScopeOfAsync(publicId, ct);   // before the Ids group is dropped
         _cache.Invalidate(QueryContext.TenantId, MetadataCacheGroups.Ids);
-        AppsChanging();
+        AppsChanging(scope);
         await using var connection = await ConnectionFactory.CreateAsync(ct);
         var affected = await connection.ExecuteAsync(
             new CommandDefinition(SoftDeleteSql, new { publicId, modifiedBy = QueryContext.UserId }, cancellationToken: ct));
@@ -513,6 +565,9 @@ public class AppRepository : TenantRepositoryBase, IAppRepository
               WHERE Id = @TableId AND AppId = @appId
               """;
 
+        AppsChanging(AppScope(appId));
+        // QB table ids are on the cached tables
+        _cache.Invalidate(QueryContext.TenantId, MetadataCacheGroups.Tables, CacheScope.Tables(tables.Select(t => t.TableId).Where(id => id > 0).ToArray()));
         await using var connection = await ConnectionFactory.CreateAsync(ct);
         await connection.ExecuteAsync(new CommandDefinition(appSql, new { appId, qbAppId, qbAppLogicalId }, cancellationToken: ct));
         foreach (var t in tables)
