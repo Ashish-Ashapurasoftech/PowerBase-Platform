@@ -1,4 +1,5 @@
 using PowerBase.Application.Common.Interfaces;
+using PowerBase.Application.Fields.TypeConversion;
 using PowerBase.Application.Formulas;
 using PowerBase.Domain.Entities;
 
@@ -10,7 +11,9 @@ namespace PowerBase.Application.Relationships;
 /// (<see cref="FieldValueTypes.ForNewReference"/>); when that key changes — the parent's Set Key, the relationship's
 /// Display Key, or the key field's own type (Number → Currency) — its saved type would go stale ("Number (Reference)"
 /// while it now shows Department Name), so it is saved again here. A Reference converted from an existing child field
-/// keeps that field's own type (<see cref="FieldValueTypes.ForConvertedReference"/>) and is left alone.
+/// keeps that field's own type (<see cref="FieldValueTypes.ForConvertedReference"/>) and is left alone. A type the user
+/// picked with Change Type is kept too, while it still fits the new key (<see cref="ReferenceTypeFit"/>): only a saved
+/// type that no longer fits is replaced by the key's type.
 /// </summary>
 public static class ReferenceResultTypeRefresher
 {
@@ -51,6 +54,8 @@ public static class ReferenceResultTypeRefresher
 
             var settings = FormulaTypeMap.ParseReferenceSettings(reference.Settings);
             if (settings is null || string.Equals(settings.ResultTypeCode, wanted, StringComparison.Ordinal)) continue;
+            // A type the user chose (Change Type can relabel a Reference to any type that fits the key) is kept while it still fits.
+            if (settings.ResultTypeCode is not null && ReferenceTypeFit.Fits(wanted, settings.ResultTypeCode)) continue;
 
             settings.ResultTypeCode = wanted;
             await fieldRepo.UpdateSettingsAsync(reference.Id, RelationshipFieldFactory.Serialize(settings), ct);

@@ -195,6 +195,28 @@ public class RecordsController : ControllerBase
         [FromServices] FileReservationService fileReservationService, CancellationToken ct)
         => Ok(new ApiResponse<string>(await fileReservationService.RestoreRevisionAsync(tableId, id, fid, request.Path, ct)));
 
+    /// <summary>Downloads one version of a record's file attachment by Record ID# — what a Quickbase-style attachment link
+    /// (<c>URLRoot() &amp; "up/" &amp; Dbid() &amp; "/a/r" &amp; [Record ID#] &amp; "/e26/v0"</c>) opens. Version 0 is the current file,
+    /// N the file's revision N. The caller's role decides whether the record and field are visible.</summary>
+    [HttpGet("tables/{tableId:guid}/records/by-rid/{rid:long}/files/{fid:long}/versions/{version:int}/download")]
+    // Signed in first (a session, or the link's ?usertoken= sent as a user token): with nobody signed in — a wrong or
+    // deleted token included — this answers 401 instead of failing on the missing workspace.
+    [RequireAuth(Order = -1)]
+    [RequireAppMember(AppAccessResolver.ByTableId)]
+    [ProducesResponseType(StatusCodes.Status200OK)]
+    [ProducesResponseType(StatusCodes.Status401Unauthorized)]
+    [ProducesResponseType(StatusCodes.Status403Forbidden)]
+    [ProducesResponseType(StatusCodes.Status404NotFound)]
+    public async Task<IActionResult> DownloadRecordFile(Guid tableId, long rid, long fid, int version,
+        [FromServices] RecordFileDownloadService downloads, CancellationToken ct)
+    {
+        var file = await downloads.OpenAsync(tableId, rid, fid, version, ct);
+        // An uploaded file is never a page of PowerBase: no type sniffing, and sandboxed if a browser shows it anyway.
+        Response.Headers["X-Content-Type-Options"] = "nosniff";
+        Response.Headers["Content-Security-Policy"] = "sandbox";
+        return File(file.Content, "application/octet-stream", file.FileName, enableRangeProcessing: true);
+    }
+
     /// <summary>Pre-flight for an Action Button click: returns 204 if the button is currently
     /// usable, or the same error invoke would give (e.g. 410 when Link Expiration has passed).
     /// Writes nothing — lets the client avoid opening a capture dialog for an expired button.</summary>

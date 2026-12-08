@@ -210,7 +210,7 @@ public class BulkCreateFieldsCommandHandler
                 HelpText = NullIfBlank(item.HelpText),
                 IsAuditable = item.IsAuditable,
                 IsEncrypted = item.IsEncrypted && !PowerBase.Domain.Constants.PhysicalNaming.IsEncryptionExemptTypeCode(fieldType.Code),
-                IsAutoFill = FieldAutoFillCapability.IsSupported(fieldType.Code),
+                IsAutoFill = FieldAutoFillCapability.IsOnByDefault(fieldType.Code),
             };
 
             var (id, publicId) = await _fieldRepo.CreateAsync(field, ct);

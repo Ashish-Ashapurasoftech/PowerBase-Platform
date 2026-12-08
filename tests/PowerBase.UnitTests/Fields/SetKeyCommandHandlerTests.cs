@@ -94,6 +94,22 @@ public class SetKeyCommandHandlerTests
     }
 
     [Fact]
+    public async Task Accepts_a_user_field_as_the_key()
+    {
+        var user = Candidate();
+        user.TypeCode = "User";
+        var table = Setup(currentKeyFieldId: null, fields: user);
+        _recordRepo.HasDuplicatesAsync(table, user, Arg.Any<CancellationToken>()).Returns(false);
+        _recordRepo.HasNullsAsync(table, user, Arg.Any<CancellationToken>()).Returns(false);
+
+        var act = () => Sut().HandleAsync(new SetKeyCommand(table.PublicId, user.Fid));
+
+        await act.Should().NotThrowAsync();
+        await _tableRepo.Received(1).SetKeyFieldAsync(table.Id, user.Id, Arg.Any<CancellationToken>());
+        await _schemaEngine.Received(1).SetUniqueAsync(table, user, true, Arg.Any<CancellationToken>());
+    }
+
+    [Fact]
     public async Task Rejects_a_field_with_duplicate_values()
     {
         var code = Candidate();

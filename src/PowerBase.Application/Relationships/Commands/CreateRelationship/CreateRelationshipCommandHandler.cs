@@ -593,7 +593,7 @@ public class CreateRelationshipCommandHandler
         var recordIdField = parentFields.FirstOrDefault(f => f.Fid == 3);
         var recordIdLabel = string.IsNullOrWhiteSpace(recordIdField?.Label) ? recordIdField?.Name ?? "Record ID#" : recordIdField.Label;
         var recordId = $"[{FieldIdReference.Prefix}3{FieldIdReference.SnapshotSeparator}{recordIdLabel}]";
-        return $"If(IsNull({recordId}), \"\", URLRoot() & \"/app/\" & AppID() & \"/tables/{child.PublicId}/records/new?prefill_{referenceFid}=\" & ToText({recordId}))";
+        return $"If(IsNull({recordId}), \"\", URLRoot() & \"app/\" & AppID() & \"/tables/{child.PublicId}/records/new?prefill_{referenceFid}=\" & ToText({recordId}))";
     }
 
     private static string Serialize(object settings) => JsonSerializer.Serialize(settings, JsonOpts);

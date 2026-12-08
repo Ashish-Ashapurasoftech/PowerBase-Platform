@@ -70,31 +70,63 @@ public class FieldTypeConversionMatrixRelationshipTests
         FieldTypeConversionMatrix.GetAllowedTargets("Lookup", constraints).Should().BeEmpty();
     }
 
+    private static FieldConversionConstraints RefKey(string k) =>
+        new FieldConversionConstraints(false, false, false) with { Role = RelationshipRole.Reference, ReferenceKeyTypeCode = k };
+
     [Fact]
-    public void Reference_OffersOnlyItsKeysFormula()
+    public void Reference_NumberKey_RegularFittingTarget_IsRetype()
     {
-        var targets = FieldTypeConversionMatrix.GetAllowedTargets("Reference", Role(RelationshipRole.Reference, keyType: "Number"));
-        targets.Select(t => t.TargetTypeCode).Should().Equal("Formula_Number");
-        targets[0].Kind.Should().Be(ConversionKind.ReferenceToFormula);
-        targets[0].Loss.Should().Be(DataLossLevel.None);
+        var c = FieldTypeConversionMatrix.Check("Reference", "Currency", RefKey("Number"));
+        c.IsAllowed.Should().BeTrue();
+        c.Kind.Should().Be(ConversionKind.ReferenceRetype);
+        c.Loss.Should().Be(DataLossLevel.None);
     }
 
-    [Theory]
-    [InlineData("Text", "Formula_Text")]
-    [InlineData("Email", "Formula_Text")]
-    [InlineData("Currency", "Formula_Number")]
-    [InlineData("RecordId", "Formula_Number")]
-    [InlineData("Date", "Formula_Date,Formula_DateTime")]
-    public void ReferenceFormulaTargets_FollowTheKey(string key, string expectedCsv) =>
-        FieldTypeConversionMatrix.ReferenceFormulaTargets(key).Should().Equal(expectedCsv.Split(','));
+    [Fact]
+    public void Reference_NumberKey_FormulaNumber_IsReferenceToFormula()
+    {
+        var c = FieldTypeConversionMatrix.Check("Reference", "Formula_Number", RefKey("Number"));
+        c.IsAllowed.Should().BeTrue();
+        c.Kind.Should().Be(ConversionKind.ReferenceToFormula);
+        c.Loss.Should().Be(DataLossLevel.None);
+    }
 
     [Fact]
-    public void Reference_ToRegularType_IsBlocked()
+    public void Reference_DateKey_Number_IsBlockedAsNotFitting()
     {
-        var c = FieldTypeConversionMatrix.Check("Reference", "Text", Role(RelationshipRole.Reference, keyType: "Number"));
+        var c = FieldTypeConversionMatrix.Check("Reference", "Number", RefKey("Date"));
         c.IsAllowed.Should().BeFalse();
-        c.BlockedReason.Should().Be("A reference can only become a formula that returns its parent's key.");
+        c.BlockedReason.Should().Be("This type doesn't fit the parent's key (Date), so records would stop linking. This isn't available yet.");
     }
+
+    [Fact]
+    public void Reference_ReportLink_IsBlocked() =>
+        FieldTypeConversionMatrix.Check("Reference", "ReportLink", RefKey("Number")).BlockedReason
+            .Should().Be("A relationship's reference field can't become a Report Link. Delete the relationship first.");
+
+    [Fact]
+    public void Reference_MultiSelect_IsBlocked() =>
+        FieldTypeConversionMatrix.Check("Reference", "MultiSelect", RefKey("Text")).BlockedReason
+            .Should().StartWith("A relationship's reference field can't become Multi-select Text");
+
+    [Fact]
+    public void Reference_AllTargets_AreListed()
+    {
+        var targets = FieldTypeConversionMatrix.SupportedScalarTypes
+            .Concat(FieldTypeConversionMatrix.SupportedFormulaTypes)
+            .Append("ReportLink");
+        foreach (var key in new[] { "Number", "Date", "Text" })
+            foreach (var target in targets)
+            {
+                var c = FieldTypeConversionMatrix.Check("Reference", target, RefKey(key));
+                (c.IsAllowed ? c.Kind != null : !string.IsNullOrEmpty(c.BlockedReason)).Should().BeTrue($"{key} -> {target}");
+            }
+    }
+
+    [Fact]
+    public void Reference_NumberKey_AllowedTargets_AreTheFittingOnes() =>
+        FieldTypeConversionMatrix.GetAllowedTargets("Reference", RefKey("Number")).Select(t => t.TargetTypeCode)
+            .Should().BeEquivalentTo("Number", "Currency", "Percent", "Rating", "Formula_Number");
 
     [Theory]
     [InlineData(RelationshipRole.Lookup)]

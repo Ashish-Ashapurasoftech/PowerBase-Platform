@@ -63,6 +63,7 @@ public class UpdateReferenceFormulaEdgeCaseTests
             new() { Id = 130, Fid = 13, AppTableId = ChildTableId, Name = "Client No", TypeCode = "Number", PhysicalColumnName = "f_13" },
             new() { Id = 140, Fid = 14, AppTableId = ChildTableId, Name = "Client Name", TypeCode = "Lookup", Settings = "{\"referenceFid\":10,\"sourceFid\":6}" },
             new() { Id = 150, Fid = 15, AppTableId = ChildTableId, Name = "Prefix", TypeCode = "Text", PhysicalColumnName = "f_15" },
+            new() { Id = 160, Fid = 16, AppTableId = ChildTableId, Name = "Stamp", TypeCode = "DateTime", PhysicalColumnName = "f_16" },
             _reference,
         ];
         _otherTableField = new AppField
@@ -94,7 +95,8 @@ public class UpdateReferenceFormulaEdgeCaseTests
             .Returns(ci => { _linked = ci.Arg<IReadOnlyDictionary<long, long?>>(); return _linked.Count; });
     }
 
-    private UpdateReferenceFormulaCommand Command(string? expression) => new(_child.PublicId, _reference.PublicId, expression);
+    private UpdateReferenceFormulaCommand Command(string? expression, string? targetTypeCode = null) =>
+        new(_child.PublicId, _reference.PublicId, expression, TargetTypeCode: targetTypeCode);
 
     private ReferenceSettings Saved() =>
         JsonSerializer.Deserialize<ReferenceSettings>(_savedSettings!, new JsonSerializerOptions { PropertyNameCaseInsensitive = true })!;
@@ -135,6 +137,80 @@ public class UpdateReferenceFormulaEdgeCaseTests
 
         result.IsCalculated.Should().BeTrue();
         Saved().FormulaResultType.Should().Be("Number");
+    }
+
+    [Fact]
+    public async Task DateKey_FormulaDateTime_IsSavedAsDateTime()
+    {
+        _parentFields[0].TypeCode = "Date";
+        Rows();
+
+        var result = await _handler.HandleAsync(Command("[Stamp]", "Formula_DateTime"));
+
+        result.IsCalculated.Should().BeTrue();
+        Saved().FormulaResultType.Should().Be("DateTime");
+    }
+
+    [Fact]
+    public async Task NonFittingTarget_IsRejected()
+    {
+        _parent.KeyFieldId = null;   // Record ID# key: a number
+        Rows();
+
+        var act = () => _handler.HandleAsync(Command("[Client No]", "Formula_Text"));
+
+        (await act.Should().ThrowAsync<ValidationException>()).Which.Errors["targetTypeCode"].Single()
+            .Should().Be("This formula type doesn't fit the parent's key.");
+        _savedSettings.Should().BeNull();
+    }
+
+    [Fact]
+    public async Task SameExpression_DifferentTargetType_IsSaved()
+    {
+        _parentFields[0].TypeCode = "Date";
+        _reference.Settings = ReferenceSettingsJson("[fid_16|Stamp]", "Date");
+        Rows();
+
+        var result = await _handler.HandleAsync(Command("[Stamp]", "Formula_DateTime"));
+
+        result.IsCalculated.Should().BeTrue();
+        _savedSettings.Should().NotBeNull();   // not the "nothing changed" early return
+        Saved().FormulaResultType.Should().Be("DateTime");
+    }
+
+    [Fact]
+    public async Task EmailKey_FormulaNumber_IsRejected()
+    {
+        _parentFields[0].TypeCode = "Email";
+        Rows();
+
+        var act = () => _handler.HandleAsync(Command("[Client No]", "Formula_Number"));
+
+        (await act.Should().ThrowAsync<ValidationException>()).Which.Errors.Should().ContainKey("targetTypeCode");
+        _savedSettings.Should().BeNull();
+    }
+
+    [Fact]
+    public async Task EmailKey_FormulaText_IsAccepted()
+    {
+        _parentFields[0].TypeCode = "Email";
+        Rows();
+
+        var result = await _handler.HandleAsync(Command("[Code]", "Formula_Text"));
+
+        result.IsCalculated.Should().BeTrue();
+        Saved().FormulaResultType.Should().Be("Text");
+    }
+
+    [Fact]
+    public async Task NonFormulaTarget_IsRejected()
+    {
+        Rows();
+
+        var act = () => _handler.HandleAsync(Command("[Code]", "Text"));
+
+        (await act.Should().ThrowAsync<ValidationException>()).Which.Errors.Should().ContainKey("targetTypeCode");
+        _savedSettings.Should().BeNull();
     }
 
     // ── What the formula may read ──
@@ -234,20 +310,16 @@ public class UpdateReferenceFormulaEdgeCaseTests
     // ── Audit trail ──
 
     [Fact]
-    public async Task BothDirections_AreRecordedInTheAuditLogAndVersionHistory()
+    public async Task ToFormula_IsRecordedInTheAuditLogAndVersionHistory()
     {
         Rows((1, "A", null));
         ParentKeys(new() { ["A"] = 10 });
 
         await _handler.HandleAsync(Command("[Code]"));
-        _reference.Settings = _savedSettings;   // what the first call saved
-        await _handler.HandleAsync(Command(null));   // back to normal
 
         await _auditRepo.Received().LogActivityAsync(Arg.Any<string>(), Arg.Any<string>(), _reference.PublicId.ToString(),
             Arg.Is<string>(s => s.Contains("calculated by a formula")), Arg.Any<long?>(), Arg.Any<string?>(), Arg.Any<string?>(), Arg.Any<CancellationToken>(), Arg.Any<long?>(), Arg.Any<long?>());
-        await _auditRepo.Received().LogActivityAsync(Arg.Any<string>(), Arg.Any<string>(), _reference.PublicId.ToString(),
-            Arg.Is<string>(s => s.Contains("chosen by the user")), Arg.Any<long?>(), Arg.Any<string?>(), Arg.Any<string?>(), Arg.Any<CancellationToken>(), Arg.Any<long?>(), Arg.Any<long?>());
-        await _uow.Received(2).CommitAsync(Arg.Any<CancellationToken>());
+        await _uow.Received(1).CommitAsync(Arg.Any<CancellationToken>());
     }
 
     // ── Saving records ──

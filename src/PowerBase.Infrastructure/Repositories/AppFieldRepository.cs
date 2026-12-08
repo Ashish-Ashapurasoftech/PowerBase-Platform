@@ -149,7 +149,11 @@ public class AppFieldRepository : TenantRepositoryBase, IAppFieldRepository
                af.IsUnique, af.IsSystem, af.IsAutoFill, af.SnapshotSourceFid, af.SnapshotEditable, af.IsSharedValues, af.Fid, af.CreatedOn,
                -- The type a Reference / Lookup / Summary is shown as (its settings' resultTypeCode, see RelationshipTypeLabel).
                CASE WHEN ft.Code IN ('Reference', 'Lookup', 'Summary') AND ISJSON(af.Settings) = 1
-                    THEN JSON_VALUE(af.Settings, '$.resultTypeCode') END AS ResultTypeCode
+                    THEN JSON_VALUE(af.Settings, '$.resultTypeCode') END AS ResultTypeCode,
+               -- A calculated Reference's formula type (RelationshipTypeLabel.CalculatedResultType is the C# twin of this rule).
+               CASE WHEN ft.Code = 'Reference' AND ISJSON(af.Settings) = 1
+                         AND NULLIF(LTRIM(RTRIM(JSON_VALUE(af.Settings, '$.formulaExpression'))), '') IS NOT NULL
+                    THEN JSON_VALUE(af.Settings, '$.formulaResultType') END AS CalculatedResultType
         FROM meta.AppField af
         JOIN core.FieldType ft ON ft.Id = af.FieldTypeId
         WHERE af.AppTableId = @tableId
@@ -168,7 +172,11 @@ public class AppFieldRepository : TenantRepositoryBase, IAppFieldRepository
                af.IsUnique, af.IsSystem, af.IsAutoFill, af.SnapshotSourceFid, af.SnapshotEditable, af.IsSharedValues, af.Fid, af.CreatedOn,
                -- The type a Reference / Lookup / Summary is shown as (its settings' resultTypeCode, see RelationshipTypeLabel).
                CASE WHEN ft.Code IN ('Reference', 'Lookup', 'Summary') AND ISJSON(af.Settings) = 1
-                    THEN JSON_VALUE(af.Settings, '$.resultTypeCode') END AS ResultTypeCode
+                    THEN JSON_VALUE(af.Settings, '$.resultTypeCode') END AS ResultTypeCode,
+               -- A calculated Reference's formula type (RelationshipTypeLabel.CalculatedResultType is the C# twin of this rule).
+               CASE WHEN ft.Code = 'Reference' AND ISJSON(af.Settings) = 1
+                         AND NULLIF(LTRIM(RTRIM(JSON_VALUE(af.Settings, '$.formulaExpression'))), '') IS NOT NULL
+                    THEN JSON_VALUE(af.Settings, '$.formulaResultType') END AS CalculatedResultType
         FROM meta.AppField af
         JOIN core.FieldType ft ON ft.Id = af.FieldTypeId
         WHERE af.AppTableId = @tableId

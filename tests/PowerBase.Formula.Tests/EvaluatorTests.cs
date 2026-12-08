@@ -192,8 +192,18 @@ public class EvaluatorTests
         var opt = new EvaluationOptions { AppId = "42", TableId = "abc-guid", UrlRoot = "https://app.example.com" };
         FormulaEval.Const("AppID()", opt).AsText().Should().Be("42");
         FormulaEval.Const("Dbid()", opt).AsText().Should().Be("abc-guid");
-        FormulaEval.Const("URLRoot()", opt).AsText().Should().Be("https://app.example.com");
-        FormulaEval.Const("URLRoot() & \"/r/\" & Dbid()", opt).AsText().Should().Be("https://app.example.com/r/abc-guid");
+        FormulaEval.Const("URLRoot()", opt).AsText().Should().Be("https://app.example.com/");
+        FormulaEval.Const("URLRoot() & \"r/\" & Dbid()", opt).AsText().Should().Be("https://app.example.com/r/abc-guid");
+    }
+
+    [Theory]
+    [InlineData("https://pb.example")]
+    [InlineData("https://pb.example/")]
+    public void URLRoot_ends_with_one_slash_so_a_Quickbase_attachment_link_is_well_formed(string root)
+    {
+        var opt = new EvaluationOptions { UrlRoot = root, TableId = "7c6bc968" };
+        FormulaEval.Const("URLRoot() & \"up/\" & Dbid() & \"/a/r\" & ToText(1) & \"/e26/v0\"", opt).AsText()
+            .Should().Be("https://pb.example/up/7c6bc968/a/r1/e26/v0");
     }
 
     [Fact]

@@ -12,6 +12,9 @@ public class AppFieldListItemDto
     public string TypeCode { get; set; } = string.Empty;
     /// <summary>Reference, Lookup and Summary only: their settings' resultTypeCode (see RelationshipTypeLabel).</summary>
     public string? ResultTypeCode { get; set; }
+    /// <summary>A Reference calculated by a formula only: the formula's result type (Number, Text, Date, DateTime), for the
+    /// "Formula - Numeric (Reference)" label. Display only; null for every other field.</summary>
+    public string? CalculatedResultType { get; set; }
     public bool IsRequired { get; set; }
     public bool IsSearchable { get; set; }
     public bool IsSortable { get; set; }

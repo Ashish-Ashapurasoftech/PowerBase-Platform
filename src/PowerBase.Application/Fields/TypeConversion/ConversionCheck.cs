@@ -19,6 +19,8 @@ public enum ConversionKind
     ComputedToFormula,
     /// <summary>A Reference becomes a formula returning its parent's key; the relationship is kept.</summary>
     ReferenceToFormula,
+    /// <summary>A Reference becomes another regular type that fits its parent's key; the relationship is kept and only the field's type label changes.</summary>
+    ReferenceRetype,
     /// <summary>Any field becomes a Report Link: it has no column, so stored values are discarded and the link's settings come from the request.</summary>
     ToReportLink,
 }

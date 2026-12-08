@@ -37,4 +37,13 @@ public class RelationshipTypeLabelTests
         RelationshipTypeLabel.Of(Field(typeCode, settings)).Should().Be(typeCode);
         RelationshipTypeLabel.ValueType(typeCode, settings).Should().BeNull();
     }
+
+    [Theory]
+    [InlineData("Reference", """{"relationshipId":4,"resultTypeCode":"Number","formulaExpression":"[fid_11|Code]","formulaResultType":"Number"}""", "Number")]
+    [InlineData("Reference", """{"relationshipId":4,"formulaExpression":"  ","formulaResultType":"Number"}""", null)]   // no formula
+    [InlineData("Reference", """{"relationshipId":4,"resultTypeCode":"Number"}""", null)]                                // a normal Reference
+    [InlineData("Lookup", """{"formulaExpression":"[x]","formulaResultType":"Number"}""", null)]                         // not a Reference
+    [InlineData("Reference", null, null)]
+    public void CalculatedResultType_IsTheFormulaTypeOfACalculatedReferenceOnly(string typeCode, string? settings, string? expected) =>
+        RelationshipTypeLabel.CalculatedResultType(typeCode, settings).Should().Be(expected);
 }
