@@ -5,7 +5,7 @@ name: C - Build and deploy API to c-powerbaseapi-wus2
 on:
   push:
     branches:
-    - feature/PB-stored-computed-columns
+    - develop
     paths:
     - 'src/**'
     - '.github/workflows/c-powerbase-api.yml'

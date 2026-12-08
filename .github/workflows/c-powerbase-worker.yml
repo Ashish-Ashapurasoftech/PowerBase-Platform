@@ -8,7 +8,7 @@ name: C - Build and deploy ComputeWorker to c-powerbase-compute
 on:
   push:
     branches:
-    - feature/PB-stored-computed-columns
+    - develop
     paths:
     - 'src/**'
     - '.github/workflows/c-powerbase-worker.yml'
