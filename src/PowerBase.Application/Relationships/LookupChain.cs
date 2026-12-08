@@ -65,7 +65,7 @@ public static class LookupChain
             });
         var resultTypeCode = !string.IsNullOrWhiteSpace(sourceSubField)
             ? "Text"
-            : FieldValueTypes.Of(source) ?? (underlying is null ? null : FieldValueTypes.Of(underlying));
+            : FieldValueTypes.OfLookupSource(source) ?? (underlying is null ? null : FieldValueTypes.OfLookupSource(underlying));
         return (typeCode, resultTypeCode);
     }
 

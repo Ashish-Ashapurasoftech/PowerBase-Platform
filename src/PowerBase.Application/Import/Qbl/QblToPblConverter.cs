@@ -291,7 +291,10 @@ public static class QblToPblConverter
         foreach (var rel in relationships)
         {
             if (relFieldsPerTable.TryGetValue(rel.ChildTableRef, out var ownFields) && ownFields.References.TryGetValue(rel.LogicalRef, out var ownReference))
+            {
                 rel.ReferenceFieldDescription = ownReference.Description;
+                rel.ReferenceFieldDefaultValue = ownReference.DefaultValue;
+            }
             if (!relFieldsPerTable.TryGetValue(rel.ChildTableRef, out var childFields)
                 || !childFields.References.TryGetValue(rel.LogicalRef, out var referenceInfo)
                 || referenceInfo.FilterFieldRef is null || referenceInfo.MatchFieldRef is null)
@@ -474,6 +477,7 @@ public static class QblToPblConverter
 
         // Pass D.
         var roles = new List<PblRole>();
+        var convertedTableRefs = tables.Select(t => t.LogicalRef).ToList();
         foreach (var (roleRef, roleNode) in appNode.ChildMap("Roles"))
         {
             roles.Add(new PblRole
@@ -486,6 +490,7 @@ public static class QblToPblConverter
                 EditApp = roleNode.PropertyBool("EditApp"),
                 DisableAccess = roleNode.PropertyBool("DisableAccess"),
                 RestrictAccessToNewTables = roleNode.PropertyBool("RestrictAccessToNewTablesForThisRole"),
+                Ui = QblRoleUiMapper.Map(roleNode, convertedTableRefs),
             });
 
             foreach (var message in QblUnmappedSettings.ForRole(roleNode))
@@ -1200,7 +1205,12 @@ public static class QblToPblConverter
         string Kind, string FieldRef, string Name, string? Label, int? SourceId, string? Description, string? HelpText,
         string QblType, string PlaceholderType, string Definition, string MetadataJson);
 
-    private sealed record ReferenceFieldInfo(string FieldRef, string Name, string? Label, bool IsRequired, int? SourceId = null, string? FilterFieldRef = null, string? MatchFieldRef = null, string? Description = null, bool LinkToParent = false, PblFieldFlags? Flags = null, string? ProxyFieldRef = null);
+    private sealed record ReferenceFieldInfo(string FieldRef, string Name, string? Label, bool IsRequired, int? SourceId = null, string? FilterFieldRef = null, string? MatchFieldRef = null, string? Description = null, bool LinkToParent = false, PblFieldFlags? Flags = null, string? ProxyFieldRef = null, string? DefaultValue = null);
+    /// <summary>A Reference field's Quickbase default (the parent record's key a new child record starts linked to, e.g. "1"); "None" and blank =
+    /// no default.</summary>
+    private static string? ReferenceDefault(string? raw) =>
+        string.IsNullOrWhiteSpace(raw) || string.Equals(raw.Trim(), "None", StringComparison.OrdinalIgnoreCase) ? null : raw.Trim();
+
     private sealed record LookupFieldInfo(string FieldRef, string Name, string? Label, string? TargetFieldRef, int? SourceId = null, string? Description = null, bool LinkToParent = false, PblFieldFlags? Flags = null);
     private sealed record SummaryFieldInfo(string FieldRef, string Name, string? Label, string Function, string? TargetFieldRef, string? Query = null, int? SourceId = null, string? Description = null, PblFieldFlags? Flags = null);
 
@@ -1263,7 +1273,7 @@ public static class QblToPblConverter
                 }
                 // Quickbase's "Proxy field" of this reference: the child field that stands in for it on forms and reports.
                 var proxyFieldRef = NestedRef(fieldNode, "Reference", "Proxy")?["Field"];
-                collector.References[relRef] = new ReferenceFieldInfo(fieldRef, name, NullIfBlank(label), fieldNode.PropertyBool("IsRequired"), fieldNode.SourceId, filterFieldRef, matchFieldRef, NullIfBlank(ResolveScalar(fieldNode, "Comments")), NestedBool(fieldNode, "Reference", "DisplayAsLinkToParent"), FlagsOf(fieldNode), proxyFieldRef);
+                collector.References[relRef] = new ReferenceFieldInfo(fieldRef, name, NullIfBlank(label), fieldNode.PropertyBool("IsRequired"), fieldNode.SourceId, filterFieldRef, matchFieldRef, NullIfBlank(ResolveScalar(fieldNode, "Comments")), NestedBool(fieldNode, "Reference", "DisplayAsLinkToParent"), FlagsOf(fieldNode), proxyFieldRef, ReferenceDefault(ResolveScalar(fieldNode, "DefaultValue")));
                 return;
             }
             case "QB::Field::Lookup":
@@ -2874,7 +2884,7 @@ public static class QblToPblConverter
     /// imported) and a <c>Resources</c> child holding the actual form nodes. Only
     /// <c>QB::FormV2</c> nodes are returned — the legacy <c>QB::Form</c> representation
     /// (confirmed to describe the same form, just older) is intentionally skipped.</summary>
-    /// <summary>The table's <c>Forms.Properties.RoleDefaults</c>: for Everyone and for each role, the form to edit and to add with. "Default" and
+    /// <summary>The table's <c>Forms.Properties.RoleDefaults</c>: for Everyone and for each role, the form to view, edit and add with. "Default" and
     /// "UseRoleSettings" are not choices and are left out.</summary>
     private static IEnumerable<PblFormRoleDefault> ConvertFormRoleDefaults(QblResourceNode tableNode, string tableRef)
     {
@@ -2889,13 +2899,15 @@ public static class QblToPblConverter
             string? FormRef(string key) => choice.GetValueOrDefault(key) is QblRef r && r["FormV2"] is { } formRef ? Qualify(tableRef, formRef) : null;
             var edit = FormRef("EditForm");
             var add = FormRef("AddForm");
-            if (edit is null && add is null) continue;
+            var view = FormRef("ViewForm");
+            if (edit is null && add is null && view is null) continue;
             yield return new PblFormRoleDefault
             {
                 TableRef = tableRef,
                 RoleRef = string.Equals(roleKey, "Everyone", StringComparison.Ordinal) ? null : roleKey,
                 EditFormRef = edit,
                 AddFormRef = add,
+                ViewFormRef = view,
             };
         }
     }
@@ -2964,6 +2976,8 @@ public static class QblToPblConverter
                 {
                     "Equals" or "Is" => "eq",
                     "IsTrue" => "eq",
+                    // "is false" (a checkbox not checked): = false, which the filter engine also matches on an empty checkbox.
+                    "IsFalse" => "eq",
                     "IsNot" or "NotEquals" => "ne",
                     "Contains" => "contains",
                     "DoesNotContain" => "notContains",
@@ -2979,7 +2993,7 @@ public static class QblToPblConverter
                     SourceColumnName = ResolveScalar(column, "Name") ?? columnRef,
                     SourceFid = column.SourceId,
                     Operator = mapped,
-                    Value = op == "IsTrue" ? "true" : value,
+                    Value = op == "IsTrue" ? "true" : op == "IsFalse" ? "false" : value,
                 });
             }
             connected.DataFilter = string.Join(connected.FilterLogic == "any" ? " or " : " and ", connected.FilterConditions.Select(c => $"{c.SourceColumnName} {c.Operator} {c.Value}"));
@@ -4004,6 +4018,8 @@ public static class QblToPblConverter
             // A Date & Time (a date-time field, formula or lookup) compared with a day is compared by its day, as Quickbase
             // does: ToDate([f]) against ToDate("…") — never as text, which orders "10/1" before "9/30".
             "DateTime" => "datetime",
+            // A time of day is compared as a time ("3:00 PM" is after "7:00 AM"), never as text, where "15:00:00" sorts before "7:00 AM".
+            "Time" => "time",
             "Text" or "TextMultiLine" or "RichText" or "SingleSelect" or "Email" or "Phone" or "Url" => "text",
             _ => "other",
         };
@@ -4019,6 +4035,11 @@ public static class QblToPblConverter
                 case "date" or "datetime":
                     return DateTime.TryParse(value, System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.None, out var d)
                         ? $"ToDate(\"{d:yyyy-MM-dd}\")"
+                        : null;
+                case "time":
+                    // Kept as Quickbase wrote it ("7:00 AM"); ToTimeOfDay reads AM/PM and 24-hour text alike.
+                    return DateTime.TryParseExact(value.Trim(), TimeLiteralFormats, System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.None, out _)
+                        ? $"ToTimeOfDay(\"{value.Trim()}\")"
                         : null;
                 default:
                     return $"\"{value}\"";
@@ -4444,6 +4465,15 @@ public static class QblToPblConverter
                 }
             }
             return messageAction;
+        }
+
+        // "Set field to another field's live value" where Quickbase lost that field (Value: !BadRef "Referenced field was deleted"):
+        // the action is broken in Quickbase and copies nothing. Read as a plain value it came out empty and became "Clear value",
+        // which wiped the target every time the rule ran.
+        if (isChangeValue && actionNode.Properties.TryGetValue("Value", out var rawLostValue) && rawLostValue is QblBadRef)
+        {
+            issues.Add(Warning("QBL_FORM_RULE_ACTION_VALUE_UNRESOLVABLE", $"Form rule '{ruleName}' action copies a field that was deleted in Quickbase; skipped.", ruleRef));
+            return null;
         }
 
         // "Set field to another field's live value" — PowerBase copies it at run time.

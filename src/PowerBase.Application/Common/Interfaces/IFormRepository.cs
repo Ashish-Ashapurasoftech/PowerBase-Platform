@@ -51,6 +51,6 @@ public interface IFormRepository
     Task SetQuickPeekDefaultAsync(Guid formPublicId, CancellationToken ct = default);
     /// <summary>The table's default Quick Peek form (IsQuickPeekDefault), or null if none.</summary>
     Task<Form?> GetQuickPeekFormAsync(Guid tablePublicId, CancellationToken ct = default);
-    Task<IReadOnlyList<(Guid? RolePublicId, Guid? EditFormPublicId, Guid? AddFormPublicId)>> GetRoleFormOverridesAsync(Guid tablePublicId, CancellationToken ct = default);
-    Task UpdateRoleFormOverridesAsync(Guid tablePublicId, IEnumerable<(Guid? RolePublicId, Guid? EditFormPublicId, Guid? AddFormPublicId)> overrides, CancellationToken ct = default);
+    Task<IReadOnlyList<(Guid? RolePublicId, Guid? EditFormPublicId, Guid? AddFormPublicId, Guid? ViewFormPublicId)>> GetRoleFormOverridesAsync(Guid tablePublicId, CancellationToken ct = default);
+    Task UpdateRoleFormOverridesAsync(Guid tablePublicId, IEnumerable<(Guid? RolePublicId, Guid? EditFormPublicId, Guid? AddFormPublicId, Guid? ViewFormPublicId)> overrides, CancellationToken ct = default);
 }

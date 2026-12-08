@@ -53,6 +53,6 @@ public class LookupResultTypeRepairService
             return !string.IsNullOrWhiteSpace(FormulaTypeMap.ParseLookupSettings(source.Settings)?.SourceSubField)
                 ? "Text"
                 : await ResolveAsync(source, cache, depth + 1, ct);
-        return FieldValueTypes.Of(source);
+        return FieldValueTypes.OfLookupSource(source);
     }
 }

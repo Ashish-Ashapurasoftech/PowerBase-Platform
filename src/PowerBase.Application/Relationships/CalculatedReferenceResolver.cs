@@ -83,7 +83,8 @@ public static class CalculatedReferenceResolver
         FormulaEngine engine,
         CancellationToken ct,
         ReferenceFilterUsers? users = null,
-        TimeZoneInfo? timeZone = null)
+        TimeZoneInfo? timeZone = null,
+        string? dateFormat = null)
     {
         var result = new Dictionary<long, object?>();
         var calculated = CalculatedFields(fields);
@@ -93,7 +94,7 @@ public static class CalculatedReferenceResolver
         var aliasSchema = await AppTableAliasSchema.BuildAsync(tableRepo, table.AppId, ct);
         var crossTable = new CrossTableQueryContext(tableRepo, fieldRepo, recordRepo, table);
         var context = new CrossTableRecordContext(new StructuredValueContext(new ValuesRecordContext(values), fields), crossTable);
-        var options = new EvaluationOptions { TableId = table.PublicId.ToString(), UtcNow = DateTime.UtcNow, TimeZone = timeZone ?? TimeZoneInfo.Utc };
+        var options = new EvaluationOptions { TableId = table.PublicId.ToString(), UtcNow = DateTime.UtcNow, TimeZone = timeZone ?? TimeZoneInfo.Utc, DateFormat = dateFormat };
 
         foreach (var (field, settings) in calculated)
         {
@@ -285,7 +286,8 @@ public static class CalculatedReferenceResolver
         CancellationToken ct,
         ReferenceFilterUsers? users = null,
         Dictionary<long, string>? keyTextByRow = null,
-        TimeZoneInfo? timeZone = null)
+        TimeZoneInfo? timeZone = null,
+        string? dateFormat = null)
     {
         var parentIdByRow = new Dictionary<long, long?>(rows.Count);
         // Made from a Lookup: each row's key is the Lookup's value (read once per parent of the Lookup's own Reference).
@@ -310,7 +312,7 @@ public static class CalculatedReferenceResolver
 
         var fidToColumn = fields.Where(f => f.Fid.HasValue).ToDictionary(f => (long)f.Fid!.Value, f => PhysicalNaming.GetPhysicalColumnName(f));
         var crossTable = new CrossTableQueryContext(tableRepo, fieldRepo, recordRepo, table);
-        var options = new EvaluationOptions { TableId = table.PublicId.ToString(), UtcNow = DateTime.UtcNow, TimeZone = timeZone ?? TimeZoneInfo.Utc };
+        var options = new EvaluationOptions { TableId = table.PublicId.ToString(), UtcNow = DateTime.UtcNow, TimeZone = timeZone ?? TimeZoneInfo.Utc, DateFormat = dateFormat };
 
         // Each row's key (typed for the parent's key column), then one lookup per batch of distinct keys.
         var typedKeyByRow = new Dictionary<long, object>();
@@ -397,7 +399,8 @@ public static class CalculatedReferenceResolver
         IQueryContext? queryContext,
         CancellationToken ct,
         ISearchFieldJobs? fieldJobs = null,
-        ReferenceFilterUsers? users = null)
+        ReferenceFilterUsers? users = null,
+        string? dateFormat = null)
     {
         var calculated = CalculatedFields(fields);
         if (calculated.Count == 0 || recordIds.Count == 0) return 0;
@@ -429,7 +432,7 @@ public static class CalculatedReferenceResolver
                 if (rows.Count == 0) continue;
                 var keyTexts = new Dictionary<long, string>();
                 var parentIdByRow = await ResolveRowsAsync(table, fields, settings, rows.Values.ToList(),
-                    tableRepo, fieldRepo, recordRepo, relRepo, engine, ct, users, keyTexts);
+                    tableRepo, fieldRepo, recordRepo, relRepo, engine, ct, users, keyTexts, dateFormat: dateFormat);
                 changed += await recordRepo.SetReferenceColumnAsync(table, field, parentIdByRow, ct);
                 await WriteOriginalsAsync(table, OriginalFieldOf(settings, fields), parentIdByRow, keyTexts, recordRepo, ct);
             }

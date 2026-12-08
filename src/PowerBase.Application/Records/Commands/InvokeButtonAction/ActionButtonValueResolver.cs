@@ -116,6 +116,7 @@ public sealed class ActionButtonValueResolver : IActionButtonValueResolver
         var evalCtx = new CrossTableRecordContext(recordCtx, crossTable);
 
         var appPublicId = await _appRepo.GetPublicIdByIdAsync(table.AppId, ct);
+        var appFormatting = (await _appRepo.GetByIdAsync(table.AppId, ct))?.Formatting;
         var options = new EvaluationOptions
         {
             UtcNow = DateTime.UtcNow,
@@ -125,6 +126,8 @@ public sealed class ActionButtonValueResolver : IActionButtonValueResolver
                 ? new UserRef(_queryContext.UserId.ToString(CultureInfo.InvariantCulture), _queryContext.UserEmail, _queryContext.UserName)
                 : null,
             AppId = appPublicId.ToString(),
+            // Dates written as text (ToText, '&') follow the app's date format, as in Quickbase.
+            DateFormat = FormulaDateFormat.ForApp(appFormatting),
             TableId = table.PublicId.ToString(),
             UrlRoot = _runtime.UrlRoot,
             ReturnUrl = _runtime.ReturnUrl,

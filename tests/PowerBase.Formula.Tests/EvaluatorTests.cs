@@ -64,6 +64,9 @@ public class EvaluatorTests
     [InlineData("Minute(ToTimestamp(ToDate(\"2026-06-11\"), ToTimeOfDay(\"1:30 PM\")))", "30")]
     [InlineData("Day(ToTimestamp(ToTimestamp(\"2026-06-11 14:30:45\"), ToTimeOfDay(\"09:00\")))", "11")]
     [InlineData("If(ToTimeOfDay(\"2:00 PM\") > ToTimeOfDay(\"11:30 AM\"), 1, 0)", "1")]
+    // The imported "Before 7am or after 11pm" rule: 3:00 PM is neither before 7:00 AM nor after 11:00 PM.
+    [InlineData("If(ToTimeOfDay(\"15:00:00\") < ToTimeOfDay(\"7:00 AM\") or ToTimeOfDay(\"17:00:00\") > ToTimeOfDay(\"11:00 PM\"), 1, 0)", "0")]
+    [InlineData("If(ToTimeOfDay(\"06:30:00\") < ToTimeOfDay(\"7:00 AM\"), 1, 0)", "1")]
     [InlineData("If(ToTimeOfDay(ToTimestamp(\"2026-06-11 10:00:00\")) < ToTimeOfDay(\"11:30 AM\"), 1, 0)", "1")]
     [InlineData("ToHours(Hours(2))", "2")]
     [InlineData("ToMinutes(Hours(1))", "60")]
@@ -167,8 +170,12 @@ public class EvaluatorTests
     [InlineData("LastDayOfYear(ToDate(\"2026-06-15\"))", "2026-12-31")]
     [InlineData("FirstDayOfWeek(ToDate(\"2026-06-11\"))", "2026-06-07")]   // Sunday start
     [InlineData("LastDayOfWeek(ToDate(\"2026-06-11\"))", "2026-06-13")]    // Saturday end
-    [InlineData("NextDayOfWeek(ToDate(\"2026-06-11\"), 1)", "2026-06-14")] // next Sunday
-    [InlineData("PrevDayOfWeek(ToDate(\"2026-06-11\"), 1)", "2026-06-07")] // prev Sunday
+    // Next/PrevDayOfWeek day numbers are Quickbase's: 0 = Sunday … 6 = Saturday
+    [InlineData("NextDayOfWeek(ToDate(\"2026-06-11\"), 0)", "2026-06-14")] // next Sunday
+    [InlineData("PrevDayOfWeek(ToDate(\"2026-06-11\"), 0)", "2026-06-07")] // prev Sunday
+    [InlineData("NextDayOfWeek(FirstDayOfWeek(ToDate(\"2026-06-11\")), 1)", "2026-06-08")] // Monday of the week (CFTSS formula)
+    [InlineData("PrevDayOfWeek(ToDate(\"2026-06-11\"), 1)", "2026-06-08")] // prev Monday
+    [InlineData("NextDayOfWeek(ToDate(\"2026-06-11\"), 6)", "2026-06-13")] // next Saturday
     [InlineData("WeekdayAdd(ToDate(\"2026-06-11\"), 1)", "2026-06-12")]    // Thu +1 = Fri
     [InlineData("WeekdayAdd(ToDate(\"2026-06-12\"), 1)", "2026-06-15")]    // Fri +1 skips weekend → Mon
     [InlineData("WeekdaySub(ToDate(\"2026-06-15\"), 1)", "2026-06-12")]    // Mon -1 skips weekend → Fri

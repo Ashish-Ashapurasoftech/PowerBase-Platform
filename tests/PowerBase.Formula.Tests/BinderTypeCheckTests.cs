@@ -46,7 +46,7 @@ public class BinderTypeCheckTests
 
     [Theory]
     [InlineData("[Name] + 1")]          // text + number
-    [InlineData("[Name] & 1")]          // text & number (concat needs text)
+    [InlineData("[Name] & true")]       // text & checkbox (concat needs ToText for a checkbox)
     [InlineData("[Qty] and [Flag]")]    // number used as boolean
     [InlineData("[Qty] = [Name]")]      // number = text
     [InlineData("[Qty] < [Name]")]      // number < text

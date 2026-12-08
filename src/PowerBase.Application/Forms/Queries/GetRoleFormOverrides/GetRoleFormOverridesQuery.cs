@@ -2,7 +2,7 @@ using PowerBase.Application.Common.Interfaces;
 
 namespace PowerBase.Application.Forms.Queries.GetRoleFormOverrides;
 
-public record RoleFormOverrideDto(Guid? RoleId, string? RoleName, Guid? EditFormId, Guid? AddFormId);
+public record RoleFormOverrideDto(Guid? RoleId, string? RoleName, Guid? EditFormId, Guid? AddFormId, Guid? ViewFormId = null);
 
 public record GetRoleFormOverridesQuery(Guid TableId);
 
@@ -32,13 +32,13 @@ public class GetRoleFormOverridesQueryHandler
 
         // 1. Everyone
         var everyoneOverride = overrides.FirstOrDefault(o => o.RolePublicId == null);
-        result.Add(new RoleFormOverrideDto(null, null, everyoneOverride.EditFormPublicId, everyoneOverride.AddFormPublicId));
+        result.Add(new RoleFormOverrideDto(null, null, everyoneOverride.EditFormPublicId, everyoneOverride.AddFormPublicId, everyoneOverride.ViewFormPublicId));
 
         // 2. All App Roles
         foreach (var role in appRoles)
         {
             var roleOverride = overrides.FirstOrDefault(o => o.RolePublicId == role.PublicId);
-            result.Add(new RoleFormOverrideDto(role.PublicId, role.Name, roleOverride.EditFormPublicId, roleOverride.AddFormPublicId));
+            result.Add(new RoleFormOverrideDto(role.PublicId, role.Name, roleOverride.EditFormPublicId, roleOverride.AddFormPublicId, roleOverride.ViewFormPublicId));
         }
 
         return result;

@@ -136,6 +136,9 @@ public sealed class PblFormRoleDefault
     /// <summary>A <see cref="PblForm.LogicalRef"/>.</summary>
     public string? EditFormRef { get; set; }
     public string? AddFormRef { get; set; }
+
+    /// <summary>The form shown in view mode (Quickbase's per-role "View" form).</summary>
+    public string? ViewFormRef { get; set; }
 }
 
 public sealed class PblVariable

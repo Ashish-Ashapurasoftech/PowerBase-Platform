@@ -40,6 +40,10 @@ public class ImportCompletionRuleTests
                     Type: QB::Field::DateTime
                     Properties:
                       Label: Stamp
+                  $Field_Start:
+                    Type: QB::Field::TimeOfDay
+                    Properties:
+                      Label: Start Time
                 Forms:
                   Resources:
                     $FormV2_Main_Form:
@@ -233,6 +237,46 @@ public class ImportCompletionRuleTests
 
         rule.ConditionLogic.Should().Be("all");
         rule.Conditions.Select(c => c.FieldName).Should().Equal("Company Name", "Qty");
+    }
+
+    // CFTSS Session Notes › Sessions › "Before 7am or after 11pm": a 3:00 PM session was refused, because the times were compared as
+    // text ("15:00:00" < "7:00 AM").
+    private const string StartBefore7 = """
+        - Type: QB::FormV2::Rule::Condition::Field
+          Properties:
+            Field: !Ref
+              Field: $Field_Start
+            Comparison: Before
+            Value: 7:00 AM
+        """;
+
+    private const string StartAfter11Pm = """
+        - Type: QB::FormV2::Rule::Condition::Field
+          Properties:
+            Field: !Ref
+              Field: $Field_Start
+            Comparison: After
+            Value: 11:00 PM
+        """;
+
+    [Fact]
+    public void TimeBeforeALiteral_InARuleFormula_IsComparedAsATime()
+    {
+        var rule = ConvertRule(Group("Any", FormulaTrue, StartBefore7, StartAfter11Pm), out _);
+
+        rule.IsExpressionMode.Should().BeTrue();
+        rule.ExpressionText.Should().Contain("[Start Time] < ToTimeOfDay(\"7:00 AM\")")
+            .And.Contain("[Start Time] > ToTimeOfDay(\"11:00 PM\")")
+            .And.NotContain("ToText([Start Time])");
+    }
+
+    [Fact]
+    public void TimeBeforeALiteral_InTheList_IsATimeCondition()
+    {
+        var rule = ConvertRule(Group("Any", StartBefore7, StartAfter11Pm), out _);
+
+        rule.IsExpressionMode.Should().BeFalse();
+        rule.Conditions.Select(c => (c.Operator, c.Value)).Should().Equal(("lt", "07:00:00"), ("gt", "23:00:00"));
     }
 
     private const string DueBefore = """

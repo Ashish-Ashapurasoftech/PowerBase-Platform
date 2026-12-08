@@ -37,8 +37,8 @@ public class ImportFixPlanRewriterTests
     public void ConcatInsideAVarFormula_IsFixed()
     {
         var result = Translate("Text", """
-            var text a = [Name] & [Qty];
-            $a & [Qty]
+            var text a = [Name] & [Done];
+            $a & [Done]
             """);
 
         result.SettingsJson.Should().Contain("ToText");
@@ -182,7 +182,7 @@ public class ImportFixPlanRewriterTests
     [Fact]
     public void LongConcatenationChain_IsFixedInOnePass()
     {
-        var operands = string.Join(" & \"-\" & ", Enumerable.Repeat("[Qty]", 30));
+        var operands = string.Join(" & \"-\" & ", Enumerable.Repeat("[Done]", 30));
 
         var result = Translate("Text", operands);
 

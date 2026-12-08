@@ -164,6 +164,7 @@ public sealed class EvaluateFormulaQueryHandler
         private IReadOnlyDictionary<long, FormulaType>? _fieldTypes;
         private Task<Guid>? _appPublicId;
         private Task<string?>? _appTimeZoneId;
+        private Task<string?>? _appDateFormat;
 
         public IReadOnlyDictionary<long, string> Kinds => _kinds ??= StructuredValueContext.KindsOf(Fields);
         public IReadOnlyDictionary<long, FormulaType> FieldTypes => _fieldTypes ??= FormulaTypeMap.FieldTypesByFid(Fields);
@@ -174,6 +175,13 @@ public sealed class EvaluateFormulaQueryHandler
         /// <summary>The app's time zone, which the preview evaluates in so it shows what the saved formula will give.</summary>
         public async Task<TimeZoneInfo> TimeZoneAsync(IAppRepository appRepo, CancellationToken ct) =>
             PowerBase.Domain.ValueObjects.AppTimeZone.ResolveOrUtc(await (_appTimeZoneId ??= appRepo.GetTimeZoneIdByIdAsync(Table.AppId, ct)));
+
+        /// <summary>The app's formula date format (its Formatting settings), so ToText and '&' write dates as the saved formula will.</summary>
+        public Task<string?> DateFormatAsync(IAppRepository appRepo, CancellationToken ct) =>
+            _appDateFormat ??= LoadDateFormatAsync(appRepo, ct);
+
+        private async Task<string?> LoadDateFormatAsync(IAppRepository appRepo, CancellationToken ct) =>
+            FormulaDateFormat.ForApp((await appRepo.GetByIdAsync(Table.AppId, ct))?.Formatting);
     }
 
     private async Task<TableToEvaluate> LoadAsync(Guid tablePublicId, CancellationToken ct)
@@ -218,6 +226,8 @@ public sealed class EvaluateFormulaQueryHandler
                 ? new UserRef(_queryContext.UserId.ToString(CultureInfo.InvariantCulture), _queryContext.UserEmail, _queryContext.UserName)
                 : null,
             AppId = appPublicId.ToString(),
+            // Dates written as text (ToText, '&') follow the app's date format, as in Quickbase.
+            DateFormat = await t.DateFormatAsync(_appRepo, ct),
             TableId = t.Table.PublicId.ToString(),
             UrlRoot = _runtime.UrlRoot,
             ReturnUrl = _runtime.ReturnUrl,

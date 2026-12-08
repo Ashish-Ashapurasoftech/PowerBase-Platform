@@ -16,10 +16,11 @@ internal static class DateFunctions
         r.Add(Fn.Exact("Day", FormulaType.Number, new[] { P.DateLike }, (a, o) => Part(a[0], o.TimeZone, d => d.Day)));
         r.Add(Fn.Exact("Quarter", FormulaType.Number, new[] { P.DateLike }, (a, o) => Part(a[0], o.TimeZone, d => (d.Month - 1) / 3 + 1)));
         r.Add(Fn.Exact("WeekDay", FormulaType.Number, new[] { P.DateLike }, (a, o) => Part(a[0], o.TimeZone, d => (int)d.DayOfWeek + 1)));
-        r.Add(Fn.Exact("DayOfWeek", FormulaType.Number, new[] { P.DateLike }, (a, o) => Part(a[0], o.TimeZone, d => (int)d.DayOfWeek + 1)));
+        // Quickbase: DayOfWeek is 0 = Sunday … 6 = Saturday (WeekDay keeps 1 = Sunday … 7 = Saturday).
+        r.Add(Fn.Exact("DayOfWeek", FormulaType.Number, new[] { P.DateLike }, (a, o) => Part(a[0], o.TimeZone, d => (int)d.DayOfWeek)));
 
         r.Add(Fn.Exact("Date", FormulaType.Date, new[] { P.Number, P.Number, P.Number }, (a, _) => MakeDate(a)));
-        r.Add(Fn.Exact("ToDate", FormulaType.Date, new[] { P.Any }, (a, o) => ValueConvert.ToDateValue(a[0], o.TimeZone)));
+        r.Add(Fn.Exact("ToDate", FormulaType.Date, new[] { P.Any }, (a, o) => ValueConvert.ToDateValue(a[0], o.TimeZone, o.DateFormat)));
         r.Add(Fn.Exact("AdjustMonth", FormulaType.Date, new[] { P.Date, P.Number },
             (a, _) => a[0].IsNull || a[1].IsNull ? NullDate : FormulaValue.Date(a[0].AsDate().AddMonths(ToInt(a[1])))));
         r.Add(Fn.Exact("AdjustYear", FormulaType.Date, new[] { P.Date, P.Number },
@@ -66,19 +67,19 @@ internal static class DateFunctions
         r.Add(Fn.Exact("ToWeeks", FormulaType.Number, new[] { P.Duration }, (a, _) => DurNum(a[0], t => (decimal)t.TotalDays / 7)));
 
         // ToTimestamp(value) converts; ToTimestamp(date, time) joins a date (or the date part of a timestamp) with a time of day.
-        r.Add(Fn.Range("ToTimestamp", FormulaType.DateTime, new[] { P.Any }, new[] { P.Time }, (a, o) => ToTimestamp(a, o.TimeZone)));
+        r.Add(Fn.Range("ToTimestamp", FormulaType.DateTime, new[] { P.Any }, new[] { P.Time }, (a, o) => ToTimestamp(a, o.TimeZone, o.DateFormat)));
 
         // ToTimeOfDay accepts a time, a timestamp (its time part) or text such as "11:30 AM" / "13:05".
         r.Add(Fn.Exact("ToTimeOfDay", FormulaType.Time, new[] { P.Any }, (a, o) => ValueConvert.ToTimeValue(a[0], o.TimeZone)));
     }
 
     // A timestamp is a UTC instant. A date (with or without a time of day) is a wall clock in the app's zone, so it is turned into the
-    // instant it names there: ToTimestamp(date, 11:59 PM) is 11:59 PM in the app's zone.
-    private static FormulaValue ToTimestamp(IReadOnlyList<FormulaValue> a, TimeZoneInfo zone)
+    // instant it names there: ToTimestamp(date, 11:59 PM) is 11:59 PM in the app's zone. Text is read in the app's date format first.
+    private static FormulaValue ToTimestamp(IReadOnlyList<FormulaValue> a, TimeZoneInfo zone, string? dateFormat)
     {
-        if (a.Count == 1) return ValueConvert.ToDateTimeValue(a[0], zone);
+        if (a.Count == 1) return ValueConvert.ToDateTimeValue(a[0], zone, dateFormat);
 
-        var date = ValueConvert.ToDateValue(a[0], zone);
+        var date = ValueConvert.ToDateValue(a[0], zone, dateFormat);
         if (date.IsNull || a[1].IsNull) return FormulaValue.Null(FormulaType.DateTime);
         return FormulaValue.DateTime(ZoneTime.ToUtc(date.AsDate().ToDateTime(a[1].AsTime()), zone));
     }
@@ -115,12 +116,12 @@ internal static class DateFunctions
 
     private static bool IsWeekdayDate(DateOnly d) => d.DayOfWeek is not (DayOfWeek.Saturday or DayOfWeek.Sunday);
 
-    // weekday param is 1–7 with Sunday = 1 (matches WeekDay()/DayOfWeek()).
+    // NextDayOfWeek / PrevDayOfWeek day number, as in Quickbase: 0 = Sunday … 6 = Saturday (matches DayOfWeek()).
     private static DayOfWeek? Weekday(FormulaValue v)
     {
         if (v.IsNull) return null;
         int n = ToInt(v);
-        return n is >= 1 and <= 7 ? (DayOfWeek)((n - 1) % 7) : null;
+        return n is >= 0 and <= 6 ? (DayOfWeek)n : null;
     }
 
     private static FormulaValue NearestDayOfWeek(IReadOnlyList<FormulaValue> a, TimeZoneInfo zone, bool forward)

@@ -48,18 +48,29 @@ public static class QblUnmappedSettings
         new("Reference.UseRecordPickerForGridEdit", v => Is(v, "true"), _ => "Quickbase uses the record picker when editing this reference in a grid; PowerBase uses its own control.", ["QB::Field::Reference"]),
     ];
 
+    // Only the switches PowerBase's role "User interface" settings have no equivalent for. Settings, users, search, personal settings,
+    // the table bar button, new record, import / export, save as spreadsheet and grid edit are carried (QblRoleUiMapper).
     private static readonly (string Key, string Label)[] AppUiSwitches =
     [
-        ("HideFavorites", "favorites"), ("HideHelp", "help"), ("HideSearch", "search"),
-        ("HideSettings", "settings"), ("HideTestAs", "\"test as\""), ("HideUsers", "users"),
+        ("HideFavorites", "favorites"), ("HideHelp", "help"), ("HideTestAs", "\"test as\""),
     ];
 
     private static readonly (string Key, string Label)[] ToolbarSwitches =
     [
-        ("HideNewRecord", "new record"), ("HideImportExport", "import / export"), ("HidePrint", "print"), ("HideEmail", "email"),
-        ("HideGridEdit", "grid edit"), ("HideInBar", "the table's button in the bar"), ("HideSaveSpreadsheet", "save as spreadsheet"),
-        ("HideCreateCustomizeReport", "create / customize report"), ("HidePersonalSettings", "personal settings"),
+        ("HidePrint", "print"), ("HideEmail", "email"), ("HideCreateCustomizeReport", "create / customize report"),
     ];
+
+    /// <summary>The value of a Quickbase switch: true only when it is set to true.</summary>
+    internal static bool SwitchOn(object? block, string key) => IsOn(block, key);
+
+    /// <summary>A nested block (e.g. TableUI.Global) of a role property, or null.</summary>
+    internal static object? Block(object? block, string key) => Child(block, key);
+
+    /// <summary>The entries of a nested block, whichever dictionary type the YAML reader produced.</summary>
+    internal static IEnumerable<KeyValuePair<string, object?>> Entries(object? block) =>
+        block is IReadOnlyDictionary<string, object?> ro ? ro
+        : block is IDictionary<string, object?> d ? d
+        : [];
 
     private static bool IsOn(object? block, string key) =>
         block is IReadOnlyDictionary<string, object?> ro ? ro.TryGetValue(key, out var v) && Is(ValueText(v), "true")
@@ -69,8 +80,8 @@ public static class QblUnmappedSettings
         block is IReadOnlyDictionary<string, object?> ro ? (ro.TryGetValue(key, out var v) ? v : null)
         : block is IDictionary<string, object?> d && d.TryGetValue(key, out var v2) ? v2 : null;
 
-    /// <summary>The Quickbase role settings PowerBase has no equivalent for (which app menu items and table toolbar buttons the role hides), in plain
-    /// words. PowerBase roles only carry permissions, so these cannot be applied; a role that hides nothing yields nothing.</summary>
+    /// <summary>The Quickbase role "User interface" settings PowerBase has no equivalent for (favorites, help, "test as", print, email,
+    /// create / customize report), in plain words; a role that hides none of these yields nothing.</summary>
     public static IReadOnlyList<string> ForRole(QblResourceNode role)
     {
         var messages = new List<string>();
@@ -78,13 +89,13 @@ public static class QblUnmappedSettings
         var appUi = role.Properties.GetValueOrDefault("AppUI");
         var hiddenMenu = AppUiSwitches.Where(s => IsOn(appUi, s.Key)).Select(s => s.Label).ToList();
         if (hiddenMenu.Count > 0)
-            messages.Add($"Quickbase hides these app menu items from this role: {string.Join(", ", hiddenMenu)}. PowerBase roles cannot hide menu items, so they stay visible.");
+            messages.Add($"Quickbase hides these app menu items from this role: {string.Join(", ", hiddenMenu)}. PowerBase has no setting to hide them, so they stay visible.");
 
         var tableUi = role.Properties.GetValueOrDefault("TableUI");
         var global = Child(tableUi, "Global");
         var hiddenButtons = ToolbarSwitches.Where(s => IsOn(global, s.Key)).Select(s => s.Label).ToList();
         if (hiddenButtons.Count > 0)
-            messages.Add($"Quickbase hides these table buttons from this role on every table: {string.Join(", ", hiddenButtons)}. PowerBase roles cannot hide toolbar buttons, so they stay visible.");
+            messages.Add($"Quickbase hides these table buttons from this role on every table: {string.Join(", ", hiddenButtons)}. PowerBase has no setting to hide them, so they stay visible.");
 
         var overriddenTables = 0;
         if (tableUi is IReadOnlyDictionary<string, object?> ro)
@@ -98,7 +109,7 @@ public static class QblUnmappedSettings
                 if (key != "Global" && ToolbarSwitches.Any(s => IsOn(value, s.Key))) overriddenTables++;
         }
         if (overriddenTables > 0)
-            messages.Add($"Quickbase hides table buttons from this role on {overriddenTables} specific table(s) (their own toolbar settings). PowerBase roles cannot hide toolbar buttons, so they stay visible.");
+            messages.Add($"Quickbase hides print / email buttons from this role on {overriddenTables} specific table(s). PowerBase has no setting to hide them, so they stay visible.");
 
         return messages;
     }

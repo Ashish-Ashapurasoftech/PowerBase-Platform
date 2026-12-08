@@ -1,5 +1,6 @@
 using PowerBase.Application.Common.Interfaces;
 using PowerBase.Application.Common.Models;
+using PowerBase.Application.Formulas;
 using PowerBase.Application.Relationships;
 using PowerBase.Domain.Constants;
 using PowerBase.Domain.Enums;
@@ -139,6 +140,7 @@ public class MassUpdateRecordsCommandHandler
         // The app's configured Date Formatting doesn't vary per record — fetched once here rather
         // than inside the per-record loop below.
         var dateFormat = AppFormattingSettings.GetDateFormatString(app.Formatting);
+        var formulaDateFormat = FormulaDateFormat.ForApp(app.Formatting);
 
         foreach (var recordId in command.RecordPublicIds)
         {
@@ -256,7 +258,7 @@ public class MassUpdateRecordsCommandHandler
 
                 var formRuleViolations = await FormRuleServerValidator.CollectViolationsAsync(
                     table, fields, effectiveValues, oldValuesByFid, _queryContext.UserId,
-                    _formRuleRepo, _formRepo, _tableRepo, _fieldRepo, _recordRepo, _userRepo, _appUserRepo, _engine, ct, recordPublicId, timeZone: appZone);
+                    _formRuleRepo, _formRepo, _tableRepo, _fieldRepo, _recordRepo, _userRepo, _appUserRepo, _engine, ct, recordPublicId, timeZone: appZone, dateFormat: formulaDateFormat);
                 violations.AddRange(formRuleViolations);
             }
             catch (NotFoundException)
@@ -309,7 +311,7 @@ public class MassUpdateRecordsCommandHandler
         // so each record's parent is worked out again from its own values, now that the write has committed.
         await PowerBase.Application.Relationships.CalculatedReferenceResolver.RecalculateRecordsAsync(
             table, fields, idMap.Values.ToList(), effectiveValues.Keys.ToList(), _tableRepo, _fieldRepo, _recordRepo, _relRepo,
-            _engine, _messagePublisher, _queryContext, ct, users: new ReferenceFilterUsers(_userRepo, _appUserRepo, TimeZone: appZone));
+            _engine, _messagePublisher, _queryContext, ct, users: new ReferenceFilterUsers(_userRepo, _appUserRepo, TimeZone: appZone), dateFormat: formulaDateFormat);
         return affected;
     }
 }

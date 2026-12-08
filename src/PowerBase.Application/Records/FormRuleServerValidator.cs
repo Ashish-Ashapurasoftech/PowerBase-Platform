@@ -50,12 +50,13 @@ public static class FormRuleServerValidator
         IReportRepository? reportRepo = null,
         Guid? reportId = null,
         bool isGridEditSave = false,
-        TimeZoneInfo? timeZone = null)
+        TimeZoneInfo? timeZone = null,
+        string? dateFormat = null)
     {
         var violations = await CollectViolationsAsync(
             table, fields, effectiveValues, oldValuesByFid, currentUserId,
             ruleRepo, formRepo, tableRepo, fieldRepo, recordRepo, userRepo, appUserRepo, engine, ct,
-            reportRepo: reportRepo, reportId: reportId, isGridEditSave: isGridEditSave, timeZone: timeZone);
+            reportRepo: reportRepo, reportId: reportId, isGridEditSave: isGridEditSave, timeZone: timeZone, dateFormat: dateFormat);
         if (violations.Count > 0)
             // Grouped, not a plain ToDictionary — more than one rule can flag the same field
             // (e.g. two separate Require rules), which a flat ToDictionary can't hold.
@@ -97,7 +98,8 @@ public static class FormRuleServerValidator
         IReportRepository? reportRepo = null,
         Guid? reportId = null,
         bool isGridEditSave = false,
-        TimeZoneInfo? timeZone = null)
+        TimeZoneInfo? timeZone = null,
+        string? dateFormat = null)
     {
         var violations = new List<RecordConstraintViolation>();
 
@@ -164,7 +166,7 @@ public static class FormRuleServerValidator
             bool met;
             if (rule.IsExpressionMode)
             {
-                met = await EvaluateExpressionConditionAsync(rule, table, fields, conditionValues, tableRepo, fieldRepo, recordRepo, engine, userRoles, timeZone, ct);
+                met = await EvaluateExpressionConditionAsync(rule, table, fields, conditionValues, tableRepo, fieldRepo, recordRepo, engine, userRoles, timeZone, ct, dateFormat);
             }
             else
             {
@@ -186,7 +188,7 @@ public static class FormRuleServerValidator
                 {
                     string? message = null;
                     if (action.IsExpressionValue && !string.IsNullOrWhiteSpace(action.ActionValue))
-                        message = await EvaluateExpressionActionValueAsync(action.ActionValue, table, fields, conditionValues, tableRepo, fieldRepo, recordRepo, engine, timeZone, ct);
+                        message = await EvaluateExpressionActionValueAsync(action.ActionValue, table, fields, conditionValues, tableRepo, fieldRepo, recordRepo, engine, timeZone, ct, dateFormat);
                     else if (!string.IsNullOrWhiteSpace(action.ActionValue))
                         message = action.ActionValue;
                     message ??= $"This change is not allowed ('{rule.Name}').";
@@ -824,7 +826,8 @@ public static class FormRuleServerValidator
         FormulaEngine engine,
         IReadOnlyList<string> userRoles,
         TimeZoneInfo? timeZone,
-        CancellationToken ct)
+        CancellationToken ct,
+        string? dateFormat)
     {
         if (string.IsNullOrWhiteSpace(rule.ExpressionText)) return false;
 
@@ -841,6 +844,7 @@ public static class FormRuleServerValidator
             TableId = table.PublicId.ToString(),
             TimeZone = timeZone ?? TimeZoneInfo.Utc,
             CurrentUserRoles = () => userRoles.Select(name => new RoleRef(name, name)).ToList(),
+            DateFormat = dateFormat,
         };
 
         try { return engine.Evaluate(compiled, context, options).AsBool(); }
@@ -867,7 +871,8 @@ public static class FormRuleServerValidator
         IRecordRepository recordRepo,
         FormulaEngine engine,
         TimeZoneInfo? timeZone,
-        CancellationToken ct)
+        CancellationToken ct,
+        string? dateFormat)
     {
         var schema = new AppFieldSchema(fields);
         var aliasSchema = await AppTableAliasSchema.BuildAsync(tableRepo, table.AppId, ct);
@@ -876,7 +881,7 @@ public static class FormRuleServerValidator
 
         var crossTable = new CrossTableQueryContext(tableRepo, fieldRepo, recordRepo, table);
         var context = new CrossTableRecordContext(new StructuredValueContext(new ValuesRecordContext(effectiveValues), fields), crossTable);
-        var options = new EvaluationOptions { TableId = table.PublicId.ToString(), TimeZone = timeZone ?? TimeZoneInfo.Utc };
+        var options = new EvaluationOptions { TableId = table.PublicId.ToString(), TimeZone = timeZone ?? TimeZoneInfo.Utc, DateFormat = dateFormat };
 
         try
         {
