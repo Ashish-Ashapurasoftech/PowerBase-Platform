@@ -67,16 +67,10 @@ public sealed partial class QbRecordService
         // Live realm 2026-12-04: a sort field the table does not have is ignored; sortBy [] (or only unknown fields) uses the
         // table's default sort.
         sort.RemoveAll(s => !byFid.ContainsKey(s.FieldId) && s.FieldId != QbIds.RECORD_ID_FID);
-        if (sort.Count == 0 && request.SortBy is { ValueKind: JsonValueKind.Array } && request.GroupBy is not { Count: > 0 })
-            foreach (var d in await DefaultSortAsync(table.PublicId, ct))
-                if (byFid.ContainsKey(d.FieldId)) sort.Add(d);
-        // Live realm: rows that tie on the requested sort keep the table's default sort (List All), then Record ID# ascending.
-        if (sort.Count > 0)
-        {
-            foreach (var d in await DefaultSortAsync(table.PublicId, ct))
-                if (byFid.ContainsKey(d.FieldId) && sort.All(s => s.FieldId != d.FieldId)) sort.Add(d);
-            if (sort.All(s => s.FieldId != QbIds.RECORD_ID_FID)) sort.Add(new SortSpec { FieldId = QbIds.RECORD_ID_FID });
-        }
+        // 2026-12-08 (user decision): the table's default report sort is NOT applied on its own — not when sortBy is left
+        // out or empty, and not as a tie-breaker. Only the sort the caller asked for is used; ties fall back to Record ID#.
+        // (The default sort pulled formula/large-table sorts into every query and hung 1M-row tables.)
+        if (sort.Count > 0 && sort.All(s => s.FieldId != QbIds.RECORD_ID_FID)) sort.Add(new SortSpec { FieldId = QbIds.RECORD_ID_FID });
 
         var knownFids = fields.Where(f => f.Fid.HasValue).Select(f => f.Fid!.Value).ToHashSet();
         var appRow = await _apps.GetByIdAsync(table.AppId, ct);
@@ -108,15 +102,19 @@ public sealed partial class QbRecordService
                        || filterFids.Any(Computed) || sort.Any(s => Computed(s.FieldId) || Encrypted(s.FieldId));
         // Quickbase orders a choice field by its choice list and a blank number just above 0. SQL cannot, so such a sort is done
         // in memory — for tables up to QB_ORDER_MAX_ROWS rows (bigger ones keep the plain SQL order).
-        if (!inMemory && sort.Count > 0
-            && await _records.CountAsync(table, fields, filterTree, access.RestrictToCreatedBy, ct) <= QB_ORDER_MAX_ROWS)
-            inMemory = true;
+        // Counted only when a sort field really needs Quickbase order (choice / blank-number / checkbox), and counted once.
+        int? counted = null;
+        if (!inMemory && sort.Any(s => byFid.TryGetValue(s.FieldId, out var sf) && QbOrderKind(sf) != 0))
+        {
+            counted = await _records.CountAsync(table, fields, filterTree, access.RestrictToCreatedBy, ct);
+            if (counted <= QB_ORDER_MAX_ROWS) inMemory = true;
+        }
 
         int total;
         List<(long Rid, Guid PublicId)> page;
         if (!inMemory)
         {
-            total = await _records.CountAsync(table, fields, filterTree, access.RestrictToCreatedBy, ct);
+            total = counted ?? await _records.CountAsync(table, fields, filterTree, access.RestrictToCreatedBy, ct);
             page = new();
             var sqlPage = skip / QUERY_PAGE_SIZE + 1;
             var offset = skip % QUERY_PAGE_SIZE;
@@ -137,9 +135,12 @@ public sealed partial class QbRecordService
             var readFids = filterFids.Concat(sort.Select(s => s.FieldId)).Where(Computed).Distinct().ToList();
             var kept = new List<(IReadOnlyDictionary<string, object?> Row, Dictionary<long, object?> Values)>();
             const int memoryPage = 5000;
+            // The conditions SQL can judge itself (top-level AND, no encrypted / computed / phone field) narrow the rows read
+            // here, so e.g. {3.EX.'1140320'} reads one row instead of the whole table. The full tree is still judged below.
+            var sqlPrefilter = SqlSafePrefilter(filterTree, fid => Computed(fid) || Encrypted(fid) || phoneFids.Contains(fid));
             for (var memPage = 1; ; memPage++)
             {
-                var rows = await _records.ListAsync(table, fields, memPage, memoryPage, filterTree: null,
+                var rows = await _records.ListAsync(table, fields, memPage, memoryPage, filterTree: sqlPrefilter,
                     restrictToCreatedBy: access.RestrictToCreatedBy, ct: ct);
                 var computed = new List<IReadOnlyDictionary<long, object?>>(rows.Count);
                 foreach (var row in rows)
@@ -147,7 +148,7 @@ public sealed partial class QbRecordService
                     var values = new Dictionary<long, object?>();
                     if (readFids.Count > 0)
                     {
-                        var record = await _get.HandleAsync(new GetRecordQuery(tableId, RowKey(row).PublicId), ct);
+                        var record = await _get.HandleAsync(new GetRecordQuery(tableId, RowKey(row).PublicId, readFids), ct);
                         foreach (var fid in readFids) values[fid] = record.Fields.GetValueOrDefault(fid.ToString());
                     }
                     if (phoneFids.Count > 0)
@@ -281,6 +282,30 @@ public sealed partial class QbRecordService
         return sort;
     }
 
+    /// <summary>
+    /// The part of an AND filter SQL can run on its own: the top-level AND nodes whose every field is SQL-judgeable. Each kept
+    /// node is a necessary condition, so it only narrows what the in-memory pass reads. An OR tree (or none safe) gives null.
+    /// </summary>
+    public static FilterGroup? SqlSafePrefilter(FilterGroup? tree, Func<long, bool> notSqlJudgeable)
+    {
+        if (tree is null || !string.Equals(tree.Logic, "and", StringComparison.OrdinalIgnoreCase)) return null;
+        var safe = new FilterGroup { Logic = "AND" };
+        foreach (var node in tree.Nodes)
+        {
+            if (node.Condition is { } c)
+            {
+                if (!notSqlJudgeable(c.FieldId) && !(c.ValueFieldId is long o && notSqlJudgeable(o))) safe.Nodes.Add(node);
+            }
+            else if (node.Group is { } g)
+            {
+                if (!FilterFids(g).Any(notSqlJudgeable)) safe.Nodes.Add(node);
+                // An inner AND group can be narrowed too: it is itself a necessary condition.
+                else if (SqlSafePrefilter(g, notSqlJudgeable) is { } inner) safe.Nodes.Add(new FilterNode { Group = inner });
+            }
+        }
+        return FilterGroup.NullIfEmpty(safe);
+    }
+
     private static IEnumerable<long> FilterFids(FilterGroup? tree)
     {
         if (tree is null) yield break;
@@ -342,20 +367,6 @@ public sealed partial class QbRecordService
             default:
                 return value;
         }
-    }
-
-    /// <summary>The table's default (List All) report sort, used to break ties as Quickbase does.</summary>
-    private async Task<IReadOnlyList<SortSpec>> DefaultSortAsync(Guid tablePublicId, CancellationToken ct)
-    {
-        if (_services?.GetService(typeof(IReportRepository)) is not IReportRepository reports
-            || _services.GetService(typeof(QbReportService)) is not QbReportService reportService) return Array.Empty<SortSpec>();
-        try
-        {
-            if (await reports.GetDefaultByTableAsync(tablePublicId, ct) is not { } def) return Array.Empty<SortSpec>();
-            var r = await reportService.GetReportAsync(def.PublicId, tablePublicId, ct);
-            return (r.Query.SortBy ?? Array.Empty<QbSortBy>()).Select(s => new SortSpec { FieldId = s.FieldId, Desc = s.Order == "DESC" }).ToList();
-        }
-        catch (Exception e) when (e is not OperationCanceledException) { return Array.Empty<SortSpec>(); }
     }
 
     private sealed class SortComparer : IComparer<object?>
