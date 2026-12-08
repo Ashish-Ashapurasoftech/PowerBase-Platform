@@ -474,6 +474,7 @@ public static class QblToPblConverter
 
         // Pass D.
         var roles = new List<PblRole>();
+        var convertedTableRefs = tables.Select(t => t.LogicalRef).ToList();
         foreach (var (roleRef, roleNode) in appNode.ChildMap("Roles"))
         {
             roles.Add(new PblRole
@@ -486,6 +487,7 @@ public static class QblToPblConverter
                 EditApp = roleNode.PropertyBool("EditApp"),
                 DisableAccess = roleNode.PropertyBool("DisableAccess"),
                 RestrictAccessToNewTables = roleNode.PropertyBool("RestrictAccessToNewTablesForThisRole"),
+                Ui = QblRoleUiMapper.Map(roleNode, convertedTableRefs),
             });
 
             foreach (var message in QblUnmappedSettings.ForRole(roleNode))
@@ -4006,6 +4008,8 @@ public static class QblToPblConverter
             // A Date & Time (a date-time field, formula or lookup) compared with a day is compared by its day, as Quickbase
             // does: ToDate([f]) against ToDate("…") — never as text, which orders "10/1" before "9/30".
             "DateTime" => "datetime",
+            // A time of day is compared as a time ("3:00 PM" is after "7:00 AM"), never as text, where "15:00:00" sorts before "7:00 AM".
+            "Time" => "time",
             "Text" or "TextMultiLine" or "RichText" or "SingleSelect" or "Email" or "Phone" or "Url" => "text",
             _ => "other",
         };
@@ -4021,6 +4025,11 @@ public static class QblToPblConverter
                 case "date" or "datetime":
                     return DateTime.TryParse(value, System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.None, out var d)
                         ? $"ToDate(\"{d:yyyy-MM-dd}\")"
+                        : null;
+                case "time":
+                    // Kept as Quickbase wrote it ("7:00 AM"); ToTimeOfDay reads AM/PM and 24-hour text alike.
+                    return DateTime.TryParseExact(value.Trim(), TimeLiteralFormats, System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.None, out _)
+                        ? $"ToTimeOfDay(\"{value.Trim()}\")"
                         : null;
                 default:
                     return $"\"{value}\"";

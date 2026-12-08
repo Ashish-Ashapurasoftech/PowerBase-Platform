@@ -63,7 +63,8 @@ public static class CalculatedReferenceResolver
         IRelationshipRepository? relRepo,
         FormulaEngine engine,
         CancellationToken ct,
-        ReferenceFilterUsers? users = null)
+        ReferenceFilterUsers? users = null,
+        string? dateFormat = null)
     {
         var result = new Dictionary<long, object?>();
         var calculated = CalculatedFields(fields);
@@ -73,7 +74,7 @@ public static class CalculatedReferenceResolver
         var aliasSchema = await AppTableAliasSchema.BuildAsync(tableRepo, table.AppId, ct);
         var crossTable = new CrossTableQueryContext(tableRepo, fieldRepo, recordRepo, table);
         var context = new CrossTableRecordContext(new StructuredValueContext(new ValuesRecordContext(values), fields), crossTable);
-        var options = new EvaluationOptions { TableId = table.PublicId.ToString(), UtcNow = DateTime.UtcNow };
+        var options = new EvaluationOptions { TableId = table.PublicId.ToString(), UtcNow = DateTime.UtcNow, DateFormat = dateFormat };
 
         foreach (var (field, settings) in calculated)
         {
@@ -242,7 +243,8 @@ public static class CalculatedReferenceResolver
         IRelationshipRepository? relRepo,
         FormulaEngine engine,
         CancellationToken ct,
-        ReferenceFilterUsers? users = null)
+        ReferenceFilterUsers? users = null,
+        string? dateFormat = null)
     {
         var parentIdByRow = new Dictionary<long, long?>(rows.Count);
         var expected = FormulaTypeMap.ParseExpected(settings.FormulaResultType) ?? FormulaType.Text;
@@ -257,7 +259,7 @@ public static class CalculatedReferenceResolver
 
         var fidToColumn = fields.Where(f => f.Fid.HasValue).ToDictionary(f => (long)f.Fid!.Value, f => PhysicalNaming.GetPhysicalColumnName(f));
         var crossTable = new CrossTableQueryContext(tableRepo, fieldRepo, recordRepo, table);
-        var options = new EvaluationOptions { TableId = table.PublicId.ToString(), UtcNow = DateTime.UtcNow };
+        var options = new EvaluationOptions { TableId = table.PublicId.ToString(), UtcNow = DateTime.UtcNow, DateFormat = dateFormat };
 
         // Each row's key (typed for the parent's key column), then one lookup per batch of distinct keys.
         var typedKeyByRow = new Dictionary<long, object>();
@@ -331,7 +333,8 @@ public static class CalculatedReferenceResolver
         IQueryContext? queryContext,
         CancellationToken ct,
         ISearchFieldJobs? fieldJobs = null,
-        ReferenceFilterUsers? users = null)
+        ReferenceFilterUsers? users = null,
+        string? dateFormat = null)
     {
         var calculated = CalculatedFields(fields);
         if (calculated.Count == 0 || recordIds.Count == 0) return 0;
@@ -357,7 +360,7 @@ public static class CalculatedReferenceResolver
                 var rows = await recordRepo.GetRowsByIdsAsync(table, fields, chunk, ct);
                 if (rows.Count == 0) continue;
                 var parentIdByRow = await ResolveRowsAsync(table, fields, settings, rows.Values.ToList(),
-                    tableRepo, fieldRepo, recordRepo, relRepo, engine, ct, users);
+                    tableRepo, fieldRepo, recordRepo, relRepo, engine, ct, users, dateFormat);
                 changed += await recordRepo.SetReferenceColumnAsync(table, field, parentIdByRow, ct);
             }
             if (changed > 0)

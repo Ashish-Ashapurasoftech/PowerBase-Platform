@@ -27,6 +27,36 @@ public sealed class PblRole
     public bool RestrictAccessToNewTables { get; set; }
 
     public List<PblTablePermission> TablePermissions { get; set; } = [];
+
+    /// <summary>What the role's "User interface" settings hide (app menu items, table buttons). UI only, never access. Null = nothing hidden.</summary>
+    public PblRoleUi? Ui { get; set; }
+}
+
+/// <summary>A role's "User interface" settings: maps onto PowerBase's RoleUiSettings. Every flag hides something; false = shown.</summary>
+public sealed class PblRoleUi
+{
+    public bool HideAppAndTableSettings { get; set; }
+    public bool HideUsers { get; set; }
+    public bool HideSearch { get; set; }
+    public bool HidePersonalSettingsLink { get; set; }
+
+    /// <summary>Per-table switches; only tables that hide something.</summary>
+    public List<PblRoleTableUi> Tables { get; set; } = [];
+
+    public bool HidesAnything => HideAppAndTableSettings || HideUsers || HideSearch || HidePersonalSettingsLink || Tables.Any(t => t.HidesAnything);
+}
+
+public sealed class PblRoleTableUi
+{
+    /// <summary>A <see cref="PblTable.LogicalRef"/>.</summary>
+    public string TableRef { get; set; } = string.Empty;
+    public bool HideInTableBar { get; set; }
+    public bool HideAdd { get; set; }
+    public bool HideImportExport { get; set; }
+    public bool HideSaveAsSpreadsheet { get; set; }
+    public bool HideMultiRecord { get; set; }
+
+    public bool HidesAnything => HideInTableBar || HideAdd || HideImportExport || HideSaveAsSpreadsheet || HideMultiRecord;
 }
 
 public sealed class PblTablePermission

@@ -13,8 +13,12 @@ internal static class ValueConvert
 {
     private const string DateFormat = "yyyy-MM-dd";
     private const string DateTimeFormat = "yyyy-MM-dd HH:mm:ss";
-    private const string TimeFormat = "HH:mm:ss";
+    // Quickbase shows a time of day as text in 12-hour form: "3:00 PM" (seconds only when set).
+    private const string TimeFormat = "h:mm tt";
+    private const string TimeWithSecondsFormat = "h:mm:ss tt";
     private const string NumberFormat = "0.###############";
+    // After the app's date format, a date-time's time as Quickbase writes it: "11-12-2026 8:17 PM".
+    private const string AppTimeSuffix = " h:mm tt";
 
     /// <summary>Coerce a raw stored value (from the record context) into the field's declared type.</summary>
     public static FormulaValue FromRaw(FormulaType type, object? raw)
@@ -38,14 +42,17 @@ internal static class ValueConvert
 
     // ── Explicit conversions (To* functions) ─────────────────────────────────
 
-    public static string ToTextString(FormulaValue v) => v.IsNull ? string.Empty : v.Type switch
+    public static string ToTextString(FormulaValue v) => ToTextString(v, null);
+
+    /// <summary>As <see cref="ToTextString(FormulaValue)"/>, writing dates in the app's format when the host gave one.</summary>
+    public static string ToTextString(FormulaValue v, EvaluationOptions? opt) => v.IsNull ? string.Empty : v.Type switch
     {
         FormulaType.Text => v.AsText(),
         FormulaType.Number => v.AsNumber().ToString(NumberFormat, CultureInfo.InvariantCulture),
         FormulaType.Bool => v.AsBool() ? "true" : "false",
-        FormulaType.Date => v.AsDate().ToString(DateFormat, CultureInfo.InvariantCulture),
-        FormulaType.DateTime => v.AsDateTime().ToString(DateTimeFormat, CultureInfo.InvariantCulture),
-        FormulaType.Time => v.AsTime().ToString(TimeFormat, CultureInfo.InvariantCulture),
+        FormulaType.Date => v.AsDate().ToString(opt?.DateFormat ?? DateFormat, CultureInfo.InvariantCulture),
+        FormulaType.DateTime => v.AsDateTime().ToString(opt?.DateFormat is { } appDate ? appDate + AppTimeSuffix : DateTimeFormat, CultureInfo.InvariantCulture),
+        FormulaType.Time => TimeText(v.AsTime()),
         FormulaType.Duration => ((decimal)v.AsDuration().TotalMinutes).ToString(NumberFormat, CultureInfo.InvariantCulture),
         FormulaType.User => v.AsUser().Email ?? v.AsUser().UserId,
         FormulaType.UserList => string.Join(";", v.AsUserList().Select(u => u.Email ?? u.UserId)),
@@ -53,6 +60,9 @@ internal static class ValueConvert
         FormulaType.RecordList => string.Join(";", v.AsRecordList().RecordIds.Select(id => id.ToString(CultureInfo.InvariantCulture))),
         _ => string.Empty,
     };
+
+    private static string TimeText(TimeOnly t) =>
+        t.ToString(t.Second == 0 ? TimeFormat : TimeWithSecondsFormat, CultureInfo.InvariantCulture);
 
     public static FormulaValue ToNumberValue(FormulaValue v)
     {
@@ -70,7 +80,11 @@ internal static class ValueConvert
         }
     }
 
-    public static FormulaValue ToDateValue(FormulaValue v)
+    public static FormulaValue ToDateValue(FormulaValue v) => ToDateValue(v, null);
+
+    /// <summary>As <see cref="ToDateValue(FormulaValue)"/>, reading text in the app's date format first, so a date
+    /// written by ToText reads back the same (11-12-2026 is 12 November in a DD-MM-YYYY app).</summary>
+    public static FormulaValue ToDateValue(FormulaValue v, EvaluationOptions? opt)
     {
         if (v.IsNull) return FormulaValue.Null(FormulaType.Date);
         switch (v.Type)
@@ -78,7 +92,11 @@ internal static class ValueConvert
             case FormulaType.Date: return v;
             case FormulaType.DateTime: return FormulaValue.Date(DateOnly.FromDateTime(v.AsDateTime()));
             case FormulaType.Text:
-                return DateOnly.TryParse(v.AsText(), CultureInfo.InvariantCulture, DateTimeStyles.None, out var dt)
+                var text = v.AsText().Trim();
+                if (opt?.DateFormat is { } appDate
+                    && DateOnly.TryParseExact(text, appDate, CultureInfo.InvariantCulture, DateTimeStyles.None, out var inApp))
+                    return FormulaValue.Date(inApp);
+                return DateOnly.TryParse(text, CultureInfo.InvariantCulture, DateTimeStyles.None, out var dt)
                     ? FormulaValue.Date(dt)
                     : FormulaValue.Null(FormulaType.Date);
             default: return FormulaValue.Null(FormulaType.Date);
@@ -100,7 +118,10 @@ internal static class ValueConvert
         }
     }
 
-    public static FormulaValue ToDateTimeValue(FormulaValue v)
+    public static FormulaValue ToDateTimeValue(FormulaValue v) => ToDateTimeValue(v, null);
+
+    /// <summary>As <see cref="ToDateTimeValue(FormulaValue)"/>, reading text in the app's date format first.</summary>
+    public static FormulaValue ToDateTimeValue(FormulaValue v, EvaluationOptions? opt)
     {
         if (v.IsNull) return FormulaValue.Null(FormulaType.DateTime);
         switch (v.Type)
@@ -108,7 +129,12 @@ internal static class ValueConvert
             case FormulaType.DateTime: return v;
             case FormulaType.Date: return FormulaValue.DateTime(v.AsDate().ToDateTime(TimeOnly.MinValue));
             case FormulaType.Text:
-                return DateTime.TryParse(v.AsText(), CultureInfo.InvariantCulture, DateTimeStyles.None, out var dt)
+                var text = v.AsText().Trim();
+                if (opt?.DateFormat is { } appDate
+                    && DateTime.TryParseExact(text, new[] { appDate + AppTimeSuffix, appDate + " h:mm:ss tt", appDate + " H:mm", appDate + " H:mm:ss", appDate },
+                        CultureInfo.InvariantCulture, DateTimeStyles.None, out var inApp))
+                    return FormulaValue.DateTime(inApp);
+                return DateTime.TryParse(text, CultureInfo.InvariantCulture, DateTimeStyles.None, out var dt)
                     ? FormulaValue.DateTime(dt)
                     : FormulaValue.Null(FormulaType.DateTime);
             default: return FormulaValue.Null(FormulaType.DateTime);

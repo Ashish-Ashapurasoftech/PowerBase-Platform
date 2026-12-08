@@ -300,26 +300,32 @@ public sealed class FormulaProjector : IFormulaProjector
         }
     }
 
-    private EvaluationOptions BuildOptions(AppTable? table, IReadOnlyList<AppField> fields) => new()
+    private EvaluationOptions BuildOptions(AppTable? table, IReadOnlyList<AppField> fields)
     {
-        UtcNow = DateTime.UtcNow,
-        UserLookup = _users is null ? null : _users.Lookup,
-        FieldTypes = FormulaTypeMap.FieldTypesByFid(fields),
-        CurrentUserRoles = RolesOf(table, _queryContext.UserId),
-        UserRolesOf = _appUserRepo is null || _appRoleRepo is null || table is null
-            ? null
-            : userId => long.TryParse(userId, NumberStyles.Integer, CultureInfo.InvariantCulture, out var id) ? LoadRoles(table.AppId, id) : Array.Empty<RoleRef>(),
-        CurrentUser = _queryContext.UserId > 0
-            ? new UserRef(_queryContext.UserId.ToString(CultureInfo.InvariantCulture), _queryContext.UserEmail, _queryContext.UserName)
-            : null,
-        // AppID()/Dbid() surface route-usable identifiers (publicIds), so URL-formula fields can
-        // build links like /app/{AppId}/tables/{Dbid()}/records/new. Blocking here matches the
-        // existing pattern in CrossTableQueryContext (the evaluator itself is synchronous).
-        AppId = table is null ? string.Empty : Block(_appRepo.GetPublicIdByIdAsync(table.AppId)).ToString(),
-        TableId = table?.PublicId.ToString() ?? string.Empty,
-        UrlRoot = _runtime.UrlRoot,
-        ReturnUrl = _runtime.ReturnUrl,
-    };
+        // Blocking here matches the existing pattern in CrossTableQueryContext (the evaluator itself is synchronous).
+        var appFormatting = table is null ? null : Block(_appRepo.GetByIdAsync(table.AppId))?.Formatting;
+        return new()
+        {
+            UtcNow = DateTime.UtcNow,
+            UserLookup = _users is null ? null : _users.Lookup,
+            FieldTypes = FormulaTypeMap.FieldTypesByFid(fields),
+            CurrentUserRoles = RolesOf(table, _queryContext.UserId),
+            UserRolesOf = _appUserRepo is null || _appRoleRepo is null || table is null
+                ? null
+                : userId => long.TryParse(userId, NumberStyles.Integer, CultureInfo.InvariantCulture, out var id) ? LoadRoles(table.AppId, id) : Array.Empty<RoleRef>(),
+            CurrentUser = _queryContext.UserId > 0
+                ? new UserRef(_queryContext.UserId.ToString(CultureInfo.InvariantCulture), _queryContext.UserEmail, _queryContext.UserName)
+                : null,
+            // AppID()/Dbid() surface route-usable identifiers (publicIds), so URL-formula fields can
+            // build links like /app/{AppId}/tables/{Dbid()}/records/new.
+            AppId = table is null ? string.Empty : Block(_appRepo.GetPublicIdByIdAsync(table.AppId)).ToString(),
+            // Dates written as text (ToText, '&') follow the app's date format, as in Quickbase.
+            DateFormat = table is null ? null : FormulaDateFormat.ForApp(appFormatting),
+            TableId = table?.PublicId.ToString() ?? string.Empty,
+            UrlRoot = _runtime.UrlRoot,
+            ReturnUrl = _runtime.ReturnUrl,
+        };
+    }
 
     /// <summary>The roles of a user in the table's app, for <c>UserRoles()</c>; looked up only when a formula calls it.</summary>
     private Func<IReadOnlyList<RoleRef>>? RolesOf(AppTable? table, long userId)

@@ -1,6 +1,7 @@
 using System.Text.Json;
 using PowerBase.Application.AppLogs;
 using PowerBase.Application.Common.Interfaces;
+using PowerBase.Application.Formulas;
 using PowerBase.Application.Relationships;
 using PowerBase.Domain.Constants;
 using PowerBase.Domain.Entities;
@@ -177,13 +178,16 @@ public sealed class RecordWriteService : IRecordWriteService
 
         // Calculated References: the parent each one's formula points at, worked out from the record as it will be after this
         // write (stored values with the written ones on top). Only those whose formula reads a field this write changes.
+        var app = await _appRepo.GetByIdAsync(table.AppId, ct);
+        // Dates written as text in formulas (ToText, '&') follow the app's date format, as in Quickbase.
+        var formulaDateFormat = FormulaDateFormat.ForApp(app.Formatting);
         if (CalculatedReferenceResolver.CalculatedFields(fields).Count > 0)
         {
             var recordAfterWrite = new Dictionary<long, object?>(existingByFid);
             foreach (var kvp in effectiveValues) recordAfterWrite[kvp.Key] = kvp.Value;
             foreach (var (fid, parentRecordId) in await CalculatedReferenceResolver.ResolveAsync(
                          table, fields, recordAfterWrite, effectiveValues.Keys.ToList(), _tableRepo, _fieldRepo, _recordRepo, _relRepo, _engine, ct,
-                         new ReferenceFilterUsers(_userRepo, _appUserRepo)))
+                         new ReferenceFilterUsers(_userRepo, _appUserRepo), formulaDateFormat))
                 effectiveValues[fid] = parentRecordId;
         }
 
@@ -192,14 +196,13 @@ public sealed class RecordWriteService : IRecordWriteService
         // collision check. The app's configured Date Formatting is looked up here so Date/DateTime
         // text values from a client that bypasses the UI are validated against this app's format.
         var recordId = Convert.ToInt64(oldRecord["Id"]);
-        var app = await _appRepo.GetByIdAsync(table.AppId, ct);
         var dateFormat = AppFormattingSettings.GetDateFormatString(app.Formatting);
         await RecordConstraintValidator.ValidateAsync(table, fields, effectiveValues, _recordRepo, isCreate: false, excludeRecordId: recordId, ct, appDateFormat: dateFormat, transaction: transaction);
 
         // Custom Data Rule — same formula-based save gate as record creation (see
         // CreateRecordCommandHandler), covering both plain record edits and Action Button writes
         // that go through this shared service.
-        await CustomDataRuleValidator.ValidateAsync(table, fields, effectiveValues, _tableRepo, _fieldRepo, _recordRepo, _engine, ct);
+        await CustomDataRuleValidator.ValidateAsync(table, fields, effectiveValues, _tableRepo, _fieldRepo, _recordRepo, _engine, ct, formulaDateFormat);
 
         // Form Rules — server-side mirror of the form's client-side rule evaluation, covering
         // both plain record edits and Action Button writes that go through this shared service.
@@ -215,7 +218,7 @@ public sealed class RecordWriteService : IRecordWriteService
         await FormRuleServerValidator.ValidateAsync(
             table, fields, effectiveValues, oldValuesByFid, _queryContext.UserId,
             _formRuleRepo, _formRepo, _tableRepo, _fieldRepo, _recordRepo, _userRepo, _appUserRepo, _engine, ct,
-            reportRepo: _reportRepo, reportId: reportId, isGridEditSave: isGridEditSave);
+            reportRepo: _reportRepo, reportId: reportId, isGridEditSave: isGridEditSave, dateFormat: formulaDateFormat);
 
         await _recordRepo.UpdateAsync(table, fields, recordPublicId, effectiveValues, transaction, ct, onIndexMessageCreated);
 

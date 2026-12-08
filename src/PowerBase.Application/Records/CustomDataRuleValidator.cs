@@ -27,7 +27,8 @@ public static class CustomDataRuleValidator
         IAppFieldRepository fieldRepo,
         IRecordRepository recordRepo,
         FormulaEngine engine,
-        CancellationToken ct)
+        CancellationToken ct,
+        string? dateFormat = null)
     {
         // No-op unless the "Turn custom data rules on?" toggle is on — merely having rule text
         // stored doesn't activate enforcement; the toggle does.
@@ -46,7 +47,7 @@ public static class CustomDataRuleValidator
 
         var crossTable = new CrossTableQueryContext(tableRepo, fieldRepo, recordRepo, table);
         var context = new CrossTableRecordContext(new StructuredValueContext(new ValuesRecordContext(effectiveValues), fields), crossTable);
-        var options = new EvaluationOptions { TableId = table.PublicId.ToString() };
+        var options = new EvaluationOptions { TableId = table.PublicId.ToString(), DateFormat = dateFormat };
 
         FormulaValue result;
         try { result = engine.Evaluate(compiled, context, options); }
