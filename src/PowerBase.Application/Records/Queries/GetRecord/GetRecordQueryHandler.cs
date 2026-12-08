@@ -15,6 +15,7 @@ public class GetRecordQueryHandler
     private readonly IUserRepository _userRepo;
     private readonly IFormulaProjector _formulaProjector;
     private readonly IRelationalProjector _relationalProjector;
+    private readonly PowerBase.Formula.FormulaEngine? _formulaEngine;
 
     public GetRecordQueryHandler(
         IAppTableRepository tableRepo,
@@ -23,8 +24,10 @@ public class GetRecordQueryHandler
         IRolePermissionEnforcer enforcer,
         IUserRepository userRepo,
         IFormulaProjector formulaProjector,
-        IRelationalProjector relationalProjector)
+        IRelationalProjector relationalProjector,
+        PowerBase.Formula.FormulaEngine? formulaEngine = null)
     {
+        _formulaEngine = formulaEngine;
         _tableRepo = tableRepo;
         _fieldRepo = fieldRepo;
         _recordRepo = recordRepo;
@@ -96,8 +99,14 @@ public class GetRecordQueryHandler
         // export) which wants a ready-to-display name instead. userNames is still resolved too —
         // RecordResult.FromRow keeps using it for the read-only CreatedBy/ModifiedBy system
         // columns regardless of userPublicIds.
-        var relational = await _relationalProjector.ProjectAsync(table, visibleFields, [row], ct);
-        var computed = _formulaProjector.Project(visibleFields, [row], relational, table);
+        // A caller that names the fields it needs (Quickbase API reads: clist / select) gets only those computed fields — and
+        // the computed fields they depend on — projected. Projecting every Summary of a table on each record read hung
+        // API_DoQuery on a 1.14M-row table (2026-12-08). Without OnlyFids every visible field is projected, as before.
+        var projectFields = query.OnlyFids is { } only
+            ? ComputedFieldClosure.FieldsToProject(visibleFields, only.Concat(FilterFids(formulaViewFilter)), _formulaEngine)
+            : visibleFields;
+        var relational = await _relationalProjector.ProjectAsync(table, projectFields, [row], ct);
+        var computed = _formulaProjector.Project(projectFields, [row], relational, table);
         var userNames = await RunReportQueryHandler.ResolveUserNamesAsync([row], visibleFields, _userRepo, ct, computed);
         var userPublicIds = await RunReportQueryHandler.ResolveUserPublicIdsAsync([row], visibleFields, _userRepo, ct);
 
@@ -110,5 +119,19 @@ public class GetRecordQueryHandler
         }
 
         return Records.RecordResult.FromRow(row, visibleFields, userNames, computed[0], userPublicIds);
+    }
+
+    private static IEnumerable<long> FilterFids(PowerBase.Application.Reports.FilterGroup? tree)
+    {
+        if (tree is null) yield break;
+        foreach (var node in tree.Nodes)
+        {
+            if (node.Condition is { } c)
+            {
+                yield return c.FieldId;
+                if (c.ValueFieldId is long other) yield return other;
+            }
+            foreach (var fid in FilterFids(node.Group)) yield return fid;
+        }
     }
 }
