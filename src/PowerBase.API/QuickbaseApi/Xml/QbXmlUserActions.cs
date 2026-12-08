@@ -96,7 +96,8 @@ public sealed class QbXmlUserActions
         catch (NotFoundException) { throw new QbXmlException(QbXmlErrors.UNKNOWN_USER, "Unknown user"); }
     }
 
-    /// <summary>Quickbase access level of a role: 1 Administrator, 2 Basic Access with Sharing, 3 Basic Access.</summary>
+    /// <summary>Quickbase access level of a role: 1 Administrator, 2 Basic Access with Share, 3 Basic Access (live realm wording,
+    /// API_GetRoleInfo 2026-12-08).</summary>
     public static (int Id, string Name) AccessLevel(AppRoleDetail? role)
     {
         if (role is null) return (3, "Basic Access");
@@ -104,7 +105,7 @@ public sealed class QbXmlUserActions
         if (role.Name.Equals("Administrator", StringComparison.OrdinalIgnoreCase) || perms.Contains(PermissionCodes.RolesManage))
             return (1, "Administrator");
         if (perms.Contains(PermissionCodes.UsersInvite) || perms.Contains(PermissionCodes.UsersManage))
-            return (2, "Basic Access with Sharing");
+            return (2, "Basic Access with Share");
         return (3, "Basic Access");
     }
 
@@ -182,6 +183,51 @@ public sealed class QbXmlUserActions
                 inclGroups ? (r.IsFromGroup ? "group" : "user") : null, r.IsFromGroup ? r.GroupName : target.Name, numbers));
         return new QbXmlResponse(req.Action).Add(new XElement("user", new XAttribute("id", target.PublicId),
             new XElement("name", target.Name), roles));
+    }
+
+    // ---------------------------------------------------------------- API_GetRoleInfo
+
+    /// <summary>
+    /// API_GetRoleInfo on an application: every role with its Quickbase number and access level, in role-number order, written
+    /// byte for byte as Quickbase writes it (live realm 2026-12-08, CRLF / LF mix included). A table id → errcode 14.
+    /// </summary>
+    public async Task<QbXmlResponse> GetRoleInfoAsync(QbXmlRequest req, CancellationToken ct)
+    {
+        Guid appId;
+        try { appId = await _ids.AppAsync(req.DbId, "dbid", ct); }
+        catch (Common.QbApiException e) when (e.StatusCode == 404)
+        {
+            throw new QbXmlException(QbXmlErrors.WRONG_DBID_TYPE, "Missing DBID or DBID of wrong type",
+                "This operation is only supported for applications and not individual tables.  Please check the URL.");
+        }
+        catch (Common.QbApiException) { throw QbXmlErrors.UnknownDbid(); }
+        await _access.RequireMembershipByAppPublicIdAsync(appId, ct);
+        var id = await _apps.GetIdByPublicIdAsync(appId, ct);
+        var numbers = await Common.QbRoleNumbers.ForAppAsync(_roles, id, ct);
+        var sb = new System.Text.StringBuilder(QbXmlQueryActions.Header(req.Action, req.Udata)).Append("\t<roles>\r\n\n");
+        foreach (var role in (await _roles.ListDetailsByAppIdAsync(id, ct)).OrderBy(r => numbers.GetValueOrDefault(r.PublicId, long.MaxValue)))
+        {
+            var (accessId, accessName) = AccessLevel(role);
+            sb.Append("<role id=\"").Append(numbers.TryGetValue(role.PublicId, out var n) ? n.ToString(CultureInfo.InvariantCulture) : role.PublicId.ToString())
+              .Append("\"> <name>").Append(QbXmlQueryActions.Esc(role.Name)).Append("</name>\n <access id=\"").Append(accessId)
+              .Append("\">").Append(accessName).Append("</access>\n</role>\n");
+        }
+        sb.Append("\r\n\t</roles>\r\n</qdbapi>\r\n");
+        return new QbXmlResponse(req.Action) { Raw = sb.ToString() };
+    }
+
+    // ---------------------------------------------------------------- API_GetAppDTMInfo
+
+    /// <summary>
+    /// Quickbase refuses API_GetAppDTMInfo for user tokens (live realm 2026-12-08: errcode 3, HTTP 403, with the caller's
+    /// screen name). PowerBase callers always authenticate with a user token or its own sign-in, so the answer is the same.
+    /// </summary>
+    public async Task<QbXmlResponse> GetAppDtmInfoAsync(QbXmlRequest req, CancellationToken ct)
+    {
+        var user = await _users.GetByIdAsync(_identity.UserId, ct);
+        throw new QbXmlException(QbXmlErrors.INSUFFICIENT_PERMISSIONS, "Insufficient permissions",
+            "You don't have sufficient permission to access that page. <br/><br/>User Tokens cannot be used to call this API")
+        { Extra = new[] { new XElement("username", user.Name) } };
     }
 
     // ---------------------------------------------------------------- API_UserRoles
