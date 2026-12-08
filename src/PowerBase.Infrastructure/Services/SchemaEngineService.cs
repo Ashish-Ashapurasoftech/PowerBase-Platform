@@ -439,8 +439,13 @@ public class SchemaEngineService : ISchemaEngineService
         try
         {
             // A new column is added (not ALTERed) because BIGINT can't be altered into every target type (e.g. DATE).
-            await connection.ExecuteAsync(new CommandDefinition(
-                $"DROP INDEX IF EXISTS IX_{tableName}_{physicalColumn} ON {physicalTable};", transaction: tx, cancellationToken: ct));
+            // A "Must be unique" reference also has a filtered unique index (and maybe its digest column) on the column, which
+            // blocks the rename: drop them too. The caller rebuilds Unique on the restored column (SetUniqueAsync).
+            await connection.ExecuteAsync(new CommandDefinition($"""
+                DROP INDEX IF EXISTS IX_{tableName}_{physicalColumn} ON {physicalTable};
+                DROP INDEX IF EXISTS UX_{tableName}_{physicalColumn} ON {physicalTable};
+                ALTER TABLE {physicalTable} DROP COLUMN IF EXISTS {physicalColumn}_unique_hash;
+                """, transaction: tx, cancellationToken: ct));
             await connection.ExecuteAsync(new CommandDefinition(
                 $"EXEC sp_rename '{physicalTable}.{physicalColumn}', '{oldColumn}', 'COLUMN';", transaction: tx, cancellationToken: ct));
             await connection.ExecuteAsync(new CommandDefinition(
@@ -473,6 +478,8 @@ public class SchemaEngineService : ISchemaEngineService
         await connection.OpenAsync(ct);
         await connection.ExecuteAsync(new CommandDefinition($"""
             DROP INDEX IF EXISTS IX_{tableName}_{physicalColumn} ON {physicalTable};
+            DROP INDEX IF EXISTS UX_{tableName}_{physicalColumn} ON {physicalTable};
+            ALTER TABLE {physicalTable} DROP COLUMN IF EXISTS {physicalColumn}_unique_hash;
             IF COL_LENGTH('{physicalTable}', '{physicalColumn}') IS NOT NULL
                 ALTER TABLE {physicalTable} DROP COLUMN {physicalColumn};
             """, cancellationToken: ct));

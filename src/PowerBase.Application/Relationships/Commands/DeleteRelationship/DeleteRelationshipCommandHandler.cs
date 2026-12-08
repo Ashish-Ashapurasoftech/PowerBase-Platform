@@ -129,17 +129,13 @@ public class DeleteRelationshipCommandHandler
             {
                 // The reference field was auto-created for this relationship. It's kept as a real field of the parent key's
                 // type (a Date key gives a Date field), each row holding the key value it showed, so deleting the
-                // relationship loses nothing. Only when that can't be done is it deleted, as before.
+                // relationship loses nothing. When that can't be done it is still kept, as a plain Number holding the Record IDs.
                 var (outcome, why) = await TryRestoreOriginalFieldAsync(rel, child, parent, childFields, parentFields, refField, ct);
-                if (outcome == RestoreOutcome.RevertToNumber)
+                if (outcome == RestoreOutcome.Failed)
+                    Console.WriteLine($"[DeleteRelationship] '{refField.Name}' (fid {refField.Fid}) reverted to Number, not restored: {why}");
+                if (outcome != RestoreOutcome.Restored)
                 {
                     await _fieldRepo.RevertToNumberFieldAsync(refField.Id, ct);
-                    await DeleteCalculatedOriginalAsync(refField, childFields, child, ct);
-                }
-                else if (outcome == RestoreOutcome.Failed)
-                {
-                    Console.WriteLine($"[DeleteRelationship] '{refField.Name}' (fid {refField.Fid}) deleted, not restored: {why}");
-                    await _fieldRepo.DeleteAsync(refField.PublicId, child.Id, ct);
                     await DeleteCalculatedOriginalAsync(refField, childFields, child, ct);
                 }
             }
@@ -355,6 +351,16 @@ public class DeleteRelationshipCommandHandler
             return (RestoreOutcome.Failed, "the column couldn't be rebuilt (SQL-enclave encryption, or an index/constraint on it — see the [RestoreColumnFromReference] line in the API log)");
 
         await _fieldRepo.UpdateFieldTypeAsync(refField.Id, restoredType.Id, restoredSettings, refField.IsRequired, ct);
+        // "Must be unique" stays on: its index went with the old column, so build it on the restored one.
+        if (refField.IsUnique)
+        {
+            try { await _schemaEngine.SetUniqueAsync(child, restoredField, true, ct); }
+            catch (Exception ex)
+            {
+                // The field and its values are kept; saving the field again rebuilds the index (UpdateFieldCommandHandler).
+                Console.WriteLine($"[DeleteRelationship] '{refField.Name}' (fid {refField.Fid}) restored, but its unique index wasn't rebuilt: {ex.Message}");
+            }
+        }
         // Its values now live in the restored field, so the hidden helper has nothing left to hold.
         if (originalField is not null) await _fieldRepo.DeleteAsync(originalField.PublicId, child.Id, ct);
         return (RestoreOutcome.Restored, null);
