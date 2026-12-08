@@ -21,6 +21,7 @@ var logsMigrationsPath    = Path.Combine(dbRoot, "migrations", "logs");
 
 // Usage:
 //   dotnet run                                 → root migrations (backwards-compat)
+//   dotnet run -- migrate status               → READ-ONLY: pending scripts on control + every provisioned tenant DB (changes nothing)
 //   dotnet run -- migrate control              → control-plane migrations
 //   dotnet run -- migrate tenant --id N        → tenant baseline against Powerbase_N
 //   dotnet run -- migrate tenants              → tenant baseline against ALL provisioned tenant DBs
@@ -37,7 +38,9 @@ Console.WriteLine();
 
 try
 {
-    var exitCode = args is ["migrate", "control"]
+    var exitCode = args is ["migrate", "status"]
+        ? await RunStatusAsync()
+        : args is ["migrate", "control"]
         ? await RunControlAsync()
         : args is ["migrate", "logs"]
             ? await RunLogsAsync()
@@ -91,6 +94,19 @@ async Task<int> RunRootAsync()
     Console.WriteLine();
     await MigrationRunner.RunAsync(controlConnectionString, rootMigrationsPath);
     return 0;
+}
+
+async Task<int> RunStatusAsync()
+{
+    Console.WriteLine("Mode     : migration status (read-only, nothing is changed)");
+    Console.WriteLine();
+    var tenants = await GetAllProvisionedTenantsAsync();
+    return await MigrationStatusCommand.RunAsync(
+        controlConnectionString,
+        controlMigrationsPath,
+        tenantMigrationsPath,
+        tenants,
+        dbName => BuildTenantConnectionString(controlConnectionString, dbName));
 }
 
 async Task<int> RunControlAsync()
