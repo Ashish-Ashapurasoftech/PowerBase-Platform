@@ -3,6 +3,8 @@ using System.Globalization;
 using System.Text.Json;
 using PowerBase.API.QuickbaseApi.Common;
 using PowerBase.API.QuickbaseApi.V1.Models;
+using PowerBase.Application.Formulas;
+using PowerBase.Application.Records;
 using PowerBase.Application.Records.Queries.GetRecord;
 using PowerBase.Application.Relationships;
 using PowerBase.Application.Reports;
@@ -92,7 +94,17 @@ public sealed partial class QbRecordService
 
         if (!_appEncrypted.TryGetValue(table.AppId, out var appEncrypted))
             _appEncrypted[table.AppId] = appEncrypted = (await _apps.GetByIdAsync(table.AppId, ct)).IsEncrypted;
-        bool Computed(long fid) => byFid.TryGetValue(fid, out var f) && (PhysicalNaming.IsComputedTypeCode(f.TypeCode));
+        // 2026-12-08: a Ready stored Lookup / Summary / Formula (c_{fid}) and a Number formula SQL computes exactly are SQL-readable,
+        // as in the app's own record list (ListRecordsQueryHandler): a condition or sort on them runs in the query instead of
+        // reading every row of the table into memory.
+        var materialized = _services?.GetService(typeof(Application.Compute.IMaterializedFieldState)) as Application.Compute.IMaterializedFieldState;
+        IReadOnlySet<long> ready = materialized is null ? new HashSet<long>() : await materialized.ReadyFieldIdsAsync(ct);
+        var sqlFormulas = Application.Formulas.SqlFormulaFields.Build(fields, isAppEncrypted: false, ready);   // never-encrypted number columns only
+        var sqlReadable = new HashSet<long>(Application.Compute.MaterializedReadFields.ReadyFids(fields, ready));
+        sqlReadable.UnionWith(Application.Formulas.SqlFormulaFields.Fids(sqlFormulas));
+        var sqlFields = sqlReadable.Count == 0 ? fields
+            : Application.Formulas.SqlFormulaFields.Substitute(Application.Compute.MaterializedReadFields.Substitute(fields, ready), sqlFormulas);
+        bool Computed(long fid) => byFid.TryGetValue(fid, out var f) && PhysicalNaming.IsComputedTypeCode(f.TypeCode) && !sqlReadable.Contains(fid);
         bool Encrypted(long fid) => byFid.TryGetValue(fid, out var f) && EncryptedRowFilter.IsEncrypted(f, appEncrypted);
         var filterFids = FilterFids(filterTree).ToList();
         // A phone condition compares digits only (Quickbase), which SQL cannot do on the stored text: judged in memory.
@@ -106,7 +118,7 @@ public sealed partial class QbRecordService
         int? counted = null;
         if (!inMemory && sort.Any(s => byFid.TryGetValue(s.FieldId, out var sf) && QbOrderKind(sf) != 0))
         {
-            counted = await _records.CountAsync(table, fields, filterTree, access.RestrictToCreatedBy, ct);
+            counted = await _records.CountAsync(table, sqlFields, filterTree, access.RestrictToCreatedBy, ct);
             if (counted <= QB_ORDER_MAX_ROWS) inMemory = true;
         }
 
@@ -114,13 +126,13 @@ public sealed partial class QbRecordService
         List<(long Rid, Guid PublicId)> page;
         if (!inMemory)
         {
-            total = counted ?? await _records.CountAsync(table, fields, filterTree, access.RestrictToCreatedBy, ct);
+            total = counted ?? await _records.CountAsync(table, sqlFields, filterTree, access.RestrictToCreatedBy, ct);
             page = new();
             var sqlPage = skip / QUERY_PAGE_SIZE + 1;
             var offset = skip % QUERY_PAGE_SIZE;
             while (page.Count < take && (sqlPage - 1) * QUERY_PAGE_SIZE < total)
             {
-                var rows = await _records.ListAsync(table, fields, sqlPage, QUERY_PAGE_SIZE, filterTree, sort.Count > 0 ? sort : null,
+                var rows = await _records.ListAsync(table, sqlFields, sqlPage, QUERY_PAGE_SIZE, filterTree, sort.Count > 0 ? sort : null,
                     access.RestrictToCreatedBy, ct);
                 page.AddRange(rows.Skip(offset).Select(RowKey).Take(take - page.Count));
                 offset = 0;
@@ -134,43 +146,45 @@ public sealed partial class QbRecordService
             // the matching rows' ids and sort values are kept.
             var readFids = filterFids.Concat(sort.Select(s => s.FieldId)).Where(Computed).Distinct().ToList();
             var kept = new List<(IReadOnlyDictionary<string, object?> Row, Dictionary<long, object?> Values)>();
-            const int memoryPage = 5000;
             // The conditions SQL can judge itself (top-level AND, no encrypted / computed / phone field) narrow the rows read
             // here, so e.g. {3.EX.'1140320'} reads one row instead of the whole table. The full tree is still judged below.
             var sqlPrefilter = SqlSafePrefilter(filterTree, fid => Computed(fid) || Encrypted(fid) || phoneFids.Contains(fid));
-            for (var memPage = 1; ; memPage++)
+            // 2026-12-08: rows come in Id batches and their computed values are worked out per batch, for only the fields the filter and
+            // sort use (and what those formulas read) — not one full record read per row, which projected every Lookup / Summary of
+            // the table for each row. When a formula's reads cannot be listed, every field is projected, as before.
+            var relational = _services?.GetService(typeof(IRelationalProjector)) as IRelationalProjector;
+            var formulas = _services?.GetService(typeof(IFormulaProjector)) as IFormulaProjector;
+            await foreach (var batch in MemoryBatchesAsync(table, fields, sqlFields, readFids, filterTree, sort, sqlPrefilter,
+                               access.RestrictToCreatedBy, relational, formulas, tableId, ct))
             {
-                var rows = await _records.ListAsync(table, fields, memPage, memoryPage, filterTree: sqlPrefilter,
-                    restrictToCreatedBy: access.RestrictToCreatedBy, ct: ct);
+                var rows = batch.Select(p => p.Row).ToList();
                 var computed = new List<IReadOnlyDictionary<long, object?>>(rows.Count);
-                foreach (var row in rows)
+                foreach (var (row, projected) in batch)
                 {
                     var values = new Dictionary<long, object?>();
-                    if (readFids.Count > 0)
-                    {
-                        var record = await _get.HandleAsync(new GetRecordQuery(tableId, RowKey(row).PublicId, readFids), ct);
-                        foreach (var fid in readFids) values[fid] = record.Fields.GetValueOrDefault(fid.ToString());
-                    }
+                    foreach (var fid in readFids) values[fid] = projected.GetValueOrDefault(fid);
                     if (phoneFids.Count > 0)
                     {
-                        var stored = EncryptedRowFilter.ValuesByFid(row, fields);
+                        var stored = EncryptedRowFilter.ValuesByFid(row, sqlFields);
                         foreach (var fid in phoneFids)
                             if (!Computed(fid)) values[fid] = stored.GetValueOrDefault(fid) is { } pv && QbWhereParser.PhoneDigits(pv.ToString()) is { Length: > 0 } d ? d : null;
                             else if (values.GetValueOrDefault(fid) is { } cv) values[fid] = QbWhereParser.PhoneDigits(cv.ToString());
                     }
                     computed.Add(values);
                 }
-                var matches = filterTree is null ? null : EncryptedRowFilter.MatchingIds(rows, fields, filterTree, computed, QbTimeZone.ForApp(appRow)).ToHashSet();
+                var matches = filterTree is null ? null : EncryptedRowFilter.MatchingIds(rows, sqlFields, filterTree, computed, QbTimeZone.ForApp(appRow)).ToHashSet();
                 for (var i = 0; i < rows.Count; i++)
                 {
                     var key = RowKey(rows[i]);
                     if (matches is not null && !matches.Contains(key.Rid)) continue;
                     var slim = new Dictionary<string, object?> { ["Id"] = key.Rid, ["PublicId"] = key.PublicId };
-                    var all = Merge(EncryptedRowFilter.ValuesByFid(rows[i], fields), computed[i], rows[i]);
+                    var all = Merge(EncryptedRowFilter.ValuesByFid(rows[i], sqlFields), computed[i], rows[i]);
                     kept.Add((slim, sort.Count == 0 ? new Dictionary<long, object?>() : sort.ToDictionary(s => s.FieldId,
                         s => byFid.TryGetValue(s.FieldId, out var sf) ? QbOrderValue(sf, all.GetValueOrDefault(s.FieldId)) : all.GetValueOrDefault(s.FieldId))));
                 }
-                if (rows.Count < memoryPage) break;
+                // Rows arrive in Record ID# order, so without a sort the first skip + top matches are the answer: when the caller
+                // does not need the total, the rest of the table is not read (2026-12-08: a formula-only filter on 1.14M rows).
+                if (request.TotalNotNeeded && sort.Count == 0 && kept.Count >= skip + take) break;
             }
             IEnumerable<(IReadOnlyDictionary<string, object?> Row, Dictionary<long, object?> Values)> ordered = kept;
             if (sort.Count > 0)
@@ -280,6 +294,47 @@ public sealed partial class QbRecordService
         // Live realm (2026-12-04): any groupBy entry makes runQuery return rows in Record ID# order; sortBy is then ignored.
         if (request.GroupBy is { Count: > 0 }) return new List<SortSpec> { new() { FieldId = QbIds.RECORD_ID_FID } };
         return sort;
+    }
+
+    /// <summary>
+    /// The in-memory pass's rows, in Id batches of <see cref="MatchStream.BatchSize"/>, each with the computed values of the fields
+    /// <paramref name="readFids"/> needs. Fallback without the projectors (unit-test wiring): the old one-record-at-a-time read.
+    /// </summary>
+    private async IAsyncEnumerable<List<(IReadOnlyDictionary<string, object?> Row, IReadOnlyDictionary<long, object?> Computed)>> MemoryBatchesAsync(
+        AppTable table, IReadOnlyList<AppField> fields, IReadOnlyList<AppField> sqlFields, IReadOnlyList<long> readFids, FilterGroup? filterTree,
+        IReadOnlyList<SortSpec> sort, FilterGroup? sqlPrefilter, long? restrictToCreatedBy, IRelationalProjector? relational, IFormulaProjector? formulas,
+        Guid tableId, [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken ct)
+    {
+        if (readFids.Count == 0 || relational is null || formulas is null)
+        {
+            const int memoryPage = 5000;
+            for (var memPage = 1; ; memPage++)
+            {
+                var rows = await _records.ListAsync(table, sqlFields, memPage, memoryPage, filterTree: sqlPrefilter,
+                    restrictToCreatedBy: restrictToCreatedBy, ct: ct);
+                var batch = new List<(IReadOnlyDictionary<string, object?>, IReadOnlyDictionary<long, object?>)>(rows.Count);
+                foreach (var row in rows)
+                {
+                    IReadOnlyDictionary<long, object?> values = new Dictionary<long, object?>();
+                    if (readFids.Count > 0)
+                    {
+                        var record = await _get.HandleAsync(new GetRecordQuery(tableId, RowKey(row).PublicId, readFids), ct);
+                        values = readFids.ToDictionary(f => f, f => record.Fields.GetValueOrDefault(f.ToString()));
+                    }
+                    batch.Add((row, values));
+                }
+                yield return batch;
+                if (rows.Count < memoryPage) yield break;
+            }
+        }
+
+        var sortFields = sort.Select(s => fields.FirstOrDefault(f => f.Fid == s.FieldId)).OfType<AppField>().ToList();
+        var used = ReportFieldPruning.UsedFids(fields, sortFields, null, Array.Empty<SummaryAggregation>(), filterTree, formulas);
+        var projectFields = ReportFieldPruning.FieldsToProject(fields, used);
+        var formulaFields = ReportFieldPruning.FieldsForFormulas(fields, used);
+        await foreach (var batch in MatchStream.MatchesAsync(_records, relational, formulas, table, fields, sqlFields, projectFields, formulaFields,
+                           sqlPrefilter, formulaFilter: null, restrictToCreatedBy, ct))
+            yield return batch;
     }
 
     /// <summary>

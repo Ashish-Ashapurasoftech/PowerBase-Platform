@@ -314,6 +314,7 @@ public sealed partial class QbXmlQueryActions
                     Where = plan.Where,
                     SortBy = plan.Sort ?? JsonSerializer.SerializeToElement(false),
                     Options = new QbQueryOptions { Skip = skip, Top = page },
+                    TotalNotNeeded = true,   // only the rows are used, never totalRecords
                 }, ct, (rid, record) => meta[rid] = record);
                 returned = result.Fields.Select(f => f.Id).ToList(); // fields hidden from the caller's role are left out
                 foreach (var cells in result.Data)
