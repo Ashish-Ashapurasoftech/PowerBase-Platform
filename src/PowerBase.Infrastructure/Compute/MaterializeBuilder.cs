@@ -149,19 +149,29 @@ public sealed class MaterializeBuilder : TenantRepositoryBase
     public async Task<int> RecheckNotAllowedAsync(CancellationToken ct, long minRecords = 0)
     {
         var model = await _models.GetAsync(QueryContext.TenantId, Repo, fresh: true, ct);
+        await using var conn = await OpenConnectionAsync(ct);
+        var changed = await SwitchOnAllowedAsync(model, conn, minRecords, ct);
+        if (changed > 0) _models.Invalidate(QueryContext.TenantId);
+        return changed;
+    }
+
+    /// <summary>
+    /// The body of <see cref="RecheckNotAllowedAsync"/>, shared with the developer status page's "Re-check now" button: every Not allowed
+    /// field the rules allow now (on a table of at least <paramref name="minRecords"/> rows) is switched on, not built. The worker builds it.
+    /// </summary>
+    internal static async Task<int> SwitchOnAllowedAsync(ComputeModel model, Microsoft.Data.SqlClient.SqlConnection conn, long minRecords,
+        CancellationToken ct)
+    {
         var allowed = model.Decisions.Values
             .Where(d => d.Field.MaterializeMode == MaterializeModes.NotAllowed && d.Decision.Outcome == MaterializeOutcome.Allowed)
             .Select(d => d.Field).ToList();
         if (allowed.Count == 0) return 0;
-        await using var conn = await OpenConnectionAsync(ct);
         var big = await TablesWithAtLeastAsync(conn, allowed.Select(f => f.AppTableId), minRecords, ct);
         var ids = allowed.Where(f => big.Contains(f.AppTableId)).Select(f => f.Id).ToList();
         if (ids.Count == 0) return 0;
-        var changed = await conn.ExecuteAsync(new CommandDefinition(
+        return await conn.ExecuteAsync(new CommandDefinition(
             "UPDATE meta.AppField SET MaterializeMode = 1, MaterializeState = 0 WHERE Id IN @ids AND MaterializeMode = 2 AND IsDeleted = 0",
             new { ids }, cancellationToken: ct));
-        if (changed > 0) _models.Invalidate(QueryContext.TenantId);
-        return changed;
     }
 
     /// <summary>

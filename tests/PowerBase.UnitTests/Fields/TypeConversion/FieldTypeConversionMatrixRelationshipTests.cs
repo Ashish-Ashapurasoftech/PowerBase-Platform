@@ -57,8 +57,9 @@ public class FieldTypeConversionMatrixRelationshipTests
         FieldTypeConversionMatrix.Check("ReportLink", "ReportLink", Role(RelationshipRole.ReportLink, "Number")).IsAllowed.Should().BeFalse();
 
     [Fact]
-    public void Reference_ToReportLink_IsBlocked() =>
-        FieldTypeConversionMatrix.Check("Reference", "ReportLink", Role(RelationshipRole.Reference, keyType: "Number")).IsAllowed.Should().BeFalse();
+    public void Reference_ToReportLink_IsAllowedAsUnlink() =>
+        FieldTypeConversionMatrix.Check("Reference", "ReportLink", Role(RelationshipRole.Reference, keyType: "Number")).Kind
+            .Should().Be(ConversionKind.ReferenceUnlink);
 
     [Fact]
     public void Role_BlockedReason_Wins()
@@ -88,26 +89,160 @@ public class FieldTypeConversionMatrixRelationshipTests
         var c = FieldTypeConversionMatrix.Check("Reference", "Formula_Number", RefKey("Number"));
         c.IsAllowed.Should().BeTrue();
         c.Kind.Should().Be(ConversionKind.ReferenceToFormula);
-        c.Loss.Should().Be(DataLossLevel.None);
+        c.Loss.Should().Be(DataLossLevel.Possible);
     }
 
     [Fact]
-    public void Reference_DateKey_Number_IsBlockedAsNotFitting()
+    public void Reference_DateKey_Number_IsUnlink()
     {
         var c = FieldTypeConversionMatrix.Check("Reference", "Number", RefKey("Date"));
-        c.IsAllowed.Should().BeFalse();
-        c.BlockedReason.Should().Be("This type doesn't fit the parent's key (Date), so records would stop linking. This isn't available yet.");
+        c.IsAllowed.Should().BeTrue();
+        c.Kind.Should().Be(ConversionKind.ReferenceUnlink);
     }
 
     [Fact]
-    public void Reference_ReportLink_IsBlocked() =>
-        FieldTypeConversionMatrix.Check("Reference", "ReportLink", RefKey("Number")).BlockedReason
-            .Should().Be("A relationship's reference field can't become a Report Link. Delete the relationship first.");
+    public void Reference_NumberKey_Text_IsUnlink()
+    {
+        var c = FieldTypeConversionMatrix.Check("Reference", "Text", RefKey("Number"));
+        c.IsAllowed.Should().BeTrue();
+        c.Kind.Should().Be(ConversionKind.ReferenceUnlink);
+        c.Loss.Should().Be(DataLossLevel.Possible);
+    }
 
     [Fact]
-    public void Reference_MultiSelect_IsBlocked() =>
-        FieldTypeConversionMatrix.Check("Reference", "MultiSelect", RefKey("Text")).BlockedReason
-            .Should().StartWith("A relationship's reference field can't become Multi-select Text");
+    public void Reference_NumberKey_ReportLink_IsUnlink()
+    {
+        var c = FieldTypeConversionMatrix.Check("Reference", "ReportLink", RefKey("Number"));
+        c.IsAllowed.Should().BeTrue();
+        c.Kind.Should().Be(ConversionKind.ReferenceUnlink);
+    }
+
+    [Fact]
+    public void Reference_NumberKey_MultiSelect_IsUnlink()
+    {
+        var c = FieldTypeConversionMatrix.Check("Reference", "MultiSelect", RefKey("Number"));
+        c.IsAllowed.Should().BeTrue();
+        c.Kind.Should().Be(ConversionKind.ReferenceUnlink);
+    }
+
+    [Fact]
+    public void Reference_NumberKey_FormulaText_IsUnlinkToFormula()
+    {
+        var c = FieldTypeConversionMatrix.Check("Reference", "Formula_Text", RefKey("Number"));
+        c.IsAllowed.Should().BeTrue();
+        c.Kind.Should().Be(ConversionKind.ReferenceUnlinkToFormula);
+        c.Loss.Should().Be(DataLossLevel.Possible);
+    }
+
+    private static FieldConversionConstraints Unlinked(string keyType) =>
+        new(Role: RelationshipRole.UnlinkedReference, ReferenceKeyTypeCode: keyType);
+
+    [Fact]
+    public void Unlinked_NumberKey_Number_IsRelink()
+    {
+        var c = FieldTypeConversionMatrix.Check("Text", "Number", Unlinked("Number"));
+        c.IsAllowed.Should().BeTrue();
+        c.Kind.Should().Be(ConversionKind.ReferenceRelink);
+    }
+
+    [Fact]
+    public void Unlinked_NumberKey_FormulaNumber_IsReferenceToFormula()
+    {
+        var c = FieldTypeConversionMatrix.Check("Text", "Formula_Number", Unlinked("Number"));
+        c.IsAllowed.Should().BeTrue();
+        c.Kind.Should().Be(ConversionKind.ReferenceToFormula);
+    }
+
+    [Fact]
+    public void Unlinked_NumberKey_Date_IsNormalKind()
+    {
+        var c = FieldTypeConversionMatrix.Check("Text", "Date", Unlinked("Number"));
+        c.IsAllowed.Should().BeTrue();
+        c.Kind.Should().Be(ConversionKind.ScalarToScalar);
+        FieldTypeConversionMatrix.Check("Text", "Text", Unlinked("Number")).BlockedReason.Should().Be("The field already has this type.");
+    }
+
+    // An unlinked reference whose type is Report Link (exact Quickbase: it holds no values, but it can still become any type).
+    [Theory]
+    [InlineData("Text")]
+    [InlineData("Date")]
+    [InlineData("MultiSelect")]
+    public void UnlinkedReportLink_NonFittingRegularType_IsUnlink_ItStaysUnlinked(string target)
+    {
+        var c = FieldTypeConversionMatrix.Check("ReportLink", target, Unlinked("Number"));
+        c.IsAllowed.Should().BeTrue();
+        c.Kind.Should().Be(ConversionKind.ReferenceUnlink);
+    }
+
+    [Fact]
+    public void UnlinkedReportLink_FittingType_IsRelink()
+    {
+        var c = FieldTypeConversionMatrix.Check("ReportLink", "Number", Unlinked("Number"));
+        c.IsAllowed.Should().BeTrue();
+        c.Kind.Should().Be(ConversionKind.ReferenceRelink);
+    }
+
+    [Fact]
+    public void UnlinkedReportLink_FormulaTypes_FollowTheFormulaRules()
+    {
+        FieldTypeConversionMatrix.Check("ReportLink", "Formula_Number", Unlinked("Number")).Kind.Should().Be(ConversionKind.ReferenceToFormula);
+        FieldTypeConversionMatrix.Check("ReportLink", "Formula_Text", Unlinked("Number")).Kind.Should().Be(ConversionKind.ReferenceUnlinkToFormula);
+    }
+
+    private const string KeyBlocked = "This field is a relationship key; it can only become Text, Numeric, Currency, Percent, Rating or Date.";
+    private const string UniqueBlocked = "This field is a key and must stay unique; a field of this type can't be unique.";
+
+    [Theory]
+    [InlineData("Text", "Number")]            // relink
+    [InlineData("Text", "Formula_Number")]    // to a formula that fits the key
+    [InlineData("ReportLink", "Number")]
+    [InlineData("ReportLink", "Formula_Number")]
+    public void Unlinked_RelationshipKey_CantRelinkOrBecomeAFormula(string source, string target)
+    {
+        var c = new FieldConversionConstraints(IsRelationshipKey: true, Role: RelationshipRole.UnlinkedReference, ReferenceKeyTypeCode: "Number");
+        FieldTypeConversionMatrix.Check(source, target, c).BlockedReason.Should().Be(KeyBlocked);
+    }
+
+    [Theory]
+    [InlineData("Text", "Number")]
+    [InlineData("Text", "Formula_Number")]
+    [InlineData("ReportLink", "Number")]
+    [InlineData("ReportLink", "Formula_Number")]
+    public void Unlinked_UniqueLocked_CantRelinkOrBecomeAFormula(string source, string target)
+    {
+        var c = new FieldConversionConstraints(IsUniqueLocked: true, Role: RelationshipRole.UnlinkedReference, ReferenceKeyTypeCode: "Number");
+        FieldTypeConversionMatrix.Check(source, target, c).BlockedReason.Should().Be(UniqueBlocked);
+    }
+
+    [Fact]
+    public void UnlinkedReportLink_KeyOrUniqueLocked_OnlyKeyEligibleOrUniqueCapableTypes()
+    {
+        var key = new FieldConversionConstraints(IsRelationshipKey: true, Role: RelationshipRole.UnlinkedReference, ReferenceKeyTypeCode: "Number");
+        FieldTypeConversionMatrix.Check("ReportLink", "Date", key).IsAllowed.Should().BeTrue();
+        FieldTypeConversionMatrix.Check("ReportLink", "TextMultiLine", key).BlockedReason.Should().Be(KeyBlocked);
+        var unique = new FieldConversionConstraints(IsUniqueLocked: true, Role: RelationshipRole.UnlinkedReference, ReferenceKeyTypeCode: "Number");
+        FieldTypeConversionMatrix.Check("ReportLink", "Text", unique).IsAllowed.Should().BeTrue();
+        FieldTypeConversionMatrix.Check("ReportLink", "File", unique).BlockedReason.Should().Be(UniqueBlocked);
+    }
+
+    [Fact]
+    public void UnlinkedReportLink_ToReportLink_IsAlreadyThatType()
+    {
+        FieldTypeConversionMatrix.Check("ReportLink", "ReportLink", Unlinked("Number")).BlockedReason
+            .Should().Be("The field already has this type.");
+    }
+
+    [Theory]
+    [InlineData(RelationshipRole.None)]
+    [InlineData(RelationshipRole.Reference)]
+    [InlineData(RelationshipRole.UnlinkedReference)]
+    public void MultiSelectSource_AnyTarget_IsBlocked(RelationshipRole role)
+    {
+        var constraints = new FieldConversionConstraints(Role: role, ReferenceKeyTypeCode: "Text");
+        foreach (var target in FieldTypeConversionMatrix.AllSupportedTypes)
+            FieldTypeConversionMatrix.Check("MultiSelect", target, constraints).BlockedReason
+                .Should().Be("You can't change the type of a Multi-select Text field", target);
+    }
 
     [Fact]
     public void Reference_AllTargets_AreListed()
@@ -124,9 +259,13 @@ public class FieldTypeConversionMatrixRelationshipTests
     }
 
     [Fact]
-    public void Reference_NumberKey_AllowedTargets_AreTheFittingOnes() =>
-        FieldTypeConversionMatrix.GetAllowedTargets("Reference", RefKey("Number")).Select(t => t.TargetTypeCode)
+    public void Reference_NumberKey_AllowedTargets_AreEveryType_FittingOnesKeepTheLink()
+    {
+        var allowed = FieldTypeConversionMatrix.GetAllowedTargets("Reference", RefKey("Number"));
+        allowed.Select(t => t.TargetTypeCode).Should().BeEquivalentTo(FieldTypeConversionMatrix.AllSupportedTypes.Where(t => t is not ("Reference" or "Lookup")));
+        allowed.Where(t => t.Kind is ConversionKind.ReferenceRetype or ConversionKind.ReferenceToFormula).Select(t => t.TargetTypeCode)
             .Should().BeEquivalentTo("Number", "Currency", "Percent", "Rating", "Formula_Number");
+    }
 
     [Theory]
     [InlineData(RelationshipRole.Lookup)]

@@ -309,4 +309,17 @@ public class AddSummaryFieldCommandHandlerTests
         SavedSettings().Function.Should().Be("CombinedText");
         SavedSettings().ResultTypeCode.Should().Be("Text");
     }
+
+    [Fact]
+    public async Task Handle_WhenReferenceIsUnlinked_ThrowsValidation_AndCreatesNothing()
+    {
+        // The Task table's Client field (fid 10) was converted to Text; it holds "8" and a Client with Id 8 exists.
+        TaskFields[4].TypeCode = "Text";
+
+        var act = () => _handler.HandleAsync(Command("Count", null));
+
+        (await act.Should().ThrowAsync<ValidationException>())
+            .Which.Errors.Values.SelectMany(m => m).Should().Contain(ReferenceLinkState.UnlinkedMessage);
+        _created.Should().BeNull();
+    }
 }

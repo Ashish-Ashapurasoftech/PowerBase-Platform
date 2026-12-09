@@ -278,6 +278,28 @@ public class LookupAsReferenceTests
     }
 
     [Fact]
+    public async Task TypeChange_OfTheUpstreamReferenceALookupAsReferencePullsThrough_IsRefused()
+    {
+        var fields = ChildFields();
+        _fieldRepo.ListByTableAsync(_child.Id, Arg.Any<CancellationToken>()).Returns(fields);
+
+        foreach (var target in new[] { "Text", "Number", "ReportLink" })
+            (await LookupAsReference.FindTypeChangeProblemAsync(_child, fields[0], target, _relRepo, _tableRepo, _fieldRepo, CancellationToken.None))
+                .Should().Be("'Related Client' is used by a lookup field that is the reference of another relationship. Delete that relationship before changing its type.");
+    }
+
+    [Fact]
+    public async Task TypeChange_OfAReferenceNoLookupAsReferenceUses_IsAllowed()
+    {
+        var fields = ChildFields();
+        fields[1] = Lookup();   // the Lookup is no longer the reference of anything
+        _fieldRepo.ListByTableAsync(_child.Id, Arg.Any<CancellationToken>()).Returns(fields);
+
+        (await LookupAsReference.FindTypeChangeProblemAsync(_child, fields[0], "Text", _relRepo, _tableRepo, _fieldRepo, CancellationToken.None))
+            .Should().BeNull();
+    }
+
+    [Fact]
     public async Task TypeChange_OfAFieldNoLookupReferenceShows_IsAllowed()
     {
         SourceTypeChangeSetup();

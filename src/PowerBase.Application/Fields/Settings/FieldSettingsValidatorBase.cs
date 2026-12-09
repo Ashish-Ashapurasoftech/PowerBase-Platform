@@ -20,6 +20,9 @@ public abstract class FieldSettingsValidatorBase<T> : IFieldSettingsValidator wh
 
     public IDictionary<string, string[]> Validate(string? settingsJson)
     {
+        // An unlinked reference field keeps its Reference settings under a reserved key beside its own (UnlinkedReferenceSettings):
+        // not one of this type's settings, so it isn't judged here.
+        settingsJson = PowerBase.Application.Relationships.UnlinkedReferenceSettings.Strip(settingsJson);
         if (string.IsNullOrWhiteSpace(settingsJson))
             return new Dictionary<string, string[]>(); // null / empty settings are always valid
 

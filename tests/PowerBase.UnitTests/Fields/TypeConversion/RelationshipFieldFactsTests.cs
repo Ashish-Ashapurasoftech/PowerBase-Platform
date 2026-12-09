@@ -91,6 +91,82 @@ public class RelationshipFieldFactsTests
         c.RoleBlockedReason.Should().Be("This reference's relationship is missing; it can't change type.");
     }
 
+    [Fact]
+    public async Task TextFieldThatIsARelationshipsReference_IsUnlinkedReference()
+    {
+        var unlinked = new AppField { Id = 105, AppTableId = 1, Fid = 25, TypeCode = "Text" };
+        var rel = new Relationship { Id = 9, ParentTableId = 2, ChildTableId = 1, ReferenceFieldId = 105, ReferenceFid = 25, DisplayKeyFieldId = 50 };
+        _rels.ListByChildTableAsync(1, Arg.Any<CancellationToken>()).Returns(new[] { rel });
+        _fields.GetByIdInTableAsync(50, 2, Arg.Any<CancellationToken>()).Returns(new AppField { Id = 50, TypeCode = "Date" });
+
+        var c = await Apply(unlinked, unlinked);
+
+        c.Role.Should().Be(RelationshipRole.UnlinkedReference);
+        c.ReferenceKeyTypeCode.Should().Be("Date");
+        c.RoleBlockedReason.Should().BeNull();
+    }
+
+    [Fact]
+    public async Task TextFieldThatIsNoRelationshipsReference_StaysRoleNone()
+    {
+        var plain = new AppField { Id = 106, AppTableId = 1, Fid = 26, TypeCode = "Text" };
+        _rels.ListByChildTableAsync(1, Arg.Any<CancellationToken>())
+            .Returns(new[] { new Relationship { Id = 9, ParentTableId = 2, ChildTableId = 1, ReferenceFieldId = 999, ReferenceFid = 99 } });
+
+        (await Apply(plain, plain)).Role.Should().Be(RelationshipRole.None);
+    }
+
+    private const long ClientTableId = 200;
+
+    private static string Camel(object o) =>
+        System.Text.Json.JsonSerializer.Serialize(o, new System.Text.Json.JsonSerializerOptions { PropertyNamingPolicy = System.Text.Json.JsonNamingPolicy.CamelCase });
+
+    private static AppField RefField(int fid, long id, object settings) =>
+        new() { Id = id, AppTableId = 1, Fid = fid, Name = $"Ref {fid}", TypeCode = "Reference", Settings = Camel(settings) };
+
+    private void RelationshipFor(AppField reference) =>
+        _rels.ListByChildTableAsync(1, Arg.Any<CancellationToken>()).Returns(new[]
+            { new Relationship { Id = 9, ParentTableId = 2, ChildTableId = 1, ReferenceFid = reference.Fid ?? 0, ReferenceFieldId = reference.Id } });
+
+    [Fact]
+    public async Task HiddenReferenceOfLookupAsReference_IsBlocked()
+    {
+        var hidden = RefField(8, 80, new PowerBase.Domain.FieldSettings.ReferenceSettings { RelationshipId = 9, ParentTableId = 2, SourceLookupFid = 7 });
+        RelationshipFor(hidden);
+
+        var c = await Apply(hidden, hidden);
+
+        c.Role.Should().Be(RelationshipRole.Reference);
+        c.RoleBlockedReason.Should().Be("'Ref 8' is worked out from a lookup field used as a reference; its type can't be changed.");
+    }
+
+    [Fact]
+    public async Task UpstreamReferenceOfLookupAsReference_IsBlocked()
+    {
+        var upstream = RefField(6, 60, new PowerBase.Domain.FieldSettings.ReferenceSettings { RelationshipId = 9, ParentTableId = ClientTableId });
+        var lookup = new AppField
+        {
+            Id = 70, AppTableId = 1, Fid = 7, Name = "Client - Name", TypeCode = "Lookup",
+            Settings = Camel(new PowerBase.Domain.FieldSettings.LookupSettings
+                { RelationshipId = 9, ReferenceFid = 6, SourceTableId = ClientTableId, SourceFid = 30, SourceTypeCode = "Text", UsedAsReferenceFid = 8 }),
+        };
+        RelationshipFor(upstream);
+
+        var c = await Apply(upstream, upstream, lookup);
+
+        c.Role.Should().Be(RelationshipRole.Reference);
+        c.RoleBlockedReason.Should().Be("'Ref 6' is used by a lookup field that is the reference of another relationship. Delete that relationship before changing its type.");
+    }
+
+    [Fact]
+    public async Task ReferenceNoLookupAsReferenceUses_IsNotBlocked()
+    {
+        var plainRef = RefField(6, 60, new PowerBase.Domain.FieldSettings.ReferenceSettings { RelationshipId = 9, ParentTableId = ClientTableId });
+        RelationshipFor(plainRef);
+
+        (await Apply(plainRef, plainRef)).RoleBlockedReason.Should().BeNull();
+    }
+
     // ---- multi-value / compound values can't be frozen (they'd be stored as raw ids / JSON) ----------------------
 
     [Fact]

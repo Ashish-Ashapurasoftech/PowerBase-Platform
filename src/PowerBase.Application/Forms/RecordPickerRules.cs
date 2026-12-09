@@ -1,5 +1,6 @@
 using PowerBase.Application.Common.Interfaces;
 using PowerBase.Application.Formulas;
+using PowerBase.Application.Relationships;
 using PowerBase.Domain.Constants;
 using PowerBase.Domain.Entities;
 using PowerBase.Domain.Exceptions;
@@ -19,9 +20,11 @@ public static class RecordPickerRules
         public static readonly Choice Default = new(null, null, null);
     }
 
-    /// <summary>The relationship whose parent records the element picks: the one whose Reference field it is, or whose proxy it is.</summary>
-    public static Relationship? RelationshipFor(AppField field, IEnumerable<Relationship> childRelationships) =>
-        childRelationships.FirstOrDefault(r => !r.IsDeleted && (r.ReferenceFieldId == field.Id || r.ProxyFieldId == field.Id));
+    /// <summary>The relationship whose parent records the element picks: the one whose Reference field it is, or whose proxy it is.
+    /// An unlinked relationship (its reference field is now Text, Number, ...) picks nothing, so it is never returned.</summary>
+    public static Relationship? RelationshipFor(AppField field, IEnumerable<Relationship> childRelationships, IReadOnlyList<AppField> childFields) =>
+        childRelationships.FirstOrDefault(r => !r.IsDeleted && (r.ReferenceFieldId == field.Id || r.ProxyFieldId == field.Id)
+            && ReferenceLinkState.IsLinked(childFields.FirstOrDefault(f => f.Id == r.ReferenceFieldId)));
 
     /// <summary>A report the dropdown may be based on: a non-embedded, non-personal Table report on the parent table.</summary>
     public static bool IsEligibleReport(Report report, long parentTableId) =>
@@ -53,7 +56,7 @@ public static class RecordPickerRules
         if (normalized is not (RecordPickerModes.Report or RecordPickerModes.Field))
             throw Invalid($"Unknown record picker mode '{mode}'.");
 
-        if (elementType != "Field" || elementField is null || RelationshipFor(elementField, childRelationships) is not { } rel)
+        if (elementType != "Field" || elementField is null || RelationshipFor(elementField, childRelationships, tableFields) is not { } rel)
             return Choice.Default;
 
         if (normalized == RecordPickerModes.Report)

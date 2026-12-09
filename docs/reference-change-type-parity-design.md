@@ -75,3 +75,47 @@ link again). Other blocks stay as they are (keys, unique locks, encryption).
 - A parent key change that makes an unlinked field's type fit again does not re-link it automatically (Quickbase would,
   because it stores key values). Change Type re-links it.
 - No background job: all conversions run while the user waits, all-or-nothing, like Formula → Scalar.
+
+## 8. Phase 2 decisions (user, 8 Dec 2026) — supersede §5 and §6 where they differ
+
+Evidence: `C:\PB-Frontend\QB_Change_Type_Findings.md`, "Live test 3" (8 Dec 2026, YSL Dev Docs).
+
+1. **Exact Quickbase, no confirmation popup.** Change Type applies at once after the page's caution, as Quickbase does.
+   The preview's extra warnings/counts are not shown.
+2. **Every type is offered on a relationship's reference field**, including Report Link and Multi-select Text.
+   - A type that fits the key: as Phase 1 (relabel, stays linked).
+   - A type that doesn't fit: the field is **unlinked** (§4): relationship kept, each record keeps its parent's key value
+     converted by the normal value rules (unconvertible → blank), lookups/summaries through it blank.
+   - **Report Link**: unlinked, every value blank (Quickbase: values blank, and blank again after changing back).
+   - **Multi-select Text**: unlinked, each value kept as one item. A Multi-select field can't be changed to any type
+     (Quickbase refuses too), so it stays unlinked for good.
+3. **Changing an unlinked field back to a fitting type relinks it**: each value is matched to the parent's key (the
+   calculated-reference matching rules); no match → blank. Text → Number takes the first number ("Dept 11" → 11).
+4. **Reference → any formula type is applied at once, as Quickbase**: the field becomes that formula with an **empty
+   formula**; every record's parent is blank until a formula is saved on the field page. A formula that fits the key keeps
+   the field a (calculated) reference; saving the formula relinks. This replaces Phase 1's field-page hand-off
+   (`?referenceFormula=`). A formula type that doesn't fit: unlinked with an empty formula.
+5. **Parent key change** (table key or relationship display key): linked references keep their parents (as today);
+   **unlinked references are blanked** (Quickbase replaces the reference field and the unlinked values are lost); no
+   automatic relink.
+6. **Quickbase wording, PowerBase instead of Quickbase:**
+   - Change Type page caution, always the plain text: "Changing a field type converts all the data in the field to fit the
+     new field type. If the data cannot be converted, it is lost. To prevent the loss of data, copy the field that you want
+     to change, and make changes to the copy first." / "Even if data is not lost, changing the field type may cause
+     problems if the field is used elsewhere (such as a formula). If you are unsure where this field is used, check the
+     field usage."
+   - Multi-select source: "You can't change the type of a Multi-select Text field".
+   - Set Key on a table that is a parent: "Warning: Because {Table} is the parent table in one or more relationships in this
+     application, changing its Key Field will require PowerBase to make significant changes to other tables in this
+     application." then "Are you sure?" — "In order to change the Key Field for this table, significant changes will be
+     made to other tables. Are you sure you want to continue?" with Set Key / Cancel.
+7. The field page shows the "not linked" notice of §6 for an unlinked reference field.
+
+**Update 8 Dec 2026 (user, after the live check): §8.1 "no confirmation popup" is replaced.** Every Change Type asks for
+confirmation with a reason the user types (the reason box starts empty), as before Phase 2. A reference change that
+unlinks or empties the link also shows a warning in that confirmation, naming "the {Parent} table":
+- unlink: "Changing this field to {Type} will stop it linking to the {Parent} table. Lookups and summaries through it will be
+  blank until you change it back."
+- Report Link / Multi-select: "Changing this field to {Type} will stop it linking to the {Parent} table, and this can't be
+  undone. Changing it back later won't link the records again; each record's parent would have to be picked again."
+- formula with no saved formula: "Every record's link to the {Parent} table will be blank until you save a formula for this field."

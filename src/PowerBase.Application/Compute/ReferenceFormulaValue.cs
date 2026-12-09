@@ -70,5 +70,5 @@ public static class ReferenceFormulaValue
         FormulaTypeMap.ParseReferenceSettings(referenceSettings) is { OriginalFid: not null };
 
     private static bool IsCalculated(Domain.FieldSettings.ReferenceSettings s) =>
-        !string.IsNullOrWhiteSpace(s.FormulaExpression) || s.SourceLookupFid is not null;
+        Relationships.CalculatedReferenceResolver.IsCalculated(s);
 }

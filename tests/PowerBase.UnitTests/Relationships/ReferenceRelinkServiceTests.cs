@@ -461,4 +461,19 @@ public class ReferenceRelinkServiceTests
         linked.Should().Be(0);
         await recalculator.DidNotReceiveWithAnyArgs().RecalculateAsync(default!, default!, default!, default, default);
     }
+
+    [Fact]
+    public async Task RunAsync_WhenReferenceIsUnlinked_LinksNothing()
+    {
+        // The reference field is Text now (holding "8"; a Department with Id 8 exists) — a kept text must not be turned into a link through it.
+        _reference = Field(50, 8, "Department", "Text", settings: """{"relationshipId":1,"parentTableId":10,"originalFid":9}""");
+        _currentNames = new Dictionary<long, object?> { [8] = "Marketing" };
+        _unlinked = [(100, "Marketing")];
+
+        var linked = await _service.RunAsync(ParentTableId, [8]);
+
+        linked.Should().Be(0);
+        await _records.DidNotReceiveWithAnyArgs().ListUnlinkedOriginalsAsync(default!, default!, default!, default, default);
+        await _records.DidNotReceiveWithAnyArgs().LinkUnlinkedReferencesAsync(default!, default!, default!, default!, default, default);
+    }
 }

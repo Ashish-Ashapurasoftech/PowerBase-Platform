@@ -159,4 +159,25 @@ public class GetParentRecordQueryHandlerTests
         await act.Should().ThrowAsync<NotFoundException>();
         await _recordRepo.DidNotReceiveWithAnyArgs().GetByPublicIdAsync(default!, default!, default);
     }
+
+    [Fact]
+    public async Task Handle_WhenReferenceIsUnlinked_ReturnsNull()
+    {
+        // The reference field is Text now and holds "8"; parent row 8 exists, but a Text value is not a link to it.
+        var textReference = new AppField { Id = 41, Fid = ReferenceFid, Name = "Related Department", TypeCode = "Text", AppTableId = ChildTableId };
+        _fieldRepo.ListByTableAsync(ChildTableId, Arg.Any<CancellationToken>()).Returns((IReadOnlyList<AppField>)[textReference]);
+        var row = Row(ChildRecordId);
+        row[PhysicalNaming.ColumnName(ReferenceFid)] = "8";
+        _recordRepo.GetByPublicIdAsync(Child, Arg.Any<IReadOnlyList<AppField>>(), ChildRecordId, Arg.Any<System.Data.IDbTransaction?>(), Arg.Any<CancellationToken>())
+            .Returns(row);
+        _recordRepo.GetRowsByIdsAsync(Parent, Arg.Any<IReadOnlyList<AppField>>(), Arg.Any<IReadOnlyCollection<long>>(), Arg.Any<CancellationToken>())
+            .Returns(new Dictionary<long, IReadOnlyDictionary<string, object?>>
+            {
+                [8] = new Dictionary<string, object?> { ["Id"] = 8L, ["PublicId"] = ParentRecordId },
+            });
+
+        var link = await _handler.HandleAsync(Child.PublicId, RelPublicId, ChildRecordId);
+
+        link.Should().BeNull();
+    }
 }

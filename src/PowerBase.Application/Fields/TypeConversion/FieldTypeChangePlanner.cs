@@ -22,7 +22,7 @@ public sealed class FieldTypeChangePlan
     public required FieldValueConversionContext ConversionContext { get; init; }
     /// <summary>Facts about the field (system, key, relationship role) the matrix verdict was made from.</summary>
     public FieldConversionConstraints Constraints { get; init; } = FieldConversionConstraints.None;
-    /// <summary>Formula → Scalar and Computed → Scalar only: each live record's current value (row Id → value), as a
+    /// <summary>Formula → Scalar, Computed → Scalar and an unlinked formula field linking again only: each live record's current value (row Id → value), as a
     /// record read shows it. Soft-deleted records have no live value and are not in it.</summary>
     public IReadOnlyDictionary<long, object?>? EvaluatedValues { get; init; }
 
@@ -102,7 +102,9 @@ public sealed class FieldTypeChangePlanner
             check = ConversionCheck.Blocked(field.TypeCode, targetTypeCode, $"The {targetTypeCode} field type isn't available in this app.");
 
         IReadOnlyDictionary<long, object?>? evaluatedValues = null;
-        if (check.IsAllowed && check.Kind == ConversionKind.FormulaToScalar)
+        // An unlinked formula field linking again is matched on its results, as Formula → Scalar keeps them.
+        if (check.IsAllowed && (check.Kind == ConversionKind.FormulaToScalar
+                                || (check.Kind == ConversionKind.ReferenceRelink && FieldTypeConversionMatrix.IsFormula(field.TypeCode))))
             evaluatedValues = await EvaluateFormulaAsync(table, tableFields, field, ct);
         else if (check.IsAllowed && check.Kind == ConversionKind.ComputedToScalar)
             evaluatedValues = await EvaluateComputedAsync(table, tableFields, field, constraints.Role, ct);

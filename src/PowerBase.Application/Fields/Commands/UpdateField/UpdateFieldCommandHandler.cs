@@ -192,6 +192,9 @@ public class UpdateFieldCommandHandler
             settings = new FormulaCanonicalizer(tableFields, renamedTo, await FormulaVariables.LoadAsync(_variableRepo, table.AppId, ct))
                 .ToStoredSettings(existing.TypeCode, settings);
         }
+        // An unlinked reference field keeps the Reference settings it holds for linking again; the field page doesn't send them.
+        if (!existing.IsSystem && !RelationshipDisplaySettingsPolicy.AppliesTo(existing.TypeCode))
+            settings = PowerBase.Application.Relationships.UnlinkedReferenceSettings.CarryOver(existing.Settings, settings);
 
         // ── Numeric family "Display As" type switch ─────────────────────────────
         // Number/Currency/Percent/Rating share one settings shape (NumericSettings) with a

@@ -36,6 +36,12 @@ public static class FieldTypeChangeSettings
                 // Save on the field page would switch the type straight back (UpdateFieldCommandHandler).
                 return SetProperty(field.Settings, "displayAs", targetTypeCode);
 
+            case ConversionKind.ReferenceUnlinkToFormula:
+                // A calculated Reference keeps its formula, as Formula → Formula does; any other field starts empty.
+                var referenceFormula = field.TypeCode == "Reference" ? FormulaTypeMap.ParseReferenceSettings(field.Settings)?.FormulaExpression : null;
+                if (string.IsNullOrWhiteSpace(referenceFormula)) return null;
+                return new JsonObject { [targetTypeCode == "Formula_Url" ? "template" : "expression"] = referenceFormula }.ToJsonString();
+
             case ConversionKind.ScalarToFormula or ConversionKind.ComputedToFormula:
                 // Never restore an old expression: the field starts as an empty formula.
                 return null;

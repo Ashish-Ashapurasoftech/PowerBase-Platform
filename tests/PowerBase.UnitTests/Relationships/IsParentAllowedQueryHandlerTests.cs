@@ -183,4 +183,17 @@ public class IsParentAllowedQueryHandlerTests
 
         await act.Should().ThrowAsync<NotFoundException>();
     }
+
+    [Fact]
+    public async Task Handle_WhenReferenceIsUnlinked_IsNotAllowed()
+    {
+        // The reference field was turned into Text holding "8"; parent row 8 exists, but nothing links through a Text field.
+        _records.ExistsAsync(DepartmentTable, 8, Arg.Any<CancellationToken>()).Returns(true);
+        _fields.ListByTableAsync(1, Arg.Any<CancellationToken>()).Returns(new List<AppField>
+        {
+            new() { Id = 31, Fid = 13, Name = "Department", TypeCode = "Text" },
+        });
+
+        (await Run("8")).Should().BeFalse();
+    }
 }

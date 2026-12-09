@@ -1,5 +1,7 @@
+using Microsoft.Extensions.Logging;
 using PowerBase.Application.Common.Interfaces;
 using PowerBase.Application.FieldReferences;
+using PowerBase.Application.Fields.TypeConversion;
 using PowerBase.Application.Relationships;
 using PowerBase.Domain.Constants;
 using PowerBase.Domain.Entities;
@@ -31,12 +33,17 @@ public class SetKeyCommandHandler
     private readonly RelationshipKeyCarryOverService _carryOver;
     private readonly IAuditRepository _auditRepo;
     private readonly IFieldReferenceIndexer _refIndexer;
+    private readonly IFieldTypeRepository _fieldTypes;
+    private readonly IFieldColumnConversionService _columns;
+    private readonly IFieldSearchRefresher _searchRefresher;
+    private readonly ILogger<SetKeyCommandHandler>? _logger;
 
     public SetKeyCommandHandler(
         IAppTableRepository tableRepo, IAppFieldRepository fieldRepo, IRecordRepository recordRepo,
         ISchemaEngineService schemaEngine, IRelationshipRepository relRepo,
         RelationshipKeyCarryOverService carryOver, IAuditRepository auditRepo,
-        IFieldReferenceIndexer? refIndexer = null)
+        IFieldTypeRepository fieldTypes, IFieldColumnConversionService columns, IFieldSearchRefresher searchRefresher,
+        IFieldReferenceIndexer? refIndexer = null, ILogger<SetKeyCommandHandler>? logger = null)
     {
         _refIndexer = refIndexer ?? NullFieldReferenceIndexer.Instance;
         _tableRepo = tableRepo;
@@ -46,6 +53,10 @@ public class SetKeyCommandHandler
         _relRepo = relRepo;
         _carryOver = carryOver;
         _auditRepo = auditRepo;
+        _fieldTypes = fieldTypes;
+        _columns = columns;
+        _searchRefresher = searchRefresher;
+        _logger = logger;
     }
 
     public async Task HandleAsync(SetKeyCommand command, CancellationToken ct = default)
@@ -121,12 +132,16 @@ public class SetKeyCommandHandler
             ?? fields.FirstOrDefault(f => f.Fid == RecordIdFid);
 
         var updatedRelationshipCount = 0;
-        if (effectiveOldKeyField?.Id != effectiveNewKeyField?.Id)
+        var keyChanged = effectiveOldKeyField?.Id != effectiveNewKeyField?.Id;
+        if (keyChanged)
         {
             var affectedRelationships = (await _relRepo.ListByParentTableAsync(table.Id, ct))
                 .Where(r => r.DisplayKeyFieldId is null);
             foreach (var affectedRel in affectedRelationships)
             {
+                // An unlinked reference reads nothing from the parent: a lookup through it would be blank forever (the blanker below handles it).
+                if (ReferenceLinkState.IsUnlinked(await _fieldRepo.ListByTableAsync(affectedRel.ChildTableId, ct), affectedRel.ReferenceFid))
+                    continue;
                 var childTable = await _tableRepo.GetByIdAsync(affectedRel.ChildTableId, ct);
                 var result = await _carryOver.ApplyAsync(affectedRel, table, childTable, effectiveOldKeyField, effectiveNewKeyField, ct);
                 if (result.CarriedOverLabel is not null || result.RemovedLabel is not null)
@@ -151,5 +166,22 @@ public class SetKeyCommandHandler
         await _auditRepo.LogActivityAsync(
             AuditActions.SchemaChanged, AuditEntityTypes.AppField, table.PublicId.ToString(),
             auditMessage, appId: table.AppId, ct: ct, tableId: table.Id);
+
+        // Quickbase: an unlinked reference (its type was changed away from Reference) of a relationship that follows this key ends up
+        // blank. A relationship with its own display key didn't change; linked references hold row ids and are untouched.
+        // Last, after the reindex and the audit above, and best effort per field: the key change is saved and a retry would be a no-op,
+        // so a failure is logged and audited (second entry) instead of failing the request.
+        if (keyChanged)
+        {
+            var blank = await UnlinkedReferenceBlanker.BlankForParentAsync(
+                table, (await _relRepo.ListByParentTableAsync(table.Id, ct)).Where(r => r.DisplayKeyFieldId is null),
+                _tableRepo, _fieldRepo, _fieldTypes, _schemaEngine, _columns, _searchRefresher, ct);
+            foreach (var failure in blank.Failed)
+                _logger?.LogError(failure.Error, "Could not blank unlinked reference field {Field} after the key of table {Table} changed.", failure.FieldLabel, table.Id);
+            if (blank.AuditText() is { } blankText)
+                await _auditRepo.LogActivityAsync(
+                    AuditActions.SchemaChanged, AuditEntityTypes.AppField, table.PublicId.ToString(),
+                    $"{blankText} (key field of '{table.Name}' changed)", appId: table.AppId, ct: ct, tableId: table.Id);
+        }
     }
 }

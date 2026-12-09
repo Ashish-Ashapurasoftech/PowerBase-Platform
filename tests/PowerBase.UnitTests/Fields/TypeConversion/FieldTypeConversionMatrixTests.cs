@@ -135,7 +135,7 @@ public class FieldTypeConversionMatrixTests
         FieldTypeConversionMatrix.Check("Text", "MultiSelect").Loss.Should().Be(DataLossLevel.None);
         var back = FieldTypeConversionMatrix.Check("MultiSelect", "Text");
         back.IsAllowed.Should().BeFalse();
-        back.BlockedReason.Should().Be("Changing the type of a MultiSelect field isn't supported.");
+        back.BlockedReason.Should().Be("You can't change the type of a Multi-select Text field");
         FieldTypeConversionMatrix.TargetOnlyTypes.Should().BeEquivalentTo(["MultiSelect"]);
     }
 
@@ -148,7 +148,7 @@ public class FieldTypeConversionMatrixTests
     {
         var targets = FieldTypeConversionMatrix.GetAllowedTargets("Text").Select(t => t.TargetTypeCode);
 
-        targets.Should().BeEquivalentTo(FieldTypeConversionMatrix.AllSupportedTypes.Where(t => t != "Text"));
+        targets.Should().BeEquivalentTo(FieldTypeConversionMatrix.AllSupportedTypes.Where(t => t is not ("Text" or "Lookup")));
     }
 
     [Theory]
