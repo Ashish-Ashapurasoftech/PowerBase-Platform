@@ -14,15 +14,31 @@ public class FieldTypeConversionController : ControllerBase
     private readonly GetFieldTypeChangeTargetsQueryHandler _targetsHandler;
     private readonly PreviewFieldTypeChangeQueryHandler _previewHandler;
     private readonly ChangeFieldTypeCommandHandler _changeHandler;
+    private readonly GetLookupTargetOptionsQueryHandler _lookupOptionsHandler;
 
     public FieldTypeConversionController(
         GetFieldTypeChangeTargetsQueryHandler targetsHandler,
         PreviewFieldTypeChangeQueryHandler previewHandler,
-        ChangeFieldTypeCommandHandler changeHandler)
+        ChangeFieldTypeCommandHandler changeHandler,
+        GetLookupTargetOptionsQueryHandler lookupOptionsHandler)
     {
         _targetsHandler = targetsHandler;
         _previewHandler = previewHandler;
         _changeHandler = changeHandler;
+        _lookupOptionsHandler = lookupOptionsHandler;
+    }
+
+    /// <summary>Change Type → Lookup: the reference fields this field's table can look up through, each with the parent fields of
+    /// the same type (the "Reference field" and "Value field" pickers).</summary>
+    [HttpGet("tables/{tableId:guid}/fields/{publicId:guid}/change-type/lookup-target-options")]
+    [RequireAppPermission(PermissionCodes.FieldsUpdate, AppAccessResolver.ByTableId)]
+    [ProducesResponseType(typeof(ApiResponse<LookupTargetOptionsDto>), StatusCodes.Status200OK)]
+    [ProducesResponseType(StatusCodes.Status401Unauthorized)]
+    [ProducesResponseType(StatusCodes.Status404NotFound)]
+    public async Task<IActionResult> LookupTargetOptions(Guid tableId, Guid publicId, CancellationToken ct)
+    {
+        var dto = await _lookupOptionsHandler.HandleAsync(tableId, publicId, ct);
+        return Ok(new ApiResponse<LookupTargetOptionsDto>(dto));
     }
 
     /// <summary>The types this field may change to (the Change Type page's "to:" dropdown).</summary>
@@ -47,7 +63,7 @@ public class FieldTypeConversionController : ControllerBase
     [ProducesResponseType(StatusCodes.Status404NotFound)]
     public async Task<IActionResult> Preview(Guid tableId, Guid publicId, [FromBody] PreviewFieldTypeChangeRequest request, CancellationToken ct)
     {
-        var dto = await _previewHandler.HandleAsync(new PreviewFieldTypeChangeQuery(tableId, publicId, request.TargetTypeCode), ct);
+        var dto = await _previewHandler.HandleAsync(new PreviewFieldTypeChangeQuery(tableId, publicId, request.TargetTypeCode, request.LookupTarget), ct);
         return Ok(new ApiResponse<FieldTypeChangePreviewDto>(dto));
     }
 
@@ -63,7 +79,7 @@ public class FieldTypeConversionController : ControllerBase
     public async Task<IActionResult> Change(Guid tableId, Guid publicId, [FromBody] ChangeFieldTypeRequest request, CancellationToken ct)
     {
         var result = await _changeHandler.HandleAsync(
-            new ChangeFieldTypeCommand(tableId, publicId, request.TargetTypeCode, request.CommitMessage, request.ReportLinkTarget), ct);
+            new ChangeFieldTypeCommand(tableId, publicId, request.TargetTypeCode, request.CommitMessage, request.ReportLinkTarget, request.LookupTarget), ct);
         return Ok(new ApiResponse<ChangeFieldTypeResultDto>(result));
     }
 }

@@ -14,7 +14,8 @@ namespace PowerBase.Application.Fields.TypeConversion;
 public sealed record ReportLinkTargetDto(Guid TargetTablePublicId, int TargetFid, int? SourceFid);
 
 public sealed record ChangeFieldTypeCommand(
-    Guid TablePublicId, Guid FieldPublicId, string TargetTypeCode, string? CommitMessage, ReportLinkTargetDto? ReportLinkTarget = null);
+    Guid TablePublicId, Guid FieldPublicId, string TargetTypeCode, string? CommitMessage, ReportLinkTargetDto? ReportLinkTarget = null,
+    LookupTargetDto? LookupTarget = null);
 
 /// <summary>
 /// Changes a field's type (docs/field-type-conversion.md). Order matters:
@@ -119,6 +120,12 @@ public sealed class ChangeFieldTypeCommandHandler
                                  || (kind == ConversionKind.ReferenceUnlink && plan.TargetTypeCode == FieldTypeConversionMatrix.ReportLinkTypeCode)
             ? await BuildReportLinkSettingsAsync(plan, command.ReportLinkTarget, ct)
             : null;
+        // Lookup: the relationship and parent field come with the request, checked here before anything is read or written.
+        (string SettingsJson, Relationship Relationship, AppTable Parent, AppField Source)? lookupBuilt = kind == ConversionKind.ToLookup
+            ? await LookupBuilder().BuildAsync(plan.Table, field, command.LookupTarget, ct)
+            : null;
+        var lookupSettings = lookupBuilt?.SettingsJson;
+        reportLinkSettings ??= lookupSettings;
         // A Reference changed to a formula that fits the key stays a Reference (like a retype), so there is no new type for dependents to
         // follow. An unlinked field becoming one really changes type, so it is checked like any Change Type.
         var impact = SkipsAnalyzer(kind, field)
@@ -143,10 +150,10 @@ public sealed class ChangeFieldTypeCommandHandler
         // it can't hold a unique index here.
         var capabilities = FieldGeneralSettingsCapability.Resolve(plan.TargetTypeCode, null);
         // A Report Link has no column either.
-        var targetIsFormula = FieldTypeConversionMatrix.IsFormula(plan.TargetTypeCode) || kind == ConversionKind.ToReportLink;
+        var targetIsFormula = FieldTypeConversionMatrix.IsFormula(plan.TargetTypeCode) || kind is ConversionKind.ToReportLink or ConversionKind.ToLookup;
         // A link change turns Unique off (parents and keys repeat), and keeps Required where the new type allows it (the converter decides).
         var keepUnique = !isLinkChange && field.IsUnique && !targetIsFormula && capabilities?.Unique != false && (dryRun?.DuplicateValues ?? 0) == 0;
-        var keepRequired = field.IsRequired && capabilities?.Required != false && kind != ConversionKind.ToReportLink
+        var keepRequired = field.IsRequired && capabilities?.Required != false && kind is not (ConversionKind.ToReportLink or ConversionKind.ToLookup)
                            && !(isLinkChange && (targetIsFormula || plan.TargetTypeCode == FieldTypeConversionMatrix.ReportLinkTypeCode));
         if (field.IsUnique && !keepUnique)
             warnings.Add("\"Must be unique\" was turned off: the converted values repeat or the new type can't be unique.");
@@ -159,7 +166,7 @@ public sealed class ChangeFieldTypeCommandHandler
             targetType.Id,
             targetType.SqlDataType,
             reportLinkSettings ?? FieldTypeChangeSettings.Build(field, plan.TargetTypeCode, kind, dryRun?.Choices?.Choices),
-            capabilities?.Default == false ? null : FieldTypeChangeSettings.BuildDefaultValue(field, plan.TargetTypeCode, plan.ConversionContext),
+            capabilities?.Default == false || kind == ConversionKind.ToLookup ? null : FieldTypeChangeSettings.BuildDefaultValue(field, plan.TargetTypeCode, plan.ConversionContext),
             keepUnique,
             keepRequired,
             plan.TargetTypeCode);
@@ -201,6 +208,11 @@ public sealed class ChangeFieldTypeCommandHandler
                 await _columns.DropAsync(plan.Table, field, metadata, ct),
             ConversionKind.ToReportLink =>
                 await ApplyMetadataOnlyAsync(field, metadata, ct),
+            // A stored field's column is dropped (the lookup reads the parent's value); a formula has none, so only its metadata changes.
+            ConversionKind.ToLookup when !PhysicalNaming.IsComputedTypeCode(field.TypeCode) =>
+                await _columns.DropAsync(plan.Table, field, metadata, ct),
+            ConversionKind.ToLookup =>
+                await ApplyMetadataOnlyAsync(field, metadata, ct),
             ConversionKind.FormulaToFormula or ConversionKind.ComputedToFormula =>
                 await ApplyMetadataOnlyAsync(field, metadata, ct),
             _ => throw new InvalidOperationException($"Change Type can't run a {kind} conversion."),
@@ -219,7 +231,10 @@ public sealed class ChangeFieldTypeCommandHandler
         // A formula that was a reference proxy can't stay one once it is a stored field, and a lookup that changes type
         // leaves its relationship: the role moves to the relationship's next lookup (or is cleared).
         // A Report Link can't be a proxy either (only a Lookup or a formula can).
-        if ((kind is ConversionKind.FormulaToScalar or ConversionKind.ToReportLink || plan.Constraints.Role == RelationshipRole.Lookup) && _relRepo is not null)
+        // A formula becoming a lookup can't stay another relationship's proxy either (ReferenceProxyRules: a proxy is a lookup of its own
+        // relationship or a formula); the role moves to that relationship's next lookup.
+        if ((kind is ConversionKind.FormulaToScalar or ConversionKind.ToReportLink or ConversionKind.ToLookup
+             || plan.Constraints.Role == RelationshipRole.Lookup) && _relRepo is not null)
             await PowerBase.Application.Relationships.ReferenceProxyRules.ReassignIfRemovedAsync(
                 plan.Table.Id, [field.Id], _relRepo, _fieldRepo, ct);
 
@@ -262,7 +277,9 @@ public sealed class ChangeFieldTypeCommandHandler
         var label = string.IsNullOrWhiteSpace(field.Label) ? field.Name : field.Label!;
         await _auditRepo.LogActivityAsync(
             AuditActions.SchemaChanged, AuditEntityTypes.AppField, field.PublicId.ToString(),
-            $"Field type changed: {label} from {field.TypeCode} to {plan.TargetTypeCode} in TableName : {plan.Table.Name}",
+            $"Field type changed: {label} from {field.TypeCode} to {plan.TargetTypeCode}"
+            + (lookupBuilt is { } lb ? $" ({LookupTargetBuilder.Display(lb.Source)} from {lb.Parent.Name})" : "")
+            + $" in TableName : {plan.Table.Name}",
             appId: plan.Table.AppId,
             oldValues: System.Text.Json.JsonSerializer.Serialize(new { typeCode = field.TypeCode, settings = field.Settings, field.DefaultValue, field.IsUnique }),
             newValues: System.Text.Json.JsonSerializer.Serialize(new
@@ -274,9 +291,17 @@ public sealed class ChangeFieldTypeCommandHandler
 
         await _refIndexer.ReindexFieldAsync(field.PublicId, ct);
         if (linkRelationship is not null) await _refIndexer.ReindexRelationshipAsync(linkRelationship.PublicId, ct);
+        if (kind == ConversionKind.ToLookup && command.LookupTarget is { } lookupTarget)
+            await _refIndexer.ReindexRelationshipAsync(lookupTarget.RelationshipPublicId, ct);
 
         return new ChangeFieldTypeResultDto(field.TypeCode, plan.TargetTypeCode, result.RowsScanned, result.ValuesKept, valuesBlanked, warnings);
     }
+
+    /// <summary>Change Type → Lookup needs the relationship and table repositories (always registered in the API).</summary>
+    private LookupTargetBuilder LookupBuilder() => new(
+        _relRepo ?? throw new InvalidOperationException("A relationship repository is required to change a field to a lookup."),
+        _tableRepo ?? throw new InvalidOperationException("A table repository is required to change a field to a lookup."),
+        _fieldRepo);
 
     /// <summary>The Report Link settings from the request, checked by the same validator the field page uses.</summary>
     private async Task<string> BuildReportLinkSettingsAsync(FieldTypeChangePlan plan, ReportLinkTargetDto? target, CancellationToken ct)

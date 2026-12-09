@@ -239,6 +239,20 @@ public partial class PipelineEngine : IPipelineEngine
 
     private readonly string _workerId = $"worker_engine_{Guid.NewGuid()}";
 
+    internal const string FilterDiscardedNote = "Discarded due to filter conditions";
+
+    internal static bool IsFilterDiscarded(string? triggerPayloadJson)
+    {
+        if (string.IsNullOrEmpty(triggerPayloadJson) || !triggerPayloadJson.Contains("FilterDiscarded", StringComparison.Ordinal)) return false;
+        try
+        {
+            using var doc = JsonDocument.Parse(triggerPayloadJson);
+            return doc.RootElement.ValueKind == JsonValueKind.Object
+                && doc.RootElement.TryGetProperty("FilterDiscarded", out var flag) && flag.ValueKind == JsonValueKind.True;
+        }
+        catch (JsonException) { return false; }
+    }
+
     private class PipelineRunSuccessSkipException : Exception
     {
     }
@@ -607,6 +621,65 @@ public partial class PipelineEngine : IPipelineEngine
                         AttemptNumber = run.AttemptCount,
                         Status = "Success",
                         LastError = $"Skipped: {skipReason}"
+                    }, ct);
+                    suppressScope.Complete();
+                }
+                return;
+            }
+
+            // The trigger's filter turned this event away. Quickbase still lists the run: the trigger step with
+            // "Discarded due to filter conditions" and no output, then the run finishes — no other step runs.
+            if (triggerStep != null && IsFilterDiscarded(task.TriggerPayloadJson))
+            {
+                using (var suppressScope = new TransactionScope(TransactionScopeOption.Suppress, TransactionScopeAsyncFlowOption.Enabled))
+                {
+                    var now = DateTime.UtcNow;
+                    var discardedStepRun = new PipelineStepRun
+                    {
+                        PipelineRunId = run.Id,
+                        StepId = triggerStep.Id,
+                        Status = "Running",
+                        StartedOn = run.StartedOn,
+                        InputContext = task.TriggerPayloadJson,
+                        PipelineRunAttemptId = attemptId,
+                        ExecutionPath = string.Empty,
+                        SequenceNumber = 1,
+                        TransactionOutcome = "NotApplicable",
+                        StepPublicIdSnapshot = triggerStep.PublicId,
+                        StepRefIdSnapshot = triggerStep.RefId,
+                        StepLabelSnapshot = !string.IsNullOrWhiteSpace(triggerStep.Label) ? triggerStep.Label : triggerStep.RefId,
+                        StepTypeSnapshot = triggerStep.Type,
+                        StepSubtypeSnapshot = triggerStep.Subtype
+                    };
+                    discardedStepRun.Id = await _pipelineRepo.CreateStepRunAsync(discardedStepRun, ct);
+                    discardedStepRun.Status = "Success";
+                    discardedStepRun.CompletedOn = now;
+                    // Same input view (and Record ID in Activity) as a run that passed the filter; no output, as in Quickbase.
+                    try
+                    {
+                        discardedStepRun.InputContext = _auditFormatter.FormatStepRun(triggerStep, task.TriggerPayloadJson, null, "Success",
+                            messageGuid?.ToString() ?? string.Empty, run.StartedOn, now).InputContextJson;
+                    }
+                    catch (Exception formatEx)
+                    {
+                        _logger.LogWarning(formatEx, "Could not format the discarded trigger input for run {RunId}; keeping the raw event.", run.Id);
+                    }
+                    discardedStepRun.OutputContext = null;
+                    discardedStepRun.LogMessage = FilterDiscardedNote;
+                    await _pipelineRepo.UpdateStepRunAsync(discardedStepRun, ct);
+
+                    run.Status = "Success";
+                    run.ErrorMessage = null;
+                    run.LockedBy = null;
+                    run.LockedUntil = null;
+                    run.CompletedOn = now;
+                    await _pipelineRepo.UpdateRunAsync(run, ct);
+                    await _pipelineRepo.UpdateRunAttemptAsync(new PipelineRunAttempt
+                    {
+                        Id = attemptId,
+                        PipelineRunId = run.Id,
+                        AttemptNumber = run.AttemptCount,
+                        Status = "Success"
                     }, ct);
                     suppressScope.Complete();
                 }
@@ -1992,11 +2065,15 @@ public partial class PipelineEngine : IPipelineEngine
                 {
                     filterTree = outerGroup.Nodes.Count == 1 ? outerGroup.Nodes[0].Group : outerGroup;
                 }
+                if (PipelineQuickbaseTextOrder.FirstOrderedTextCondition(fields, filterTree) is { } textInOrder)
+                    throw new PipelineNonRetryableException(PipelineQuickbaseTextOrder.SearchStepError(textInOrder));
             }
             else if (config.Filters != null && config.Filters.Any(r => !PipelineFilterEvaluator.IsRuleCompletelyBlank(r)))
             {
                 var mockGroup = new TriggerFilterGroup { LogicalOp = "AND", Rules = config.Filters };
                 filterTree = MapTriggerFilterGroupToDbFilterGroup(mockGroup, fields, payloadJson, executionPath, allSteps);
+                if (PipelineQuickbaseTextOrder.FirstOrderedTextCondition(fields, filterTree) is { } textInOrder)
+                    throw new PipelineNonRetryableException(PipelineQuickbaseTextOrder.SearchStepError(textInOrder));
             }
             else if (!string.IsNullOrWhiteSpace(config.FilterField))
             {
@@ -2058,6 +2135,8 @@ public partial class PipelineEngine : IPipelineEngine
             inMemoryFilterFids.UnionWith(labelReferenceFids);
             // A user-detail rule naming more users than one SQL query can carry.
             if (userDetailFilters != null) inMemoryFilterFids.UnionWith(userDetailFilters.InMemoryFids);
+            // Text in order ("greater than 5" on a Text field): SQL Server's collation does not order text as Quickbase does.
+            inMemoryFilterFids.UnionWith(PipelineQuickbaseTextOrder.OrderedTextFids(fields, filterTree));
             var canStreamFilter = inMemoryFilterFids.Count == 0 ||
                 !FormulaFilterSorter.TreeContainsFormulaField(filterTree, inMemoryFilterFids);
 
@@ -7773,4 +7852,5 @@ public class PipelineBulkUpsertException : InvalidOperationException
         FieldName = fieldName;
         IsRetryable = isRetryable;
     }
+
 }

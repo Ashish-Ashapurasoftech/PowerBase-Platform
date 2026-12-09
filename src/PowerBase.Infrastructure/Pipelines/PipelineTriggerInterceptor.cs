@@ -585,6 +585,8 @@ public class PipelineTriggerInterceptor : IPipelineTriggerInterceptor
 
                 // Group changes that match trigger event filters
                 var matchingChanges = new List<PipelineRecordChange>();
+                // Events the trigger's filter turned away: Quickbase still records a run for each ("Discarded due to filter conditions").
+                var discardedChanges = new List<PipelineRecordChange>();
                 foreach (var change in recordChanges)
                 {
                     if (PipelineEventMapper.IsEventEnabled(change.EventType, sub.TriggerOnAdded, sub.TriggerOnModified, sub.TriggerOnDeleted))
@@ -619,6 +621,11 @@ public class PipelineTriggerInterceptor : IPipelineTriggerInterceptor
                         {
                             var valuesSource = FilterValues(change, change.EventType == PipelineRecordEventType.Deleted ? change.BeforeValues : change.AfterValues);
                             bool filtersMatch = true;
+                            // Quickbase applies a trigger's simple rules before a run exists and the rest inside the run: a change failing
+                            // only the inside part gets a run "Discarded due to filter conditions", one failing the up-front part none.
+                            // A bulk trigger applies the up-front part only (Quickbase, Filter Matrix, 2026-12-09).
+                            bool prefilterMatch = false;
+                            var isBulk = sub.TriggerSubtype == "new-bulk-event";
 
                             if (!sub.IsSimpleFilter && !string.IsNullOrWhiteSpace(sub.AdvancedQuery))
                             {
@@ -652,14 +659,24 @@ public class PipelineTriggerInterceptor : IPipelineTriggerInterceptor
                                     .ToList();
 
                                 var filterUsers = await LoadFilterUsersAsync(nonBlankGroups, nonBlankRules, valuesSource, fields, ct);
-                                if (nonBlankGroups != null && nonBlankGroups.Any())
-                                {
-                                    filtersMatch = nonBlankGroups.Any(g => PowerBase.Application.Pipelines.PipelineFilterEvaluator.EvaluateGroup(g, valuesSource, fields, _logger, filterUsers, actorUserId));
-                                }
+                                List<PowerBase.Application.Pipelines.TriggerFilterGroup>? groups = null;
+                                if (nonBlankGroups != null && nonBlankGroups.Any()) groups = nonBlankGroups;
                                 else if (nonBlankRules != null && nonBlankRules.Any())
+                                    groups = new() { new PowerBase.Application.Pipelines.TriggerFilterGroup { LogicalOp = "AND", Rules = nonBlankRules } };
+
+                                if (groups != null)
                                 {
-                                    var mockGroup = new PowerBase.Application.Pipelines.TriggerFilterGroup { LogicalOp = "AND", Rules = nonBlankRules };
-                                    filtersMatch = PowerBase.Application.Pipelines.PipelineFilterEvaluator.EvaluateGroup(mockGroup, valuesSource, fields, _logger, filterUsers, actorUserId);
+                                    bool Passes(PowerBase.Application.Pipelines.PipelineFilterMode mode) =>
+                                        groups.Any(g => PowerBase.Application.Pipelines.PipelineFilterEvaluator.EvaluateGroup(g, valuesSource, fields, _logger, filterUsers, actorUserId, mode));
+                                    if (isBulk)
+                                    {
+                                        filtersMatch = Passes(PowerBase.Application.Pipelines.PipelineFilterMode.QuickbasePrefilter);
+                                    }
+                                    else
+                                    {
+                                        filtersMatch = Passes(PowerBase.Application.Pipelines.PipelineFilterMode.QuickbaseTrigger);
+                                        prefilterMatch = !filtersMatch && Passes(PowerBase.Application.Pipelines.PipelineFilterMode.QuickbasePrefilter);
+                                    }
                                 }
                             }
 
@@ -667,17 +684,22 @@ public class PipelineTriggerInterceptor : IPipelineTriggerInterceptor
                             {
                                 matchingChanges.Add(change);
                             }
+                            else if (prefilterMatch)
+                            {
+                                discardedChanges.Add(change);
+                            }
                         }
                     }
                 }
 
-                if (matchingChanges.Count == 0) continue;
+                var isBulkSubscription = sub.TriggerSubtype == "new-bulk-event";
+                if (matchingChanges.Count == 0 && (isBulkSubscription || discardedChanges.Count == 0)) continue;
 
                 bool isSameTenant = sub.OwnerTenantId == _queryContext.TenantId;
                 var nextChain = new List<long>(currentChain) { sub.OwnerPipelineId };
 
                 // BRANCH A: On New Bulk Event Execution
-                if (sub.TriggerSubtype == "new-bulk-event")
+                if (isBulkSubscription)
                 {
                     var bulkEventId = Guid.NewGuid();
                     var ordinal = 1;
@@ -820,12 +842,16 @@ public class PipelineTriggerInterceptor : IPipelineTriggerInterceptor
                 {
                     // Same-tenant events are written to the outbox together, after the loop: one insert for the whole batch instead of one per record.
                     var outboxBatch = new List<PipelineOutboxItem>();
-                    foreach (var change in matchingChanges)
+                    var discardedSet = new HashSet<PipelineRecordChange>(discardedChanges);
+                    var matchingSet = new HashSet<PipelineRecordChange>(matchingChanges);
+                    foreach (var change in recordChanges.Where(c => discardedSet.Contains(c) || matchingSet.Contains(c)))
                     {
                         var msgId = Guid.NewGuid();
                         var payloadDict = new Dictionary<string, object?>();
 
                         payloadDict["PayloadVersion"] = "1.0";
+                        // The run is recorded but stops at the trigger, as Quickbase's "Discarded due to filter conditions".
+                        if (discardedSet.Contains(change)) payloadDict["FilterDiscarded"] = true;
                         payloadDict["MessageId"] = msgId.ToString();
                         payloadDict["BatchId"] = batchId.ToString();
                         payloadDict["PipelineId"] = sub.OwnerPipelineId;

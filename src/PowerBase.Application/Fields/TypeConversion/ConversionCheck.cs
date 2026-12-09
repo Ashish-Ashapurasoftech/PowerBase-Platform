@@ -30,6 +30,9 @@ public enum ConversionKind
     ReferenceRelink,
     /// <summary>Any field becomes a Report Link: it has no column, so stored values are discarded and the link's settings come from the request.</summary>
     ToReportLink,
+    /// <summary>A regular field (stored or formula) becomes a Lookup of the same type through one of its table's linked relationships
+    /// (Quickbase "Lookup - &lt;type&gt;"): its column is dropped and the lookup's settings come from the request.</summary>
+    ToLookup,
 }
 
 /// <summary>How much existing data the conversion can lose — drives the warning shown before Change Type.</summary>
@@ -74,6 +77,9 @@ public enum RelationshipRole { None, Lookup, Summary, ReportLink, Reference, Unl
 /// <param name="RoleBlockedReason">When set, the relationship field can't change type, for this reason.</param>
 /// <param name="ValueSourceSettingsJson">A Lookup's root source field's settings (or a Report Link's source field's):
 /// the display options its values are read with (e.g. a Duration's unit), not the relationship field's own settings.</param>
+/// <param name="CanBecomeLookup">The field's table is the child of a linked relationship whose parent has a field of the same type
+/// (LookupTargetSources), so "Lookup" may be offered.</param>
+/// <param name="LookupBlockedReason">Why "Lookup" can't be offered when <paramref name="CanBecomeLookup"/> is false.</param>
 public sealed record FieldConversionConstraints(
     bool IsSystemField = false,
     bool IsRelationshipKey = false,
@@ -82,7 +88,9 @@ public sealed record FieldConversionConstraints(
     string? ValueTypeCode = null,
     string? ReferenceKeyTypeCode = null,
     string? RoleBlockedReason = null,
-    string? ValueSourceSettingsJson = null)
+    string? ValueSourceSettingsJson = null,
+    bool CanBecomeLookup = false,
+    string? LookupBlockedReason = null)
 {
     public static readonly FieldConversionConstraints None = new();
 }
