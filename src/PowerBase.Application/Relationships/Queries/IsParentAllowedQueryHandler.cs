@@ -58,6 +58,8 @@ public class IsParentAllowedQueryHandler
 
         var childFields = await _fieldRepo.ListByTableAsync(rel.ChildTableId, ct);
         var referenceField = childFields.FirstOrDefault(f => f.Id == rel.ReferenceFieldId);
+        // An unlinked relationship (its reference field is now Text, Number, ...) allows no parent: nothing can be linked through it.
+        if (!ReferenceLinkState.IsLinked(referenceField)) return false;
         var settings = FormulaTypeMap.ParseReferenceSettings(referenceField?.Settings);
         if (!ReferenceFilterResolver.HasFilter(settings)) return true;
 

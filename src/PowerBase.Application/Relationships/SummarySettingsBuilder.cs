@@ -40,6 +40,10 @@ public static class SummarySettingsBuilder
         var function = SummaryFunctions.Normalize(functionName)
             ?? throw new ValidationException(new Dictionary<string, string[]> { ["function"] = [$"Unknown summary function '{functionName}'."] });
 
+        // An unlinked relationship (its reference field is now Text, Number, ...) has no children to summarize.
+        if (!ReferenceLinkState.IsLinked(childFields, rel.ReferenceFid))
+            throw new ValidationException(new Dictionary<string, string[]> { ["relationshipId"] = [ReferenceLinkState.UnlinkedMessage] });
+
         var needsTarget = function is not (SummaryFunctions.Count or SummaryFunctions.Exists);
 
         var target = targetFid.HasValue ? childFields.FirstOrDefault(f => f.Fid == targetFid) : null;

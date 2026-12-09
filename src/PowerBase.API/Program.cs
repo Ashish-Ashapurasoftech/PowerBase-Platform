@@ -349,10 +349,15 @@ builder.Services.AddScoped<IPasswordService, PasswordService>();
 builder.Services.AddScoped<ISchemaEngineService, SchemaEngineService>();
 // Field Type Conversion ("Change Type") module — PowerBase.Application/Fields/TypeConversion
 builder.Services.AddScoped<PowerBase.Application.Fields.TypeConversion.IFieldColumnConversionService, FieldColumnConversionService>();
+builder.Services.AddScoped<PowerBase.Application.Fields.TypeConversion.IFieldSearchRefresher>(sp => new PowerBase.Application.Fields.TypeConversion.FieldSearchRefresher(
+    sp.GetRequiredService<IAppFieldRepository>(), sp.GetRequiredService<IRecordRepository>(), sp.GetRequiredService<IAzureSearchService>(),
+    sp.GetRequiredService<IMessagePublisher>(), sp.GetRequiredService<IQueryContext>(),
+    sp.GetService<Microsoft.Extensions.Logging.ILogger<PowerBase.Application.Fields.TypeConversion.FieldSearchRefresher>>(), sp.GetService<ISearchFieldJobs>()));
 builder.Services.AddScoped<PowerBase.Application.Fields.TypeConversion.FieldTypeChangeAnalyzer>();
 builder.Services.AddScoped<PowerBase.Application.Fields.TypeConversion.FieldTypeChangePlanner>();
 builder.Services.AddScoped<PowerBase.Application.Fields.TypeConversion.GetFieldTypeChangeTargetsQueryHandler>();
 builder.Services.AddScoped<PowerBase.Application.Fields.TypeConversion.PreviewFieldTypeChangeQueryHandler>();
+builder.Services.AddScoped<PowerBase.Application.Fields.TypeConversion.ReferenceLinkConverter>();
 builder.Services.AddScoped<PowerBase.Application.Fields.TypeConversion.ChangeFieldTypeCommandHandler>();
 var storageProvider = builder.Configuration["Storage:Provider"] ?? "Local";
 var azureBlobConnStr = builder.Configuration["Storage:AzureBlob:ConnectionString"] ?? builder.Configuration["AzureBlob:ConnectionString"];

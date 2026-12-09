@@ -287,7 +287,12 @@ public class RecordFilterSqlTests
             Id = -1000012, Fid = -1000012, Name = "Related D", TypeCode = "Lookup",
             Settings = """{"referenceFid":12,"sourceTableId":9,"sourceFid":6,"sourceTypeCode":"Text"}""",
         };
-        var fields = new Dictionary<long, AppField>(Fields) { [-1000012] = standIn };
+        // The fixture's fid 12 is a DateTime; here it is the Reference the stand-in reads through (a linked relationship).
+        var fields = new Dictionary<long, AppField>(Fields)
+        {
+            [12] = new AppField { Id = 1012, Fid = 12, Name = "Related", TypeCode = "Reference" },
+            [-1000012] = standIn,
+        };
         var group = new FilterGroup { Logic = "and", Nodes = [new FilterNode { Condition = new FilterCondition { FieldId = -1000012, Operator = "eq", Value = "Sales" } }] };
         var p = new DynamicParameters();
 

@@ -29,6 +29,10 @@ public sealed class RelationshipDto
     /// standard key (Record ID# / table global KeyFieldId). Mirrors <see cref="Relationship.DisplayKeyFieldId"/>.
     /// </summary>
     public int? DisplayKeyFid { get; init; }
+    /// <summary>False when the reference field was converted to another type (Text, Number, ...): its column holds plain data, not
+    /// parent row Ids, so the relationship links nothing (see <see cref="ReferenceLinkState"/>). The reference entry of
+    /// <see cref="Fields"/> then carries that field's real type code.</summary>
+    public bool IsLinked { get; init; } = true;
     public IReadOnlyList<RelationshipFieldDto> Fields { get; init; } = [];
     /// <summary>The hidden "Embedded for {Parent}" report on the child table that Report Links open (the first report of the
     /// child table's picker list that belongs to this relationship), or null when there is none or the caller may not see it.

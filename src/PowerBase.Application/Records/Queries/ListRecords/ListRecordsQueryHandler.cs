@@ -129,7 +129,7 @@ public class ListRecordsQueryHandler
                 pagePairs.Select(p => p.Row), visibleFields, _userRepo, ct, pagePairs.Select(p => p.Computed));
             return new PagedRecordResult
             {
-                Items = pagePairs.Select(p => Records.RecordResult.FromRow(p.Row, visibleFields, pageUserNames, p.Computed)).ToList(),
+                Items = pagePairs.Select(p => Records.RecordResult.FromRow(p.Row, visibleFields, pageUserNames, p.Computed, tableFields: fields)).ToList(),
                 TotalCount = matchCount,
                 Page = page,
                 PageSize = pageSize,
@@ -156,7 +156,7 @@ public class ListRecordsQueryHandler
 
         return new PagedRecordResult
         {
-            Items = rows.Select((r, i) => Records.RecordResult.FromRow(r, visibleFields, userNames, computed[i])).ToList(),
+            Items = rows.Select((r, i) => Records.RecordResult.FromRow(r, visibleFields, userNames, computed[i], tableFields: fields)).ToList(),
             TotalCount = total,
             TotalCountIsCapped = totalIsCapped,
             Page = page,

@@ -88,4 +88,31 @@ public class EncryptedRowFilterTests
 
         EncryptedRowFilter.MatchingIds(rows, Fields, FieldCompare(7, 6)).Should().Equal(1L);
     }
+
+    // ── An unlinked reference (a Text field holding "8"; a parent row 8 exists) links nothing ────────────────────
+
+    private static AppField RefField(string typeCode) => new() { Id = 10, Fid = 10, Name = "Parent", TypeCode = typeCode };
+
+    private static readonly AppField LookupField = new()
+    {
+        Id = 11, Fid = 11, Name = "Parent Code", TypeCode = "Lookup",
+        Settings = """{"referenceFid":10,"sourceTableId":99,"sourceFid":7,"sourceTypeCode":"Text"}""",
+    };
+
+    private static IReadOnlyList<IReadOnlyDictionary<string, object?>> RowPointingAt8() =>
+        [new Dictionary<string, object?> { ["Id"] = 1L, ["f_10"] = "8", ["f_30"] = "5" }];
+
+    [Theory]
+    [InlineData("Reference", "A-8")]
+    [InlineData("Text", null)]
+    public void WithLookupValue_PutsTheSourceValueOnlyThroughALinkedReference(string referenceType, string? expected)
+    {
+        var sourceRows = new List<IReadOnlyDictionary<string, object?>> { new Dictionary<string, object?> { ["Id"] = 8L, ["f_7"] = "A-8" } };
+
+        var (rows, _) = EncryptedRowFilter.WithLookupValue(RowPointingAt8(), [RefField(referenceType), LookupField], LookupField,
+            PowerBase.Application.Formulas.FormulaTypeMap.ParseLookupSettings(LookupField.Settings)!,
+            new AppField { Id = 7, Fid = 7, Name = "Code", TypeCode = "Text" }, sourceRows);
+
+        rows[0]["f_11"].Should().Be(expected);
+    }
 }

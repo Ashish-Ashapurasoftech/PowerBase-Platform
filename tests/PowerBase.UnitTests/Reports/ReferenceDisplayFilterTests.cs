@@ -118,4 +118,18 @@ public class ReferenceDisplayFilterTests
         ReferenceDisplayFilter.Rewrite(tree, [Reference(OriginalFid), Original], new Dictionary<long, AppField> { [RefFid] = Key });
         tree.Nodes.Single().Condition!.FieldId.Should().Be(RefFid);
     }
+
+    [Fact]
+    public void RecordIdScope_WhenTheFieldIsNoLongerAReference_MatchesNoRows_WithoutTouchingTheColumn()
+    {
+        // Converted to Text and holding "8"/"Acme": a JSON read of it would fail, and nothing is "of" parent 8.
+        var text = Reference(OriginalFid); text.TypeCode = "Text";
+        var merged = RunReportQueryHandler.MergeRuntimeFilters(null, [text, Original],
+            [(RefFid, "8", ReferenceDisplayFilter.RecordIdSubField)]);
+
+        var cond = merged!.Nodes.Single().Condition!;
+        cond.FieldId.Should().Be(3);
+        cond.Value.Should().Be("-1");
+        merged.Nodes.Should().NotContain(n => n.Condition != null && n.Condition.FieldId == RefFid);
+    }
 }

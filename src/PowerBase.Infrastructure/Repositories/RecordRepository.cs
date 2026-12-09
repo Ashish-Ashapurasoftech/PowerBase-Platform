@@ -1517,7 +1517,8 @@ public class RecordRepository : TenantRepositoryBase, IRecordRepository
             return merged;
         }
         var result = new Dictionary<object, object?>();
-        if (parentKeyValues.Count == 0) return result;
+        // An unlinked reference column holds plain data, not parent row Ids: no child references any parent.
+        if (parentKeyValues.Count == 0 || IsUnlinkedReference(fieldLookup, referenceFid)) return result;
 
         var refCol = PhysicalNaming.ColumnName(referenceFid);
         // Aggregated over the inner query's TargetValue column: a lookup target is a subquery on
@@ -1576,7 +1577,7 @@ public class RecordRepository : TenantRepositoryBase, IRecordRepository
             return merged;
         }
         var result = new List<(object, object)>();
-        if (parentKeyValues.Count == 0) return result;
+        if (parentKeyValues.Count == 0 || IsUnlinkedReference(fieldLookup, referenceFid)) return result;
 
         var refCol = PhysicalNaming.ColumnName(referenceFid);
         // A range shows both its ends — the end is a second column — as {"start","end"} JSON; anything else its one value.
@@ -1584,7 +1585,10 @@ public class RecordRepository : TenantRepositoryBase, IRecordRepository
             ? range
             : (TargetColumnExpr(targetFid, targetSubField, fieldLookup), $"{TargetColumnExpr(targetFid, targetSubField, fieldLookup)} IS NOT NULL");
         var dir = sortDescending ? "DESC" : "ASC";
-        var order = sortFid.HasValue ? $"{TargetColumnExpr(sortFid.Value, null, fieldLookup)} {dir}, Id {dir}" : $"Id {dir}";
+        // A sort on a lookup through an unlinked reference is all NULL (and a constant is not allowed in an ORDER BY): no key.
+        var sortThroughUnlinked = sortFid.HasValue && fieldLookup is not null && fieldLookup.TryGetValue(sortFid.Value, out var sortField)
+            && IsLookupThroughUnlinkedReference(sortField, fieldLookup);
+        var order = sortFid.HasValue && !sortThroughUnlinked ? $"{TargetColumnExpr(sortFid.Value, null, fieldLookup)} {dir}, Id {dir}" : $"Id {dir}";
 
         var parameters = new DynamicParameters();
         var parentKeyIn = SqlInList.Predicate(refCol, "parentKeyValues", parentKeyValues, parameters);
@@ -1614,7 +1618,7 @@ public class RecordRepository : TenantRepositoryBase, IRecordRepository
         IReadOnlyDictionary<long, AppField>? fieldLookup = null, ParentFieldScope? parentScope = null,
         CancellationToken ct = default)
     {
-        if (parentKeyValues.Count == 0) return [];
+        if (parentKeyValues.Count == 0 || IsUnlinkedReference(fieldLookup, referenceFid)) return [];
         if (parentKeyValues.Count > SqlInList.MaxParameters)
         {
             // Chunks, then one Id order across them, as the single query returned.
@@ -1837,7 +1841,7 @@ public class RecordRepository : TenantRepositoryBase, IRecordRepository
     {
         if (fieldLookup is not null && fieldLookup.TryGetValue(targetFid, out var field))
         {
-            if (SummaryLookupSources.IsLookup(field)) return LookupColumnExpr(field) ?? "NULL";
+            if (SummaryLookupSources.IsLookup(field)) return LookupColumnExpr(field, ChildAlias, fieldLookup) ?? "NULL";
             if (field.IsSystem) return ResolveColumnName(field, targetFid);
         }
         return string.IsNullOrWhiteSpace(targetSubField)
@@ -1861,6 +1865,7 @@ public class RecordRepository : TenantRepositoryBase, IRecordRepository
         if (SummaryLookupSources.Settings(field) is { SourceTableId: long sourceTableId, ReferenceFid: int refFid, SourceFid: int sourceFid } s
             && string.IsNullOrWhiteSpace(s.SourceSubField) && PhysicalNaming.IsRangeTypeCode(s.SourceTypeCode ?? string.Empty))
         {
+            if (IsUnlinkedReference(fieldLookup, refFid)) return ("NULL", "1 = 0");   // no parent to read from
             var from = $"FROM {PhysicalNaming.FullTableName(sourceTableId)} lk WHERE lk.Id = {ChildAlias}.{PhysicalNaming.ColumnName(refFid)} AND lk.IsDeleted = 0";
             var start = $"lk.{PhysicalNaming.ColumnName(sourceFid)}";
             var end = $"lk.{PhysicalNaming.EndColumnName(sourceFid)}";
@@ -1874,10 +1879,14 @@ public class RecordRepository : TenantRepositoryBase, IRecordRepository
     /// read with a correlated subquery through the child's reference column (the child is aliased
     /// <see cref="ChildAlias"/>) — the same value the record read projects, a deleted parent giving
     /// NULL. Null when the lookup's settings are incomplete.</summary>
-    private static string? LookupColumnExpr(AppField lookup, string rowAlias = ChildAlias)
+    internal static string? LookupColumnExpr(AppField lookup, string rowAlias, IReadOnlyDictionary<long, AppField> fieldLookup)
     {
         var s = SummaryLookupSources.Settings(lookup);
         if (s is not { SourceTableId: long sourceTableId, ReferenceFid: int refFid, SourceFid: int sourceFid }) return null;
+        // An unlinked reference column is plain data, not a parent row Id: the lookup has no value (and comparing it to
+        // lk.Id would fail on a text column), typed as the lookup so a sort or comparison on it still compiles.
+        if (IsUnlinkedReference(fieldLookup, refFid))
+            return $"CAST(NULL AS {MaterializeRules.ProjectedSqlType(lookup) ?? "NVARCHAR(MAX)"})";
         var sourceCol = sourceFid switch
         {
             1 => "CreatedOn", 2 => "ModifiedOn", 3 => "Id", 4 => "CreatedBy", 5 => "ModifiedBy",
@@ -1889,6 +1898,16 @@ public class RecordRepository : TenantRepositoryBase, IRecordRepository
         return $"(SELECT {value} FROM {PhysicalNaming.FullTableName(sourceTableId)} lk "
              + $"WHERE lk.Id = {rowAlias}.{PhysicalNaming.ColumnName(refFid)} AND lk.IsDeleted = 0)";
     }
+
+    private static bool IsLookupThroughUnlinkedReference(AppField field, IReadOnlyDictionary<long, AppField> fieldLookup) =>
+        SummaryLookupSources.Settings(field) is { ReferenceFid: int refFid } && IsUnlinkedReference(fieldLookup, refFid);
+
+    /// <summary>True when the reference field is known (in <paramref name="fieldLookup"/>) and no longer a linked Reference.
+    /// Without a lookup, or without that field in it, the caller has said nothing about the type: assume linked. The lookup is keyed
+    /// by row Id as well as Fid, so the hit must really be the field with that Fid (another field's Id can equal it).</summary>
+    private static bool IsUnlinkedReference(IReadOnlyDictionary<long, AppField>? fieldLookup, int referenceFid) =>
+        fieldLookup is not null && fieldLookup.TryGetValue(referenceFid, out var field) && field.Fid == referenceFid
+        && !ReferenceLinkState.IsLinked(field);
 
     private static string SafeJsonKey(string key) => System.Text.RegularExpressions.Regex.Replace(key, "[^a-zA-Z0-9_]", "");
 
@@ -3503,7 +3522,8 @@ public class RecordRepository : TenantRepositoryBase, IRecordRepository
         var keys = sortFields
             .Select(s => (Sort: s, Column: fieldLookup.TryGetValue(s.FieldId, out var sf)
                 ? (sqlLookupFids?.Contains(s.FieldId) == true && SummaryLookupSources.IsLookup(sf)
-                    ? LookupColumnExpr(sf, ReportRowAlias)
+                    // Through an unlinked reference every value is NULL: no key (a constant is not allowed in an ORDER BY).
+                    ? (IsLookupThroughUnlinkedReference(sf, fieldLookup) ? null : LookupColumnExpr(sf, ReportRowAlias, fieldLookup))
                     : PhysicalNaming.IsComputedTypeCode(sf.TypeCode) ? null : ResolveColumnName(sf, s.FieldId))
                 : PhysicalNaming.ColumnName((int)s.FieldId)))
             .Where(x => x.Column is not null)
@@ -3742,7 +3762,7 @@ public class RecordRepository : TenantRepositoryBase, IRecordRepository
         string? lookupCol = null;
         var rowAlias = lookupAlias ?? ChildAlias;
         if (ReadsLookupInSql(cond.FieldId, parentScope, lookupAlias, sqlLookupFids) && fieldLookup != null && fieldLookup.TryGetValue(cond.FieldId, out var lookupField)
-            && SummaryLookupSources.IsLookup(lookupField) && LookupColumnExpr(lookupField, rowAlias) is { } lookupExpr)
+            && SummaryLookupSources.IsLookup(lookupField) && LookupColumnExpr(lookupField, rowAlias, fieldLookup) is { } lookupExpr)
         {
             lookupCol = lookupExpr;
             lookupAsSource = new AppField
@@ -3854,7 +3874,7 @@ public class RecordRepository : TenantRepositoryBase, IRecordRepository
                 if (fieldLookup == null || !fieldLookup.TryGetValue(cond.ValueFieldId!.Value, out var targetField))
                     return null;
                 if (ReadsLookupInSql(cond.ValueFieldId!.Value, parentScope, lookupAlias, sqlLookupFids)
-                    && SummaryLookupSources.IsLookup(targetField) && LookupColumnExpr(targetField, rowAlias) is { } otherLookup)
+                    && SummaryLookupSources.IsLookup(targetField) && LookupColumnExpr(targetField, rowAlias, fieldLookup) is { } otherLookup)
                     colExpr2 = otherLookup;
                 else if (PhysicalNaming.IsComputedTypeCode(targetField.TypeCode))
                     return null;

@@ -367,6 +367,8 @@ public sealed class ReferenceRelinkService(
 
                 var childFields = rel.ChildTableId == parent.Id ? parentFields : await fields.ListByTableAsync(rel.ChildTableId, ct);
                 var reference = childFields.FirstOrDefault(f => f.Id == rel.ReferenceFieldId);
+                // An unlinked relationship (its reference field is now Text, Number, ...) holds plain data: nothing is linked through it.
+                if (!ReferenceLinkState.IsLinked(reference)) continue;
                 if (FormulaTypeMap.ParseReferenceSettings(reference?.Settings)?.OriginalFid is not int originalFid) continue;
                 var original = childFields.FirstOrDefault(f => f.Fid == originalFid && !f.IsDeleted);
                 if (original is null) continue;

@@ -21,6 +21,13 @@ public enum ConversionKind
     ReferenceToFormula,
     /// <summary>A Reference becomes another regular type that fits its parent's key; the relationship is kept and only the field's type label changes.</summary>
     ReferenceRetype,
+    /// <summary>A Reference becomes a type that doesn't fit its parent's key (or a Report Link / Multi-select): the relationship is kept but the field no longer links.
+    /// Each record keeps its parent's key value, converted by the normal value rules.</summary>
+    ReferenceUnlink,
+    /// <summary>A Reference becomes a formula type that doesn't fit its parent's key: unlinked, with an empty formula.</summary>
+    ReferenceUnlinkToFormula,
+    /// <summary>An unlinked reference field becomes a type that fits the parent's key: each value is matched to a parent again and the field links.</summary>
+    ReferenceRelink,
     /// <summary>Any field becomes a Report Link: it has no column, so stored values are discarded and the link's settings come from the request.</summary>
     ToReportLink,
 }
@@ -53,7 +60,9 @@ public sealed record ConversionCheck(
 }
 
 /// <summary>The relationship-field kind a field is (None for every other type).</summary>
-public enum RelationshipRole { None, Lookup, Summary, ReportLink, Reference }
+/// <remarks><c>UnlinkedReference</c> is a field of another type that is still some relationship's reference field (the relationship's
+/// reference was changed to a type that doesn't link).</remarks>
+public enum RelationshipRole { None, Lookup, Summary, ReportLink, Reference, UnlinkedReference }
 
 /// <summary>Facts about the field (not its type) that restrict which targets are allowed.</summary>
 /// <param name="IsSystemField">Record ID#, Date Created, … — never convertible.</param>

@@ -393,4 +393,29 @@ public class RecordPickerOptionsTests
 
         result.Headers.Should().Equal("Department Name");
     }
+
+    private void ReferenceIsNowText() =>
+        _childFields[0] = Field(205, 10, "Related Dept", "Text");   // holds "8"; parent row 8 exists, but nothing links through Text
+
+    [Fact]
+    public async Task ParentOptions_WhenReferenceIsUnlinked_OffersNothing()
+    {
+        ReferenceIsNowText();
+
+        var result = await CreateSut().HandleAsync(_rel.PublicId, "acme", 50);
+
+        result.Options.Should().BeEmpty();
+        _recordRepo.ReceivedCalls().Should().NotContain(c => c.GetMethodInfo().Name == nameof(IRecordRepository.SearchForReferenceAsync));
+    }
+
+    [Fact]
+    public async Task RecordPickerChoice_WhenReferenceIsUnlinked_FallsBackToTheDefaultPicker()
+    {
+        ReferenceIsNowText();
+
+        var choice = await PowerBase.Application.Forms.RecordPickerRules.NormalizeAsync(
+            "Field", RecordPickerModes.Field, null, 12, _childFields[0], _childFields, [_rel], null, default);
+
+        choice.Should().Be(PowerBase.Application.Forms.RecordPickerRules.Choice.Default);
+    }
 }

@@ -1,4 +1,5 @@
 using FluentAssertions;
+using PowerBase.Application.Relationships;
 using NSubstitute;
 using PowerBase.Application.Common.Interfaces;
 using PowerBase.Application.Relationships.Commands.DeleteRelationship;
@@ -289,5 +290,40 @@ public class DeleteRelationshipRestoreTests
         await _fieldRepo.Received(1).RevertToNumberFieldAsync(_reference.Id, Arg.Any<CancellationToken>());
         await _fieldRepo.DidNotReceive().DeleteAsync(_reference.PublicId, Arg.Any<long>(), Arg.Any<CancellationToken>());
         await _fieldRepo.Received(1).DeleteAsync(_original.PublicId, SessionTableId, Arg.Any<CancellationToken>());
+    }
+
+    [Theory]
+    [InlineData(false, false)]   // a reference field the relationship created
+    [InlineData(true, false)]    // an existing field the relationship took over
+    [InlineData(true, true)]     // ... deleted without Force
+    public async Task Delete_WhenReferenceIsUnlinked_KeepsTheFieldAsItIs(bool referenceFieldIsExisting, bool withoutForce)
+    {
+        // The reference field was converted to Text and holds "8" (a Client with Id 8 exists): plain data, not links.
+        _reference.TypeCode = "Text";
+        _rel.ReferenceFieldIsExisting = referenceFieldIsExisting;
+        GivenReferenceHoldsData();
+
+        await Handler().HandleAsync(new DeleteRelationshipCommand(_rel.PublicId, Force: !withoutForce));
+
+        await _fieldRepo.DidNotReceiveWithAnyArgs().RevertToNumberFieldAsync(default, default);
+        await _fieldRepo.DidNotReceiveWithAnyArgs().UpdateFieldTypeAsync(default, default, default, default, default);
+        await _schemaEngine.DidNotReceiveWithAnyArgs().RestoreColumnFromReferenceAsync(default!, default!, default!, default);
+        await _fieldRepo.DidNotReceive().DeleteAsync(_reference.PublicId, Arg.Any<long>(), Arg.Any<CancellationToken>());
+        await _fieldRepo.DidNotReceive().DeleteAsync(_original.PublicId, Arg.Any<long>(), Arg.Any<CancellationToken>());
+        await _relRepo.Received(1).SoftDeleteAsync(_rel.PublicId, Arg.Any<CancellationToken>());
+    }
+
+    [Fact]
+    public async Task Delete_WhenReferenceIsUnlinked_StripsTheStaleReservedSettingsKey_KeepsTheRest()
+    {
+        _reference.TypeCode = "Text";
+        _reference.Settings = UnlinkedReferenceSettings.Attach("{\"maxLength\":50}", "{\"relationshipId\":" + RelId + ",\"originalFid\":9}");
+        GivenReferenceHoldsData();
+
+        await Handler().HandleAsync(new DeleteRelationshipCommand(_rel.PublicId, Force: true));
+
+        await _fieldRepo.Received(1).UpdateSettingsAsync(_reference.Id,
+            Arg.Is<string?>(j => j != null && j.Contains("maxLength") && !j.Contains("unlinkedReference")), Arg.Any<CancellationToken>());
+        await _fieldRepo.DidNotReceive().DeleteAsync(_reference.PublicId, Arg.Any<long>(), Arg.Any<CancellationToken>());
     }
 }

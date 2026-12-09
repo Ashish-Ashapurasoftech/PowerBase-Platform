@@ -166,8 +166,11 @@ public class AppFieldRepository : TenantRepositoryBase, IAppFieldRepository
                CASE WHEN ft.Code IN ('Reference', 'Lookup', 'Summary') AND ISJSON(af.Settings) = 1
                     THEN JSON_VALUE(af.Settings, '$.resultTypeCode') END AS ResultTypeCode,
                -- A calculated Reference's formula type (RelationshipTypeLabel.CalculatedResultType is the C# twin of this rule).
+               -- An empty formula box ("" — DATALENGTH, as '' = ' ' in SQL) with a result type counts too (HasEmptyFormula).
                CASE WHEN ft.Code = 'Reference' AND ISJSON(af.Settings) = 1
-                         AND NULLIF(LTRIM(RTRIM(JSON_VALUE(af.Settings, '$.formulaExpression'))), '') IS NOT NULL
+                         AND (NULLIF(LTRIM(RTRIM(JSON_VALUE(af.Settings, '$.formulaExpression'))), '') IS NOT NULL
+                              OR (DATALENGTH(JSON_VALUE(af.Settings, '$.formulaExpression')) = 0
+                                  AND NULLIF(LTRIM(RTRIM(JSON_VALUE(af.Settings, '$.formulaResultType'))), '') IS NOT NULL))
                     THEN JSON_VALUE(af.Settings, '$.formulaResultType') END AS CalculatedResultType
         FROM meta.AppField af
         JOIN core.FieldType ft ON ft.Id = af.FieldTypeId
@@ -189,8 +192,11 @@ public class AppFieldRepository : TenantRepositoryBase, IAppFieldRepository
                CASE WHEN ft.Code IN ('Reference', 'Lookup', 'Summary') AND ISJSON(af.Settings) = 1
                     THEN JSON_VALUE(af.Settings, '$.resultTypeCode') END AS ResultTypeCode,
                -- A calculated Reference's formula type (RelationshipTypeLabel.CalculatedResultType is the C# twin of this rule).
+               -- An empty formula box ("" — DATALENGTH, as '' = ' ' in SQL) with a result type counts too (HasEmptyFormula).
                CASE WHEN ft.Code = 'Reference' AND ISJSON(af.Settings) = 1
-                         AND NULLIF(LTRIM(RTRIM(JSON_VALUE(af.Settings, '$.formulaExpression'))), '') IS NOT NULL
+                         AND (NULLIF(LTRIM(RTRIM(JSON_VALUE(af.Settings, '$.formulaExpression'))), '') IS NOT NULL
+                              OR (DATALENGTH(JSON_VALUE(af.Settings, '$.formulaExpression')) = 0
+                                  AND NULLIF(LTRIM(RTRIM(JSON_VALUE(af.Settings, '$.formulaResultType'))), '') IS NOT NULL))
                     THEN JSON_VALUE(af.Settings, '$.formulaResultType') END AS CalculatedResultType
         FROM meta.AppField af
         JOIN core.FieldType ft ON ft.Id = af.FieldTypeId

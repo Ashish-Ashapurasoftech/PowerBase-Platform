@@ -112,7 +112,7 @@ public sealed class RelationalProjector : IRelationalProjector
 
         var clock = System.Diagnostics.Stopwatch.StartNew();
         using (StageProfile.Begin("rel.b references and lookups (all parents)"))
-            await ProjectReferencesAndLookupsAsync(table, referenceFields, lookupFields, rows, maps, ct);
+            await ProjectReferencesAndLookupsAsync(table, fields, referenceFields, lookupFields, rows, maps, ct);
         var referencesMs = clock.ElapsedMilliseconds;
         if (rows.Count > 2000)
             _logger?.LogWarning("[RelationalProjector] table {TableId}: {References} references + {Lookups} lookups of {Rows} rows done in {Ms} ms; now {Summaries} summaries",
@@ -168,16 +168,27 @@ public sealed class RelationalProjector : IRelationalProjector
 
     private async Task ProjectReferencesAndLookupsAsync(
         AppTable childTable,
+        IReadOnlyList<AppField> fields,
         IReadOnlyList<AppField> referenceFields,
         IReadOnlyList<AppField> lookupFields,
         IReadOnlyList<IReadOnlyDictionary<string, object?>> rows,
         Dictionary<long, object?>[] maps,
         CancellationToken ct)
     {
+        // A lookup through an unlinked reference (its field was turned into Text, Number, ...) stays blank: that column is plain data.
+        // The reference is looked for among the fields being projected first; when the viewer's role can't see it, the table's own fields are read (once).
         var lookups = lookupFields
             .Select(f => (Field: f, Settings: FormulaTypeMap.ParseLookupSettings(f.Settings)))
             .Where(x => x.Settings is { SourceTableId: not null, ReferenceFid: not null, SourceFid: not null })
             .ToList();
+        IReadOnlyList<AppField> childFields = lookups.Any(l => !fields.Any(f => f.Fid == l.Settings!.ReferenceFid))
+            ? await _fieldRepo.ListByTableAsync(childTable.Id, ct)
+            : [];
+        var linkedLookups = lookups.Where(l => !ReferenceLinkState.IsUnlinked(fields, l.Settings!.ReferenceFid!.Value)
+            && !ReferenceLinkState.IsUnlinked(childFields, l.Settings!.ReferenceFid!.Value)).ToList();
+        foreach (var (field, _) in lookups.Except(linkedLookups))
+            for (var i = 0; i < maps.Length; i++) maps[i][field.Fid!.Value] = null;
+        lookups = linkedLookups;
 
         var refs = referenceFields
             .Select(f => (Field: f, Settings: FormulaTypeMap.ParseReferenceSettings(f.Settings)))
@@ -595,6 +606,15 @@ public sealed class RelationalProjector : IRelationalProjector
             {
                 childFields = await _fieldRepo.ListByTableAsync(childId, ct);
                 childFieldsByTable[childId] = childFields;
+            }
+            // An unlinked relationship (its reference field was turned into Text, Number, ...) holds plain data, not parent row Ids:
+            // no child belongs to any parent, so the summary shows what it shows for no children.
+            if (ReferenceLinkState.IsUnlinked(childFields, refFid))
+            {
+                var noChildren = function is SummaryFunctions.Count or SummaryFunctions.DistinctCount ? 0
+                    : function == SummaryFunctions.Exists ? (object)false : null;
+                for (var i = 0; i < rows.Count; i++) maps[i][field.Fid!.Value] = noChildren;
+                continue;
             }
             // The parent field each child lookup pulls down — a summary reads a lookup from there.
             if (!lookupSourcesByTable.TryGetValue(childId, out var lookupSources))
@@ -1352,7 +1372,10 @@ public sealed class RelationalProjector : IRelationalProjector
             var sourceTable = await _tableRepo.GetByIdAsync(sourceTableId, ct);
             var sourceFields = await _fieldRepo.ListByTableAsync(sourceTableId, ct);
             var refCol = PhysicalNaming.ColumnName(lookupRefFid);
-            var sourceIds = RowIds(resultRows.Select(r => r.GetValueOrDefault(refCol)));
+            // A lookup through an unlinked reference has no source rows: its column holds plain data, not parent row Ids.
+            var sourceIds = ReferenceLinkState.IsUnlinked(childFields, lookupRefFid)
+                ? []
+                : RowIds(resultRows.Select(r => r.GetValueOrDefault(refCol)));
             IReadOnlyList<IReadOnlyDictionary<string, object?>> sourceRows = sourceIds.Count == 0
                 ? []
                 : (await _recordRepo.GetRowsByIdsAsync(sourceTable, sourceFields, sourceIds, ct)).Values.ToList();

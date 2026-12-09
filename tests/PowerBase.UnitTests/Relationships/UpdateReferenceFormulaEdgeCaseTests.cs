@@ -287,6 +287,142 @@ public class UpdateReferenceFormulaEdgeCaseTests
         Saved().FormulaExpression.Should().Be("[fid_11|Code]");
     }
 
+    // ── After Change Type (Phase 2): an empty formula, or an unlinked formula field ──
+
+    [Fact]
+    public async Task FormulaSave_OnEmptyCalculatedReference_Relinks()
+    {
+        // Change Type to a formula that fits the key left the Reference with an empty formula and every parent blank.
+        _reference.Settings = ReferenceSettingsJson("", "Text");
+        Rows((1, "A", null), (2, "B", null));
+        ParentKeys(new() { ["A"] = 10 });
+
+        var result = await _handler.HandleAsync(Command("[Code]"));
+
+        result.IsCalculated.Should().BeTrue();
+        Saved().FormulaExpression.Should().Be("[fid_11|Code]");
+        Saved().FormulaResultType.Should().Be("Text");
+        _linked.Should().BeEquivalentTo(new Dictionary<long, long?> { [1] = 10, [2] = null });
+    }
+
+    [Fact]
+    public void EmptyFormula_ResolvesEveryRowToBlank_WithoutAnError()
+    {
+        var settings = new ReferenceSettings { RelationshipId = RelId, ParentTableId = ParentTableId, FormulaExpression = "", FormulaResultType = "Text" };
+        var rows = new List<IReadOnlyDictionary<string, object?>>
+        {
+            new Dictionary<string, object?> { ["Id"] = 1L, ["f_11"] = "A" },
+            new Dictionary<string, object?> { ["Id"] = 2L, ["f_11"] = "B" },
+        };
+
+        var parents = CalculatedReferenceResolver.ResolveRowsAsync(_child, _childFields, settings, rows, _tableRepo, _fieldRepo, _recordRepo,
+            _relRepo, new FormulaEngine(), CancellationToken.None).GetAwaiter().GetResult();
+
+        parents.Should().BeEquivalentTo(new Dictionary<long, long?> { [1] = null, [2] = null });
+    }
+
+    [Fact]
+    public async Task FormulaSave_OnUnlinkedFormulaField_TurnsBackIntoReference()
+    {
+        // Change Type to a formula that doesn't fit the key (Number formula, Text key) left an unlinked Formula field, no column.
+        var unlinked = new AppField
+        {
+            Id = 100, Fid = 10, PublicId = Guid.NewGuid(), AppTableId = ChildTableId, Name = "Client Ref", TypeCode = "Formula_Number",
+        };
+        _childFields[^1] = unlinked;
+        _fieldRepo.GetByPublicIdAsync(unlinked.PublicId, Arg.Any<CancellationToken>()).Returns(unlinked);
+        _relRepo.ListByChildTableAsync(ChildTableId, Arg.Any<CancellationToken>()).Returns(new[]
+        {
+            new Relationship { Id = RelId, PublicId = Guid.NewGuid(), ParentTableId = ParentTableId, ChildTableId = ChildTableId, ReferenceFieldId = 100, ReferenceFid = 10 },
+        });
+        _fieldRepo.UpdateAsync(unlinked.PublicId, ChildTableId,
+                Arg.Any<string?>(), Arg.Any<string?>(), Arg.Any<bool>(), Arg.Any<string?>(),
+                Arg.Any<bool>(), Arg.Any<bool>(), Arg.Any<bool>(), Arg.Any<bool>(), Arg.Any<bool>(), Arg.Any<bool>(),
+                Arg.Any<bool>(), Arg.Any<bool>(), Arg.Do<string?>(s => _savedSettings = s),
+                Arg.Any<CancellationToken>(), Arg.Any<IDbTransaction?>())
+            .Returns(1);
+        var columns = Substitute.For<PowerBase.Application.Fields.TypeConversion.IFieldColumnConversionService>();
+        columns.CreateFromValuesAsync(default!, default!, default!, default!, default)
+            .ReturnsForAnyArgs(new PowerBase.Application.Fields.TypeConversion.ColumnConversionResult(0, 0, 0, []));
+        var types = Substitute.For<IFieldTypeRepository>();
+        types.GetByCodeAsync("Reference", Arg.Any<CancellationToken>()).Returns(new FieldType { Id = 30, Code = "Reference", SqlDataType = "BIGINT" });
+        var schema = Substitute.For<ISchemaEngineService>();
+        var handler = new UpdateReferenceFormulaCommandHandler(_relRepo, _tableRepo, _fieldRepo, _recordRepo, new FormulaEngine(),
+            new FieldVersionService(_versionRepo, _queryContext), _uow, _auditRepo,
+            linkConverter: new PowerBase.Application.Fields.TypeConversion.ReferenceLinkConverter(columns, _recordRepo, _tableRepo, _fieldRepo, types, schema));
+        Rows((1, "A", null), (2, "Z", null));
+        ParentKeys(new() { ["A"] = 10 });
+
+        var result = await handler.HandleAsync(new UpdateReferenceFormulaCommand(_child.PublicId, unlinked.PublicId, "[Code]", TargetTypeCode: "Formula_Text"));
+
+        result.IsCalculated.Should().BeTrue();
+        // First a Reference again: a BIGINT column and TypeCode Reference, in one step with its metadata.
+        await columns.Received(1).CreateFromValuesAsync(_child, unlinked,
+            Arg.Is<PowerBase.Application.Fields.TypeConversion.FieldTypeMetadata>(m => m.TargetTypeCode == "Reference" && m.FieldTypeId == 30 && m.SqlDataType == "BIGINT"),
+            Arg.Any<IReadOnlyDictionary<long, object?>>(), Arg.Any<CancellationToken>());
+        unlinked.TypeCode.Should().Be("Reference");
+        // Then the normal path: the formula is saved and every record linked.
+        Saved().FormulaExpression.Should().Be("[fid_11|Code]");
+        Saved().FormulaResultType.Should().Be("Text");
+        Saved().RelationshipId.Should().Be(RelId);
+        _linked.Should().BeEquivalentTo(new Dictionary<long, long?> { [1] = 10, [2] = null });
+    }
+
+    [Fact]
+    public async Task FormulaSave_AfterUnlink_ReusesTheExistingOriginal_AndTheFilter()
+    {
+        var original = new AppField { Id = 180, Fid = 18, PublicId = Guid.NewGuid(), AppTableId = ChildTableId, Name = "Client Ref (original)", TypeCode = "Text", PhysicalColumnName = "f_18" };
+        var unlinked = new AppField
+        {
+            Id = 100, Fid = 10, PublicId = Guid.NewGuid(), AppTableId = ChildTableId, Name = "Client Ref", TypeCode = "Formula_Number",
+            Settings = UnlinkedReferenceSettings.Attach(null, RelationshipFieldFactory.Serialize(new ReferenceSettings
+            {
+                RelationshipId = RelId, ParentTableId = ParentTableId, OriginalFid = 18, FilterDisabled = true, FormulaExpression = "[fid_11|Code]", FormulaResultType = "Text",
+            })),
+        };
+        _childFields[^1] = unlinked;
+        _childFields.Add(original);
+        _fieldRepo.GetByPublicIdAsync(unlinked.PublicId, Arg.Any<CancellationToken>()).Returns(unlinked);
+        _relRepo.ListByChildTableAsync(ChildTableId, Arg.Any<CancellationToken>()).Returns(new[]
+        {
+            new Relationship { Id = RelId, PublicId = Guid.NewGuid(), ParentTableId = ParentTableId, ChildTableId = ChildTableId, ReferenceFieldId = 100, ReferenceFid = 10 },
+        });
+        _fieldRepo.UpdateAsync(unlinked.PublicId, ChildTableId,
+                Arg.Any<string?>(), Arg.Any<string?>(), Arg.Any<bool>(), Arg.Any<string?>(),
+                Arg.Any<bool>(), Arg.Any<bool>(), Arg.Any<bool>(), Arg.Any<bool>(), Arg.Any<bool>(), Arg.Any<bool>(),
+                Arg.Any<bool>(), Arg.Any<bool>(), Arg.Do<string?>(s => _savedSettings = s),
+                Arg.Any<CancellationToken>(), Arg.Any<IDbTransaction?>())
+            .Returns(1);
+        var columns = Substitute.For<PowerBase.Application.Fields.TypeConversion.IFieldColumnConversionService>();
+        columns.CreateFromValuesAsync(default!, default!, default!, default!, default)
+            .ReturnsForAnyArgs(new PowerBase.Application.Fields.TypeConversion.ColumnConversionResult(0, 0, 0, []));
+        var types = Substitute.For<IFieldTypeRepository>();
+        types.GetByCodeAsync("Reference", Arg.Any<CancellationToken>()).Returns(new FieldType { Id = 30, Code = "Reference", SqlDataType = "BIGINT" });
+        var handler = new UpdateReferenceFormulaCommandHandler(_relRepo, _tableRepo, _fieldRepo, _recordRepo, new FormulaEngine(),
+            new FieldVersionService(_versionRepo, _queryContext), _uow, _auditRepo,
+            linkConverter: new PowerBase.Application.Fields.TypeConversion.ReferenceLinkConverter(columns, _recordRepo, _tableRepo, _fieldRepo, types));
+        Rows((1, "A", null), (2, "Z", null));
+        ParentKeys(new() { ["A"] = 10 });
+
+        await handler.HandleAsync(new UpdateReferenceFormulaCommand(_child.PublicId, unlinked.PublicId, "[Code]", TargetTypeCode: "Formula_Text"));
+
+        Saved().OriginalFid.Should().Be(18, "the field's own \"(original)\" field is used again, not a second one");
+        Saved().FilterDisabled.Should().BeTrue();
+        await _recordRepo.Received().SetTextColumnAsync(_child, original, Arg.Any<IReadOnlyDictionary<long, string?>>(), Arg.Any<CancellationToken>());
+    }
+
+    [Fact]
+    public async Task FormulaSave_OnAFormulaFieldThatIsNoRelationshipsReference_IsNotFound()
+    {
+        var formula = new AppField { Id = 170, Fid = 17, PublicId = Guid.NewGuid(), AppTableId = ChildTableId, Name = "F", TypeCode = "Formula_Text" };
+        _fieldRepo.GetByPublicIdAsync(formula.PublicId, Arg.Any<CancellationToken>()).Returns(formula);
+        _relRepo.ListByChildTableAsync(ChildTableId, Arg.Any<CancellationToken>()).Returns(Array.Empty<Relationship>());
+
+        var act = () => _handler.HandleAsync(new UpdateReferenceFormulaCommand(_child.PublicId, formula.PublicId, "[Code]", TargetTypeCode: "Formula_Text"));
+
+        await act.Should().ThrowAsync<NotFoundException>();
+    }
+
     // ── Which field ──
 
     [Fact]

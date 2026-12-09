@@ -2,6 +2,7 @@ using System.Text.Json;
 using FluentAssertions;
 using NSubstitute;
 using PowerBase.Application.Common.Interfaces;
+using PowerBase.Application.Fields.TypeConversion;
 using PowerBase.Application.Relationships;
 using PowerBase.Application.Relationships.Commands.UpdateDisplayKey;
 using PowerBase.Application.Relationships.Queries;
@@ -35,6 +36,8 @@ public class UpdateDisplayKeyCommandHandlerTests
     private readonly IFieldNameResolver _nameResolver = Substitute.For<IFieldNameResolver>();
     private readonly IAppRepository _appRepo = Substitute.For<IAppRepository>();
     private readonly IAuditRepository _auditRepo = Substitute.For<IAuditRepository>();
+    private readonly IFieldColumnConversionService _columns = Substitute.For<IFieldColumnConversionService>();
+    private readonly IFieldSearchRefresher _searchRefresher = Substitute.For<IFieldSearchRefresher>();
 
     private readonly UpdateDisplayKeyCommandHandler _handler;
 
@@ -62,7 +65,7 @@ public class UpdateDisplayKeyCommandHandlerTests
         var fieldFactory = new RelationshipFieldFactory(_fieldRepo, _fieldTypeRepo, _schemaEngine, _formRepo, _queryContext, _nameResolver);
         var carryOver = new RelationshipKeyCarryOverService(_fieldRepo, _relRepo, fieldFactory);
         var queries = new RelationshipQueriesHandler(_appRepo, _tableRepo, _fieldRepo, _relRepo);
-        _handler = new UpdateDisplayKeyCommandHandler(_relRepo, _tableRepo, _fieldRepo, carryOver, queries, _auditRepo);
+        _handler = new UpdateDisplayKeyCommandHandler(_relRepo, _tableRepo, _fieldRepo, carryOver, queries, _auditRepo, _fieldTypeRepo, _schemaEngine, _columns, _searchRefresher);
 
         _tableRepo.GetByIdAsync(ParentTableId, Arg.Any<CancellationToken>()).Returns(Table(ParentTableId, "Department"));
         _tableRepo.GetByIdAsync(ChildTableId, Arg.Any<CancellationToken>()).Returns(Table(ChildTableId, "Employee"));
@@ -94,6 +97,79 @@ public class UpdateDisplayKeyCommandHandlerTests
             ProxyFieldId = proxyFieldId,
             DisplayKeyFieldId = displayKeyFieldId,
         });
+
+    [Fact]
+    public async Task UpdateDisplayKey_BlanksUnlinkedReference()
+    {
+        SetRelationship(displayKeyFieldId: null);
+        SetParentFields(DeptName, DeptCode, RecordId);
+        var unlinked = Field(41, ReferenceFid, "Dept", "Text");
+        SetChildFields(unlinked);
+        _fieldTypeRepo.GetByCodeAsync("Text", Arg.Any<CancellationToken>()).Returns(new FieldType { Id = 7, Code = "Text", SqlDataType = "NVARCHAR(MAX)" });
+        _columns.ConvertAsync(default!, default!, default!, default!, default).ReturnsForAnyArgs(new ColumnConversionResult(2, 0, 1, []));
+
+        await _handler.HandleAsync(new UpdateDisplayKeyCommand(RelPublicId, DisplayKeyFieldFid: DeptCode.Fid));
+
+        await _columns.Received(1).ConvertAsync(Arg.Is<AppTable>(t => t.Id == ChildTableId), unlinked,
+            Arg.Is<FieldTypeMetadata>(m => m.TargetTypeCode == "Text"), Arg.Any<Func<object?, ConvertedValue>>(), Arg.Any<CancellationToken>());
+    }
+
+    [Fact]
+    public async Task UpdateDisplayKey_DoesNotCarryOverALookupThroughAnUnlinkedReference()
+    {
+        SetRelationship(displayKeyFieldId: null);
+        SetParentFields(DeptName, DeptCode, RecordId);
+        SetChildFields(Field(41, ReferenceFid, "Dept", "Text"));
+        _fieldTypeRepo.GetByCodeAsync("Text", Arg.Any<CancellationToken>()).Returns(new FieldType { Id = 7, Code = "Text", SqlDataType = "NVARCHAR(MAX)" });
+        _columns.ConvertAsync(default!, default!, default!, default!, default).ReturnsForAnyArgs(new ColumnConversionResult(0, 0, 0, []));
+
+        await _handler.HandleAsync(new UpdateDisplayKeyCommand(RelPublicId, DisplayKeyFieldFid: DeptCode.Fid));
+
+        await _fieldRepo.DidNotReceiveWithAnyArgs().CreateAsync(default!, default);
+    }
+
+    [Fact]
+    public async Task UpdateDisplayKey_BlankingFailure_DoesNotFailTheChange_AndIsAudited()
+    {
+        SetRelationship(displayKeyFieldId: null);
+        SetParentFields(DeptName, DeptCode, RecordId);
+        SetChildFields(Field(41, ReferenceFid, "Dept", "Text"));
+        _fieldTypeRepo.GetByCodeAsync("Text", Arg.Any<CancellationToken>()).Returns(new FieldType { Id = 7, Code = "Text", SqlDataType = "NVARCHAR(MAX)" });
+        _columns.ConvertAsync(default!, default!, default!, default!, default)
+            .ReturnsForAnyArgs<Task<ColumnConversionResult>>(_ => throw new InvalidOperationException("boom"));
+
+        var act = () => _handler.HandleAsync(new UpdateDisplayKeyCommand(RelPublicId, DisplayKeyFieldFid: DeptCode.Fid));
+
+        await act.Should().NotThrowAsync();
+        await _auditRepo.Received(1).LogActivityAsync(Arg.Any<string>(), Arg.Any<string>(), Arg.Any<string>(),
+            Arg.Is<string?>(m => m!.StartsWith("Display key changed")), Arg.Any<long?>(), Arg.Any<string?>(), Arg.Any<string?>(), Arg.Any<CancellationToken>(), Arg.Any<long?>(), Arg.Any<long?>());
+        await _auditRepo.Received(1).LogActivityAsync(Arg.Any<string>(), Arg.Any<string>(), Arg.Any<string>(),
+            Arg.Is<string?>(m => m!.Contains("Could not blank: Dept")), Arg.Any<long?>(), Arg.Any<string?>(), Arg.Any<string?>(), Arg.Any<CancellationToken>(), Arg.Any<long?>(), Arg.Any<long?>());
+    }
+
+    [Fact]
+    public async Task UpdateDisplayKey_SameKey_BlanksNothing()
+    {
+        SetRelationship(displayKeyFieldId: DeptCode.Id);
+        SetParentFields(DeptName, DeptCode, RecordId);
+        SetChildFields(Field(41, ReferenceFid, "Dept", "Text"));
+
+        await _handler.HandleAsync(new UpdateDisplayKeyCommand(RelPublicId, DisplayKeyFieldFid: DeptCode.Fid));
+
+        await _columns.DidNotReceiveWithAnyArgs().ConvertAsync(default!, default!, default!, default!, default);
+    }
+
+    [Fact]
+    public async Task UpdateDisplayKey_LinkedReference_IsNotBlanked()
+    {
+        SetRelationship(displayKeyFieldId: null);
+        SetParentFields(DeptName, DeptCode, RecordId);
+        SetChildFields(Field(41, ReferenceFid, "Dept", "Reference"));
+
+        await _handler.HandleAsync(new UpdateDisplayKeyCommand(RelPublicId, DisplayKeyFieldFid: DeptCode.Fid));
+
+        await _columns.DidNotReceiveWithAnyArgs().ConvertAsync(default!, default!, default!, default!, default);
+    }
 
     [Fact]
     public async Task Handle_ResetOverrideToStandard_CreatesLookupForOldKeyField()

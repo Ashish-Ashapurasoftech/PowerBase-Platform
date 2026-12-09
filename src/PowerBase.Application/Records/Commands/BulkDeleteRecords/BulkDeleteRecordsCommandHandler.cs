@@ -83,7 +83,7 @@ public class BulkDeleteRecordsCommandHandler
             for (var i = 0; i < rows.Count; i += ParameterSliceSize)
             {
                 var slice = rows.Skip(i).Take(ParameterSliceSize).Select(r => r.Id).ToList();
-                await ParentDeleteGuard.EnsureNotReferencedAsync(table, plan.ParentRelationships, slice, _tableRepo, _recordRepo, ct);
+                await ParentDeleteGuard.EnsureNotReferencedAsync(table, plan.ParentRelationships, slice, _tableRepo, _fieldRepo, _recordRepo, ct);
             }
         }
 
@@ -162,7 +162,7 @@ public class BulkDeleteRecordsCommandHandler
         if (parentRels.Count > 0)
         {
             var ids = await _recordRepo.GetIdsByPublicIdsAsync(table, uniqueRecordPublicIds, ct);
-            await ParentDeleteGuard.EnsureNotReferencedAsync(table, parentRels, ids, _tableRepo, _recordRepo, ct);
+            await ParentDeleteGuard.EnsureNotReferencedAsync(table, parentRels, ids, _tableRepo, _fieldRepo, _recordRepo, ct);
         }
 
         await _uow.BeginAsync(ct);
