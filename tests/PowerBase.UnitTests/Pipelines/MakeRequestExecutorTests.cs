@@ -110,10 +110,25 @@ public class MakeRequestExecutorTests
         Assert.Equal(status, error.StatusCode);
         Assert.True(PipelineEngine.IsCatchablePipelineStepError(error));
     }
-    [Theory] [InlineData(429)] [InlineData(500)] [InlineData(503)] public async Task TransientErrorsAreRetryable(int status)
+    /// <summary>Quickbase HTTP channel, Errors = automatic: a 429 / 5xx is retried 10 times with a back-off, then the step fails with an
+    /// error a Catch branch can take (MakeRequestExecutor.TransientRetries). No real back-off here: the delay is zero.</summary>
+    [Theory] [InlineData(429)] [InlineData(500)] [InlineData(503)] public async Task TransientErrorsAreRetriedThenFailTheStep(int status)
     {
-        var error = await Assert.ThrowsAsync<HttpRequestException>(() => Executor(status: status).ExecuteAsync(Config(), Resolve, default));
-        Assert.False(PipelineEngine.IsCatchablePipelineStepError(error));
+        var attempts = 0;
+        var executor = Executor(_ => attempts++, status: status);
+        executor.RetryDelay = _ => TimeSpan.Zero;
+        var error = await Assert.ThrowsAsync<PowerBase.Domain.Exceptions.PipelineRemoteServiceException>(() => executor.ExecuteAsync(Config(), Resolve, default));
+        Assert.Equal(MakeRequestExecutor.TransientRetries + 1, attempts);
+        Assert.Equal(status, error.StatusCode);
+        Assert.True(PipelineEngine.IsCatchablePipelineStepError(error));
+    }
+    [Fact] public async Task TransientErrorRecoversWhenARetrySucceeds()
+    {
+        var attempts = 0;
+        var executor = new MakeRequestExecutor((request, ct) => Task.FromResult(new HttpResponseMessage(++attempts < 3 ? (HttpStatusCode)503 : HttpStatusCode.OK) { Content = new StringContent("{}") }));
+        executor.RetryDelay = _ => TimeSpan.Zero;
+        Assert.Equal(200, (await executor.ExecuteAsync(Config(), Resolve, default)).StatusCode);
+        Assert.Equal(3, attempts);
     }
     [Theory] [InlineData("custom")] [InlineData("none")] public async Task ExemptStatusesContinue(string option)
     { var c = Config(); c.ErrorsOption = option; c.ExemptErrorStatuses = "404"; Assert.Equal(404, (await Executor(status:404).ExecuteAsync(c, Resolve, default)).StatusCode); }
