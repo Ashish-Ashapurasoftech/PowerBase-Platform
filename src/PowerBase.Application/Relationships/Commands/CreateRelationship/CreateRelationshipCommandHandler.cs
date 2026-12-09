@@ -139,7 +139,26 @@ public class CreateRelationshipCommandHandler
         // type, an existing child field keeps its own.
         string referenceResultTypeCode;
         var referenceIsExistingField = command.ReferenceFieldFid is not null;
-        if (!referenceIsExistingField)
+        // A child Lookup picked as the reference stays a Lookup: the relationship gets a hidden calculated Reference that works the
+        // parent out from the Lookup's value (Quickbase's lookup used as a reference field). See LookupAsReference.
+        AppField? sourceLookup = command.ReferenceFieldFid is int pickedFid
+            ? childFields.FirstOrDefault(f => f.Fid == pickedFid && f.TypeCode == FieldTypeCodeNames.Lookup && !f.IsDeleted)
+            : null;
+        if (sourceLookup is not null)
+        {
+            var keyField = KeyFieldResolver.ResolveDisplayKey(new Relationship { DisplayKeyFieldId = displayKeyFieldId }, parent, parentFields);
+            var keyTypeCode = keyField is null || keyField.Fid == 3 ? nameof(Domain.Enums.FieldTypeCode.Number) : keyField.TypeCode;
+            if (await LookupAsReference.FindProblemAsync(sourceLookup, childFields, keyTypeCode, _fieldRepo, ct) is { } lookupProblem)
+                throw new ValidationException(new Dictionary<string, string[]> { ["referenceFieldFid"] = [lookupProblem] });
+
+            referenceResultTypeCode = LookupAsReference.ValueTypeCode(sourceLookup) ?? keyTypeCode;
+            refField = await _fieldFactory.CreateAsync(
+                child, FieldTypeCodeNames.Reference, $"{sourceLookup.Label ?? sourceLookup.Name} (reference)", false,
+                new ReferenceSettings { ParentTableId = parent.Id, SourceLookupFid = sourceLookup.Fid }, ct, hidden: true);
+            // Created for the relationship: deleting the relationship deletes it (the Lookup is left as it was).
+            referenceIsExistingField = false;
+        }
+        else if (!referenceIsExistingField)
         {
             referenceResultTypeCode = FieldValueTypes.ForNewReference(KeyFieldResolver.ResolveDisplayKey(
                 new Relationship { DisplayKeyFieldId = displayKeyFieldId }, parent, parentFields));
@@ -222,6 +241,7 @@ public class CreateRelationshipCommandHandler
                 {
                     ParentTableId = parent.Id,
                     FormulaExpression = calculatedExpression, FormulaResultType = calculatedResultType,
+                    SourceLookupFid = sourceLookup?.Fid,
                 }),
                 command.IsReferenceRequired, ct);
             existing.FieldTypeId = refType.Id;
@@ -229,6 +249,18 @@ public class CreateRelationshipCommandHandler
             existing.IsRequired = command.IsReferenceRequired;
             existing.IsEncrypted = false;   // a Reference column is never encrypted
             refField = existing;
+        }
+
+        // A calculated Reference always gets its hidden "(original)" field (the conversion makes one only when some row was
+        // unmatched, and never in an encrypted app). It holds the formula's value while no parent has that key: the grid shows it,
+        // as Quickbase shows the formula's value, and the re-link job links the record once such a parent is added.
+        if ((calculatedExpression is not null || sourceLookup is not null) && originalFid is null)
+        {
+            var appEncrypted = (await _appRepo.GetByIdAsync(child.AppId, ct))?.IsEncrypted == true;
+            var original = await _fieldFactory.CreateAsync(child, nameof(Domain.Enums.FieldTypeCode.Text),
+                $"{refField.Label ?? refField.Name} (original)", false, new Dictionary<string, bool>(), ct,
+                isEncrypted: appEncrypted, hidden: true);
+            originalFid = original.Fid;
         }
 
         // 2. Relationship row.
@@ -251,7 +283,59 @@ public class CreateRelationshipCommandHandler
                 OriginalTypeCode = originalTypeCode, OriginalSettings = originalSettings,
                 ResultTypeCode = referenceResultTypeCode,
                 FormulaExpression = calculatedExpression, FormulaResultType = calculatedResultType,
+                SourceLookupFid = sourceLookup?.Fid,
             }), ct);
+
+        // Fill the calculated Reference's "(original)" field for the records it already has.
+        string? originalsWarning = null;
+        if (sourceLookup is not null)
+        {
+            // The Lookup now points at its hidden Reference, so the field list shows it as the relationship's reference field and
+            // the same Lookup can't be picked for a second relationship.
+            await LookupAsReference.SetUsedAsReferenceAsync(_fieldRepo, sourceLookup, refField.Fid, ct);
+            try
+            {
+                // Link the records the child already has: each one's parent is the record whose key is its Lookup value.
+                var freshFields = await _fieldRepo.ListByTableAsync(child.Id, ct);
+                var hiddenRef = freshFields.First(f => f.Id == refField.Id);
+                var lookupSettings = PowerBase.Application.Formulas.FormulaTypeMap.ParseReferenceSettings(hiddenRef.Settings)!;
+                var rows = await _recordRepo.ListAllRowsDecryptedAsync(child, freshFields, ct);
+                var keyTexts = new Dictionary<long, string>();
+                var parentIdByRow = await CalculatedReferenceResolver.ResolveRowsAsync(
+                    child, freshFields, lookupSettings, rows, _tableRepo, _fieldRepo, _recordRepo, _relRepo, _engine, ct, keyTextByRow: keyTexts);
+                if (await _recordRepo.SetReferenceColumnAsync(child, hiddenRef, parentIdByRow, ct) > 0)
+                    await PowerBase.Application.Search.SearchFieldReindex.RequestAsync(_publisher, _queryContext, child, hiddenRef, ct, _fieldJobs);
+                await CalculatedReferenceResolver.WriteOriginalsAsync(
+                    child, CalculatedReferenceResolver.OriginalFieldOf(lookupSettings, freshFields), parentIdByRow, keyTexts, _recordRepo, ct);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                originalsWarning = "The existing records could not all be linked; each one is linked once it is saved again.";
+            }
+        }
+        else if (calculatedExpression is not null)
+        {
+            try
+            {
+                var freshFields = await _fieldRepo.ListByTableAsync(child.Id, ct);
+                var calcSettings = new ReferenceSettings
+                {
+                    RelationshipId = relId, ParentTableId = parent.Id, OriginalFid = originalFid,
+                    FormulaExpression = calculatedExpression, FormulaResultType = calculatedResultType,
+                    SourceLookupFid = sourceLookup?.Fid,
+                };
+                var rows = await _recordRepo.ListAllRowsDecryptedAsync(child, freshFields, ct);
+                var keyTexts = new Dictionary<long, string>();
+                var parentIdByRow = await CalculatedReferenceResolver.ResolveRowsAsync(
+                    child, freshFields, calcSettings, rows, _tableRepo, _fieldRepo, _recordRepo, _relRepo, _engine, ct, keyTextByRow: keyTexts);
+                await CalculatedReferenceResolver.WriteOriginalsAsync(
+                    child, CalculatedReferenceResolver.OriginalFieldOf(calcSettings, freshFields), parentIdByRow, keyTexts, _recordRepo, ct);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                originalsWarning = "The formula values of records without a parent could not be kept; they show once each record is saved again.";
+            }
+        }
 
         // The conversion rewrote the column's values with a set-based UPDATE, which no record write saw: push the field to the
         // search index again. Done now — after the field is a Reference and the relationship exists — not inside the
@@ -396,11 +480,12 @@ public class CreateRelationshipCommandHandler
             ParentSingularLabel = string.IsNullOrWhiteSpace(parent.SingularLabel) ? parent.Name : parent.SingularLabel,
             ChildSingularLabel = string.IsNullOrWhiteSpace(child.SingularLabel) ? child.Name : child.SingularLabel,
             ReferenceFid = refField.Fid!.Value,
-            ReferenceFieldName = refField.Name,
+            ReferenceFieldName = sourceLookup is null ? refField.Name : sourceLookup.Label ?? sourceLookup.Name,
+            SourceLookupFid = sourceLookup?.Fid,
             ProxyFid = firstLookup?.Fid,
             DisplayKeyFid = displayKeyFid,
             Fields = createdFields,
-            Warnings = new[] { conversionWarning, calculatedProblem }.Where(w => w is not null).Select(w => w!).ToList(),
+            Warnings = new[] { conversionWarning, calculatedProblem, originalsWarning }.Where(w => w is not null).Select(w => w!).ToList(),
         };
     }
 

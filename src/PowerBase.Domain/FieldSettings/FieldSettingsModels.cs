@@ -641,6 +641,12 @@ public sealed class ReferenceSettings
     /// the parent's key. Only meaningful together with <see cref="FormulaExpression"/>.</summary>
     public string? FormulaResultType { get; set; }
 
+    /// <summary>When set, this is a calculated Reference made from a child Lookup field (Quickbase's lookup used as a reference
+    /// field): the parent is the record whose key equals that Lookup's value, worked out each time the record is saved and again
+    /// when the Lookup's value changes upstream. The Lookup stays a Lookup (its <see cref="LookupSettings.UsedAsReferenceFid"/>
+    /// points back here); this Reference is the hidden field that holds the parent's Record ID. Null = not made from a Lookup.</summary>
+    public int? SourceLookupFid { get; set; }
+
     /// <summary>Dependent-dropdown conditions ("the values in this field depend on a selection in
     /// another field"). All conditions must hold (AND). Null/empty = every parent record is offered.</summary>
     public List<ReferenceFilterCondition>? FilterConditions { get; set; }
@@ -725,6 +731,10 @@ public sealed class LookupSettings
     /// of its value (one of <see cref="AddressSubFields.All"/>) instead of the whole address —
     /// e.g. just the city. Null for an ordinary (non-Address, or whole-Address) lookup.</summary>
     public string? SourceSubField { get; set; }
+
+    /// <summary>Fid of the hidden calculated Reference (see <see cref="ReferenceSettings.SourceLookupFid"/>) when this Lookup is
+    /// used as the reference field of another relationship. Null = the Lookup is not used as a reference.</summary>
+    public int? UsedAsReferenceFid { get; set; }
 
     /// <summary>Show this field's value as a link that opens the parent record (Quickbase's DisplayAsLinkToParent).
     /// Off by default.</summary>

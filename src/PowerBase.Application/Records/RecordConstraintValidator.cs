@@ -41,9 +41,11 @@ public static class RecordConstraintValidator
         CancellationToken ct,
         string? appDateFormat = null,
         System.Data.IDbTransaction? transaction = null,
-        Func<AppField, object, bool?>? isDuplicate = null)
+        Func<AppField, object, bool?>? isDuplicate = null,
+        bool showDuplicateRecordId = false)
     {
-        var violations = await CollectViolationsAsync(table, fields, effectiveValues, recordRepo, isCreate, excludeRecordId, ct, appDateFormat: appDateFormat, transaction: transaction, isDuplicate: isDuplicate);
+        var violations = await CollectViolationsAsync(table, fields, effectiveValues, recordRepo, isCreate, excludeRecordId, ct, appDateFormat: appDateFormat, transaction: transaction, isDuplicate: isDuplicate,
+            showDuplicateRecordId: showDuplicateRecordId);
         if (violations.Count > 0)
             // Grouped (not a plain ToDictionary) because a single field can now fail more than one
             // check in the same write (e.g. both Unique and Max Length) — a flat ToDictionary would
@@ -69,7 +71,8 @@ public static class RecordConstraintValidator
         Guid recordId = default,
         string? appDateFormat = null,
         System.Data.IDbTransaction? transaction = null,
-        Func<AppField, object, bool?>? isDuplicate = null)
+        Func<AppField, object, bool?>? isDuplicate = null,
+        bool showDuplicateRecordId = false)
     {
         var violations = new List<RecordConstraintViolation>();
 
@@ -104,7 +107,16 @@ public static class RecordConstraintValidator
                 var duplicate = isDuplicate?.Invoke(field, value!)
                     ?? await recordRepo.HasValueDuplicateAsync(table, field, value!, excludeRecordId, transaction, ct);
                 if (duplicate)
-                    violations.Add(new RecordConstraintViolation(recordId, fid, "Unique", $"'{label}' must be unique — this value is already in use."));
+                {
+                    // The duplicate's Record ID# is named only for record form / grid / API saves (showDuplicateRecordId). Pipelines
+                    // leave it off: QuickbaseRecordValue matches the exact text below to word the error as Quickbase does.
+                    var duplicateId = showDuplicateRecordId
+                        ? await recordRepo.FindValueDuplicateIdAsync(table, field, value!, excludeRecordId, transaction, ct)
+                        : null;
+                    violations.Add(new RecordConstraintViolation(recordId, fid, "Unique", duplicateId is long id
+                        ? $"'{label}' must be unique — this value is already in use by Record ID# {id}."
+                        : $"'{label}' must be unique — this value is already in use."));
+                }
             }
 
             if (!isBlank)

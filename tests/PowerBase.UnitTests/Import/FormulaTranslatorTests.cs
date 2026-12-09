@@ -18,16 +18,27 @@ public class FormulaTranslatorTests
     ];
 
     [Fact]
-    public void Translate_ConcatWithNonTextOperand_IsRewrittenAndImportedAsAdjusted()
+    public void Translate_ConcatWithANumber_IsKeptAsWritten()
     {
-        // Quickbase's '&' coerces; PowerBase's deliberately doesn't (there are engine tests
-        // asserting that). The translator bridges the two by wrapping the offending operands, and
-        // persists the rewritten text so the stored formula stays valid under the same rules the
-        // authoring UI enforces.
+        // Quickbase's '&' turns numbers, dates and times into text, and so does PowerBase's: no ToText is added
+        // (CFTSS Sessions > Session Label: [Record ID#] & "TS-" & ... & [Start Date]).
         var result = _sut.Translate("Text", "[Name] & [Qty]", TableFields());
 
+        result.Status.Should().Be(FormulaTranslationStatus.Clean, string.Join("; ", result.Diagnostics));
+        result.SettingsJson.Should().NotContain("ToText");
+    }
+
+    [Fact]
+    public void Translate_ConcatWithACheckbox_IsRewrittenAndImportedAsAdjusted()
+    {
+        // A checkbox still needs ToText for '&'. The translator wraps the operands and persists the rewritten
+        // text so the stored formula stays valid under the same rules the authoring UI enforces.
+        var fields = TableFields();
+        fields.Add(new AppField { Name = "Done", TypeCode = "Boolean", Fid = 10 });
+        var result = _sut.Translate("Text", "[Name] & [Done]", fields);
+
         result.Status.Should().Be(FormulaTranslationStatus.Adjusted);
-        result.SettingsJson.Should().Contain("ToText([Qty])");
+        result.SettingsJson.Should().Contain("ToText([Done])");
         result.Diagnostics.Should().BeEmpty();
     }
 

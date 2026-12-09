@@ -176,7 +176,7 @@ public static class ReferenceWriteValidator
                 if (settings?.ParentTableId is not long parentTableId || !ReferenceFilterResolver.HasFilter(settings)) continue;
                 // A calculated Reference isn't picked: its formula works the parent out again after this check, and a parent
                 // the filter no longer allows is cleared there (CalculatedReferenceResolver) rather than refusing the save.
-                if (!string.IsNullOrWhiteSpace(settings.FormulaExpression)) continue;
+                if (CalculatedReferenceResolver.IsCalculated(settings)) continue;
                 // A controlling field sent in this update — or, for a Lookup, the Reference it pulls through.
                 if (!ReferenceFilterResolver.ControllingFids(settings).Any(fid =>
                         LookupReferenceFid(fid) is int lookupRefFid ? values.ContainsKey(lookupRefFid) : values.ContainsKey(fid)))

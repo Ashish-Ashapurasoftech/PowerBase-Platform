@@ -1,7 +1,10 @@
 using System.Globalization;
 using System.Text.Json;
 using Microsoft.Extensions.Logging;
+using PowerBase.Application.Common.Caching;
+using PowerBase.Application.Common.Configurations;
 using PowerBase.Application.Common.Interfaces;
+using PowerBase.Application.Compute;
 using PowerBase.Application.Formulas;
 using PowerBase.Application.Pipelines;
 using PowerBase.Application.Records;
@@ -35,6 +38,9 @@ public class PagedReportRunResult
     public IReadOnlyList<RecordResult> Items { get; init; } = [];
     public IReadOnlyList<ReportColumnInfo> Columns { get; init; } = [];
     public int TotalCount { get; init; }
+    /// <summary>True when <c>Reports:CountCap</c> is set and a Table report's SQL count passed it: <see cref="TotalCount"/> is then the
+    /// cap, "at least this many". Always false with the default (exact) count.</summary>
+    public bool TotalCountIsCapped { get; init; }
     public int Page { get; init; }
     public int PageSize { get; init; }
     public bool IsDataMasked { get; init; }
@@ -51,10 +57,14 @@ public class PagedReportRunResult
     /// field and more records matched than one in-memory read holds: the order and <see cref="TotalCount"/> then cover only
     /// the first this-many records (by Record ID#). Null when they cover every matching record.</summary>
     public int? InMemoryRowLimit { get; init; }
+    /// <summary>Set when the report waits for its runtime field cache (P7): the percentage ready; nothing else is filled.</summary>
+    public int? PreparingPercent { get; init; }
     /// <summary>True when a column that opted into a total/average row has none in <see cref="Totals"/> because it couldn't
     /// be worked out exactly over every matching record (too many to read into memory, or matched by a quick search /
     /// calculated filter SQL can't repeat). Left out rather than shown covering only some records.</summary>
     public bool TotalsIncomplete { get; init; }
+    /// <summary>True when totals were skipped because the caller already has them (RunReportQuery.SkipTotals).</summary>
+    public bool TotalsSkipped { get; init; }
     /// <summary>Paged Summary reports only (<see cref="RunReportQuery.PageSummary"/>): grand totals over every group,
     /// keyed by column Key — see ReportRunResponse.SummaryTotals. Null when the summary isn't paged.</summary>
     public IReadOnlyDictionary<string, decimal?>? SummaryTotals { get; init; }
@@ -62,6 +72,12 @@ public class PagedReportRunResult
     /// every group, plus each pivot row's totals on this page. SummaryTotals then holds the bottom-right grand totals.
     /// Null otherwise.</summary>
     public CrosstabSummaryResult? CrosstabSummary { get; init; }
+    /// <summary>Doc 23 §5: this answer may be shared through the report result cache — a Summary / Chart report,
+    /// or any Table report; never a masked preview. Never sent to the client (the response DTO does not carry it).</summary>
+    public bool MayCacheResult { get; set; }
+    /// <summary>True when this is a page of a Table or paged Summary report whose next page can be read ahead
+    /// (<c>ResultCache:Prefetch</c>). Never sent to the client.</summary>
+    public bool CanPrefetchPages { get; set; }
 }
 
 /// <summary>See <see cref="PagedReportRunResult.CrosstabSummary"/>. Values are the same (already resolved) values the
@@ -115,36 +131,69 @@ public class RunReportQueryHandler
     // Azure AI Search returns GUIDs; injecting >2000 into SQL causes severe performance and
     // parameter-limit issues. A search with more matches than this is answered in SQL instead,
     // never cut to the first ones.
-    private const int AiSearchMaxResults = 2000;
+    // appsettings.json DataProviders:Limits:ReportMaxHandOver (default 2000; never above 2000, the SQL parameter budget).
+    private int AiSearchMaxResults => Math.Min(_searchService.Limit(DataLimit.ReportMaxHandOver), 2000);
 
     /// <summary>At most this many records the index has not caught up with are re-checked in SQL next to the index's answer; with
     /// more, the whole question goes to SQL. While some are re-checked, the index hands over fewer ids (the SQL parameter budget above
-    /// is shared with them and with the re-checked condition).</summary>
-    private const int IndexLagRecheckLimit = 100;
+    /// is shared with them and with the re-checked condition). appsettings.json DataProviders:Limits:ReportLagRecheckLimit (default 100).</summary>
+    private int IndexLagRecheckLimit => _searchService.Limit(DataLimit.ReportLagRecheckLimit);
 
     /// <summary>Azure AI Search makes an indexed document findable shortly after the write is accepted (near-real-time refresh), so a
-    /// record changed within this long is re-checked too, even once the outbox says the index has it.</summary>
-    private static readonly TimeSpan IndexVisibilityDelay = TimeSpan.FromSeconds(5);
+    /// record changed within this long is re-checked too, even once the outbox says the index has it.
+    /// appsettings.json DataProviders:Limits:ReportIndexVisibilitySeconds (default 5).</summary>
+    private TimeSpan IndexVisibilityDelay => TimeSpan.FromSeconds(_searchService.Limit(DataLimit.ReportIndexVisibilitySeconds));
 
     private readonly ISearchOutbox? _searchOutbox;
 
     /// <summary>How far the search index is behind one table, worked out once per run. <see cref="PendingIds"/>: the records (row ids)
     /// whose latest change the index may not show yet. <see cref="TooFarBehind"/>: more of them than can be re-checked, or no way to
     /// tell which, so nothing should be asked of the index.</summary>
-    /// <see cref="FieldsBeingRewritten"/>: fields a field job is still writing into the index (switched on, converted, or the current
-    /// owner of a column being emptied); the index answers for them only once the job is done. Any running job also rewrites the
-    /// free-text field of the records it passes, so quick search waits for it too.
-    private sealed record IndexLag(bool TooFarBehind, IReadOnlyCollection<long> PendingIds, IReadOnlySet<long>? FieldsBeingRewritten = null)
+    /// <see cref="FieldsBeingRewritten"/>: fields a field job has not finished writing into the index (switched on, converted, or the
+    /// current owner of a column being emptied) — parked jobs included, their field is still incomplete; the index answers for them only
+    /// once the job is done. Only those fields are kept off the index, never the whole table. <see cref="TextBeingRewritten"/>: a job
+    /// that is still moving also rewrites the free-text field of the records it passes, so quick search waits for it (not for a parked one).
+    /// <see cref="ParkedIds"/>: records among <see cref="PendingIds"/> whose change ran out of attempts. They are re-checked in SQL where
+    /// a path re-checks, but they do not stop the index from paging: nothing is moving them, so waiting would keep the table off the
+    /// index until the daily sweep.
+    private sealed record IndexLag(bool TooFarBehind, IReadOnlyCollection<long> PendingIds, IReadOnlySet<long>? FieldsBeingRewritten = null,
+        bool TextBeingRewritten = false, IReadOnlySet<long>? ParkedIds = null)
     {
         public static readonly IndexLag CaughtUp = new(false, Array.Empty<long>());
         public static readonly IndexLag Unknown = new(true, Array.Empty<long>());
-        public bool TextBeingRewritten => FieldsBeingRewritten is { Count: > 0 };
-        public bool Any => TooFarBehind || PendingIds.Count > 0 || TextBeingRewritten;
+        /// <summary>Records the index may not show yet that are still on their way (not parked).</summary>
+        public int MovingCount => ParkedIds is { Count: > 0 } ? PendingIds.Count(id => !ParkedIds.Contains(id)) : PendingIds.Count;
         public bool Rewrites(FilterGroup? tree) =>
             FieldsBeingRewritten is { Count: > 0 } && Relationships.SummaryEncryptionGuard.ConditionFieldIds(tree).Any(FieldsBeingRewritten.Contains);
     }
 
     private readonly ISearchFieldJobs? _searchFieldJobs;
+    /// <summary>Stored (c_{fid}) Lookup / Summary columns: which are Ready, and the AppField ids of those this run reads in SQL.</summary>
+    private readonly Compute.IMaterializedFieldState? _materialized;
+    private IReadOnlySet<long> _readyFieldIds = new HashSet<long>();
+    private readonly RuntimeCache.IRuntimeFieldCacheStore? _runtimeCache;
+    private readonly RuntimeCache.IRuntimeCacheQueue? _runtimeQueue;
+    /// <summary>Runtime (never stored) fields this run reads from the background cache in SQL: Fid → CacheKey (runtime field cache, P5).</summary>
+    private IReadOnlyDictionary<int, long> _runtimeReady = new Dictionary<int, long>();
+    /// <summary>Number formulas SQL computes exactly (field Id → stand-in whose column is the SQL expression), see SqlFormulaFields.</summary>
+    private IReadOnlyDictionary<long, AppField> _sqlFormulaFields = new Dictionary<long, AppField>();
+    /// <summary>This run may skip the COUNT query (the caller has the count; only the page changed).</summary>
+    private bool _skipCount;
+    /// <summary>This run may skip column totals (the caller has them; only the page changed).</summary>
+    private bool _skipTotals;
+    private readonly IMetadataCache? _cache;
+    private readonly IReportWorkerFactory? _summaryWorkers;
+    private readonly ISummaryResourceMonitor? _summaryMonitor;
+    private readonly Common.Configurations.ReportSummaryOptions? _summaryOptions;
+    private readonly Common.Configurations.ReportCountOptions? _countOptions;
+    private readonly IQueryPlanGuard? _queryGuard;
+    /// <summary>What the run is for, in the guard's once-a-minute log: the report's public id.</summary>
+    private string? _guardSubject;
+
+    /// <summary>The fields as SQL is to read them: Ready stored fields as their c_{fid} stand-ins, translated formulas as their
+    /// SQL-expression stand-ins. The projectors always get the original fields.</summary>
+    private IReadOnlyList<AppField> SqlFields(IReadOnlyList<AppField> fields) =>
+        RuntimeCache.RuntimeCacheValues.Substitute(SqlFormulaFields.Substitute(MaterializedReadFields.Substitute(fields, _readyFieldIds), _sqlFormulaFields), _runtimeReady);
     private readonly IServerTiming _timing;
 
     private static async Task<App?> WrapApp(Task<App> task) => await task;
@@ -174,8 +223,26 @@ public class RunReportQueryHandler
         ISearchOutbox? searchOutbox = null,
         ISearchFieldJobs? searchFieldJobs = null,
         IServerTiming? serverTiming = null,
-        IRelationshipRepository? relRepo = null)
+        Compute.IMaterializedFieldState? materialized = null,
+        IRelationshipRepository? relRepo = null,
+        IMetadataCache? cache = null,
+        IReportWorkerFactory? summaryWorkers = null,
+        Microsoft.Extensions.Options.IOptions<Common.Configurations.ReportSummaryOptions>? summaryOptions = null,
+        ISummaryResourceMonitor? summaryMonitor = null,
+        RuntimeCache.IRuntimeFieldCacheStore? runtimeCache = null,
+        RuntimeCache.IRuntimeCacheQueue? runtimeQueue = null,
+        Microsoft.Extensions.Options.IOptions<Common.Configurations.ReportCountOptions>? countOptions = null,
+        IQueryPlanGuard? queryGuard = null)
     {
+        _queryGuard = queryGuard;
+        _countOptions = countOptions?.Value;
+        _summaryWorkers = summaryWorkers;
+        _summaryOptions = summaryOptions?.Value;
+        _summaryMonitor = summaryMonitor;
+        _cache = cache;
+        _materialized = materialized;
+        _runtimeCache = runtimeCache;
+        _runtimeQueue = runtimeQueue;
         _relRepo = relRepo;
         _timing = serverTiming ?? NoServerTiming.Instance;
         _searchOutbox = searchOutbox;
@@ -212,8 +279,18 @@ public class RunReportQueryHandler
         var accessTask = Timed("access", _enforcer.GetTableAccessAsync(table, allFields, ct));
         await Task.WhenAll(appTask, accessTask);
         var app = appTask.Result;
+
+        // Runtime field cache (P7): a report whose filter / group fields are still being cached answers "preparing" at once (HTTP 202);
+        // the client shows "please wait" and asks again. Never waits for a failed or never-started build (see RuntimeReportReadiness).
+        if (_runtimeCache is not null && _runtimeQueue is not null && _materialized is not null
+            && await RuntimeCache.RuntimeReportReadiness.PreparingPercentAsync(report, table, allFields, _queryContext.TenantId, _queryContext.UserId,
+                   _materialized, _runtimeCache, _runtimeQueue, ct) is int preparing)
+            return new PagedReportRunResult { PreparingPercent = preparing, Page = Math.Max(1, query.Page), PageSize = pageSize };
         var isAppEncrypted = app?.IsEncrypted ?? false;
         var access = accessTask.Result;
+        // Doc 23 §3, measure only: how often the very same question (user, report definition, every run parameter) comes again within 60 s.
+        // That rate decides whether a result cache is worth building; nothing is cached here.
+        CacheMetrics.ReportRun(report.ReportType ?? "Table", isAppEncrypted, ReportRepeatProbe.IsRepeat(QuestionHash(query, report)));
         // Data Permissions alone decide what a report returns: with View records = None on the table the user gets nothing —
         // no rows, no counts, no totals — whatever builder permissions (Create / Update Reports) they hold. The former
         // "masked builder preview" exception (aggregates of records the user may not see) was removed on purpose.
@@ -269,6 +346,12 @@ public class RunReportQueryHandler
                         ? [new SortSpec { FieldId = definition.SortFieldId.Value, Desc = definition.SortDesc }]
                         : [])));
 
+        // A runtime field (never stored) cannot be sorted on (runtime field cache plan, D2 / D6): its sort is dropped silently — a saved
+        // one and a header click alike. Grouping on it is still allowed (added below).
+        if (report.ReportType == "Table" && _materialized is not null && sortFields.Count > 0)
+            sortFields = RuntimeCache.RuntimeSortRule.Without(sortFields,
+                RuntimeCache.RuntimeSortRule.Keys(allFields, await _materialized.RuntimeFieldIdsAsync(ct)));
+
         // Runtime grouping (ad-hoc, not persisted — the per-column kebab menu) overrides both the
         // TableSortGroup-derived group level and the legacy saved GroupByFieldId; ClearGrouping
         // explicitly drops it even if the report has one saved.
@@ -291,12 +374,28 @@ public class RunReportQueryHandler
         }
 
         if (report.ReportType is "Summary" or "Chart")
-            return await RunSummaryAsync(table, allFields, access, definition, page, pageSize, query.QuickSearch, effectiveRuntimeFilters, filterTree, isMaskedPreview, ct,
+        {
+            // Summary and chart reports are heavy reads that may be a second behind: they may use the read replica (when it is on).
+            using var replicaScope = Common.ReadReplicaScope.Begin(Common.ReadReplicaLane.Interactive);
+            var summary = await RunSummaryAsync(table, allFields, access, definition, page, pageSize, query.QuickSearch, effectiveRuntimeFilters, filterTree, isMaskedPreview, ct,
                 pageGroups: query.PageSummary && report.ReportType == "Summary",
                 sortKey: query.SummarySortKey, sortDesc: query.SummarySortDesc);
+            // Apply the same result cache eligibility as for Table reports.
+            summary.MayCacheResult = !isMaskedPreview && !summary.IsDataMasked && summary.PreparingPercent is null;
+            summary.CanPrefetchPages = query.PageSummary && report.ReportType == "Summary";
+            return summary;
+        }
 
-        return await RunTableAsync(table, allFields, access, definition, page, pageSize, filterTree, sortFields,
+        _skipCount = query.SkipCount;
+        _skipTotals = query.SkipTotals;
+        _guardSubject = report.PublicId.ToString();
+        var tableResult = await RunTableAsync(table, allFields, access, definition, page, pageSize, filterTree, sortFields,
             effectiveRuntimeFilters, query.QuickSearch, query.QuickSearchFieldIds, query.QuickSearchExact, isMaskedPreview, isAppEncrypted, ct);
+        // Every Table answer may be shared through the report result cache (Redis, ≤ 60 s) — product decision, no encryption guard.
+        // The key (tenant, user, every permission/metadata version, the question) is built by the cache itself.
+        tableResult.MayCacheResult = !isMaskedPreview && !tableResult.IsDataMasked && tableResult.PreparingPercent is null;
+        tableResult.CanPrefetchPages = true;
+        return tableResult;
     }
 
     /// <summary>Saved filter tree (legacy flat Filters list supported) with the runtime filter tree AND'd on top; the
@@ -337,7 +436,11 @@ public class RunReportQueryHandler
         // future) must resolve to an actual date freshly EVERY time the report runs, not once at
         // save time — so this can't be done client-side when the filter is saved. See
         // ResolveDateValueModeConditions's doc comment for the "today" anchor caveat.
-        filterTree = ResolveDateValueModeConditions(filterTree);
+        // "Today" and "on this day" are the app's: its zone (UTC unless the app chose one) decides which day it is and where a day starts.
+        var appZone = _appRepo is null
+            ? TimeZoneInfo.Utc
+            : PowerBase.Domain.ValueObjects.AppTimeZone.ResolveOrUtc((await _appRepo.GetByIdAsync(table.AppId, ct)).TimeZoneId);
+        filterTree = ResolveDateValueModeConditions(filterTree, appZone, userFieldLookup);
 
         // Runtime filter tree (Advanced builder / per-column filters / the "ask the user"
         // prompt's answers — see table-report-view.component.ts's buildRuntimeFilterTree()),
@@ -356,7 +459,7 @@ public class RunReportQueryHandler
         if (query.RuntimeFilterTree is { Nodes.Count: > 0 })
         {
             var resolvedRuntimeTree = await ResolveUserFieldValuesAsync(query.RuntimeFilterTree, userFieldLookup, _queryContext.UserId, new Dictionary<Guid, long>(), _userRepo, ct, _appUserRepo, table.AppId, _queryContext.UserEmail, _queryContext.UserName);
-            resolvedRuntimeTree = ResolveDateValueModeConditions(resolvedRuntimeTree);
+            resolvedRuntimeTree = ResolveDateValueModeConditions(resolvedRuntimeTree, appZone, userFieldLookup);
             filterTree = filterTree == null
                 ? resolvedRuntimeTree
                 : new FilterGroup { Logic = "and", Nodes = [new FilterNode { Group = filterTree }, new FilterNode { Group = resolvedRuntimeTree }] };
@@ -455,13 +558,21 @@ public class RunReportQueryHandler
         // row kept — not by the Record ID# its column stores. The key is read through stand-in lookups the SQL layer compiles.
         if (_relRepo is not null && ReferenceKeys.AnyReference(allFields, SummaryEncryptionGuard.ConditionFieldIds(userFilterTree)))
         {
-            var referenceKeys = await Timed("referencekeys", ReferenceKeys.LoadAsync(table.Id, allFields, _relRepo, _tableRepo, _fieldRepo, ct));
+            var referenceKeys = await Timed("referencekeys", _cache is not null
+                ? _cache.GetOrAddAsync<IReadOnlyDictionary<long, AppField>>(
+                    _queryContext.TenantId, MetadataCacheGroups.Relationships, $"refkeys:{table.Id}",
+                    () => ReferenceKeys.LoadAsync(table.Id, allFields, _relRepo, _tableRepo, _fieldRepo, ct))
+                : ReferenceKeys.LoadAsync(table.Id, allFields, _relRepo, _tableRepo, _fieldRepo, ct));
             if (ReferenceDisplayFilter.Rewrite(userFilterTree, allFields, referenceKeys) is { } display)
             {
                 userFilterTree = display.Tree;
                 if (display.StandIns.Count > 0) allFields = [.. allFields, .. display.StandIns];
             }
         }
+
+        // A condition on a formula whose value depends on the viewer only (UserToEmail(User())…) is answered once here and becomes
+        // plain SQL (runtime field cache plan, P4): no in-memory read of every record for it. Role filters keep today's path.
+        userFilterTree = FoldUserConstants(userFilterTree, allFields, table);
 
         var columns = displayFields.Select(f => new ReportColumnInfo
         {
@@ -480,7 +591,7 @@ public class RunReportQueryHandler
             .Select(f => (long)f.Fid!.Value)
             .ToHashSet();
 
-        // Computed fields only (no encrypted ones): they are not stored, so the AI Search index cannot filter on them.
+        // All computed fields; those indexed in AI Search (via SearchIndexedFieldsAsync or IsInSearchIndex) are subtracted below via notInSearchFids.
         var computedFids = allFields
             .Where(f => f.Fid.HasValue && FormulaTypeMap.IsComputedField(f.TypeCode, f.Settings))
             .Select(f => (long)f.Fid!.Value)
@@ -495,12 +606,49 @@ public class RunReportQueryHandler
                 .Concat(sortFields.Select(s => s.FieldId)), ct));
         if (sqlLookupFids is not null) formulaFids.ExceptWith(sqlLookupFids);
 
+        // A Lookup / Summary whose stored column c_{fid} is Ready (design section 7) is sorted, filtered, counted and totalled in SQL
+        // through that column — every record, no InMemoryReadLimit — while the value shown is still worked out as before. Anything not
+        // Ready (building, failed, never stored, compute switched off for the tenant) keeps today's path. They stay in computedFids:
+        // the search index has no value for them (Phase 5).
+        _readyFieldIds = _materialized is null ? new HashSet<long>() : await Timed("stored", _materialized.ReadyFieldIdsAsync(ct));
+        var storedFids = MaterializedReadFields.ReadyFids(allFields, _readyFieldIds);
+        formulaFids.ExceptWith(storedFids);
+
+        // A runtime field (never stored) whose background cache is Ready for this viewer is filtered and counted in SQL through
+        // rt.RuntimeFieldValue (runtime field cache plan, P5) instead of being worked out in memory for every record. Off unless
+        // RuntimeCache:Enabled. The value shown is still worked out by the projectors.
+        _runtimeReady = _runtimeCache is null ? new Dictionary<int, long>() : await Timed("runtimecache", _runtimeCache.ReadyFieldsAsync(table.Id, _queryContext.UserId, ct));
+        formulaFids.ExceptWith(_runtimeReady.Keys.Select(fid => (long)fid));
+
+        // A Number formula SQL computes exactly ([Amount] * 1.18, [Qty] * [Price] - [Discount], …) is filtered, sorted, counted and
+        // totalled in SQL through its expression — every record, in the database — instead of being worked out in memory for every row.
+        // A Ready stored one keeps its stored column (indexed). The shown value is still worked out by the projector.
+        _sqlFormulaFields = SqlFormulaFields.Build(allFields, isAppEncrypted, _readyFieldIds);
+        formulaFids.ExceptWith(SqlFormulaFields.Fids(_sqlFormulaFields));
+
         var hasFormulaFilters = FormulaFilterSorter.TreeContainsFormulaField(userFilterTree, formulaFids);
         var hasFormulaSorts   = sortFields.Any(s => formulaFids.Contains(s.FieldId));
 
-        var searchOrderBy = BuildSearchOrderBy(sortFields, allFields);
+        // Plan D3 ("use AI while AI can answer"): a stored Lookup / Summary / Formula whose values are fully in the search index (Ready,
+        // and the index holds this very version) is filtered — and, when every value round-trips through a double (SearchExact), sorted —
+        // in the index, through the same stand-in of its value type the indexer wrote. The search-side builders get these lists; SQL and
+        // the projectors keep their own. Records the index is behind on are still re-checked in SQL (IndexLag), and a field job
+        // rewriting the field stops it (FieldsBeingRewritten), exactly as for a plain field.
+        // DataProviders:ComputedFields = Sql: none of them counts as being in the index. Their filters and sorts stay in SQL / memory, and their
+        // values are read from SQL, while the report's own page, plain-field filters and quick search still use the index (ReportGrid etc.).
+        var computedFromIndex = _searchService.UsesAzureAi(DataFeature.ComputedFields);
+        IReadOnlyDictionary<long, bool> inSearch = !computedFromIndex
+            ? new Dictionary<long, bool>()
+            : _materialized is not null
+                ? await Timed("insearch", _materialized.SearchIndexedFieldsAsync(ct))
+                : allFields.Where(f => f.IsInSearchIndex).ToDictionary(f => f.Id, f => f.SearchExact);
+        var searchFilterFields = PowerBase.Application.Search.SearchIndexedFields.For(allFields, inSearch);
+        var searchSortFields = PowerBase.Application.Search.SearchIndexedFields.For(allFields, inSearch, forSort: true);
+        // The computed fields the index has no value for: a condition on one keeps the whole question in SQL / memory.
+        var notInSearchFids = computedFids.Except(PowerBase.Application.Search.SearchIndexedFields.Fids(allFields, inSearch)).ToHashSet();
+
+        var searchOrderBy = BuildSearchOrderBy(sortFields, searchSortFields, computedFromIndex);
         var canSortInSearch = sortFields.Count == 0 || searchOrderBy != null;
-        var canExpressUserFilter = userFilterTree == null || OData.ODataFilterBuilder.CanExpress(userFilterTree, allFields);
         var hasSearchableFields = allFields.Any(f => f.IsSearchable || f.IsFilterable);
 
         // SOLUTION 1: Fast Azure AI Search paged execution for large tables.
@@ -519,7 +667,7 @@ public class RunReportQueryHandler
                 };
         }
 
-        var canExpressEffectiveFilter = effectiveFilterTree == null || OData.ODataFilterBuilder.CanExpress(effectiveFilterTree, allFields);
+        var canExpressEffectiveFilter = effectiveFilterTree == null || OData.ODataFilterBuilder.CanExpress(effectiveFilterTree, searchFilterFields);
 
         // Columns that opted into a Total/Average row — aggregated over ALL matching records, never just a page.
         var totalCols = definition.HideTotals || isMaskedPreview
@@ -548,16 +696,20 @@ public class RunReportQueryHandler
         var visibleKeys = (access.Unrestricted ? allFields : access.VisibleFields).Select(f => f.Fid.HasValue ? (long)f.Fid.Value : f.Id).ToHashSet();
         var roleHidesSearchableText = allFields.Any(f => f.IsSearchable && !visibleKeys.Contains(f.Fid.HasValue ? (long)f.Fid.Value : f.Id));
 
-        var shouldTryFastAiPaging = _searchService.IsGridSearchEnabled
+        var hasAiTrigger = effectiveFilterTree != null || !string.IsNullOrWhiteSpace(quickSearch) || hasFormulaSorts || hasFormulaFilters || isAppEncrypted;
+        var shouldTryFastAiPaging = _searchService.UsesAzureAi(DataFeature.ReportGrid)
             && hasSearchableFields
             && canExpressEffectiveFilter
             && canSortInSearch
             && quickSearchFitsIndex
+            // The page's quick search text goes to the index with the rest of the question, so DataProviders:QuickSearch = Sql keeps such a run in SQL.
+            && (string.IsNullOrWhiteSpace(quickSearch) || _searchService.UsesAzureAi(DataFeature.QuickSearch))
             && (string.IsNullOrWhiteSpace(quickSearch) || !roleHidesSearchableText)
             && !access.RestrictToCreatedBy.HasValue
-            && !FormulaFilterSorter.TreeContainsFormulaField(effectiveFilterTree, computedFids)
-            && (totalCols.Count == 0 || totalsExpressibleInSql)
-            && (effectiveFilterTree != null || !string.IsNullOrWhiteSpace(quickSearch) || hasFormulaSorts || hasFormulaFilters || isAppEncrypted);
+            && !FormulaFilterSorter.TreeContainsFormulaField(userFilterTree, notInSearchFids)
+            // The role filter is re-checked on the page in memory, from the rows SQL read: no computed field there (as before).
+            && !FormulaFilterSorter.TreeContainsFormulaField(access.ViewFilter, computedFids)
+            && (totalCols.Count == 0 || totalsExpressibleInSql);
 
         // Issue 2: Newly created rows indexing latency check.
         // Which records the index may not show yet: every change whose outbox row the indexer has not confirmed (written in the same
@@ -566,12 +718,20 @@ public class RunReportQueryHandler
         // fast path, the quick search and the filter pre-search alike). Without an outbox to ask, any change in the last 15 seconds
         // sends the whole question to SQL, as before.
         IndexLag? indexLag = null;
+        // Set once an index call of this run itself failed (the service answered with an error, not SQL or the hydration after it): the quick
+        // search and the filter pre-search below then go straight to SQL instead of sending the same failing question to the index again.
+        var aiFailedThisRun = false;
+        async Task<T> AiCallAsync<T>(Func<Task<T>> call)
+        {
+            try { return await call(); }
+            catch (Exception ex) when (ex is not OperationCanceledException) { aiFailedThisRun = true; throw; }
+        }
         async Task<IndexLag> IndexLagAsync()
         {
             if (indexLag != null) return indexLag;
             var lag = await RecordLagAsync();
-            var rewriting = await FieldsBeingRewrittenAsync();
-            return indexLag = rewriting.Count == 0 ? lag : lag with { FieldsBeingRewritten = rewriting };
+            var (rewriting, textRewriting) = await FieldsBeingRewrittenAsync();
+            return indexLag = rewriting.Count == 0 ? lag : lag with { FieldsBeingRewritten = rewriting, TextBeingRewritten = textRewriting };
         }
 
         async Task<IndexLag> RecordLagAsync()
@@ -593,7 +753,22 @@ public class RunReportQueryHandler
 
                 var ids = justIndexed.Select(r => r.Id).ToHashSet();
                 if (pending.Count > 0) ids.UnionWith(await _recordRepo.GetIdsByPublicIdsAsync(table, pending, ct));
-                return ids.Count > IndexLagRecheckLimit ? IndexLag.Unknown : new IndexLag(false, ids);
+                if (ids.Count > IndexLagRecheckLimit) return IndexLag.Unknown;
+
+                // Parked changes (out of attempts): re-checked like pending ones while few fit next to them; with more, the index is used
+                // as it is for those records (they wait for the daily sweep) rather than keeping the table off the index.
+                var room = IndexLagRecheckLimit - ids.Count;
+                var parked = await _searchOutbox!.ListParkedRecordsAsync(table.Id, room, ct);
+                HashSet<long>? parkedIds = null;
+                if (parked.Count > room)
+                    _logger.LogWarning("[RunReport] Table {TableId} has more than {Room} search outbox records parked (out of attempts); the index is used as it is for them until the daily sweep re-drives them.",
+                        table.Id, room);
+                else if (parked.Count > 0)
+                {
+                    parkedIds = (await _recordRepo.GetIdsByPublicIdsAsync(table, parked, ct)).Where(id => !ids.Contains(id)).ToHashSet();
+                    ids.UnionWith(parkedIds);
+                }
+                return new IndexLag(false, ids, ParkedIds: parkedIds);
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
@@ -604,98 +779,258 @@ public class RunReportQueryHandler
         }
 
         // The fields a running field job is still writing into the index: the job's own field, and whoever owns a column it is emptying now.
-        async Task<IReadOnlySet<long>> FieldsBeingRewrittenAsync()
+        // A parked job (out of attempts) still counts for its own field — the index is incomplete for it — but not for quick search.
+        async Task<(IReadOnlySet<long> Fids, bool TextRewriting)> FieldsBeingRewrittenAsync()
         {
-            if (_searchFieldJobs == null) return new HashSet<long>();
+            if (_searchFieldJobs == null) return (new HashSet<long>(), false);
             try
             {
                 var jobs = await _searchFieldJobs.ListForTableAsync(table.Id, ct);
+                var textRewriting = jobs.Any(j => !j.Parked);
                 var fids = jobs.Select(j => j.FieldId).ToHashSet();
                 foreach (var job in jobs.Where(j => !string.IsNullOrEmpty(j.Slot)))
                     foreach (var owner in allFields.Where(f => f.Fid.HasValue
                                  && (string.Equals(f.SearchSlot, job.Slot, StringComparison.OrdinalIgnoreCase)
                                      || string.Equals(f.SearchSlotEnd, job.Slot, StringComparison.OrdinalIgnoreCase))))
                         fids.Add(owner.Fid!.Value);
-                return fids;
+                return (fids, textRewriting);
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
                 _logger.LogWarning(ex, "[RunReport] Could not list the search field jobs of table {TableId}; using the index as is.", table.Id);
-                return new HashSet<long>();
+                return (new HashSet<long>(), false);
             }
         }
 
-        // The fast path pages and sorts in the index itself, so it can't take a SQL re-check of the records the index is behind on.
-        if (shouldTryFastAiPaging && (await IndexLagAsync()).Any)
+        // Why the fast path is off for this run, logged once (Information) so it shows in the deployed logs.
+        string? fastPathBlocker = FastPathBlocker();
+        string? FastPathBlocker()
         {
-            shouldTryFastAiPaging = false;
+            if (!_searchService.UsesAzureAi(DataFeature.ReportGrid)) return "DataProviders:ReportGrid is Sql";
+            if (!hasSearchableFields) return "no searchable/filterable field";
+            if (!canExpressEffectiveFilter) return "filter cannot be expressed in the index";
+            if (!canSortInSearch) return "sort field not sortable in the index";
+            if (!quickSearchFitsIndex) return "exact or field-limited quick search";
+            if (!string.IsNullOrWhiteSpace(quickSearch) && !_searchService.UsesAzureAi(DataFeature.QuickSearch)) return "DataProviders:QuickSearch is Sql";
+            if (!string.IsNullOrWhiteSpace(quickSearch) && roleHidesSearchableText) return "quick search with a searchable field hidden from the role";
+            if (access.RestrictToCreatedBy.HasValue) return "RestrictToCreatedBy (CreatedBy not in index)";
+            if (FormulaFilterSorter.TreeContainsFormulaField(userFilterTree, notInSearchFids)) return "filter on a computed field not in the index";
+            if (FormulaFilterSorter.TreeContainsFormulaField(access.ViewFilter, computedFids)) return "role filter on a computed field";
+            if (totalCols.Count > 0 && !totalsExpressibleInSql) return "totals cannot be repeated in SQL";
+            return null;
         }
 
-        if (shouldTryFastAiPaging && await _searchService.IsHealthyAsync(ct))
+        // The fast path pages and sorts in the index itself, so it can't take a SQL re-check of the records the index is behind on
+        // (parked records excepted, see IndexLag.ParkedIds). A field job only stops it when the report filters, sorts or shows that field.
+        if (shouldTryFastAiPaging)
+        {
+            var lag = await IndexLagAsync();
+            if (lag.TooFarBehind) fastPathBlocker = "index too far behind (outbox pending or recent changes > " + IndexLagRecheckLimit + ")";
+            else if (lag.MovingCount > 0) fastPathBlocker = $"{lag.MovingCount} record(s) not yet indexed";
+            else if (!string.IsNullOrWhiteSpace(quickSearch) && lag.TextBeingRewritten) fastPathBlocker = "quick search while a field job is running";
+            else if (lag.FieldsBeingRewritten is { Count: > 0 } rewriting)
+            {
+                var used = FieldsUsed(allFields, selectedFields, sortFields, userFilterTree, access.ViewFilter);
+                var hit = allFields.Where(f => f.Fid.HasValue && (rewriting.Contains(f.Id) || rewriting.Contains(f.Fid.Value))
+                                               && (used is null || used.Contains(f.Fid.Value)))
+                                   .Select(f => (long)f.Fid!.Value).ToList();
+                if (hit.Count > 0) fastPathBlocker = "field job not finished on used field(s) " + string.Join(",", hit);
+            }
+            if (fastPathBlocker == null && !await _searchService.IsHealthyAsync(ct)) fastPathBlocker = "search service unhealthy";
+            if (fastPathBlocker != null) shouldTryFastAiPaging = false;
+        }
+        if (fastPathBlocker != null)
+            _logger.LogInformation("[RunReport] Fast AI paging off for table {TableId}: {Blocker}", table.Id, fastPathBlocker);
+
+        if (shouldTryFastAiPaging)
         {
             try
             {
-                var odata = effectiveFilterTree != null ? OData.ODataFilterBuilder.Build(effectiveFilterTree, allFields) : null;
+                var odata = effectiveFilterTree != null ? OData.ODataFilterBuilder.Build(effectiveFilterTree, searchFilterFields) : null;
                 var targetIndex = PowerBase.Application.Search.SearchSlotResolver.IsWideTable(allFields)
                     ? PowerBase.Application.Search.SearchSlotResolver.GetTableIndexName(table.Id)
                     : null;
 
-                var (pagedIds, totalMatches) = await _searchService.SearchRecordsPagedAsync(
-                    _queryContext.TenantId, table.Id, quickSearch, odata, page, pageSize, searchOrderBy, targetIndex, ct);
-
-                if (totalMatches == 0 || pagedIds.Count == 0)
-                {
-                    return new PagedReportRunResult { Page = page, PageSize = pageSize, Columns = columns, TotalCount = 0 };
-                }
-
-                // Fetch ONLY the requested page rows from SQL (e.g. 25 rows), and only the columns the report uses
                 var fastUsed = FieldsUsed(allFields, selectedFields, sortFields, userFilterTree, access.ViewFilter);
-                var pagedRows = await _recordRepo.ListByPublicIdsAsync(table, FieldsToRead(allFields, fastUsed), pagedIds, ct);
+                var fieldsToRead = FieldsToRead(allFields, fastUsed);
+                var fieldsToProject = FieldsToProject(allFields, fastUsed);
+                var fieldsForFormulas = FieldsForFormulas(allFields, fastUsed);
+                var allFastTotalsInSql = totalCols.Count > 0 && !_skipTotals
+                    && SqlFields(totalCols).All(c => c.Fid.HasValue && !PhysicalNaming.IsComputedTypeCode(c.TypeCode) && !c.IsEncrypted && !RuntimeCache.RuntimeCacheValues.IsStandIn(c));
+                Task<(Dictionary<string, ColumnTotal> Totals, bool Incomplete)>? StartParallelTotals(long matches) =>
+                    allFastTotalsInSql
+                        ? Timed("totals", TotalsOverAllMatchesAsync(table, allFields, selectedFields, totalCols, effectiveFilterTree, null,
+                            fitsInMemory: matches <= InMemoryReadLimit.Rows, sqlLookupFids, ct))
+                        : null;
 
-                // If role ViewFilter or RestrictToCreatedBy applies, verify candidate page (defense in depth)
-                if (access.RestrictToCreatedBy.HasValue)
+                // Hydrate as many fields as possible directly from Azure AI Search; only fetch missing fields dynamically from SQL.
+                // Do not force unused system audit columns (CreatedOn/ModifiedOn/CreatedBy) into SQL when the report doesn't use them.
+                var aiFieldsToRead = fastUsed == null
+                    ? fieldsToRead
+                    : fieldsToRead.Where(f => !f.IsSystem || (f.Fid.HasValue && fastUsed.Contains(f.Fid.Value))).ToList();
+                var remainingProjectFieldsPreview = fieldsToProject
+                    .Where(f => !(inSearch.TryGetValue(f.Id, out var ex) && ex && f.SearchExact))
+                    .ToList();
+                var needRecordId = remainingProjectFieldsPreview.Any(f => f.TypeCode is "Summary" or "Lookup" or "Reference" || PhysicalNaming.IsComputedTypeCode(f.TypeCode));
+                var needAuditColumns = access.RestrictToCreatedBy.HasValue || aiFieldsToRead.Any(f => f.Fid is 1 or 2 or 4);
+                var hydrationPlan = PowerBase.Application.Search.AiSearchRecordHydrator.Plan(
+                    aiFieldsToRead, allFields, needRecordIdForRemainingProjections: needRecordId, needAuditColumns: needAuditColumns, inSearchComputed: inSearch);
+
+                var aiDocResult = hydrationPlan.SelectSlots.Count > 0
+                    ? await AiCallAsync(() => _searchService.SearchRecordsWithDocumentsPagedAsync(
+                        _queryContext.TenantId, table.Id, quickSearch, odata, page, pageSize,
+                        hydrationPlan.SelectSlots, searchOrderBy, targetIndex, ct))
+                    : null;
+
+                if (aiDocResult is null && !hasAiTrigger)
                 {
-                    pagedRows = pagedRows.Where(r => r.TryGetValue("CreatedBy", out var cb) && cb != null && Convert.ToInt64(cb, CultureInfo.InvariantCulture) == access.RestrictToCreatedBy.Value).ToList();
+                    // Plain unfiltered/unsorted report where doc hydration was unavailable: let standard SQL path run cleanly without id-only double-hop.
                 }
-                if (access.ViewFilter != null)
+                else
                 {
-                    var valuesLookup = pagedRows.Select(r => (Row: r, Map: ExtractFieldValuesByFid(r, allFields))).ToList();
-                    pagedRows = valuesLookup.Where(v => PipelineFilterEvaluator.EvaluateFilterGroup(access.ViewFilter, v.Map, allFields)).Select(v => v.Row).ToList();
+                    long totalMatches;
+                    Task<(Dictionary<string, ColumnTotal> Totals, bool Incomplete)>? parallelTotalsTask;
+                    List<IReadOnlyDictionary<string, object?>> pagedRows;
+                    List<Dictionary<long, object?>>? preHydratedSeeds = null;
+
+                    if (aiDocResult is { } docRes)
+                    {
+                        if (docRes.TotalCount == 0 || docRes.Rows.Count == 0)
+                            return new PagedReportRunResult { Page = page, PageSize = pageSize, Columns = columns, TotalCount = 0 };
+
+                        totalMatches = docRes.TotalCount;
+                        parallelTotalsTask = StartParallelTotals(totalMatches);
+                        IReadOnlyList<IReadOnlyDictionary<string, object?>>? partialSqlRows = null;
+                        if (hydrationPlan.NeedsSqlFetch)
+                        {
+                            var docIds = docRes.Rows.Select(r => r.PublicId).ToList();
+                            partialSqlRows = await _recordRepo.ListColumnsByPublicIdsAsync(
+                                table, hydrationPlan.MissingSqlFields, docIds,
+                                hydrationPlan.NeedSqlRecordId, hydrationPlan.NeedSqlAuditColumns, ct);
+                        }
+                        (pagedRows, preHydratedSeeds) = PowerBase.Application.Search.AiSearchRecordHydrator.BuildRows(
+                            hydrationPlan, docRes.Rows, partialSqlRows);
+                    }
+                    else
+                    {
+                        var (pagedIds, totalFromIds) = await AiCallAsync(() => _searchService.SearchRecordsPagedAsync(
+                            _queryContext.TenantId, table.Id, quickSearch, odata, page, pageSize, searchOrderBy, targetIndex, ct));
+                        totalMatches = totalFromIds;
+                        if (totalMatches == 0 || pagedIds.Count == 0)
+                            return new PagedReportRunResult { Page = page, PageSize = pageSize, Columns = columns, TotalCount = 0 };
+
+                        parallelTotalsTask = StartParallelTotals(totalMatches);
+                        pagedRows = (await _recordRepo.ListByPublicIdsAsync(table, fieldsToRead, pagedIds, ct)).ToList();
+                    }
+
+                    // If role ViewFilter or RestrictToCreatedBy applies, verify candidate page (defense in depth)
+                    var keepIndices = Enumerable.Range(0, pagedRows.Count).ToList();
+                    if (access.RestrictToCreatedBy.HasValue)
+                    {
+                        keepIndices = keepIndices.Where(idx => pagedRows[idx].TryGetValue("CreatedBy", out var cb) && cb != null && Convert.ToInt64(cb, CultureInfo.InvariantCulture) == access.RestrictToCreatedBy.Value).ToList();
+                    }
+                    if (access.ViewFilter != null)
+                    {
+                        keepIndices = keepIndices.Where(idx => PipelineFilterEvaluator.EvaluateFilterGroup(access.ViewFilter, ExtractFieldValuesByFid(pagedRows[idx], allFields), allFields)).ToList();
+                    }
+                    if (keepIndices.Count != pagedRows.Count)
+                    {
+                        pagedRows = keepIndices.Select(idx => pagedRows[idx]).ToList();
+                        if (preHydratedSeeds != null) preHydratedSeeds = keepIndices.Select(idx => preHydratedSeeds[idx]).ToList();
+                    }
+
+                    if (pagedRows.Count == 0 && totalMatches > 0 && access.ViewFilter != null)
+                    {
+                        throw new InvalidOperationException("Fast AI Search returned candidates that failed post-retrieval role authorization; falling back to SQL.");
+                    }
+
+                    var preHydratedFids = preHydratedSeeds != null ? hydrationPlan.PreHydratedComputedFids : new HashSet<long>();
+                    var remainingProjectFields = preHydratedFids.Count > 0
+                        ? fieldsToProject.Where(f => !(f.Fid.HasValue && preHydratedFids.Contains(f.Fid.Value))).ToList()
+                        : fieldsToProject;
+                    var remainingFormulaFields = preHydratedFids.Count > 0
+                        ? fieldsForFormulas.Where(f => !(f.Fid.HasValue && preHydratedFids.Contains(f.Fid.Value))).ToList()
+                        : fieldsForFormulas;
+
+                    var relationalRaw = remainingProjectFields.Any(f => f.TypeCode is "Reference" or "Lookup" or "Summary" || FormulaTypeMap.IsFormulaComputed(f.TypeCode, f.Settings))
+                        ? await _relationalProjector.ProjectAsync(table, remainingProjectFields, pagedRows, ct)
+                        : pagedRows.Select(_ => (IReadOnlyDictionary<long, object?>)new Dictionary<long, object?>()).ToList();
+                    var relational = Relationships.ReferenceOriginalFallback.Apply(allFields, pagedRows, relationalRaw);
+                    if (preHydratedSeeds != null && preHydratedFids.Count > 0)
+                    {
+                        // Merge AI-hydrated Lookup/Summary/Formula values into relational map so any dependent unindexed formula can read them.
+                        var mergedRelational = new List<IReadOnlyDictionary<long, object?>>(pagedRows.Count);
+                        for (var i = 0; i < pagedRows.Count; i++)
+                        {
+                            var map = new Dictionary<long, object?>(relational[i]);
+                            foreach (var kv in preHydratedSeeds[i]) map[kv.Key] = kv.Value;
+                            mergedRelational.Add(map);
+                        }
+                        relational = mergedRelational;
+                    }
+
+                    var computedBase = remainingFormulaFields.Count > 0
+                        ? _formulaProjector.Project(remainingFormulaFields, pagedRows, relational, table)
+                        : pagedRows.Select(_ => (IReadOnlyDictionary<long, object?>)new Dictionary<long, object?>()).ToList();
+                    IReadOnlyList<IReadOnlyDictionary<long, object?>> computed;
+                    if (preHydratedSeeds != null && preHydratedFids.Count > 0)
+                    {
+                        var mergedComputed = new List<IReadOnlyDictionary<long, object?>>(pagedRows.Count);
+                        for (var i = 0; i < pagedRows.Count; i++)
+                        {
+                            var map = new Dictionary<long, object?>(computedBase[i]);
+                            foreach (var kv in preHydratedSeeds[i]) map[kv.Key] = kv.Value;
+                            mergedComputed.Add(map);
+                        }
+                        computed = mergedComputed;
+                    }
+                    else
+                    {
+                        computed = computedBase;
+                    }
+                    var userNames = await ResolveUserNamesAsync(pagedRows, allFields, _userRepo, ct, computed);
+                    var itemsFast = pagedRows.Select((row, i) => RecordResult.FromRow(row, selectedFields, userNames, computed[i])).ToList();
+                    var totalFast = _skipCount ? -1 : (int)Math.Min(totalMatches, int.MaxValue);
+                    if (!_skipCount && page == 1 && pagedRows.Count < pageSize && totalFast > pagedRows.Count)
+                    {
+                        totalFast = pagedRows.Count;
+                    }
+
+                    Dictionary<string, ColumnTotal> totalsFast;
+                    bool totalsFastIncomplete;
+                    if (_skipTotals && totalCols.Count > 0)
+                    {
+                        totalsFast = new Dictionary<string, ColumnTotal>();
+                        totalsFastIncomplete = false;
+                    }
+                    else if (parallelTotalsTask != null)
+                    {
+                        (totalsFast, totalsFastIncomplete) = await parallelTotalsTask;
+                    }
+                    else if (totalCols.Count > 0)
+                    {
+                        (totalsFast, totalsFastIncomplete) = await TotalsOverAllMatchesAsync(table, allFields, selectedFields, totalCols, effectiveFilterTree, null,
+                            fitsInMemory: totalMatches <= InMemoryReadLimit.Rows, sqlLookupFids, ct);
+                    }
+                    else
+                    {
+                        totalsFast = new Dictionary<string, ColumnTotal>();
+                        totalsFastIncomplete = false;
+                    }
+
+                    return new PagedReportRunResult
+                    {
+                        Items = itemsFast,
+                        Columns = columns,
+                        TotalCount = totalFast,
+                        Page = page,
+                        PageSize = pageSize,
+                        IsDataMasked = isMaskedPreview,
+                        Totals = totalsFast,
+                        TotalsIncomplete = totalsFastIncomplete,
+                        TotalsSkipped = _skipTotals && totalCols.Count > 0,
+                    };
                 }
-
-                if (pagedRows.Count == 0 && totalMatches > 0 && access.ViewFilter != null)
-                {
-                    throw new InvalidOperationException("Fast AI Search returned candidates that failed post-retrieval role authorization; falling back to SQL.");
-                }
-
-                var relational = Relationships.ReferenceOriginalFallback.Apply(allFields, pagedRows,
-                    await _relationalProjector.ProjectAsync(table, FieldsToProject(allFields, fastUsed), pagedRows, ct));
-                var computed = _formulaProjector.Project(allFields, pagedRows, relational, table);
-                var userNames = await ResolveUserNamesAsync(pagedRows, allFields, _userRepo, ct, computed);
-                var itemsFast = pagedRows.Select((row, i) => RecordResult.FromRow(row, selectedFields, userNames, computed[i])).ToList();
-                var totalFast = (int)Math.Min(totalMatches, int.MaxValue);
-                if (page == 1 && pagedRows.Count < pageSize && totalFast > pagedRows.Count)
-                {
-                    totalFast = pagedRows.Count;
-                }
-
-                // Over every match, not this page: the filter is plain SQL here (see totalsExpressibleInSql).
-                var (totalsFast, totalsFastIncomplete) = totalCols.Count > 0
-                    ? await TotalsOverAllMatchesAsync(table, allFields, selectedFields, totalCols, effectiveFilterTree, null,
-                        fitsInMemory: totalMatches <= InMemoryReadLimit.Rows, sqlLookupFids, ct)
-                    : (new Dictionary<string, ColumnTotal>(), false);
-
-                return new PagedReportRunResult
-                {
-                    Items = itemsFast,
-                    Columns = columns,
-                    TotalCount = totalFast,
-                    Page = page,
-                    PageSize = pageSize,
-                    IsDataMasked = isMaskedPreview,
-                    Totals = totalsFast,
-                    TotalsIncomplete = totalsFastIncomplete,
-                };
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
@@ -717,7 +1052,7 @@ public class RunReportQueryHandler
         }
 
         // How many ids the index may hand over: fewer while some records are re-checked, which share the SQL parameter budget.
-        int IndexHandOverLimit(IndexLag lag) => lag.PendingIds.Count > 0 ? AiSearchMaxResults - 2 * IndexLagRecheckLimit : AiSearchMaxResults;
+        int IndexHandOverLimit(IndexLag lag) => lag.PendingIds.Count > 0 ? Math.Max(1, AiSearchMaxResults - 2 * IndexLagRecheckLimit) : AiSearchMaxResults;
 
         if (!string.IsNullOrWhiteSpace(quickSearch))
         {
@@ -760,7 +1095,7 @@ public class RunReportQueryHandler
 
             // Not while the index is too far behind this table (it would miss records it does not hold yet), nor for a question the
             // index cannot answer the same way SQL does (exact match, chosen fields).
-            var useAiSearch = _searchService.IsGridSearchEnabled && hasSearchable && quickSearchFitsIndex
+            var useAiSearch = !aiFailedThisRun && _searchService.UsesAzureAi(DataFeature.QuickSearch) && hasSearchable && quickSearchFitsIndex
                 && await CanAskIndexAsync(qsGroup) && !(await IndexLagAsync()).TextBeingRewritten && await _searchService.IsHealthyAsync(ct);
             var aiSearchSucceeded = false;
 
@@ -773,8 +1108,8 @@ public class RunReportQueryHandler
                     var targetIndex = PowerBase.Application.Search.SearchSlotResolver.IsWideTable(allFields)
                         ? PowerBase.Application.Search.SearchSlotResolver.GetTableIndexName(table.Id)
                         : null;
-                    var (aiMatches, aiTotal) = await _searchService.SearchRecordsPagedAsync(
-                        _queryContext.TenantId, table.Id, quickSearch, null, 1, handOver, null, targetIndex, ct);
+                    var (aiMatches, aiTotal) = await AiCallAsync(() => _searchService.SearchRecordsPagedAsync(
+                        _queryContext.TenantId, table.Id, quickSearch, null, 1, handOver, null, targetIndex, ct));
                     if (aiTotal > aiMatches.Count)
                     {
                         // More matches than one ID list can carry: using only the first ones would cut the report (and its count and
@@ -825,12 +1160,12 @@ public class RunReportQueryHandler
         // SQL + in-memory path below instead, which evaluates the formula.
         // Not while the index is too far behind this table: it would leave out records it does not hold yet. While it is behind on a
         // few, those are decided by the same filter in SQL.
-        if (_searchService.IsGridSearchEnabled && userFilterTree != null && hasSearchableFields
-            && OData.ODataFilterBuilder.CanExpress(userFilterTree, allFields)
-            && !FormulaFilterSorter.TreeContainsFormulaField(userFilterTree, computedFids)
+        if (!aiFailedThisRun && _searchService.UsesAzureAi(DataFeature.ReportFilter) && userFilterTree != null && hasSearchableFields
+            && OData.ODataFilterBuilder.CanExpress(userFilterTree, searchFilterFields)
+            && !FormulaFilterSorter.TreeContainsFormulaField(userFilterTree, notInSearchFids)
             && await CanAskIndexAsync(userFilterTree) && !(await IndexLagAsync()).Rewrites(userFilterTree))
         {
-            var odata = OData.ODataFilterBuilder.Build(userFilterTree, allFields);
+            var odata = OData.ODataFilterBuilder.Build(userFilterTree, searchFilterFields);
             if (!string.IsNullOrWhiteSpace(odata))
             {
                 try
@@ -844,12 +1179,30 @@ public class RunReportQueryHandler
                     var (aiMatches, aiTotal) = await _searchService.SearchRecordsByFilterPagedAsync(
                         _queryContext.TenantId, table.Id, odata, 1, handOver, targetIndex, ct);
 
-                    if (aiTotal > aiMatches.Count)
+                    if (aiTotal > aiMatches.Count && aiTotal <= InMemoryReadLimit.Rows)
                     {
-                        // More matches than one ID list can carry: pre-filtering on the first ones would cut the report (and its count and
-                        // totals) short without saying so. The filter runs in SQL instead, over every record.
+                        // Stream remaining AI Search IDs via AiIdRangePager and hand them to SQL via single-parameter OPENJSON.
+                        var streamedIds = new List<Guid>((int)aiTotal);
+                        await foreach (var aiPage in _searchService.SearchRecordIdsByFilterPagedAsync(_queryContext.TenantId, table.Id, odata, null, targetIndex, ct))
+                        {
+                            streamedIds.AddRange(aiPage.Ids);
+                            if (streamedIds.Count >= InMemoryReadLimit.Rows) break;
+                        }
+                        if (streamedIds.Count > 0 && streamedIds.Count >= aiTotal)
+                        {
+                            userFilterTree = await BuildAiIdFilterAsync(table, streamedIds, null, ct,
+                                lag.PendingIds.Count > 0 ? (lag.PendingIds, userFilterTree) : null);
+                        }
+                        else
+                        {
+                            _logger.LogInformation("[ODataFilter] {Total} matches in table {TableId} exceed the {Max} the index hands over; filtering in SQL.",
+                                aiTotal, table.Id, InMemoryReadLimit.Rows);
+                        }
+                    }
+                    else if (aiTotal > aiMatches.Count)
+                    {
                         _logger.LogInformation("[ODataFilter] {Total} matches in table {TableId} exceed the {Max} the index hands over; filtering in SQL.",
-                            aiTotal, table.Id, handOver);
+                            aiTotal, table.Id, InMemoryReadLimit.Rows);
                     }
                     else if (aiMatches.Count == 0 && lag.PendingIds.Count == 0)
                     {
@@ -885,12 +1238,18 @@ public class RunReportQueryHandler
         hasFormulaSorts   = sortFields.Any(s => formulaFids.Contains(s.FieldId));
         var usedFields = FieldsUsed(allFields, selectedFields, sortFields, filterTree);
         var projectedFields = FieldsToProject(allFields, usedFields);
-        var readFields = FieldsToRead(allFields, usedFields);
+        // SQL gets the Ready Lookups / Summaries as stand-ins reading c_{fid}; the projectors keep the original fields.
+        var readFields = SqlFields(FieldsToRead(allFields, usedFields));
+        var sqlFields = SqlFields(allFields);
 
         IReadOnlyList<RecordResult> items;
         int total;
+        var totalIsCapped = false;
+        // Reports:CountCap: null (the default) keeps the exact count; otherwise the SQL count reads at most cap + 1 rows.
+        var countCap = Records.CountCap.From(_countOptions);
         var totals = new Dictionary<string, ColumnTotal>();
         var totalsIncomplete = false;
+        var totalsSkipped = false;
         int? inMemoryRowLimit = null;
 
         if (hasFormulaFilters || hasFormulaSorts)
@@ -901,89 +1260,222 @@ public class RunReportQueryHandler
             // When sorts include formula fields, skip SQL ORDER BY (we'll re-sort everything in-memory).
             IReadOnlyList<SortSpec> sqlSorts = hasFormulaSorts ? [] : sortFields;
 
-            var allRows = await _recordRepo.ListAllMatchingAsync(table, readFields,
-                physicalFilterTree, sqlSorts,
-                restrictToCreatedBy: access.RestrictToCreatedBy, ct: ct, sqlLookupFids: sqlLookupFids);
-            // The read stops at InMemoryReadLimit.Rows: past that the in-memory order and filter below only cover the
-            // first that-many records, which the result says (InMemoryRowLimit) instead of passing them off as all.
-            var readEveryMatch = allRows.Count < InMemoryReadLimit.Rows;
+            // Every record read needs only what the filter, the sort and the totals use (plus what those formulas read in turn). The
+            // columns the page shows are read, and its formulas worked out, for the page's rows alone (WidenPageAsync): a report with
+            // no columns set shows every field of the table, and doing that for each of up to 50,000 records took minutes and gigabytes.
+            // Null when a formula's reads can't be listed up front: every record then gets everything, as before.
+            // Only worth the second, page-sized read when the page shows something costly the filter does not use: a calculated field,
+            // or a long list of columns (a report with none set shows every field). A short list of plain columns is read as before.
+            var everyRowUsed = FieldsUsed(allFields, totalCols, sortFields, filterTree);
+            var pageOnlyFids = usedFields is null || everyRowUsed is null ? null : usedFields.Where(fid => !everyRowUsed.Contains(fid)).ToHashSet();
+            var narrowEveryRow = everyRowUsed is not null
+                && (pageOnlyFids is null
+                    || pageOnlyFids.Count > WideReportFieldCount
+                    || allFields.Any(f => f.Fid is int fid && pageOnlyFids.Contains(fid) && FormulaTypeMap.IsFormulaComputed(f.TypeCode, f.Settings)));
+            var everyRowReadFields = narrowEveryRow
+                ? SqlFields(FieldsToRead(allFields, everyRowUsed))
+                : readFields;
 
-            // Over every record read, only the References / Lookups / Summaries the filter, the sort and (when every match
-            // was read) the totals use: one the page only shows is worked out below, for the page's rows alone.
-            var everyRowFields = FieldsToProject(allFields, FieldsUsed(allFields, readEveryMatch ? totalCols : [], sortFields, filterTree));
-            var allRelationalRaw = await _relationalProjector.ProjectAsync(table, everyRowFields, allRows, ct);
-            var allRelational = Relationships.ReferenceOriginalFallback.Apply(allFields, allRows, allRelationalRaw);
-            var allComputed = _formulaProjector.Project(allFields, allRows, allRelational, table);
-            var pairs = allRows.Zip(allComputed, (r, c) => (Row: r, Computed: c)).ToList();
+            // Step timings of this path, in the log: where a slow report spends its time and memory (one line per step).
+            var stepClock = System.Diagnostics.Stopwatch.StartNew();
+            void Step(string step, int? rows = null) =>
+                _logger.LogWarning("[ReportMemoryPath] table {TableId} {Step}: rows={Rows} {Ms} ms, managed {Mb} MB, narrow={Narrow}, usedKnown={UsedKnown}, everyRowUsedKnown={EveryRowKnown}, shown={Shown}, readFields={ReadFields}",
+                    table.Id, step, rows, stepClock.ElapsedMilliseconds, GC.GetTotalMemory(false) / (1024 * 1024), narrowEveryRow,
+                    usedFields is not null, everyRowUsed is not null, selectedFields.Count, everyRowReadFields.Count);
+            Step("start");
 
-            // Apply formula-field conditions in memory.
-            if (formulaConditions != null)
-                pairs = FormulaFilterSorter.ApplyFormulaFilters(pairs, formulaConditions, allFields);
-
-            // If any sort key is a formula field, re-sort all rows in memory (covers all sort keys).
-            if (hasFormulaSorts)
-                pairs = FormulaFilterSorter.ApplySort(pairs, sortFields, allFields);
-
-            total = pairs.Count;
-            if (!readEveryMatch) inMemoryRowLimit = InMemoryReadLimit.Rows;
-
-            if (totalCols.Count > 0)
+            IReadOnlyList<IReadOnlyDictionary<string, object?>> allRows;
+            // The in-memory report path reads up to 50,000 rows: a heavy read that may come from the read replica (when it is on).
+            using (Common.ReadReplicaScope.Begin(Common.ReadReplicaLane.Interactive))
+                allRows = await _recordRepo.ListAllMatchingAsync(table, everyRowReadFields,
+                    physicalFilterTree, sqlSorts,
+                    restrictToCreatedBy: access.RestrictToCreatedBy, ct: ct, sqlLookupFids: sqlLookupFids);
+            // The read asks for one row more than InMemoryReadLimit.Rows, so a full read is told from a cut one. All matches fit:
+            // worked on in memory below, as before. More match: the whole question is answered by streaming every match in Id
+            // batches instead (count, totals and the page complete, one batch in memory at a time) — never from the first rows only.
+            var readEveryMatch = InMemoryReadLimit.IsComplete(allRows.Count);
+            Step("read", allRows.Count);
+            if (!readEveryMatch)
             {
-                if (readEveryMatch)
+                // About to stream every match of the table: the guard says whether it is too big for an interactive request
+                // (Observe, the default, only records it; Enforce refuses before the stream starts).
+                if (_queryGuard is not null) await _queryGuard.EnsureMayStreamAsync(table, QueryGuardEntry.RunReport, _guardSubject, ct);
+                allRows = [];   // let the cut read go before streaming
+                // The same fields the single read used (narrowed or not, see narrowEveryRow above), plus what the totals need: they
+                // are now worked out over every match.
+                var streamReadFields = everyRowReadFields;
+                var streamProjectFields = FieldsToProject(allFields, FieldsUsed(allFields, totalCols, sortFields, filterTree));
+                var streamFormulaFields = FieldsForFormulas(allFields, narrowEveryRow ? everyRowUsed : usedFields);
+                var keep = page * pageSize;
+                var kept = new List<(IReadOnlyDictionary<string, object?> Row, IReadOnlyDictionary<long, object?> Computed)>();
+                var streamed = 0;
+                var streamTotals = new Dictionary<string, ColumnTotal>();
+                using (Common.ReadReplicaScope.Begin(Common.ReadReplicaLane.Interactive))
                 {
-                    // Every matching row is already in memory here, so aggregate them directly.
-                    totals = AggregateInMemory(pairs.Select(p => RecordResult.FromRow(p.Row, selectedFields, null, p.Computed)).ToList(), totalCols);
+                    await foreach (var matches in MatchStream.MatchesAsync(_recordRepo, _relationalProjector, _formulaProjector, table, allFields,
+                                       streamReadFields, streamProjectFields, streamFormulaFields, physicalFilterTree, formulaConditions,
+                                       access.RestrictToCreatedBy, ct, sqlLookupFids))
+                    {
+                        streamed += matches.Count;
+                        if (totalCols.Count > 0 && matches.Count > 0)
+                            foreach (var (key, t) in AggregateInMemory(matches.Select(p => RecordResult.FromRow(p.Row, selectedFields, null, p.Computed)).ToList(), totalCols))
+                                streamTotals[key] = streamTotals.TryGetValue(key, out var acc)
+                                    ? new ColumnTotal { Sum = acc.Sum + t.Sum, NonBlankCount = acc.NonBlankCount + t.NonBlankCount, RowCount = acc.RowCount + t.RowCount }
+                                    : t;
+                        kept = MatchStream.KeepFirst(kept, matches, keep, sortFields, allFields);
+                    }
                 }
-                else if (formulaConditions == null)
-                {
-                    // Only the order is calculated: which records match is plain SQL, so stored columns are still totalled
-                    // over all of them; calculated ones would cover only the rows read, so they're left out.
-                    (totals, totalsIncomplete) = await TotalsOverAllMatchesAsync(table, allFields, selectedFields, totalCols,
-                        physicalFilterTree, access.RestrictToCreatedBy, fitsInMemory: false, sqlLookupFids, ct);
-                }
+                Step("streamed", streamed);
+                total = streamed;
+                totals = streamTotals;
+                var streamPage = kept.Skip((page - 1) * pageSize).Take(pageSize).ToList();
+                if (narrowEveryRow)
+                    streamPage = await WidenPageAsync(table, allFields, readFields, projectedFields, usedFields, streamPage, ct);
                 else
                 {
-                    // Which records match is itself worked out in memory, over only the rows read: no total can be exact.
-                    totalsIncomplete = true;
+                    // What the page shows was not narrowed: work its References / Lookups / Summaries out for its rows alone.
+                    var pageRows = streamPage.Select(p => p.Row).ToList();
+                    var pageRelational = await _relationalProjector.ProjectAsync(table, streamProjectFields, pageRows, ct);
+                    streamPage = await ProjectPageOnlyFieldsAsync(table, allFields, projectedFields, streamProjectFields, pageRows, pageRelational, streamPage, usedFields, ct);
                 }
+                var streamUserNames = await ResolveUserNamesAsync(streamPage.Select(p => p.Row), allFields, _userRepo, ct, streamPage.Select(p => p.Computed));
+                items = streamPage.Select(p => RecordResult.FromRow(p.Row, selectedFields, streamUserNames, p.Computed)).ToList();
+                Step("page", streamPage.Count);
             }
+            else
+            {
 
-            // Paginate in memory.
-            var pagePairs = pairs.Skip((page - 1) * pageSize).Take(pageSize).ToList();
-            pagePairs = await ProjectPageOnlyFieldsAsync(table, allFields, projectedFields, everyRowFields, allRows, allRelationalRaw, pagePairs, ct);
-            var userNames = await ResolveUserNamesAsync(pagePairs.Select(p => p.Row), allFields, _userRepo, ct, pagePairs.Select(p => p.Computed));
-            items = pagePairs.Select(p => RecordResult.FromRow(p.Row, selectedFields, userNames, p.Computed)).ToList();
+                // Over every record read, only the References / Lookups / Summaries the filter, the sort and (when every match
+                // was read) the totals use: one the page only shows is worked out below, for the page's rows alone.
+                var everyRowFields = FieldsToProject(allFields, FieldsUsed(allFields, readEveryMatch ? totalCols : [], sortFields, filterTree));
+                var allRelationalRaw = await _relationalProjector.ProjectAsync(table, everyRowFields, allRows, ct);
+                var allRelational = Relationships.ReferenceOriginalFallback.Apply(allFields, allRows, allRelationalRaw);
+                Step("relational", allRows.Count);
+                // Never every formula of the table: only those the report uses (a table can hold hundreds, some reading other tables per record).
+                var formulaFieldsEveryRow = FieldsForFormulas(allFields, narrowEveryRow ? everyRowUsed : usedFields);
+                var allComputed = _formulaProjector.Project(formulaFieldsEveryRow, allRows, allRelational, table);
+                Step($"formulas({formulaFieldsEveryRow.Count(f => FormulaTypeMap.IsFormulaComputed(f.TypeCode, f.Settings))} of {allFields.Count(f => FormulaTypeMap.IsFormulaComputed(f.TypeCode, f.Settings))})", allRows.Count);
+                var pairs = allRows.Zip(allComputed, (r, c) => (Row: r, Computed: c)).ToList();
+
+                // Apply formula-field conditions in memory.
+                if (formulaConditions != null)
+                    pairs = FormulaFilterSorter.ApplyFormulaFilters(pairs, formulaConditions, allFields);
+                Step("filtered", pairs.Count);
+
+                // If any sort key is a formula field, re-sort all rows in memory (covers all sort keys).
+                if (hasFormulaSorts)
+                    pairs = FormulaFilterSorter.ApplySort(pairs, sortFields, allFields);
+
+                total = pairs.Count;
+                if (!readEveryMatch) inMemoryRowLimit = InMemoryReadLimit.Rows;
+
+                if (totalCols.Count > 0)
+                {
+                    if (readEveryMatch)
+                    {
+                        // Every matching row is already in memory here, so aggregate them directly.
+                        totals = AggregateInMemory(pairs.Select(p => RecordResult.FromRow(p.Row, selectedFields, null, p.Computed)).ToList(), totalCols);
+                    }
+                    else if (formulaConditions == null)
+                    {
+                        // Only the order is calculated: which records match is plain SQL, so stored columns are still totalled
+                        // over all of them; calculated ones would cover only the rows read, so they're left out.
+                        (totals, totalsIncomplete) = await TotalsOverAllMatchesAsync(table, allFields, selectedFields, totalCols,
+                            physicalFilterTree, access.RestrictToCreatedBy, fitsInMemory: false, sqlLookupFids, ct);
+                    }
+                    else
+                    {
+                        // Which records match is itself worked out in memory, over only the rows read: no total can be exact.
+                        totalsIncomplete = true;
+                    }
+                }
+
+                // Paginate in memory.
+                var pagePairs = pairs.Skip((page - 1) * pageSize).Take(pageSize).ToList();
+                pagePairs = narrowEveryRow
+                    ? await WidenPageAsync(table, allFields, readFields, projectedFields, usedFields, pagePairs, ct)
+                    : await ProjectPageOnlyFieldsAsync(table, allFields, projectedFields, everyRowFields, allRows, allRelationalRaw, pagePairs, usedFields, ct);
+                var userNames = await ResolveUserNamesAsync(pagePairs.Select(p => p.Row), allFields, _userRepo, ct, pagePairs.Select(p => p.Computed));
+                items = pagePairs.Select(p => RecordResult.FromRow(p.Row, selectedFields, userNames, p.Computed)).ToList();
+                Step("page", pagePairs.Count);
+            }
         }
         else
         {
             // Normal path — SQL handles pagination, sorting, and filtering entirely.
-            // The page of rows and the match count are independent queries (each opens its own connection), so they run together;
-            // the totals need the count (whether every match fits in memory) and run beside the row query.
             var rowsTask = Timed("rows", _recordRepo.ListAsync(table, readFields, page, pageSize, filterTree, sortFields,
                 restrictToCreatedBy: access.RestrictToCreatedBy, ct: ct, sqlLookupFids: sqlLookupFids));
-            var countTask = Timed("count", _recordRepo.CountAsync(table, allFields, filterTree,
-                restrictToCreatedBy: access.RestrictToCreatedBy, ct: ct, sqlLookupFids: sqlLookupFids));
-            total = await countTask;
-            Task<(Dictionary<string, ColumnTotal> Totals, bool Incomplete)>? totalsTask = totalCols.Count > 0
-                ? Timed("totals", TotalsOverAllMatchesAsync(table, allFields, selectedFields, totalCols, filterTree,
-                    access.RestrictToCreatedBy, fitsInMemory: total <= InMemoryReadLimit.Rows, sqlLookupFids, ct))
-                : null;
-            var rows = await rowsTask;
-            // Totals can read every matching record through the same projector the page uses below, which keeps state per call:
-            // they are finished before the page is projected, not run beside it.
-            if (totalsTask != null)
-                (totals, totalsIncomplete) = await totalsTask;
 
+            var skipTotalsHere = _skipTotals && totalCols.Count > 0;
+            var allTotalsInSql = totalCols.Count > 0 && !skipTotalsHere
+                && SqlFields(totalCols).All(c => c.Fid.HasValue && !PhysicalNaming.IsComputedTypeCode(c.TypeCode) && !c.IsEncrypted && !RuntimeCache.RuntimeCacheValues.IsStandIn(c));
+
+            IReadOnlyList<IReadOnlyDictionary<string, object?>> rows;
             IReadOnlyList<IReadOnlyDictionary<long, object?>> computed;
             IReadOnlyDictionary<long, string> userNames;
-            using (_timing.Measure("project"))
+
+            if (skipTotalsHere && _skipCount)
             {
-                var relational = Relationships.ReferenceOriginalFallback.Apply(allFields, rows,
-                    await _relationalProjector.ProjectAsync(table, projectedFields, rows, ct));
-                computed = _formulaProjector.Project(allFields, rows, relational, table);
+                total = -1;
+                totalsSkipped = true;
+                rows = await rowsTask;
+                using (_timing.Measure("project"))
+                {
+                    var relational = Relationships.ReferenceOriginalFallback.Apply(allFields, rows,
+                        await _relationalProjector.ProjectAsync(table, projectedFields, rows, ct));
+                    computed = _formulaProjector.Project(FieldsForFormulas(allFields, usedFields), rows, relational, table);
+                }
+                using (_timing.Measure("names"))
+                    userNames = await ResolveUserNamesAsync(rows, allFields, _userRepo, ct, computed);
             }
-            using (_timing.Measure("names"))
-                userNames = await ResolveUserNamesAsync(rows, allFields, _userRepo, ct, computed);
+            else if (allTotalsInSql)
+            {
+                // AggregateColumnsAsync already returns COUNT_BIG(*) AS totalRows in the same scan — no duplicate CountAsync scan needed.
+                // Start totals concurrently with rows + project (allTotalsInSql never touches _relationalProjector).
+                var totalsTask = Timed("totals", TotalsOverAllMatchesAsync(table, allFields, selectedFields, totalCols, filterTree,
+                    access.RestrictToCreatedBy, fitsInMemory: true, sqlLookupFids, ct));
+                rows = await rowsTask;
+                using (_timing.Measure("project"))
+                {
+                    var relational = Relationships.ReferenceOriginalFallback.Apply(allFields, rows,
+                        await _relationalProjector.ProjectAsync(table, projectedFields, rows, ct));
+                    computed = _formulaProjector.Project(FieldsForFormulas(allFields, usedFields), rows, relational, table);
+                }
+                using (_timing.Measure("names"))
+                    userNames = await ResolveUserNamesAsync(rows, allFields, _userRepo, ct, computed);
+                (totals, totalsIncomplete) = await totalsTask;
+                if (_skipCount) total = -1;
+                else if (totals.Count > 0) total = (int)Math.Min(totals.Values.First().RowCount, int.MaxValue);   // exact, from the totals' own scan
+                else
+                    (total, totalIsCapped) = Records.CountCap.Apply(await Timed("count", _recordRepo.CountAsync(table, sqlFields, filterTree,
+                        restrictToCreatedBy: access.RestrictToCreatedBy, ct: ct, sqlLookupFids: sqlLookupFids, cap: countCap)), countCap);
+            }
+            else
+            {
+                var countTask = _skipCount && (totalCols.Count == 0 || skipTotalsHere)
+                    ? Task.FromResult(-1)
+                    : Timed("count", _recordRepo.CountAsync(table, sqlFields, filterTree,
+                        restrictToCreatedBy: access.RestrictToCreatedBy, ct: ct, sqlLookupFids: sqlLookupFids, cap: countCap));
+                (total, totalIsCapped) = Records.CountCap.Apply(await countTask, countCap);
+                // A capped count says only "more than the cap": it cannot prove that every match fits one in-memory read.
+                Task<(Dictionary<string, ColumnTotal> Totals, bool Incomplete)>? totalsTask = totalCols.Count > 0 && !skipTotalsHere
+                    ? Timed("totals", TotalsOverAllMatchesAsync(table, allFields, selectedFields, totalCols, filterTree,
+                        access.RestrictToCreatedBy, fitsInMemory: !totalIsCapped && total <= InMemoryReadLimit.Rows, sqlLookupFids, ct))
+                    : null;
+                if (skipTotalsHere) totalsSkipped = true;
+                rows = await rowsTask;
+                if (totalsTask != null)
+                    (totals, totalsIncomplete) = await totalsTask;
+
+                using (_timing.Measure("project"))
+                {
+                    var relational = Relationships.ReferenceOriginalFallback.Apply(allFields, rows,
+                        await _relationalProjector.ProjectAsync(table, projectedFields, rows, ct));
+                    computed = _formulaProjector.Project(FieldsForFormulas(allFields, usedFields), rows, relational, table);
+                }
+                using (_timing.Measure("names"))
+                    userNames = await ResolveUserNamesAsync(rows, allFields, _userRepo, ct, computed);
+            }
             items = rows.Select((row, i) => RecordResult.FromRow(row, selectedFields, userNames, computed[i])).ToList();
         }
 
@@ -1003,12 +1495,14 @@ public class RunReportQueryHandler
             Items = items,
             Columns = columns,
             TotalCount = total,
+            TotalCountIsCapped = totalIsCapped,
             Page = page,
             PageSize = pageSize,
             IsDataMasked = isMaskedPreview,
             Totals = totals,
             InMemoryRowLimit = inMemoryRowLimit,
             TotalsIncomplete = totalsIncomplete,
+            TotalsSkipped = totalsSkipped,
         };
     }
 
@@ -1023,24 +1517,30 @@ public class RunReportQueryHandler
         FilterGroup? filterTree, long? restrictToCreatedBy, bool fitsInMemory, IReadOnlySet<long>? sqlLookupFids, CancellationToken ct)
     {
         var totals = new Dictionary<string, ColumnTotal>();
-        var physicalCols = totalCols.Where(c => !PhysicalNaming.IsComputedTypeCode(c.TypeCode) && !c.IsEncrypted).ToList();
+        // A Ready stored Lookup / Summary is totalled in SQL from its c_ column, over every match, like a stored field.
+        var physicalCols = SqlFields(totalCols)
+            .Where(c => !PhysicalNaming.IsComputedTypeCode(c.TypeCode) && !c.IsEncrypted && !RuntimeCache.RuntimeCacheValues.IsStandIn(c)).ToList();
         if (physicalCols.Count > 0)
         {
-            foreach (var kv in await _recordRepo.AggregateColumnsAsync(table, allFields, physicalCols, filterTree,
+            // Report totals: a heavy read over every match that may come from the read replica (when it is on).
+            using var totalsScope = Common.ReadReplicaScope.Begin(Common.ReadReplicaLane.Interactive);
+            foreach (var kv in await _recordRepo.AggregateColumnsAsync(table, SqlFields(allFields), physicalCols, filterTree,
                          restrictToCreatedBy: restrictToCreatedBy, ct: ct, sqlLookupFids: sqlLookupFids))
                 totals[kv.Key.ToString()] = kv.Value;
         }
 
-        var memoryCols = totalCols.Except(physicalCols).ToList();
+        var physicalIds = physicalCols.Select(c => c.Id).ToHashSet();
+        var memoryCols = totalCols.Where(c => !physicalIds.Contains(c.Id)).ToList();
         if (memoryCols.Count == 0) return (totals, false);
         if (!fitsInMemory) return (totals, true);
 
-        // Only the columns the totals and the filter use, and only the Lookups / Summaries among them.
-        var used = FieldsUsed(allFields, selectedFields, [], filterTree);
-        var everyRow = await _recordRepo.ListAllMatchingAsync(table, FieldsToRead(allFields, used), filterTree, [], restrictToCreatedBy: restrictToCreatedBy, ct: ct,
+        // Only the columns the in-memory totals and the filter use (and what those read), and only the Lookups / Summaries and formulas
+        // among them: a column the report only shows is worked out for the page's rows, never for every match (runtime field cache, P2).
+        var used = FieldsUsed(allFields, memoryCols, [], filterTree);
+        var everyRow = await _recordRepo.ListAllMatchingAsync(table, SqlFields(FieldsToRead(allFields, used)), filterTree, [], restrictToCreatedBy: restrictToCreatedBy, ct: ct,
             sqlLookupFids: sqlLookupFids);
         var everyRelational = await _relationalProjector.ProjectAsync(table, FieldsToProject(allFields, used), everyRow, ct);
-        var everyComputed = _formulaProjector.Project(allFields, everyRow, everyRelational, table);
+        var everyComputed = _formulaProjector.Project(FieldsForFormulas(allFields, used), everyRow, everyRelational, table);
         var everyResult = everyRow.Select((r, i) => RecordResult.FromRow(r, selectedFields, null, everyComputed[i])).ToList();
         foreach (var kv in AggregateInMemory(everyResult, memoryCols))
             totals[kv.Key] = kv.Value;
@@ -1061,7 +1561,8 @@ public class RunReportQueryHandler
     /// column through this table's own Reference: a stored (not calculated), unencrypted source of a
     /// <see cref="SqlLookupSourceTypes"/> type, still of the type the lookup was saved with. Null when there are none, and
     /// whenever the parent app's encryption can't be known.</summary>
-    private async Task<IReadOnlySet<long>?> SqlReadableLookupFidsAsync(
+    /// <remarks>Public for the Quickbase-compatible records query (QbRecordService), which reads Lookups in SQL the same way.</remarks>
+    public async Task<IReadOnlySet<long>?> SqlReadableLookupFidsAsync(
         AppTable table, IReadOnlyList<AppField> allFields, bool isAppEncrypted, IEnumerable<long> usedFids, CancellationToken ct)
     {
         var used = usedFids.ToHashSet();
@@ -1270,8 +1771,11 @@ public class RunReportQueryHandler
             .Select(f => (long)f.Fid!.Value)
             .ToHashSet();
 
+        // A Ready formula whose stored value is exact is shown from c_ (RelationalProjector seeds it, FormulaProjector keeps it): what it
+        // reads is not worked out for it. Any other formula still needs its inputs.
         var formulaFids = allFields
-            .Where(f => f.Fid is int fid && used.Contains(fid) && FormulaTypeMap.IsFormulaComputed(f.TypeCode, f.Settings))
+            .Where(f => f.Fid is int fid && used.Contains(fid) && FormulaTypeMap.IsFormulaComputed(f.TypeCode, f.Settings)
+                        && !(_readyFieldIds.Contains(f.Id) && MaterializedReadFields.StoresExactValue(f)))
             .Select(f => (long)f.Fid!.Value)
             .ToList();
         if (formulaFids.Count > 0)
@@ -1285,41 +1789,72 @@ public class RunReportQueryHandler
     /// <summary>The fields the relational projector is given — it works out each Reference, Lookup and Summary among them for
     /// the rows read, a query each: only those the report uses (<see cref="FieldsUsed"/>). A Summary the report doesn't
     /// show, filter, sort or compute with is then a query it doesn't run for every page.</summary>
+    /// <summary>The fields the formula projector is given for a page: every non-formula field (what a formula reads) and only the formulas
+    /// the report uses (<see cref="FieldsUsed"/>) — not every formula of the table, some of which read other tables per record.</summary>
+    private static IReadOnlyList<AppField> FieldsForFormulas(IReadOnlyList<AppField> allFields, IReadOnlySet<long>? used) =>
+        ReportFieldPruning.FieldsForFormulas(allFields, used);
+
     private static IReadOnlyList<AppField> FieldsToProject(IReadOnlyList<AppField> allFields, IReadOnlySet<long>? used) =>
-        used is null
-            ? allFields
-            : allFields.Where(f => f.TypeCode is not ("Reference" or "Lookup" or "Summary") || (f.Fid.HasValue && used.Contains(f.Fid.Value))).ToList();
+        ReportFieldPruning.FieldsToProject(allFields, used);
 
     /// <summary>The fields whose columns a table report reads (and decrypts): the stored fields it uses, the reference column
     /// each Lookup it uses pulls its value through, and the "(original)" text a Reference it uses falls back to. Every column
     /// when it uses a field whose reads can't be listed — a formula's that can't be compiled, a Report Link, an Action Button.</summary>
-    private static IReadOnlyList<AppField> FieldsToRead(IReadOnlyList<AppField> allFields, IReadOnlySet<long>? used)
+    private static IReadOnlyList<AppField> FieldsToRead(IReadOnlyList<AppField> allFields, IReadOnlySet<long>? used) =>
+        ReportFieldPruning.FieldsToRead(allFields, used);
+
+    /// <summary>The tree with its conditions on viewer-only formulas answered for this viewer (<see cref="RuntimeCache.UserConstantFolder"/>).
+    /// The formulas are worked out once, on an empty row (they read no record field). Any failure keeps the tree as it is: the
+    /// dynamic path is always correct.</summary>
+    private FilterGroup? FoldUserConstants(FilterGroup? tree, IReadOnlyList<AppField> allFields, AppTable table)
     {
-        if (used is null) return allFields;
-        var byFid = allFields.Where(f => f.Fid.HasValue).GroupBy(f => (long)f.Fid!.Value).ToDictionary(g => g.Key, g => g.First());
-        var read = new HashSet<long>(used);
-        foreach (var fid in used)
+        try
         {
-            if (!byFid.TryGetValue(fid, out var field)) continue;
-            if (PhysicalNaming.IsComputedTypeCode(field.TypeCode) && field.TypeCode is not ("Lookup" or "Summary")
-                && !FormulaTypeMap.IsFormulaComputed(field.TypeCode, field.Settings))
-                return allFields;
-            if (field.TypeCode == "Lookup" && FormulaTypeMap.ParseLookupSettings(field.Settings)?.ReferenceFid is int referenceFid)
-                read.Add(referenceFid);
-            if (field.TypeCode == "Reference" && FormulaTypeMap.ParseReferenceSettings(field.Settings)?.OriginalFid is int originalFid)
-                read.Add(originalFid);
+            var targets = RuntimeCache.UserConstantFolder.Targets(tree, allFields, table.Id, table.AppId);
+            if (targets.Count == 0) return tree;
+            var needed = FieldsForFormulas(allFields, _formulaProjector.GetFormulaDependencies(allFields, targets));
+            var values = _formulaProjector.Project(needed, [new Dictionary<string, object?> { ["Id"] = 0L }], null, table);
+            return values.Count == 1 ? RuntimeCache.UserConstantFolder.Fold(tree, targets, values[0], allFields) : tree;
         }
-        return allFields.Where(f => f.IsSystem || (f.Fid.HasValue && read.Contains(f.Fid.Value))).ToList();
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger.LogWarning(ex, "Viewer-only formula filter could not be answered up front for table {TableId}; it stays on the dynamic path.", table.Id);
+            return tree;
+        }
+    }
+
+    /// <summary>Columns the page shows beyond what the filter, sort and totals use, above which the in-memory report path reads the
+    /// page's rows apart from the rest (<see cref="WidenPageAsync"/>).</summary>
+    private const int WideReportFieldCount = 20;
+
+    /// <summary>The page of a report filtered or sorted in memory when every record was read with only the columns the filter, sort and
+    /// totals use: the page's rows are read again with every column the report shows, and their References / Lookups / Summaries and
+    /// formulas are worked out for these rows alone — in the page's order.</summary>
+    private async Task<List<(IReadOnlyDictionary<string, object?> Row, IReadOnlyDictionary<long, object?> Computed)>> WidenPageAsync(
+        AppTable table, IReadOnlyList<AppField> allFields, IReadOnlyList<AppField> readFields, IReadOnlyList<AppField> projectedFields,
+        IReadOnlySet<long>? used,
+        List<(IReadOnlyDictionary<string, object?> Row, IReadOnlyDictionary<long, object?> Computed)> pagePairs, CancellationToken ct)
+    {
+        if (pagePairs.Count == 0) return pagePairs;
+
+        var publicIds = pagePairs.Select(p => p.Row["PublicId"]).OfType<Guid>().ToList();
+        var wideRows = await _recordRepo.ListByPublicIdsAsync(table, readFields, publicIds, ct);
+        var relational = Relationships.ReferenceOriginalFallback.Apply(allFields, wideRows,
+            await _relationalProjector.ProjectAsync(table, projectedFields, wideRows, ct));
+        var computed = _formulaProjector.Project(FieldsForFormulas(allFields, used), wideRows, relational, table);
+        return wideRows.Select((row, i) => (row, computed[i])).ToList();
     }
 
     /// <summary>The page of a report filtered or sorted in memory, with the References / Lookups / Summaries it shows but
     /// its filter, sort and totals don't use (<paramref name="everyRowFields"/> were worked out for every record read) worked
     /// out for the page's rows only — a Combined Text it shows reads the children of 20 parents, not of every record. The
-    /// formulas are then worked out again over all of the row's values.</summary>
+    /// formulas the report uses (<paramref name="used"/>) are then worked out again over all of the row's values — never every formula
+    /// of the table (runtime field cache plan, P2: a field only shown is worked out for the page's rows, and only when shown).</summary>
     private async Task<List<(IReadOnlyDictionary<string, object?> Row, IReadOnlyDictionary<long, object?> Computed)>> ProjectPageOnlyFieldsAsync(
         AppTable table, IReadOnlyList<AppField> allFields, IReadOnlyList<AppField> projectedFields, IReadOnlyList<AppField> everyRowFields,
         IReadOnlyList<IReadOnlyDictionary<string, object?>> allRows, IReadOnlyList<IReadOnlyDictionary<long, object?>> allRelational,
-        List<(IReadOnlyDictionary<string, object?> Row, IReadOnlyDictionary<long, object?> Computed)> pagePairs, CancellationToken ct)
+        List<(IReadOnlyDictionary<string, object?> Row, IReadOnlyDictionary<long, object?> Computed)> pagePairs, IReadOnlySet<long>? used,
+        CancellationToken ct)
     {
         var projectedForEveryRow = everyRowFields.Where(f => f.Fid.HasValue).Select(f => f.Fid!.Value).ToHashSet();
         var pageOnly = projectedFields
@@ -1338,11 +1873,24 @@ public class RunReportQueryHandler
             foreach (var (fid, value) in pageRelational[i]) values[fid] = value;
             return (IReadOnlyDictionary<long, object?>)values;
         }).ToList();
-        var computed = _formulaProjector.Project(allFields, pageRows, Relationships.ReferenceOriginalFallback.Apply(allFields, pageRows, merged), table);
+        var computed = _formulaProjector.Project(FieldsForFormulas(allFields, used), pageRows,
+            Relationships.ReferenceOriginalFallback.Apply(allFields, pageRows, merged), table);
         return pageRows.Select((row, i) => (row, computed[i])).ToList();
     }
 
-    private static List<string>? BuildSearchOrderBy(IReadOnlyList<SortSpec>? sortFields, IReadOnlyList<AppField> allFields)
+    /// <summary>A hash of everything that shapes a report's answer for this user: tenant, user, the saved definition and every run
+    /// parameter (runtime filters written out by hand: JSON skips tuple fields). For <see cref="ReportRepeatProbe"/> only.</summary>
+    public string QuestionHash(RunReportQuery query, Report report)
+    {
+        var filters = query.RuntimeFilters is null ? "" : string.Join(";", query.RuntimeFilters.Select(f => $"{f.FieldId}|{f.Value}|{f.SubField}"));
+        var text = string.Concat(_queryContext.TenantId.ToString(CultureInfo.InvariantCulture), "\u0001",
+            _queryContext.UserId.ToString(CultureInfo.InvariantCulture), "\u0001", report.Id.ToString(CultureInfo.InvariantCulture), "\u0001",
+            report.Definition ?? "", "\u0001", filters, "\u0001",
+            System.Text.Json.JsonSerializer.Serialize(query with { RuntimeFilters = null }));
+        return Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(text)));
+    }
+
+    private static List<string>? BuildSearchOrderBy(IReadOnlyList<SortSpec>? sortFields, IReadOnlyList<AppField> allFields, bool computedFromIndex = true)
     {
         if (sortFields == null || sortFields.Count == 0) return null;
         var isWide = PowerBase.Application.Search.SearchSlotResolver.IsWideTable(allFields);
@@ -1351,7 +1899,8 @@ public class RunReportQueryHandler
         {
             var f = allFields.FirstOrDefault(x => (x.Fid.HasValue && x.Fid.Value == s.FieldId) || x.Id == s.FieldId);
             if (f == null) return null; // unknown field -> cannot order in search
-            if (PhysicalNaming.IsComputedTypeCode(f.TypeCode)) return null; // dynamic formula not in search slots
+            if (PhysicalNaming.IsComputedTypeCode(f.TypeCode) && (!computedFromIndex || !f.IsInSearchIndex || !f.SearchExact)) return null; // switched off, or a dynamic / unindexed formula not in search slots
+            if (!f.IsSearchable && !f.IsFilterable) return null;
 
             var slot = PowerBase.Application.Search.SearchSlotResolver.ResolveSlotName(f, allFields);
             if (!isWide && slot.StartsWith("f_")) return null; // Not present in shared typed index
@@ -1452,9 +2001,10 @@ public class RunReportQueryHandler
     /// <summary>Resolves the Date-group's relative value-mode tiers (today/yesterday/tomorrow/
     /// pastDays/futureDays — the "day(s) in the past/future" tiers carry the day count in
     /// cond.Value) into a literal date string, matching the same "resolve one layer above the SQL
-    /// builder" shape as the other resolvers in this file. Anchored to UTC "now" — a known
-    /// simplification, since no per-tenant/app timezone is tracked anywhere else in this codebase
-    /// either. Non-Date-group conditions and any other ValueMode pass through unchanged.
+    /// builder" shape as the other resolvers in this file. "Today" is today in <paramref name="zone"/>, the
+    /// app's time zone (UTC when none is given). With <paramref name="fieldsByFid"/> a whole-day condition on a
+    /// Date &amp; Time field then becomes the exact instants that bound that day in the zone (<see cref="DateFilterZone"/>);
+    /// without it, or for a UTC app, nothing else changes. Non-Date-group conditions and any other ValueMode pass through unchanged.
     ///
     /// during/notDuring conditions (duringCurrent/duringPrevious/duringNext, "count:unit" in
     /// Value — see the frontend's filter-condition-operators.ts) are a special case: unlike every
@@ -1463,18 +2013,20 @@ public class RunReportQueryHandler
     /// ResolveDuringCondition). This is transparent to every downstream consumer of the resolved
     /// tree (the SQL builder, ODataFilterBuilder) since by the time they see it, "during"/
     /// "notDuring" no longer exist — only the gt/gte/lt/lte operators they already support.</summary>
-    public static FilterGroup? ResolveDateValueModeConditions(FilterGroup? group)
+    public static FilterGroup? ResolveDateValueModeConditions(FilterGroup? group, TimeZoneInfo? zone = null,
+        IReadOnlyDictionary<long, AppField>? fieldsByFid = null)
     {
         if (group is null) return null;
-        var today = DateTime.UtcNow.Date;
-        return new FilterGroup
+        var today = zone is null ? DateTime.UtcNow.Date : PowerBase.Domain.ValueObjects.AppTimeZone.LocalToday(zone);
+        var resolved = new FilterGroup
         {
             Logic = group.Logic,
-            Nodes = group.Nodes.Select(n => ResolveDateNode(n, today)).ToList(),
+            Nodes = group.Nodes.Select(n => ResolveDateNode(n, today, zone, fieldsByFid)).ToList(),
         };
+        return DateFilterZone.ToInstants(resolved, fieldsByFid, zone);
     }
 
-    private static FilterNode ResolveDateNode(FilterNode n, DateTime today)
+    private static FilterNode ResolveDateNode(FilterNode n, DateTime today, TimeZoneInfo? zone, IReadOnlyDictionary<long, AppField>? fieldsByFid)
     {
         if (n.Condition is { } cond)
         {
@@ -1483,7 +2035,8 @@ public class RunReportQueryHandler
                 ? new FilterNode { Group = duringGroup }
                 : new FilterNode { Condition = ResolveDateCondition(cond, today) };
         }
-        return new FilterNode { Group = ResolveDateValueModeConditions(n.Group) };
+        // The nested group is resolved against the same anchor; the instants for the whole tree are worked out once, by the outermost call.
+        return new FilterNode { Group = ResolveDateValueModeConditions(n.Group, zone) };
     }
 
     private static FilterCondition ResolveDateCondition(FilterCondition cond, DateTime today)
@@ -1499,6 +2052,8 @@ public class RunReportQueryHandler
             _ => null,
         };
         if (resolved is null) return cond;
+        // The answer now depends on today's date: the result cache keeps it only for its short time.
+        ReportReadScope.MarkShortLived();
         return new FilterCondition
         {
             FieldId = cond.FieldId, Operator = cond.Operator, SubField = cond.SubField,
@@ -1518,6 +2073,8 @@ public class RunReportQueryHandler
         var isDuring = string.Equals(cond.Operator, "during", StringComparison.OrdinalIgnoreCase);
         var isNotDuring = string.Equals(cond.Operator, "notDuring", StringComparison.OrdinalIgnoreCase);
         if (!isDuring && !isNotDuring) return null;
+        // A range around today's date: the result cache keeps the answer only for its short time.
+        ReportReadScope.MarkShortLived();
 
         var (count, unit) = ParseDuringValue(cond.Value);
         var (start, end) = ComputeDuringRange(cond.ValueMode, count, unit, today);
@@ -1602,7 +2159,7 @@ public class RunReportQueryHandler
     /// field stores an id, so the typed text could never be compared to it directly.</param>
     public static async Task<FilterGroup?> ResolveUserFieldValuesAsync(
         FilterGroup? group, IReadOnlyDictionary<long, AppField> fieldLookup, long currentUserId,
-        Dictionary<Guid, long> guidCache, IUserRepository userRepo, CancellationToken ct,
+        IDictionary<Guid, long> guidCache, IUserRepository userRepo, CancellationToken ct,
         IAppUserRepository? appUserRepo = null, long appId = 0,
         string? currentUserEmail = null, string? currentUserName = null)
     {
@@ -1758,7 +2315,7 @@ public class RunReportQueryHandler
 
     /// <summary>A user's public id → the numeric id a user column stores; -1 when the user can't be found
     /// (deleted/unknown) — callers then leave the value as-is, which simply matches nothing.</summary>
-    private static async Task<long> LookupUserIdAsync(Guid publicId, Dictionary<Guid, long> guidCache, IUserRepository userRepo, CancellationToken ct)
+    private static async Task<long> LookupUserIdAsync(Guid publicId, IDictionary<Guid, long> guidCache, IUserRepository userRepo, CancellationToken ct)
     {
         if (guidCache.TryGetValue(publicId, out var cached)) return cached;
         long id;
@@ -1778,7 +2335,7 @@ public class RunReportQueryHandler
     /// set, a list of users "includes" (or "does not include") any of them. No match at all becomes a condition
     /// that matches nothing (or, for the negative operators, everything).</summary>
     private static async Task<FilterCondition> ResolveUserTextConditionAsync(
-        FilterCondition cond, string userType, Dictionary<Guid, long> guidCache,
+        FilterCondition cond, string userType, IDictionary<Guid, long> guidCache,
         IUserRepository userRepo, IAppUserRepository appUserRepo, long appId, CancellationToken ct)
     {
         var wildcard = cond.Operator.Contains("ildcard", StringComparison.OrdinalIgnoreCase);
@@ -1842,6 +2399,19 @@ public class RunReportQueryHandler
             // segment), so an inexact/broken match here was silently breaking drilldown for any
             // numeric category field.
             var firstSubField = string.IsNullOrEmpty(group.Key.Item2) ? null : group.Key.Item2;
+
+            // "fid__rid:value" — a parent's Record ID# scoping a Reference (Report Link, embedded child report): an exact
+            // match on the stored column, never the display-key rewrite nor a "contains" (1 would also match 10, 11…).
+            if (firstSubField == ReferenceDisplayFilter.RecordIdSubField && field?.TypeCode == "Reference")
+            {
+                var ridNodes = group.Select(rf => rf.Value).Where(v => long.TryParse(v, out _))
+                    .Select(v => new FilterNode { Condition = new FilterCondition { FieldId = group.Key.FieldId, Operator = "eq", Value = v, ByRecordId = true } })
+                    .ToList();
+                if (ridNodes.Count == 0) continue;
+                runtimeNodes.Add(ridNodes.Count == 1 ? ridNodes[0] : new FilterNode { Group = new FilterGroup { Logic = "or", Nodes = ridNodes } });
+                continue;
+            }
+
             // A formula behaves like the stored type it returns (a number formula is matched exactly, a date
             // formula by day) — otherwise it would fall into "contains", an inexact substring match
             // (clicking 10 would also match 110).
@@ -2033,16 +2603,27 @@ public class RunReportQueryHandler
         var seriesMode = definition.Chart?.SeriesMode ?? "EqualValues";
         // A Formula/Lookup/Summary field has no column, so SQL can't group by or aggregate it (it fails with
         // "Invalid column name" and the report never loads) — those reports are summarized in memory instead.
-        var rows = InMemorySummarizer.IsRequired(rowGroupSpecs, queryAggregations, seriesField, allFields, summaryFilterTree)
+        // A Ready stored Lookup / Summary / Formula (c_{fid}) is grouped, aggregated and filtered in SQL like a stored field, over every
+        // record — handed to SQL as a stand-in of its value type. Not Ready (or compute off for the tenant): today's in-memory path.
+        var ready = _materialized is null ? new HashSet<long>() : await _materialized.ReadyFieldIdsAsync(ct);
+        var sql = SummarySqlFields.For(ready, allFields, rowGroupSpecs, seriesField);
+        // Runtime field cache (P5b): a runtime field whose cache is Ready for this viewer is grouped, filtered and aggregated in SQL too.
+        if (_runtimeCache is not null && await _runtimeCache.ReadyFieldsAsync(table.Id, _queryContext.UserId, ct) is { Count: > 0 } runtimeReady)
+            sql = RuntimeCache.RuntimeCacheValues.ForSummary(sql, runtimeReady);
+        // A Date & Time group (day, week, month ...) is bucketed in the app's zone, as the SQL path does; a summary formula reads "today" in it too.
+        var summaryZone = _appRepo is null ? null : PowerBase.Domain.ValueObjects.AppTimeZone.ResolveOrUtc((await _appRepo.GetByIdAsync(table.AppId, ct)).TimeZoneId);
+        var rows = InMemorySummarizer.IsRequired(sql.RowGroups, queryAggregations, sql.Series, sql.Fields, summaryFilterTree)
             ? await InMemorySummarizer.SummarizeAsync(
                 _recordRepo, _relationalProjector, _formulaProjector,
                 table, rowGroupSpecs, queryAggregations, allFields,
-                summaryFilterTree, access.RestrictToCreatedBy, seriesField, seriesMode, summarySort, ct)
+                summaryFilterTree, access.RestrictToCreatedBy, seriesField, seriesMode, summarySort, ct,
+                new InMemorySummarizer.SummaryRunSettings(_logger, _summaryWorkers, _summaryOptions, Kind: "summary", Monitor: _summaryMonitor, TenantId: _queryContext.TenantId),
+                summaryZone)
             : await _recordRepo.SummarizeAsync(
-                table, rowGroupSpecs, queryAggregations, allFields,
+                table, sql.RowGroups, queryAggregations, sql.Fields,
                 filterTree: summaryFilterTree, restrictToCreatedBy: access.RestrictToCreatedBy,
-                seriesField: seriesField, seriesMode: seriesMode, sort: summarySort, ct: ct);
-        rows = SummaryFormulaEvaluator.Apply(rows, summaryFormulaPlan);
+                seriesField: sql.Series, seriesMode: seriesMode, sort: summarySort, ct: ct);
+        rows = SummaryFormulaEvaluator.Apply(rows, summaryFormulaPlan, summaryZone);
         if (definition.SummarySortFields.Any(f => f.AggregationFieldId is { } id && SummaryFormulaFields.IsSummaryFormulaFid(id)))
             rows = SummaryFormulaEvaluator.Sort(rows, definition.SummarySortFields, rowGroupSpecs.Count, fieldMap);
 

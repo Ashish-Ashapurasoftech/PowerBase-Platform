@@ -2,7 +2,7 @@ name: Build and deploy .NET Core application to Web App powerbaseapi-wus2
 on:
   push:
     branches:
-    - develop
+    - d1
 permissions:
   id-token: write
   contents: read

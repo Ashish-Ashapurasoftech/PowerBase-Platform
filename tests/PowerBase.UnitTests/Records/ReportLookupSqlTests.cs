@@ -57,8 +57,8 @@ public class ReportLookupSqlTests
     {
         var sorts = new List<SortSpec> { new() { FieldId = 11, Desc = true }, new() { FieldId = 13 }, new() { FieldId = 12 } };
 
-        RecordRepository.BuildReportOrderBy(sorts, Fields, new HashSet<long> { 11 }).Should().Be($"{ParentName} DESC, f_12 ASC");
-        RecordRepository.BuildReportOrderBy(sorts, Fields, null).Should().Be("f_12 ASC");
+        RecordRepository.BuildReportOrderBy(sorts, Fields, new HashSet<long> { 11 }).Should().Be($"{ParentName} DESC, f_12 ASC, Id ASC");
+        RecordRepository.BuildReportOrderBy(sorts, Fields, null).Should().Be("f_12 ASC, Id ASC");
         RecordRepository.BuildReportOrderBy([new() { FieldId = 13 }], Fields, null).Should().Be("Id");
     }
 }

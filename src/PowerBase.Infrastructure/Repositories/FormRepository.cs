@@ -9,8 +9,28 @@ namespace PowerBase.Infrastructure.Repositories;
 
 public class FormRepository : TenantRepositoryBase, IFormRepository
 {
-    public FormRepository(ITenantConnectionFactory connectionFactory, IQueryContext queryContext)
-        : base(connectionFactory, queryContext) { }
+    private readonly IMetadataCache _cache;
+
+    public FormRepository(ITenantConnectionFactory connectionFactory, IQueryContext queryContext, IMetadataCache cache)
+        : base(connectionFactory, queryContext)
+    {
+        _cache = cache;
+    }
+
+    /// <summary>Drops the cached forms, layouts and form ids of this tenant. Called BEFORE every write below (most run in a transaction,
+    /// so the group stays uncached for the transaction quarantine). Field writes drop Forms too (layouts join AppField).</summary>
+    private void FormsChanging()
+    {
+        _cache.Invalidate(QueryContext.TenantId, MetadataCacheGroups.Forms, inTransaction: true);
+        _cache.Invalidate(QueryContext.TenantId, MetadataCacheGroups.Ids, inTransaction: true);
+    }
+
+    /// <summary>Called BEFORE a write that clears Quick Peek pins (ClearReportQuickPeekPinsSql). That SQL rewrites meta.Report.Definition,
+    /// and the per-user visible-report answers (visiblereport2 / firstvisiblereport) are cached in the Access group together with the whole
+    /// Definition, so FormsChanging does not cover them: without this a report kept its Quick Peek icon and pin, for up to the cache
+    /// lifetime, after the form stopped being a Quick Peek form (or was deleted).</summary>
+    private void ReportPinsChanging() =>
+        _cache.Invalidate(QueryContext.TenantId, MetadataCacheGroups.Access, inTransaction: true);
 
     public async Task<RecordPickerElementDto?> GetRecordPickerElementAsync(Guid elementPublicId, CancellationToken ct = default)
     {
@@ -29,10 +49,24 @@ public class FormRepository : TenantRepositoryBase, IFormRepository
 
     public async Task<long?> GetTableIdByFormIdAsync(long formId, CancellationToken ct = default)
     {
-        const string sql = "SELECT AppTableId FROM meta.Form WHERE Id = @formId AND IsDeleted = 0";
-        await using var connection = await ConnectionFactory.CreateAsync(ct);
-        return await connection.ExecuteScalarAsync<long?>(
-            new CommandDefinition(sql, new { formId }, cancellationToken: ct));
+        // The table of a form, asked by the table-scoped permission check for form rules (AppAccessService). A form never moves to
+        // another table; every form write drops Ids (FormsChanging). A missing form answers null and is never cached.
+        try
+        {
+            var cached = await _cache.GetOrAddAsync(QueryContext.TenantId, MetadataCacheGroups.Ids, $"formtable:{formId}", async () =>
+            {
+                const string sql = "SELECT AppTableId FROM meta.Form WHERE Id = @formId AND IsDeleted = 0";
+                await using var connection = await ConnectionFactory.CreateAsync(ct);
+                var tableId = await connection.ExecuteScalarAsync<long?>(
+                    new CommandDefinition(sql, new { formId }, cancellationToken: ct));
+                return new CachedId(tableId ?? throw new NotFoundException("Form", formId));
+            });
+            return cached.Value;
+        }
+        catch (NotFoundException)
+        {
+            return null;
+        }
     }
 
     private const string SelectColumns = """
@@ -185,12 +219,14 @@ public class FormRepository : TenantRepositoryBase, IFormRepository
         SELECT
             r.PublicId AS RolePublicId,
             ef.PublicId AS EditFormPublicId,
-            af.PublicId AS AddFormPublicId
+            af.PublicId AS AddFormPublicId,
+            vf.PublicId AS ViewFormPublicId
         FROM meta.AppRoleTableFormOverride o
         JOIN meta.AppTable t ON t.Id = o.AppTableId
         LEFT JOIN meta.AppRole r ON r.Id = o.AppRoleId
         LEFT JOIN meta.Form ef ON ef.Id = o.EditFormId
         LEFT JOIN meta.Form af ON af.Id = o.AddFormId
+        LEFT JOIN meta.Form vf ON vf.Id = o.ViewFormId
         WHERE t.PublicId = @tablePublicId
           AND t.IsDeleted = 0
         """;
@@ -203,12 +239,13 @@ public class FormRepository : TenantRepositoryBase, IFormRepository
         """;
 
     private const string InsertRoleFormOverrideSql = """
-        INSERT INTO meta.AppRoleTableFormOverride (AppTableId, AppRoleId, EditFormId, AddFormId, CreatedBy)
+        INSERT INTO meta.AppRoleTableFormOverride (AppTableId, AppRoleId, EditFormId, AddFormId, ViewFormId, CreatedBy)
         VALUES (
             (SELECT Id FROM meta.AppTable WHERE PublicId = @tablePublicId AND IsDeleted = 0),
             CASE WHEN @rolePublicId IS NULL THEN NULL ELSE (SELECT Id FROM meta.AppRole WHERE PublicId = @rolePublicId AND IsDeleted = 0) END,
             CASE WHEN @editFormPublicId IS NULL THEN NULL ELSE (SELECT Id FROM meta.Form WHERE PublicId = @editFormPublicId AND IsDeleted = 0) END,
             CASE WHEN @addFormPublicId IS NULL THEN NULL ELSE (SELECT Id FROM meta.Form WHERE PublicId = @addFormPublicId AND IsDeleted = 0) END,
+            CASE WHEN @viewFormPublicId IS NULL THEN NULL ELSE (SELECT Id FROM meta.Form WHERE PublicId = @viewFormPublicId AND IsDeleted = 0) END,
             @createdBy
         )
         """;
@@ -428,30 +465,46 @@ public class FormRepository : TenantRepositoryBase, IFormRepository
 
     public async Task<Form> GetByPublicIdAsync(Guid publicId, CancellationToken ct = default)
     {
-        await using var conn = await ConnectionFactory.CreateAsync(ct);
-        var form = await conn.QuerySingleOrDefaultAsync<Form>(
-            new CommandDefinition(GetByPublicIdSql, new { publicId }, cancellationToken: ct));
-        return form ?? throw new NotFoundException("Form", publicId);
+        // Carries RowVersion (UpdateSettingsAsync checks it): every write to meta.Form goes through FormsChanging first, so a cached
+        // copy never holds an old one. A missing form throws and is never cached.
+        var cached = await _cache.GetOrAddAsync(QueryContext.TenantId, MetadataCacheGroups.Forms, $"form:{publicId}", async () =>
+        {
+            await using var conn = await ConnectionFactory.CreateAsync(ct);
+            var form = await conn.QuerySingleOrDefaultAsync<Form>(
+                new CommandDefinition(GetByPublicIdSql, new { publicId }, cancellationToken: ct));
+            return form ?? throw new NotFoundException("Form", publicId);
+        });
+        return CacheCopy.Deep(cached);
     }
 
     public async Task<long> GetAppIdByPublicIdAsync(Guid formPublicId, CancellationToken ct = default)
     {
-        await using var conn = await ConnectionFactory.CreateAsync(ct);
-        var appId = await conn.QuerySingleOrDefaultAsync<long?>(
-            new CommandDefinition(GetAppIdByPublicIdSql, new { publicId = formPublicId }, cancellationToken: ct));
-        return appId ?? throw new NotFoundException("Form", formPublicId);
+        // Resolved by the membership check of every form endpoint. A form never moves to another app; deletes drop Ids.
+        var cached = await _cache.GetOrAddAsync(QueryContext.TenantId, MetadataCacheGroups.Ids, $"form:{formPublicId}", async () =>
+        {
+            await using var conn = await ConnectionFactory.CreateAsync(ct);
+            var appId = await conn.QuerySingleOrDefaultAsync<long?>(
+                new CommandDefinition(GetAppIdByPublicIdSql, new { publicId = formPublicId }, cancellationToken: ct));
+            return new CachedId(appId ?? throw new NotFoundException("Form", formPublicId));
+        });
+        return cached.Value;
     }
 
     public async Task<IReadOnlyList<Form>> ListByTableAsync(Guid tablePublicId, CancellationToken ct = default)
     {
-        await using var conn = await ConnectionFactory.CreateAsync(ct);
-        var forms = await conn.QueryAsync<Form>(
-            new CommandDefinition(ListByTableSql, new { tablePublicId }, cancellationToken: ct));
-        return forms.ToList();
+        var cached = await _cache.GetOrAddAsync<IReadOnlyList<Form>>(QueryContext.TenantId, MetadataCacheGroups.Forms, $"table:{tablePublicId}", async () =>
+        {
+            await using var conn = await ConnectionFactory.CreateAsync(ct);
+            var forms = await conn.QueryAsync<Form>(
+                new CommandDefinition(ListByTableSql, new { tablePublicId }, cancellationToken: ct));
+            return forms.ToList();
+        });
+        return CacheCopy.Deep(cached);
     }
 
     public async Task<(long Id, Guid PublicId)> CreateAsync(Form form, CancellationToken ct = default)
     {
+        FormsChanging();
         await using var conn = await ConnectionFactory.CreateAsync(ct);
         var row = await conn.QuerySingleAsync(
             new CommandDefinition(InsertSql, new
@@ -487,6 +540,8 @@ public class FormRepository : TenantRepositoryBase, IFormRepository
         bool showBuiltInFields, string saveOptions, byte[] rowVersion, bool? isQuickPeekForm = null,
         bool? isQuickPeekDefault = null, CancellationToken ct = default)
     {
+        FormsChanging();
+        if (isQuickPeekForm == false) ReportPinsChanging(); // un-flagging may clear the pins reports hold on this form
         await using var conn = await ConnectionFactory.CreateAsync(ct);
         await conn.OpenAsync(ct);
         await using var tx = await conn.BeginTransactionAsync(ct);
@@ -532,6 +587,8 @@ public class FormRepository : TenantRepositoryBase, IFormRepository
 
     public async Task<int> DeleteAsync(Guid publicId, CancellationToken ct = default)
     {
+        FormsChanging();
+        ReportPinsChanging(); // deleting the form clears the pins reports hold on it
         await using var conn = await ConnectionFactory.CreateAsync(ct);
         var deleted = await conn.ExecuteAsync(
             new CommandDefinition(SoftDeleteSql, new { publicId, deletedBy = QueryContext.UserId }, cancellationToken: ct));
@@ -541,13 +598,25 @@ public class FormRepository : TenantRepositoryBase, IFormRepository
 
     public async Task<IReadOnlyList<FormPage>> GetPagesAsync(long formId, CancellationToken ct = default)
     {
-        await using var conn = await ConnectionFactory.CreateAsync(ct);
-        var pages = await conn.QueryAsync<FormPage>(
-            new CommandDefinition(GetPagesSql, new { formId }, cancellationToken: ct));
-        return pages.ToList();
+        var cached = await _cache.GetOrAddAsync<IReadOnlyList<FormPage>>(QueryContext.TenantId, MetadataCacheGroups.Forms, $"pages:{formId}", async () =>
+        {
+            await using var conn = await ConnectionFactory.CreateAsync(ct);
+            var pages = await conn.QueryAsync<FormPage>(
+                new CommandDefinition(GetPagesSql, new { formId }, cancellationToken: ct));
+            return pages.ToList();
+        });
+        return CacheCopy.Deep(cached);
     }
 
     public async Task<IReadOnlyList<FormSection>> GetLayoutAsync(long formId, CancellationToken ct = default)
+    {
+        // Every form render. Sections → blocks → elements (elements join AppField: field writes drop Forms). Callers get a deep copy.
+        var cached = await _cache.GetOrAddAsync<IReadOnlyList<FormSection>>(QueryContext.TenantId, MetadataCacheGroups.Forms, $"layout:{formId}",
+            () => LoadLayoutAsync(formId, ct));
+        return CacheCopy.Deep(cached);
+    }
+
+    private async Task<IReadOnlyList<FormSection>> LoadLayoutAsync(long formId, CancellationToken ct)
     {
         await using var conn = await ConnectionFactory.CreateAsync(ct);
         using var multi = await conn.QueryMultipleAsync(
@@ -599,6 +668,7 @@ public class FormRepository : TenantRepositoryBase, IFormRepository
         IReadOnlyDictionary<FormElement, Guid>? elementPageLinks = null,
         CancellationToken ct = default)
     {
+        FormsChanging();
         await using var conn = await ConnectionFactory.CreateAsync(ct);
         await conn.OpenAsync(ct);
         await using var tx = await conn.BeginTransactionAsync(ct);
@@ -806,6 +876,7 @@ public class FormRepository : TenantRepositoryBase, IFormRepository
 
     public async Task AppendFieldToLastSectionAsync(long formId, int fieldFid, CancellationToken ct = default)
     {
+        FormsChanging();
         await using var conn = await ConnectionFactory.CreateAsync(ct);
         await conn.ExecuteAsync(
             new CommandDefinition(AppendFieldSql, new { formId, fieldId = fieldFid }, cancellationToken: ct));
@@ -823,6 +894,7 @@ public class FormRepository : TenantRepositoryBase, IFormRepository
 
     public async Task DeleteReportElementsAsync(Guid reportPublicId, CancellationToken ct = default)
     {
+        FormsChanging();
         await using var conn = await ConnectionFactory.CreateAsync(ct);
         await conn.ExecuteAsync(new CommandDefinition(DeleteReportElementsSql,
             new { pattern = $"%{reportPublicId}%" }, cancellationToken: ct));
@@ -830,6 +902,7 @@ public class FormRepository : TenantRepositoryBase, IFormRepository
 
     public async Task AppendSectionAsync(long formId, FormSection section, CancellationToken ct = default)
     {
+        FormsChanging();
         await using var conn = await ConnectionFactory.CreateAsync(ct);
         await conn.OpenAsync(ct);
         await using var tx = await conn.BeginTransactionAsync(ct);
@@ -935,6 +1008,7 @@ public class FormRepository : TenantRepositoryBase, IFormRepository
 
     public async Task<(long Id, Guid PublicId)> DuplicateAsync(Guid sourcePublicId, string newName, long userId, CancellationToken ct = default)
     {
+        FormsChanging();
         var source = await GetByPublicIdAsync(sourcePublicId, ct);
         var sourceLayout = await GetLayoutAsync(source.Id, ct);
         var sourcePages = await GetPagesAsync(source.Id, ct);
@@ -999,6 +1073,7 @@ public class FormRepository : TenantRepositoryBase, IFormRepository
 
     public async Task SetDefaultAsync(Guid tablePublicId, Guid formPublicId, CancellationToken ct = default)
     {
+        FormsChanging();
         await using var connection = await ConnectionFactory.CreateAsync(ct);
         await connection.OpenAsync(ct);
         await using var transaction = await connection.BeginTransactionAsync(ct);
@@ -1013,6 +1088,8 @@ public class FormRepository : TenantRepositoryBase, IFormRepository
 
     public async Task SetQuickPeekFormAsync(Guid formPublicId, bool enabled, CancellationToken ct = default)
     {
+        FormsChanging();
+        if (!enabled) ReportPinsChanging(); // switching Quick Peek off clears the pins reports hold on this form
         await using var conn = await ConnectionFactory.CreateAsync(ct);
         await conn.OpenAsync(ct);
         await using var tx = await conn.BeginTransactionAsync(ct);
@@ -1047,6 +1124,7 @@ public class FormRepository : TenantRepositoryBase, IFormRepository
 
     public async Task SetQuickPeekDefaultAsync(Guid formPublicId, CancellationToken ct = default)
     {
+        FormsChanging();
         await using var conn = await ConnectionFactory.CreateAsync(ct);
         await conn.OpenAsync(ct);
         await using var tx = await conn.BeginTransactionAsync(ct);
@@ -1069,16 +1147,17 @@ public class FormRepository : TenantRepositoryBase, IFormRepository
             new CommandDefinition(GetQuickPeekFormSql, new { tablePublicId }, cancellationToken: ct));
     }
 
-    public async Task<IReadOnlyList<(Guid? RolePublicId, Guid? EditFormPublicId, Guid? AddFormPublicId)>> GetRoleFormOverridesAsync(Guid tablePublicId, CancellationToken ct = default)
+    public async Task<IReadOnlyList<(Guid? RolePublicId, Guid? EditFormPublicId, Guid? AddFormPublicId, Guid? ViewFormPublicId)>> GetRoleFormOverridesAsync(Guid tablePublicId, CancellationToken ct = default)
     {
         await using var connection = await ConnectionFactory.CreateAsync(ct);
-        var overrides = await connection.QueryAsync<(Guid? RolePublicId, Guid? EditFormPublicId, Guid? AddFormPublicId)>(
+        var overrides = await connection.QueryAsync<(Guid? RolePublicId, Guid? EditFormPublicId, Guid? AddFormPublicId, Guid? ViewFormPublicId)>(
             new CommandDefinition(GetRoleFormOverridesSql, new { tablePublicId }, cancellationToken: ct));
         return overrides.ToList();
     }
 
-    public async Task UpdateRoleFormOverridesAsync(Guid tablePublicId, IEnumerable<(Guid? RolePublicId, Guid? EditFormPublicId, Guid? AddFormPublicId)> overrides, CancellationToken ct = default)
+    public async Task UpdateRoleFormOverridesAsync(Guid tablePublicId, IEnumerable<(Guid? RolePublicId, Guid? EditFormPublicId, Guid? AddFormPublicId, Guid? ViewFormPublicId)> overrides, CancellationToken ct = default)
     {
+        FormsChanging();
         await using var connection = await ConnectionFactory.CreateAsync(ct);
         await connection.OpenAsync(ct);
         await using var transaction = await connection.BeginTransactionAsync(ct);
@@ -1088,7 +1167,7 @@ public class FormRepository : TenantRepositoryBase, IFormRepository
             foreach (var o in overrides)
             {
                 await connection.ExecuteAsync(new CommandDefinition(InsertRoleFormOverrideSql,
-                    new { tablePublicId, rolePublicId = o.RolePublicId, editFormPublicId = o.EditFormPublicId, addFormPublicId = o.AddFormPublicId, createdBy = QueryContext.UserId },
+                    new { tablePublicId, rolePublicId = o.RolePublicId, editFormPublicId = o.EditFormPublicId, addFormPublicId = o.AddFormPublicId, viewFormPublicId = o.ViewFormPublicId, createdBy = QueryContext.UserId },
                     transaction: transaction, cancellationToken: ct));
             }
             await transaction.CommitAsync(ct);

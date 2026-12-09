@@ -49,6 +49,25 @@ public class ReferenceDisplayFilterTests
     }
 
     [Fact]
+    public void RecordIdScope_OnReferenceShowingKey_MatchesTheStoredColumn()
+    {
+        // A Report Link / embedded child report scopes by the parent's Record ID#: "fid__rid:1" must not become "key = 1".
+        var merged = RunReportQueryHandler.MergeRuntimeFilters(null, [Reference(OriginalFid), Original],
+            [(RefFid, "1", ReferenceDisplayFilter.RecordIdSubField)]);
+        var result = ReferenceDisplayFilter.Rewrite(merged, [Reference(OriginalFid), Original], new Dictionary<long, AppField> { [RefFid] = Key });
+
+        var cond = (result?.Tree ?? merged)!.Nodes.Single().Condition!;
+        cond.Should().Match<FilterCondition>(c => c.FieldId == RefFid && c.Operator == "eq" && c.Value == "1" && c.SubField == null && c.ByRecordId);
+    }
+
+    [Fact]
+    public void RecordIdScope_DropsANonNumericValue()
+    {
+        RunReportQueryHandler.MergeRuntimeFilters(null, [Reference(null)], [(RefFid, "IT", ReferenceDisplayFilter.RecordIdSubField)])
+            .Should().BeNull();
+    }
+
+    [Fact]
     public void ConvertedReference_MatchesLinkedKeyOrUnlinkedOriginalText()
     {
         var result = ReferenceDisplayFilter.Rewrite(Tree("isNotEmpty"), [Reference(OriginalFid), Original],

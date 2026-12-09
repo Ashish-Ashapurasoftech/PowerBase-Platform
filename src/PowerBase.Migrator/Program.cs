@@ -21,6 +21,7 @@ var logsMigrationsPath    = Path.Combine(dbRoot, "migrations", "logs");
 
 // Usage:
 //   dotnet run                                 → root migrations (backwards-compat)
+//   dotnet run -- migrate status               → READ-ONLY: pending scripts on control + every provisioned tenant DB (changes nothing)
 //   dotnet run -- migrate control              → control-plane migrations
 //   dotnet run -- migrate tenant --id N        → tenant baseline against Powerbase_N
 //   dotnet run -- migrate tenants              → tenant baseline against ALL provisioned tenant DBs
@@ -29,6 +30,7 @@ var logsMigrationsPath    = Path.Combine(dbRoot, "migrations", "logs");
 //   dotnet run -- backfill-field-names         → same, for ALL provisioned tenant DBs
 //   dotnet run -- inspect-exempt-encryption    → scan all tenants for exempt-but-encrypted fields
 //   dotnet run -- migrate-exempt-encryption    → decrypt & alter exempt columns to native SQL types
+//   dotnet run -- materialize --id N status   → stored columns (c_): status | on --field ID | off --field ID | reset --field ID
 
 Console.WriteLine("PowerBase Migrator");
 Console.WriteLine($"Server   : {MaskConnectionString(controlConnectionString)}");
@@ -36,7 +38,9 @@ Console.WriteLine();
 
 try
 {
-    var exitCode = args is ["migrate", "control"]
+    var exitCode = args is ["migrate", "status"]
+        ? await RunStatusAsync()
+        : args is ["migrate", "control"]
         ? await RunControlAsync()
         : args is ["migrate", "logs"]
             ? await RunLogsAsync()
@@ -56,6 +60,8 @@ try
                                     ? await RunMigrateExemptEncryptionAsync(dryRun: false, singleTableOnly: true)
                                     : args is ["migrate-exempt-encryption"]
                                         ? await RunMigrateExemptEncryptionAsync(dryRun: false)
+                                        : args is ["materialize", "--id", var materializeIdStr, .. var materializeRest]
+                                            ? await RunMaterializeAsync(materializeIdStr, materializeRest)
                                         : await RunRootAsync();
 
     return exitCode;
@@ -70,12 +76,37 @@ catch (Exception ex)
 
 // ── modes ────────────────────────────────────────────────────────────────────
 
+async Task<int> RunMaterializeAsync(string idStr, string[] rest)
+{
+    if (!long.TryParse(idStr, out var tenantId))
+    {
+        Console.WriteLine($"Invalid tenant id: {idStr}");
+        return 1;
+    }
+    var (databaseName, _) = await GetTenantRoutingAsync(tenantId);
+    Console.WriteLine($"Mode     : stored columns, tenant {tenantId} ({databaseName})");
+    return await PowerBase.Migrator.MaterializeCommands.RunAsync(BuildTenantConnectionString(controlConnectionString, databaseName), rest);
+}
+
 async Task<int> RunRootAsync()
 {
     Console.WriteLine($"Mode     : root migrations ({rootMigrationsPath})");
     Console.WriteLine();
     await MigrationRunner.RunAsync(controlConnectionString, rootMigrationsPath);
     return 0;
+}
+
+async Task<int> RunStatusAsync()
+{
+    Console.WriteLine("Mode     : migration status (read-only, nothing is changed)");
+    Console.WriteLine();
+    var tenants = await GetAllProvisionedTenantsAsync();
+    return await MigrationStatusCommand.RunAsync(
+        controlConnectionString,
+        controlMigrationsPath,
+        tenantMigrationsPath,
+        tenants,
+        dbName => BuildTenantConnectionString(controlConnectionString, dbName));
 }
 
 async Task<int> RunControlAsync()

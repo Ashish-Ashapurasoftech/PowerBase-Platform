@@ -152,13 +152,17 @@ builder.Services.AddCors(options =>
         policy.AllowAnyHeader()
               .AllowAnyMethod()
               .AllowCredentials()
-              // Lets the frontend read a download's file name (the attachment link page saves it under its real name).
-              .WithExposedHeaders("Content-Disposition")
+              // The web app reads its metadata cache lifetime from this response header (see ClientCacheOptions);
+              // the attachment link page reads a download's file name from Content-Disposition.
+              .WithExposedHeaders(PowerBase.API.Middleware.ClientCacheOptions.TtlHeader, "Content-Disposition")
               // Every API call carries an Authorization header, so the browser sends an OPTIONS preflight first. Without a
               // max age it re-asks within seconds, doubling the round trips; 2 hours is the most Chromium honours.
               .SetPreflightMaxAge(TimeSpan.FromHours(2));
     });
 });
+
+// Temporary profiler (PB_PROFILE=1 only; otherwise a no-op): prints stage timings, the busiest SQL statements and cache lookups to the console.
+PowerBase.Infrastructure.Diagnostics.SqlProfiler.StartIfEnabled();
 
 // Request, SQL and HTTP dependency, and Live Metrics telemetry for Application Insights. App Service supplies
 // APPLICATIONINSIGHTS_CONNECTION_STRING; without one (local runs) nothing is added. The App Service codeless agent does not
@@ -170,10 +174,23 @@ if (!string.IsNullOrWhiteSpace(azureMonitorConnection) && !azureMonitorConnectio
     builder.Services.AddOpenTelemetry().UseAzureMonitor(o =>
     {
         o.ConnectionString = azureMonitorConnection;
-        // The background workers poll SQL every few seconds; sampling keeps that volume, and the ingestion bill, down.
+        // The background workers poll SQL every few seconds; sampling keeps that volume, and the ingestion bill, down. It drops whole
+        // traces, so a slow request may have none: set ApplicationInsights:SamplingRatio to 1 for a test window, then back.
         o.SamplingRatio = builder.Configuration.GetValue("ApplicationInsights:SamplingRatio", 0.25f);
-    });
+    })
+    // Cache hit/miss/bytes and report repeat counts (doc 34 §4), report stage timings and process memory / GC / thread-pool gauges:
+    // customMetrics in Application Insights.
+    .WithMetrics(m => m
+        .AddMeter(PowerBase.Application.Common.Caching.CacheMetrics.MeterName)
+        .AddMeter(PowerBase.Application.Common.Diagnostics.ReportMetrics.MeterName)
+        .AddMeter(PowerBase.Infrastructure.Diagnostics.ProcessMetrics.MeterName));
+
+    // SQL statement text on dependency telemetry is not switched on here: Azure.Monitor.OpenTelemetry.AspNetCore 1.3.0 carries its own
+    // copy of the SqlClient instrumentation and keeps its options internal. Adding OpenTelemetry.Instrumentation.SqlClient next to it
+    // would report every SQL call twice. Until the distro is upgraded, the statement text comes from Query Performance Insight (Azure
+    // SQL) and, for a test run, from the PB_PROFILE=1 SqlProfiler.
 }
+PowerBase.Infrastructure.Diagnostics.ProcessMetrics.Register();
 
 
 builder.Services.AddControllers();
@@ -201,9 +218,47 @@ builder.Services.AddSwaggerGen(c =>
 // Infrastructure
 builder.Services.AddMemoryCache();
 builder.Services.Configure<PowerBase.Application.Common.Configurations.MetadataCacheOptions>(builder.Configuration.GetSection(PowerBase.Application.Common.Configurations.MetadataCacheOptions.SectionName));
+// Per-tenant rate limit (API-01): RateLimiting:Enabled (off by default).
+PowerBase.API.Middleware.TenantRateLimiting.AddTenantRateLimiting(builder.Services, builder.Configuration);
+// SQL protection for the heaviest reads (whole-table scans): a few at a time per tenant DB, slowed under high Azure SQL load (doc 21).
+builder.Services.Configure<PowerBase.Application.Common.Configurations.SqlWorkloadOptions>(builder.Configuration.GetSection(PowerBase.Application.Common.Configurations.SqlWorkloadOptions.SectionName));
+builder.Services.AddSingleton<PowerBase.Infrastructure.Services.HeavyReadGovernor>();
+// In-memory summary runs: slow-run log threshold and the (off by default) parallel id-range workers. See ReportSummaryOptions.
+builder.Services.Configure<PowerBase.Application.Common.Configurations.ReportSummaryOptions>(builder.Configuration.GetSection(PowerBase.Application.Common.Configurations.ReportSummaryOptions.SectionName));
+// Interactive cost guard (T-02): QueryGuard:Mode = Off | Observe (default: log + count what would be refused, refuse nothing) | Enforce;
+// QueryGuard:MaxInteractiveRows (default 50,000). The row estimate is the catalog count of the table, cached for a minute (unknown = allow).
+builder.Services.Configure<PowerBase.Application.Common.Configurations.QueryGuardOptions>(builder.Configuration.GetSection(PowerBase.Application.Common.Configurations.QueryGuardOptions.SectionName));
+builder.Services.AddScoped<PowerBase.Application.Common.Interfaces.ITableRowEstimator, PowerBase.Infrastructure.Services.TableRowEstimator>();
+builder.Services.AddScoped<PowerBase.Application.Records.IQueryPlanGuard, PowerBase.Application.Records.QueryPlanGuard>();
+// Reports:CountCap (T-02.7): 0 / unset = the exact total on every page, as ever; above 0 = a page's total reads at most that many rows + 1.
+builder.Services.Configure<PowerBase.Application.Common.Configurations.ReportCountOptions>(builder.Configuration.GetSection(PowerBase.Application.Common.Configurations.ReportCountOptions.SectionName));
+builder.Services.AddScoped<PowerBase.Application.Reports.IReportWorkerFactory, PowerBase.Infrastructure.Services.ReportWorkerFactory>();
+// Automatic mode (Reports:Summary:ParallelWorkers = 0): how many workers may work now, from the database load and this process's CPU.
+builder.Services.AddSingleton<PowerBase.Application.Reports.ISummaryResourceMonitor, PowerBase.Infrastructure.Services.SummaryResourceMonitor>();
+// Optional L2 for the metadata cache (Azure Managed Redis, docs 23/34): MetadataCache:Redis:Host (Entra ID) or :ConnectionString. Off
+// when neither is set. SQL versions stay the authority; the environment name is in every key, so environments never share entries.
+PowerBase.Infrastructure.Services.MetadataRedisSetup.AddMetadataRedis(builder.Services, builder.Configuration, builder.Environment.EnvironmentName);
+// Report result cache (Summary / Chart answers, unencrypted apps, ≤ 60 s): ResultCache:Enabled, and only with Redis configured.
+builder.Services.AddSingleton(builder.Configuration.GetSection(PowerBase.Infrastructure.Services.ResultCacheOptions.SectionName)
+    .Get<PowerBase.Infrastructure.Services.ResultCacheOptions>() ?? new PowerBase.Infrastructure.Services.ResultCacheOptions());
+builder.Services.AddScoped<PowerBase.Application.Common.Interfaces.IReportResultCache, PowerBase.Infrastructure.Services.ReportResultCache>();
+// The same cache (same settings, same Redis, same process-wide state) answers the distinct-values and Reference-picker reads.
+builder.Services.AddScoped<PowerBase.Application.Common.Interfaces.IDataAnswerCache, PowerBase.Infrastructure.Services.ReportResultCache>();
+// ResultCache:Scope = Table: an answer depends only on the tables its SQL named, learned by listening to the SQL commands of a report run.
+if (builder.Configuration.GetSection(PowerBase.Infrastructure.Services.ResultCacheOptions.SectionName)
+        .Get<PowerBase.Infrastructure.Services.ResultCacheOptions>() is { Enabled: true } tableScopeOptions && tableScopeOptions.IsTableScope)
+    PowerBase.Infrastructure.Diagnostics.SqlReadTracker.Start();
+// Next-page prefetch of Table reports (ResultCache:Prefetch:Enabled / PagesAhead, off by default): reads the pages after the one just shown into
+// the report result cache in the background, as the same user, with the page size the user asked for. Does nothing without the result cache.
+builder.Services.AddSingleton(sp => sp.GetRequiredService<PowerBase.Infrastructure.Services.ResultCacheOptions>().Prefetch);
+builder.Services.AddScoped<PowerBase.Application.Common.Interfaces.IReportPagePrefetcher, PowerBase.API.Services.ReportPagePrefetcher>();
+// ARC-01: the shared versions (meta.CacheVersion) that carry every cache invalidation to every API instance.
+builder.Services.AddSingleton<PowerBase.Application.Common.Interfaces.ICacheVersionStore, PowerBase.Infrastructure.Services.SqlCacheVersionStore>();
 builder.Services.AddSingleton<PowerBase.Application.Common.Interfaces.IMetadataCache, PowerBase.Infrastructure.Services.MetadataCache>();
 builder.Services.AddSingleton<PowerBase.Application.Common.Interfaces.IRequestOriginRegistry, PowerBase.Infrastructure.Services.RequestOriginRegistry>();
 builder.Services.Configure<PowerBase.API.Middleware.ServerTimingOptions>(builder.Configuration.GetSection(PowerBase.API.Middleware.ServerTimingOptions.SectionName));
+// How long the web app reuses what it read about metadata (ClientCache__MetadataTtlSeconds; sent to it in the X-Client-Cache-Ttl header).
+builder.Services.Configure<PowerBase.API.Middleware.ClientCacheOptions>(builder.Configuration.GetSection(PowerBase.API.Middleware.ClientCacheOptions.SectionName));
 builder.Services.AddScoped<PowerBase.Infrastructure.Services.ServerTiming>();
 builder.Services.AddScoped<PowerBase.Application.Common.Interfaces.IServerTiming>(sp => sp.GetRequiredService<PowerBase.Infrastructure.Services.ServerTiming>());
 // JSON responses (report rows, field lists) compress to a fraction of their size; the SPA is on another origin, so this also matters over HTTPS.
@@ -277,6 +332,8 @@ else
 }
 builder.Services.AddSingleton<ITenantConnectionResolver, TenantConnectionResolver>();
 builder.Services.AddScoped<ITenantConnectionFactory, TenantConnectionFactory>();
+// Read-replica lag check for CreateReadOnlyAsync. Unused while ReadReplica:Enabled is off (the default): every read stays on the primary.
+builder.Services.AddSingleton<IReplicaLagMonitor, ReplicaLagMonitor>();
 builder.Services.AddScoped<ControlUnitOfWork>();
 builder.Services.AddScoped<IControlUnitOfWork>(sp => sp.GetRequiredService<ControlUnitOfWork>());
 builder.Services.AddScoped<TenantUnitOfWork>();
@@ -435,7 +492,8 @@ builder.Services.AddScoped<IImportSourceRefRepository, ImportSourceRefRepository
 builder.Services.AddScoped<IAppFieldImportNoteRepository, AppFieldImportNoteRepository>();
 builder.Services.AddScoped<IAppImportJobRepository, AppImportJobRepository>();
 builder.Services.AddScoped<IEmailTemplateRepository, EmailTemplateRepository>();
-builder.Services.AddSingleton<PowerBase.Application.Import.Jobs.AppImportJobQueue>();
+// Durable control-DB queue for background app imports (any instance runs any queued job; survives restarts).
+builder.Services.AddScoped<PowerBase.Application.Import.Jobs.IAppImportDispatchQueue, PowerBase.Infrastructure.Imports.AppImportDispatchQueue>();
 PowerBase.Application.Import.Jobs.ImportRuntime.ConfiguredCommandTimeoutSeconds =
     builder.Configuration.GetValue("Import:SqlCommandTimeoutSeconds", PowerBase.Application.Import.Jobs.ImportRuntime.DEFAULT_COMMAND_TIMEOUT_SECONDS);
 builder.Services.AddScoped<PowerBase.Application.Import.Jobs.AppImportJobService>();
@@ -464,7 +522,25 @@ builder.Services.AddScoped<IFieldVersionRepository, FieldVersionRepository>();
 builder.Services.AddScoped<IFieldTypeRepository, FieldTypeRepository>();
 builder.Services.AddScoped<IRecordRepository, RecordRepository>();
 builder.Services.AddScoped<ISearchOutbox, SearchOutboxRepository>();
+// Stored columns (c_{fid}) for Lookup/Summary/Formula: change capture only. Writes nothing until Compute:Enabled AND the tenant's
+// ComputeEnabled flag are both on; the work itself runs in PowerBase.ComputeWorker, never in the API.
+builder.Services.AddSingleton<PowerBase.Application.Common.Interfaces.IComputeSettings, PowerBase.Infrastructure.Compute.ComputeSettings>();
+builder.Services.AddScoped<PowerBase.Infrastructure.Compute.ComputeOutboxRepository>();
+// Runtime field cache P6: every recorded change also feeds the runtime cache (same transaction); stored columns behave as before.
+builder.Services.AddScoped<PowerBase.Application.Common.Interfaces.IComputeOutbox, PowerBase.Infrastructure.RuntimeCache.RuntimeCaptureComputeOutbox>();
+builder.Services.AddSingleton<PowerBase.Application.Common.Interfaces.IComputeQueuePublisher, PowerBase.Infrastructure.Compute.ServiceBusComputePublisher>();
+// Read side: which stored columns are Ready (a few seconds' cache, independent of the field metadata cache) and the 12B invalidation.
+builder.Services.AddScoped<PowerBase.Application.Compute.IMaterializedFieldState, PowerBase.Infrastructure.Compute.MaterializedFieldStateRepository>();
+// Runtime field cache (PLAN_Runtime_Field_Cache.md, P5): off unless RuntimeCache:Enabled.
+builder.Services.Configure<PowerBase.Application.RuntimeCache.RuntimeCacheOptions>(builder.Configuration.GetSection(PowerBase.Application.RuntimeCache.RuntimeCacheOptions.SectionName));
+builder.Services.AddScoped<PowerBase.Application.RuntimeCache.IRuntimeFieldCacheStore, PowerBase.Infrastructure.RuntimeCache.RuntimeFieldCacheStore>();
+builder.Services.AddSingleton<PowerBase.Application.RuntimeCache.RuntimeBuildLimiter>();   // one per process: bounds the builder's memory across jobs
+builder.Services.AddScoped<PowerBase.Application.RuntimeCache.RuntimeCacheBuilder>();
+builder.Services.AddSingleton<PowerBase.API.Workers.RuntimeCacheQueue>();
+builder.Services.AddSingleton<PowerBase.Application.RuntimeCache.IRuntimeCacheQueue>(sp => sp.GetRequiredService<PowerBase.API.Workers.RuntimeCacheQueue>());
 builder.Services.AddScoped<ISearchFieldJobs, SearchFieldJobRepository>();
+// Stored Lookup / Summary / Formula fields: Indexing -> Indexed once their field job is done (migrations 101 / 103).
+builder.Services.AddScoped<ISearchIndexStates, PowerBase.Infrastructure.Repositories.SearchIndexStateRepository>();
 
 // Import (Table-to-Table / file) — see PowerBase.Application/Imports
 builder.Services.AddScoped<PowerBase.Application.Imports.IImportDefinitionRepository, PowerBase.Infrastructure.Imports.ImportDefinitionRepository>();
@@ -522,6 +598,9 @@ builder.Services.AddScoped<PowerBase.Application.Search.Commands.BackfillSearchI
 builder.Services.AddScoped<PowerBase.Application.Search.Commands.SanitizeEncryptedData.SanitizeEncryptedDataCommandHandler>();
 builder.Services.AddScoped<PowerBase.Application.Common.Interfaces.IExemptFieldEncryptionCleanupService, PowerBase.Infrastructure.Services.ExemptFieldEncryptionCleanupService>();
 builder.Services.AddScoped<PowerBase.Application.Fields.Commands.CleanupExemptFieldEncryption.CleanupExemptFieldEncryptionCommandHandler>();
+builder.Services.AddScoped<PowerBase.Application.Common.Interfaces.IDatabaseDecryptionService, PowerBase.Infrastructure.Services.DatabaseDecryptionService>();
+builder.Services.AddSingleton<PowerBase.Application.Common.Interfaces.DecryptionJobTracker>();
+builder.Services.AddHostedService<PowerBase.API.Workers.DecryptDatabaseOnStartupWorker>();
 builder.Services.AddScoped<IPermissionRepository, PermissionRepository>();
 builder.Services.AddScoped<IUserPermissionRepository, UserPermissionRepository>();
 builder.Services.AddScoped<IFormRepository, FormRepository>();
@@ -624,6 +703,7 @@ builder.Services.AddScoped<PowerBase.Application.Import.Commands.UpdateAppFromPb
 builder.Services.AddScoped<PowerBase.Application.Import.Services.ImportSourceRefRecorder>();
 builder.Services.AddScoped<PowerBase.Application.Import.Commands.ImportAppFromPbl.ImportAppFromPblCommandHandler>();
 builder.Services.AddScoped<UpdateAppCommandHandler>();
+builder.Services.AddScoped<PowerBase.Application.Apps.Commands.ChangeAppTimeZone.ChangeAppTimeZoneCommandHandler>();
 builder.Services.AddScoped<ListAppUsersQueryHandler>();
 builder.Services.AddScoped<ListAppUsersForPickerQueryHandler>();
 builder.Services.AddScoped<AddAppUserCommandHandler>();
@@ -654,6 +734,8 @@ builder.Services.AddScoped<GetAppQueryHandler>();
 builder.Services.AddScoped<PowerBase.Application.Apps.Queries.GetAppStorageUsage.GetAppStorageUsageQueryHandler>();
 builder.Services.AddScoped<ListAppsQueryHandler>();
 builder.Services.AddScoped<PowerBase.Application.Apps.Queries.GetAppPermissions.GetAppPermissionsQueryHandler>();
+builder.Services.AddScoped<PowerBase.Application.Apps.Permissions.AppPermissionWarmUp>();
+builder.Services.AddScoped<PowerBase.Application.Common.Interfaces.IAppPermissionWarmer, PowerBase.Infrastructure.Services.BackgroundAppPermissionWarmer>();
 builder.Services.AddScoped<PowerBase.Application.Apps.Queries.GetMyAppRoles.GetMyAppRolesQueryHandler>();
 builder.Services.AddScoped<ListAppVariablesQueryHandler>();
 builder.Services.AddScoped<CreateAppVariableCommandHandler>();
@@ -676,6 +758,7 @@ builder.Services.AddScoped<DeleteFieldCommandHandler>();
 builder.Services.AddScoped<PowerBase.Application.Fields.Commands.BulkDeleteFields.BulkDeleteFieldsCommandHandler>();
 builder.Services.AddScoped<RestoreFieldVersionCommandHandler>();
 builder.Services.AddScoped<FieldSettingsGuard>();
+builder.Services.AddScoped<UniqueFormulaGuard>();
 builder.Services.AddScoped<FieldVersionService>();
 builder.Services.AddScoped<ListFieldsQueryHandler>();
 builder.Services.AddScoped<PowerBase.Application.Fields.Queries.ListFields.ListAllFieldsQueryHandler>();
@@ -723,7 +806,17 @@ builder.Services.AddScoped<PowerBase.Application.Relationships.RelationshipKeyCa
 builder.Services.AddScoped<PowerBase.Application.Relationships.IReferenceRelinkService, PowerBase.Application.Relationships.ReferenceRelinkService>();
 builder.Services.AddScoped<PowerBase.Application.Relationships.IReferenceRelinkQueue, PowerBase.Infrastructure.Repositories.ReferenceRelinkQueue>();
 builder.Services.AddHostedService<PowerBase.API.Workers.ReferenceRelinkWorker>();
+// RuntimeCache:Where: "Api" (default) builds in this process, as before; "Compute" only hands the jobs to the ComputeWorker (tenant migration 108),
+// which builds, shares the ranges between its replicas and keeps the cache in step, so users' requests never compete with a build.
+if (builder.Configuration.GetValue<string>("RuntimeCache:Where")?.Equals(PowerBase.Application.RuntimeCache.RuntimeCacheOptions.WhereCompute, StringComparison.OrdinalIgnoreCase) == true)
+    builder.Services.AddHostedService<PowerBase.API.Workers.RuntimeCacheJobForwarder>();
+else
+    builder.Services.AddHostedService<PowerBase.API.Workers.RuntimeCacheWorker>();
+// Gives memory the runtime kept after heavy work back to the container while it is high and no cache build runs (MemoryTrim section).
+builder.Services.Configure<PowerBase.API.Workers.MemoryTrimOptions>(builder.Configuration.GetSection(PowerBase.API.Workers.MemoryTrimOptions.SectionName));
+builder.Services.AddHostedService<PowerBase.API.Workers.MemoryTrimmer>();
 builder.Services.AddScoped<PowerBase.Application.Relationships.Queries.RelationshipQueriesHandler>();
+builder.Services.AddScoped<PowerBase.Application.Relationships.Queries.EmbeddedReportIdsFiller>();
 builder.Services.AddScoped<PowerBase.Application.Relationships.Queries.GetParentOptionsQueryHandler>();
 builder.Services.AddScoped<PowerBase.Application.Relationships.Queries.IsParentAllowedQueryHandler>();
 builder.Services.AddScoped<PowerBase.Application.Relationships.Queries.GetControllingFillQueryHandler>();
@@ -834,6 +927,10 @@ builder.Services.AddScoped<PowerBase.Application.Groups.Commands.ShareGroupWithA
 builder.Services.AddScoped<PowerBase.Application.Groups.Commands.UnshareGroupFromApp.UnshareGroupFromAppCommandHandler>();
 builder.Services.AddScoped<PowerBase.Application.Groups.Queries.GetSharedApps.GetSharedAppsQueryHandler>();
 
+// Records per page of a field job / table move (each page rewrites its records in full, so keep it small). See SearchWideMigration.PageSize.
+PowerBase.Application.Search.SearchWideMigration.ConfigurePageSize(
+    builder.Configuration.GetValue("Search:Indexer:PageSize", PowerBase.Application.Search.SearchWideMigration.DefaultPageSize));
+
 if (builder.Configuration.GetValue<bool>("Search:Indexer:Enabled", true))
 {
     builder.Services.AddHostedService<PowerBase.API.Workers.SearchIndexerWorker>();
@@ -843,10 +940,29 @@ if (builder.Configuration.GetValue<bool>("Search:Indexer:Enabled", true))
 // Makes sure no record change is lost on the way to the search index: re-publishes changes the indexer has not confirmed, and checks daily.
 builder.Services.AddSingleton<PowerBase.Infrastructure.Services.SearchPipelineState>();
 builder.Services.AddHostedService<PowerBase.API.Workers.SearchOutboxRelay>();
-builder.Services.AddHealthChecks().AddCheck<PowerBase.API.Services.SearchPipelineHealthCheck>("search-pipeline");
+builder.Services.AddHealthChecks()
+    .AddCheck<PowerBase.API.Services.SearchPipelineHealthCheck>("search-pipeline")
+    // Load balancer readiness (/health/ready): started + control database reachable. /health/live has no checks (process is up).
+    .AddCheck<PowerBase.API.Services.ReadinessHealthCheck>("ready", tags: ["ready"]);
 
 // Connected Tables: a standalone module (its own services, read-only write filter and workers).
 PowerBase.API.ConnectedTables.ConnectedTablesApiExtensions.AddConnectedTablesModule(builder.Services, builder.Configuration);
+
+// Startup warm-up: /health/ready answers Healthy only after it (pools, DI graph, JIT), so a new instance gets traffic warm.
+builder.Services.AddHostedService<PowerBase.API.Services.StartupWarmup>();
+
+// BackgroundWorkers:Enabled=false: this instance serves requests only — every background loop registered above (pipelines, imports,
+// search indexing, jobs, schedulers, connected tables) is left out. For a separate worker host or a request-only slot; all of them are
+// safe to run on several instances at once (SQL leases / locks), so the default stays true.
+if (!builder.Configuration.GetValue("BackgroundWorkers:Enabled", true))
+{
+    var background = builder.Services
+        .Where(d => d.ServiceType == typeof(Microsoft.Extensions.Hosting.IHostedService)
+                    && d.ImplementationType?.Namespace is { } ns && ns.StartsWith("PowerBase.", StringComparison.Ordinal)
+                    && d.ImplementationType != typeof(PowerBase.API.Services.StartupWarmup))
+        .ToList();
+    foreach (var d in background) builder.Services.Remove(d);
+}
 
 var app = builder.Build();
 
@@ -854,6 +970,7 @@ app.UseMiddleware<ExceptionHandlingMiddleware>();
 app.UseResponseCompression();
 app.UseCors("Frontend");
 app.UseMiddleware<PowerBase.API.Middleware.ServerTimingMiddleware>();
+app.UseMiddleware<PowerBase.API.Middleware.ClientCacheHeaderMiddleware>();
 
 if (app.Environment.IsDevelopment())
 {
@@ -881,14 +998,18 @@ app.UseStaticFiles(new StaticFileOptions
 // Quickbase REST (/v1/*): 415 for non-JSON bodies, 404 "Path not found" for unknown paths / methods. Other paths untouched.
 app.UseMiddleware<PowerBase.API.QuickbaseApi.Common.QbRestShellMiddleware>();
 app.UseMiddleware<QueryContextMiddleware>();
+app.UseMiddleware<PowerBase.API.Middleware.CacheVersionScopeMiddleware>();
 // Quickbase XML API (/db/*): copies a usertoken/ticket request parameter into the Authorization header. Other paths untouched.
 app.UseMiddleware<PowerBase.API.QuickbaseApi.Xml.QbXmlTokenMiddleware>();
 app.UseMiddleware<JwtMiddleware>();
 app.UseMiddleware<PowerBase.API.Middleware.RequestOriginMiddleware>();
+PowerBase.API.Middleware.TenantRateLimiting.UseTenantRateLimiting(app);   // after JwtMiddleware: the tenant is known
 app.UseMiddleware<PowerBase.API.Middleware.AppLogMiddleware>();
 app.MapControllers();
 // Liveness of the search pipeline (workers, outbox backlog, search service): counts and times only, no record data. Point an uptime probe
 // or Azure Monitor availability test at it.
+app.MapHealthChecks("/health/live", new Microsoft.AspNetCore.Diagnostics.HealthChecks.HealthCheckOptions { Predicate = _ => false });
+app.MapHealthChecks("/health/ready", new Microsoft.AspNetCore.Diagnostics.HealthChecks.HealthCheckOptions { Predicate = check => check.Tags.Contains("ready") });
 app.MapHealthChecks("/health/search", new Microsoft.AspNetCore.Diagnostics.HealthChecks.HealthCheckOptions
 {
     Predicate = check => check.Name == "search-pipeline",

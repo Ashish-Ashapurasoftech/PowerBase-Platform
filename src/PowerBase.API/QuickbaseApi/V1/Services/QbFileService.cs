@@ -90,7 +90,7 @@ public sealed class QbFileService
             throw forDelete ? new QbApiException(404, "Item not found", "Record not found.")
                 : new QbApiException(404, "No such record", "The specified Row does not exist.");
         // The record read applies the role's view scope and hidden fields: a file the caller cannot see is not there.
-        var record = await _get.HandleAsync(new GetRecordQuery(tablePublicId, publicId), ct);
+        var record = await _get.HandleAsync(new GetRecordQuery(tablePublicId, publicId, new[] { (long)fid }), ct);
         if (!record.Fields.ContainsKey(fid.ToString())) throw QbApiException.AccessDenied($"You do not have permission to view field {fid}.");
         var stored = await _records.GetByPublicIdAsync(table, fields, publicId, ct: ct);
         stored.TryGetValue(Domain.Constants.PhysicalNaming.GetPhysicalColumnName(field), out var value);

@@ -26,8 +26,10 @@ public sealed record ReferenceFilterClause(
 /// <summary>What a dropdown filter needs to judge User conditions as a report does (<see cref="Reports.Queries.RunReport.RunReportQueryHandler.ResolveUserFieldValuesAsync"/>):
 /// a picked user (its userPublicId, as the filter builder saves it and the form's user picker sends it) becomes the numeric
 /// id a user column stores, and a typed name or email ("contains emily") becomes the ids of the app's matching users.</summary>
+/// <param name="TimeZone">The app's time zone, which says what "today" is for a relative date in the filter (UTC when not given).</param>
 public sealed record ReferenceFilterUsers(
-    IUserRepository UserRepo, IAppUserRepository? AppUserRepo = null, string? CurrentUserEmail = null, string? CurrentUserName = null);
+    IUserRepository UserRepo, IAppUserRepository? AppUserRepo = null, string? CurrentUserEmail = null, string? CurrentUserName = null,
+    TimeZoneInfo? TimeZone = null);
 
 /// <summary>Builds <see cref="ReferenceFilterClause"/>s from a Reference field's
 /// <see cref="ReferenceSettings.FilterConditions"/> and the current values of the form's other
@@ -352,7 +354,8 @@ public static class ReferenceFilterResolver
             var treeFields = keys?.TreeFields ?? parentFields;
             // Relative dates ("today", "30 days ago", "during the current year") become real dates, as a report run does:
             // the SQL filter only reads literal dates (the in-memory one for encrypted fields resolves them itself).
-            resolved = Reports.Queries.RunReport.RunReportQueryHandler.ResolveDateValueModeConditions(resolved) ?? resolved;
+            resolved = Reports.Queries.RunReport.RunReportQueryHandler.ResolveDateValueModeConditions(
+                resolved, users?.TimeZone, treeFields.Where(f => f.Fid.HasValue).GroupBy(f => (long)f.Fid!.Value).ToDictionary(g => g.Key, g => g.First())) ?? resolved;
             if (users is not null && resolved.Nodes.Count > 0)
                 resolved = await ResolveUsersAsync(resolved, treeFields, settings, currentUserId, users, tableRepo, ct);
             if (resolved.Nodes.Count > 0)

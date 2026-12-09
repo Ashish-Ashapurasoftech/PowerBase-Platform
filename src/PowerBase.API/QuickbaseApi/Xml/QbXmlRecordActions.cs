@@ -89,7 +89,7 @@ public sealed class QbXmlRecordActions
     {
         // Cached per request: API_ImportFromCSV asks once per row.
         if (!_zones.TryGetValue(table.AppId, out var zone))
-            _zones[table.AppId] = zone = QbTimeZone.OfApp((await _apps.GetByIdAsync(table.AppId, ct)).Formatting);
+            _zones[table.AppId] = zone = QbTimeZone.ForApp(await _apps.GetByIdAsync(table.AppId, ct));
         return zone;
     }
 
@@ -152,7 +152,7 @@ public sealed class QbXmlRecordActions
             // Range text "a - b" / "a to b" (or JSON {"start","end"}); XML dates may use MM-DD-YYYY.
             var trimmed = text.Trim();
             using var doc = JsonDocument.Parse(trimmed.StartsWith('{') ? trimmed : JsonSerializer.Serialize(trimmed));
-            try { return QbRecordService.RangeValue(doc.RootElement, field); }
+            try { return QbRecordService.RangeValue(doc.RootElement, field, zone); }
             catch (QbApiException e) { throw new QbXmlException(QbXmlErrors.INVALID_INPUT, "Invalid input", e.Description); }
         }
         switch (type)
@@ -267,7 +267,8 @@ public sealed class QbXmlRecordActions
             if (qbType.Mode is "formula" or "summary" || qbType.FieldType == "dblink" || field.TypeCode.StartsWith("Formula", StringComparison.Ordinal))
                 throw new QbXmlException(QbXmlErrors.CANNOT_CHANGE_FIELD, "You cannot change the value of this field",
                     $"The field named \"{label}\" with field id {fid} cannot be modified");
-            if (!string.IsNullOrEmpty(xf.FileName)) { files.Add((field, xf)); continue; }
+            // Live realm: filename on a non-file field is ignored and the text is saved as the field's value.
+            if (!string.IsNullOrEmpty(xf.FileName) && IsFileField(field)) { files.Add((field, xf)); continue; }
             // Live realm: a rating takes only its choices 1-5 (and blank); text longer than the field's maximum is refused.
             if (qbType.FieldType == "rating" && xf.Value.Trim().Length > 0
                 && !(decimal.TryParse(xf.Value.Trim(), NumberStyles.Any, CultureInfo.InvariantCulture, out var stars) && stars is >= 0 and <= 5 && stars == decimal.Truncate(stars)))
@@ -369,7 +370,12 @@ public sealed class QbXmlRecordActions
             if (!await _qbRecords.FieldUnchangedAsync(t.Table, rid, t.Fields.FirstOrDefault(f => f.Fid == fid), fid, value, current, ct)) changed++;
         // Nothing actually changes → no write, so the record's update_id stays the same (as in Quickbase).
         if (changed > 0) await _update.HandleAsync(new UpdateRecordCommand(t.PublicId, publicId, values), ct);
-        if (files.Count > 0) { await SaveFilesAsync(t, publicId, files, ct); changed += files.Count; }
+        // Live realm 2026-12-08: the first file put into an empty attachment field counts as 2 changes, later versions as 1.
+        if (files.Count > 0)
+        {
+            foreach (var (field, _) in files) changed += FileFieldEmpty(current, field) ? 2 : 1;
+            await SaveFilesAsync(t, publicId, files, ct);
+        }
         var (updateId, _) = await UpdateIdAsync(t.PublicId, publicId, ct);
         return new QbXmlResponse(req.Action).Add("rid", rid).Add("num_fields_changed", changed).Add("update_id", updateId);
     }
@@ -506,14 +512,52 @@ public sealed class QbXmlRecordActions
     private string Origin() => _http.HttpContext?.Request is { } r ? $"{r.Scheme}://{r.Host}" : "";
 
     /// <summary>Checks every file element (File field, valid base64) without storing anything.</summary>
+    private static bool IsFileField(AppField field) => field.TypeCode.Equals("File", StringComparison.OrdinalIgnoreCase);
+
+    private static bool FileFieldEmpty(Application.Records.RecordResult current, AppField field)
+    {
+        var key = (field.Fid ?? field.Id).ToString(CultureInfo.InvariantCulture);
+        if (!current.Fields.TryGetValue(key, out var v) || v is null) return true;
+        var text = v is JsonElement je ? (je.ValueKind is JsonValueKind.Null or JsonValueKind.Undefined ? "" : je.ToString()) : v.ToString();
+        return string.IsNullOrWhiteSpace(text) || text.Trim() is "{}" or "[]" or "null";
+    }
+
+    /// <summary>
+    /// Quickbase never refuses file content: valid base64 decodes normally; otherwise each 4-character group is decoded
+    /// with an invalid character read as all ones (-1) (also a lone last character's missing partner), a partial group giving at least one byte
+    /// ("!!notbase64!!" is stored as the bytes of "//notbase67//w==", live realm 2026-12-08). Whitespace is skipped,
+    /// '=' ends the data.
+    /// </summary>
+    public static byte[] DecodeBase64Lenient(string? text)
+    {
+        var s = (text ?? "").Trim();
+        try { return Convert.FromBase64String(s); }
+        catch (FormatException) { }
+        static int Val(char c) => c switch
+        {
+            >= 'A' and <= 'Z' => c - 'A', >= 'a' and <= 'z' => c - 'a' + 26, >= '0' and <= '9' => c - '0' + 52,
+            '+' => 62, '/' => 63, _ => -1,
+        };
+        var chars = new List<char>();
+        foreach (var c in s) { if (c == '=') break; if (!char.IsWhiteSpace(c)) chars.Add(c); }
+        var output = new List<byte>();
+        for (var i = 0; i < chars.Count; i += 4)
+        {
+            var n = Math.Min(4, chars.Count - i);
+            int c0 = Val(chars[i]), c1 = n > 1 ? Val(chars[i + 1]) : -1, c2 = n > 2 ? Val(chars[i + 2]) : 0, c3 = n > 3 ? Val(chars[i + 3]) : 0;
+            output.Add(unchecked((byte)((c0 << 2) | (c1 >> 4))));
+            if (n > 2) output.Add(unchecked((byte)((c1 << 4) | (c2 >> 2))));
+            if (n > 3) output.Add(unchecked((byte)((c2 << 6) | c3)));
+        }
+        return output.ToArray();
+    }
+
     private static void ValidateFiles(IReadOnlyList<(AppField Field, QbXmlField Xml)> files)
     {
         foreach (var (field, xml) in files)
         {
-            if (!field.TypeCode.Equals("File", StringComparison.OrdinalIgnoreCase))
+            if (!IsFileField(field))
                 throw new QbXmlException(QbXmlErrors.INVALID_INPUT, "Invalid input", $"Field {field.Fid} is not a file attachment field");
-            try { _ = Convert.FromBase64String(xml.Value.Trim()); }
-            catch (FormatException) { throw new QbXmlException(QbXmlErrors.INVALID_INPUT, "Invalid input", $"Field {field.Fid} content is not valid base64"); }
         }
     }
 
@@ -527,9 +571,7 @@ public sealed class QbXmlRecordActions
         {
             if (!field.TypeCode.Equals("File", StringComparison.OrdinalIgnoreCase))
                 throw new QbXmlException(QbXmlErrors.INVALID_INPUT, "Invalid input", $"Field {field.Fid} is not a file attachment field");
-            byte[] bytes;
-            try { bytes = Convert.FromBase64String(xml.Value.Trim()); }
-            catch (FormatException) { throw new QbXmlException(QbXmlErrors.INVALID_INPUT, "Invalid input", $"Field {field.Fid} content is not valid base64"); }
+            var bytes = DecodeBase64Lenient(xml.Value);
             var name = Path.GetFileName(xml.FileName!);
             await using var stream = new MemoryStream(bytes);
             var file = await _storage.SaveAsync(stream, name, ContentType(name), ct);

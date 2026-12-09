@@ -1,5 +1,6 @@
 using PowerBase.Application.Common.Interfaces;
 using PowerBase.Application.Common.Models;
+using PowerBase.Application.Formulas;
 using PowerBase.Application.Relationships;
 using PowerBase.Domain.Constants;
 using PowerBase.Domain.Enums;
@@ -108,8 +109,11 @@ public class MassUpdateRecordsCommandHandler
         // Reference fields must point at an existing parent record; a value submitted as a
         // human key is resolved to the parent row Id before any constraint check or persist.
         var effectiveValues = new Dictionary<long, object?>(command.FieldValues);
+        // The app's zone: a reference filter that reads "today" or a Date & Time asks about the app's day.
+        var app = await _appRepo.GetByIdAsync(table.AppId, ct);
+        var appZone = PowerBase.Domain.ValueObjects.AppTimeZone.ResolveOrUtc(app.TimeZoneId);
         var refOverrides = await ReferenceWriteValidator.ValidateAsync(fields, effectiveValues, _tableRepo, _fieldRepo, _recordRepo, _relRepo, ct,
-            users: new ReferenceFilterUsers(_userRepo, _appUserRepo));
+            users: new ReferenceFilterUsers(_userRepo, _appUserRepo, TimeZone: appZone));
         foreach (var kvp in refOverrides)
             effectiveValues[kvp.Key] = kvp.Value;
 
@@ -135,8 +139,8 @@ public class MassUpdateRecordsCommandHandler
 
         // The app's configured Date Formatting doesn't vary per record — fetched once here rather
         // than inside the per-record loop below.
-        var app = await _appRepo.GetByIdAsync(table.AppId, ct);
         var dateFormat = AppFormattingSettings.GetDateFormatString(app.Formatting);
+        var formulaDateFormat = FormulaDateFormat.ForApp(app.Formatting);
 
         foreach (var recordId in command.RecordPublicIds)
         {
@@ -174,7 +178,8 @@ public class MassUpdateRecordsCommandHandler
         foreach (var recordId in foundIds)
         {
             var recordViolations = await RecordConstraintValidator.CollectViolationsAsync(
-                table, fields, effectiveValues, _recordRepo, isCreate: false, excludeRecordId: idMap[recordId], ct, recordId, appDateFormat: dateFormat);
+                table, fields, effectiveValues, _recordRepo, isCreate: false, excludeRecordId: idMap[recordId], ct, recordId, appDateFormat: dateFormat,
+                showDuplicateRecordId: true);
             violations.AddRange(recordViolations.Where(v => !(v.ConstraintType == "Unique" && inRequestDuplicateFids.Contains(v.FieldId))));
         }
 
@@ -247,12 +252,13 @@ public class MassUpdateRecordsCommandHandler
                 ));
 
                 var recordViolations = await RecordConstraintValidator.CollectViolationsAsync(
-                    table, fields, effectiveValues, _recordRepo, isCreate: false, excludeRecordId: idMap[recordPublicId], ct, recordPublicId, appDateFormat: dateFormat);
+                    table, fields, effectiveValues, _recordRepo, isCreate: false, excludeRecordId: idMap[recordPublicId], ct, recordPublicId, appDateFormat: dateFormat,
+                    showDuplicateRecordId: true);
                 violations.AddRange(recordViolations.Where(v => !(v.ConstraintType == "Unique" && inRequestDuplicateFids.Contains(v.FieldId))));
 
                 var formRuleViolations = await FormRuleServerValidator.CollectViolationsAsync(
                     table, fields, effectiveValues, oldValuesByFid, _queryContext.UserId,
-                    _formRuleRepo, _formRepo, _tableRepo, _fieldRepo, _recordRepo, _userRepo, _appUserRepo, _engine, ct, recordPublicId);
+                    _formRuleRepo, _formRepo, _tableRepo, _fieldRepo, _recordRepo, _userRepo, _appUserRepo, _engine, ct, recordPublicId, timeZone: appZone, dateFormat: formulaDateFormat);
                 violations.AddRange(formRuleViolations);
             }
             catch (NotFoundException)
@@ -305,7 +311,7 @@ public class MassUpdateRecordsCommandHandler
         // so each record's parent is worked out again from its own values, now that the write has committed.
         await PowerBase.Application.Relationships.CalculatedReferenceResolver.RecalculateRecordsAsync(
             table, fields, idMap.Values.ToList(), effectiveValues.Keys.ToList(), _tableRepo, _fieldRepo, _recordRepo, _relRepo,
-            _engine, _messagePublisher, _queryContext, ct, users: new ReferenceFilterUsers(_userRepo, _appUserRepo));
+            _engine, _messagePublisher, _queryContext, ct, users: new ReferenceFilterUsers(_userRepo, _appUserRepo, TimeZone: appZone), dateFormat: formulaDateFormat);
         return affected;
     }
 }

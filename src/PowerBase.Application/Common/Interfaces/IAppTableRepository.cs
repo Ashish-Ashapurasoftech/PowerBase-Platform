@@ -12,7 +12,11 @@ public interface IAppTableRepository
     /// with no table). Used by the pipeline-only import to find the app / table a Quickbase id of the file was imported as.</summary>
     Task<IReadOnlyList<(long AppId, string? QbAppId, long? TableId, string? QbTableId)>> ListQuickbaseIdsAsync(IReadOnlyCollection<long> appIds, CancellationToken ct = default)
         => Task.FromResult<IReadOnlyList<(long, string?, long?, string?)>>([]);
+    /// <summary>From the metadata cache (like <see cref="GetByIdAsync"/>): RecordCount may lag behind; use
+    /// <see cref="GetRecordCountAsync"/> where the count is shown.</summary>
     Task<AppTable> GetByPublicIdAsync(Guid publicId, CancellationToken ct = default);
+    /// <summary>The table's current record counter, read from the database (never cached).</summary>
+    Task<int> GetRecordCountAsync(long id, CancellationToken ct = default);
     Task<long> GetAppIdByPublicIdAsync(Guid tablePublicId, CancellationToken ct = default);
     Task<IReadOnlyList<AppTable>> ListByAppAsync(long appId, CancellationToken ct = default);
     /// <summary>Slim, paged, searchable, sortable listing for the tables list UI — excludes Fields.
@@ -20,6 +24,12 @@ public interface IAppTableRepository
     /// when null, all tables are returned (full listing use case).</summary>
     Task<IReadOnlyList<AppTableListItemDto>> ListByAppPagedAsync(long appId, int page, int pageSize, string? search, string sortBy, bool sortDesc, bool? isShowInBar = null, CancellationToken ct = default);
     Task<int> CountByAppAsync(long appId, string? search, bool? isShowInBar = null, CancellationToken ct = default);
+    /// <summary>Every table of the app as the "manage tables" listing shows it, without record and field counts. From the metadata cache
+    /// (Tables group, dropped by every table write): shared between requests, so never change the rows.</summary>
+    Task<IReadOnlyList<AppTableListRow>> ListRowsByAppAsync(long appId, CancellationToken ct = default);
+    /// <summary>Record counter of every table of the app (table Id → count), in one small query. The counters move on every record write
+    /// and drop nothing, so this is NOT held by the metadata cache: one instance reuses what it read for at most 5 seconds.</summary>
+    Task<IReadOnlyDictionary<long, int>> GetRecordCountsByAppAsync(long appId, CancellationToken ct = default);
     /// <summary>Slim, unpaginated listing for nav surfaces (sidebar, top nav, table switcher) — every
     /// table in the app, no search/sort/paging. Callers filter (isShowInBar) and search client-side.</summary>
     Task<IReadOnlyList<AppTableNavItemDto>> ListNavByAppAsync(long appId, CancellationToken ct = default);

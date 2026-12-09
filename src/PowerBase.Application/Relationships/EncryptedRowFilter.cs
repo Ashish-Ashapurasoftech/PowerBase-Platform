@@ -43,9 +43,11 @@ public static class EncryptedRowFilter
     /// Summary fields have no column, so a condition on one is judged against what the record read would show.</param>
     public static IReadOnlyList<long> MatchingIds(
         IReadOnlyList<IReadOnlyDictionary<string, object?>> rows, IReadOnlyList<AppField> fields, FilterGroup tree,
-        IReadOnlyList<IReadOnlyDictionary<long, object?>>? computed = null)
+        IReadOnlyList<IReadOnlyDictionary<long, object?>>? computed = null, TimeZoneInfo? zone = null)
     {
-        var resolved = RunReportQueryHandler.ResolveDateValueModeConditions(tree) ?? tree;
+        // "Today" and a whole-day condition on a Date & Time field are the app's (UTC when no zone is given), as in a report run.
+        var byFid = fields.Where(f => f.Fid.HasValue).GroupBy(f => (long)f.Fid!.Value).ToDictionary(g => g.Key, g => g.First());
+        var resolved = RunReportQueryHandler.ResolveDateValueModeConditions(tree, zone, byFid) ?? tree;
 
         // Read as the SQL filter reads it: one part of an Address ("City") as its own text value instead of the whole address,
         // and "ends with" (the in-memory evaluator has no case for it) as the wildcard match it equals, on the value as one

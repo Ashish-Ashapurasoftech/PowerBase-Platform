@@ -13,13 +13,14 @@ namespace PowerBase.Application.Fields.Commands.SetKey;
 /// report show for records of this table. It does <b>not</b> change how relationships store their
 /// link: a child's Reference column always holds the parent's internal row Id, which never
 /// changes, so switching the key field can never break an existing reference. Eligible key
-/// fields are stored scalar types (Text/Number/Currency/Percent/Rating/Date); the field is forced
+/// fields are stored scalar types (Text/Number/Currency/Percent/Rating/Date) plus User (Quickbase allows a
+/// table keyed on a person, e.g. User Settings); the field is forced
 /// unique + always-populated to match Record ID#.
 /// </summary>
 public class SetKeyCommandHandler
 {
     private static readonly HashSet<string> EligibleScalarTypes =
-        ["Text", "Number", "Currency", "Percent", "Rating", "Date"];
+        ["Text", "Number", "Currency", "Percent", "Rating", "Date", "User"];
     private const int RecordIdFid = 3;
 
     private readonly IAppTableRepository _tableRepo;
@@ -85,6 +86,10 @@ public class SetKeyCommandHandler
         {
             throw new ValidationException(new Dictionary<string, string[]> { ["fieldFid"] = ["This field is already the key."] });
         }
+
+        // A unique formula on a child that reads this table's key through a Reference would change all at once (UniqueFormulaKeyGuard).
+        await Fields.Common.UniqueFormulaKeyGuard.EnsureKeyChangeAllowedAsync(
+            (await _relRepo.ListByParentTableAsync(table.Id, ct)).Where(r => r.DisplayKeyFieldId is null), _fieldRepo, "fieldFid", ct);
 
         // A key field must be guaranteed unique + always populated (Record ID# already is both).
         if (newKeyField is not null)

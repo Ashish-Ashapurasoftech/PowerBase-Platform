@@ -6,7 +6,9 @@ using PowerBase.Application.Formulas;
 using PowerBase.Application.Records;
 using PowerBase.Application.Reports;
 using RunReport = PowerBase.Application.Reports.Queries.RunReport;
+using PowerBase.Application.Common.Formatting;
 using PowerBase.Domain.Entities;
+using PowerBase.Domain.ValueObjects;
 
 namespace PowerBase.Application.Reports.Queries.ExportReport;
 
@@ -22,6 +24,17 @@ public class ExportReportQueryHandler
     private readonly Relationships.IRelationalProjector _relationalProjector;
     private readonly IAzureSearchService _searchService;
     private readonly IQueryContext _queryContext;
+    private readonly Compute.IMaterializedFieldState? _materialized;
+    private readonly IReportWorkerFactory? _summaryWorkers;
+    private readonly ISummaryResourceMonitor? _summaryMonitor;
+    private readonly Common.Configurations.ReportSummaryOptions? _summaryOptions;
+    private readonly Microsoft.Extensions.Logging.ILogger<ExportReportQueryHandler>? _logger;
+    private readonly IQueryPlanGuard? _queryGuard;
+    private readonly IAppRepository? _appRepo;
+    private readonly IAppUserRepository? _appUserRepo;
+
+    /// <summary>Rows per page when the whole export is plain SQL (no calculated filter or sort left): paged, never capped.</summary>
+    public const int SqlExportPageSize = 5000;
 
     public ExportReportQueryHandler(
         IReportRepository reportRepo,
@@ -33,8 +46,24 @@ public class ExportReportQueryHandler
         IFormulaProjector formulaProjector,
         Relationships.IRelationalProjector relationalProjector,
         IAzureSearchService searchService,
-        IQueryContext queryContext)
+        IQueryContext queryContext,
+        Compute.IMaterializedFieldState? materialized = null,
+        IReportWorkerFactory? summaryWorkers = null,
+        Microsoft.Extensions.Options.IOptions<Common.Configurations.ReportSummaryOptions>? summaryOptions = null,
+        ISummaryResourceMonitor? summaryMonitor = null,
+        Microsoft.Extensions.Logging.ILogger<ExportReportQueryHandler>? logger = null,
+        IQueryPlanGuard? queryGuard = null,
+        IAppRepository? appRepo = null,
+        IAppUserRepository? appUserRepo = null)
     {
+        _appUserRepo = appUserRepo;
+        _appRepo = appRepo;
+        _queryGuard = queryGuard;
+        _summaryWorkers = summaryWorkers;
+        _summaryOptions = summaryOptions?.Value;
+        _summaryMonitor = summaryMonitor;
+        _logger = logger;
+        _materialized = materialized;
         _reportRepo = reportRepo;
         _tableRepo = tableRepo;
         _fieldRepo = fieldRepo;
@@ -49,6 +78,9 @@ public class ExportReportQueryHandler
 
     public async Task<ExportResult> HandleAsync(ExportReportQuery query, CancellationToken ct = default)
     {
+        // An export reads every matching record: the heaviest read there is, and a second of delay does not matter. It may use the read
+        // replica (when it is on and fresh enough); metadata, access checks and everything else here still read the primary.
+        using var replicaScope = Common.ReadReplicaScope.Begin(Common.ReadReplicaLane.Interactive);
         var report = await _reportRepo.GetByPublicIdAsync(query.ReportPublicId, ct);
         var table = await _tableRepo.GetByIdAsync(report.AppTableId, ct);
         var allFields = await _fieldRepo.ListByTableAsync(table.Id, ct);
@@ -69,7 +101,8 @@ public class ExportReportQueryHandler
             access = ReportFormulaFields.WithVisible(access, reportFormulaFields);
         }
 
-        var filterTree = definition.FilterTree;
+        // A saved empty group (left behind after removing the last Static Filter) is "no filter", same as null.
+        var filterTree = FilterGroup.NullIfEmpty(definition.FilterTree);
         if (filterTree == null && definition.Filters.Count > 0)
         {
             filterTree = new FilterGroup
@@ -80,6 +113,20 @@ public class ExportReportQueryHandler
                     Condition = new FilterCondition { FieldId = f.FieldId, Operator = f.Operator, Value = f.Value }
                 }).ToList()
             };
+        }
+
+        // The same resolution a report run applies to the saved tree (RunReportQueryHandler.BuildFilterTreeAsync), so the file holds
+        // exactly the rows the report shows: "is the current user" and picked User values become the stored user ids, and relative dates
+        // ("today", "past 7 days", "during this month") become real dates / instants in the app's time zone, freshly now.
+        if (filterTree != null)
+        {
+            var fieldsByFid = allFields.Where(f => f.Fid.HasValue).GroupBy(f => (long)f.Fid!.Value).ToDictionary(g => g.Key, g => g.First());
+            filterTree = await RunReport.RunReportQueryHandler.ResolveUserFieldValuesAsync(filterTree, fieldsByFid, _queryContext.UserId,
+                new Dictionary<Guid, long>(), _userRepo, ct, _appUserRepo, table.AppId, _queryContext.UserEmail, _queryContext.UserName);
+            var appZone = _appRepo is null
+                ? TimeZoneInfo.Utc
+                : AppTimeZone.ResolveOrUtc((await _appRepo.GetByIdAsync(table.AppId, ct)).TimeZoneId);
+            filterTree = RunReport.RunReportQueryHandler.ResolveDateValueModeConditions(filterTree, appZone, fieldsByFid);
         }
 
         // Caller's extra "fieldId:value" filters (e.g. an embedded child grid's parent scope),
@@ -164,29 +211,84 @@ public class ExportReportQueryHandler
             .Select(f => (long)f.Fid!.Value)
             .ToHashSet();
 
+        // A Ready stored Lookup / Summary (c_{fid}) is ordered and filtered in SQL like a stored field (design 7).
+        var ready = _materialized is null ? new HashSet<long>() : await _materialized.ReadyFieldIdsAsync(ct);
+        formulaFids.ExceptWith(Compute.MaterializedReadFields.ReadyFids(allFields, ready));
+        // A Number formula SQL computes exactly is filtered and sorted in SQL through its expression too (as in RunReport). The
+        // translation reads only Number / Currency / Percent / Rating columns, which are never encrypted, so the app's encryption
+        // flag does not change what translates.
+        var sqlFormulas = SqlFormulaFields.Build(allFields, isAppEncrypted: false, ready);
+        formulaFids.ExceptWith(SqlFormulaFields.Fids(sqlFormulas));
+        var sqlFields = SqlFormulaFields.Substitute(Compute.MaterializedReadFields.Substitute(allFields, ready), sqlFormulas);
+
         var (physicalFilterTree, formulaConditions) = FormulaFilterSorter.SplitFilterTree(filterTree, formulaFids);
         var hasFormulaSorts = sortFields.Any(s => formulaFids.Contains(s.FieldId));
         IReadOnlyList<SortSpec> sqlSorts = hasFormulaSorts ? [] : sortFields;
 
-        // Every matching record — no row cap, so the export is never silently cut short.
-        var rows = await _recordRepo.ListAllMatchingAsync(table, allFields, physicalFilterTree, sqlSorts,
-            restrictToCreatedBy: access.RestrictToCreatedBy, ct: ct);
-        var relational = Relationships.ReferenceOriginalFallback.Apply(allFields, rows,
-            await _relationalProjector.ProjectAsync(table, allFields, rows, ct));
-        var computed = _formulaProjector.Project(allFields, rows, relational, table);
-        var pairs = rows.Zip(computed, (r, c) => (Row: r, Computed: c)).ToList();
+        // The file holds the selected columns only, so every record read needs just those, what the filter and sort read, and what their
+        // formulas read in turn — not every column, lookup, summary and formula of the table (the queries of 250 lookups per page the
+        // file never shows are then not run at all). A report with no columns set shows every reportable field and narrows nothing.
+        // Null when a formula's reads can't be listed up front: every field is read and worked out, as before.
+        var sortIds = sortFields.Select(s => s.FieldId).ToHashSet();
+        var exportUsed = ReportFieldPruning.UsedFids(allFields,
+            selectedFields.Concat(allFields.Where(f => f.Fid.HasValue && (sortIds.Contains(f.Fid.Value) || sortIds.Contains(f.Id)))),
+            null, [], filterTree, _formulaProjector);
+        var readFields = exportUsed is null
+            ? sqlFields
+            : SqlFormulaFields.Substitute(Compute.MaterializedReadFields.Substitute(ReportFieldPruning.FieldsToRead(allFields, exportUsed), ready), sqlFormulas);
+        var projectFields = ReportFieldPruning.FieldsToProject(allFields, exportUsed);
+        var formulaFields = ReportFieldPruning.FieldsForFormulas(allFields, exportUsed);
 
-        if (formulaConditions != null)
-            pairs = FormulaFilterSorter.ApplyFormulaFilters(pairs, formulaConditions, allFields);
-        if (hasFormulaSorts)
-            pairs = FormulaFilterSorter.ApplySort(pairs, sortFields, allFields);
+        List<(IReadOnlyDictionary<string, object?> Row, IReadOnlyDictionary<long, object?> Computed)> pairs;
+        if (formulaConditions == null && !hasFormulaSorts)
+        {
+            // Everything is plain SQL: page through every match in the report's order — no 50,000 cap. Record ID# breaks ties so a
+            // page boundary never repeats or skips a row; each page is projected on its own.
+            pairs = [];
+            var pagedSorts = WithIdTiebreak(sqlSorts);
+            var pagedFields = WithRecordIdField(readFields);
+            for (var page = 1; ; page++)
+            {
+                var rows = await _recordRepo.ListAsync(table, pagedFields, page, SqlExportPageSize, physicalFilterTree, pagedSorts,
+                    restrictToCreatedBy: access.RestrictToCreatedBy, ct: ct);
+                if (rows.Count == 0) break;
+                var relational = Relationships.ReferenceOriginalFallback.Apply(allFields, rows,
+                    await _relationalProjector.ProjectAsync(table, projectFields, rows, ct));
+                var computedPage = _formulaProjector.Project(formulaFields, rows, relational, table);
+                pairs.AddRange(rows.Zip(computedPage, (r, c) => (Row: r, Computed: c)));
+                if (rows.Count < SqlExportPageSize) break;
+            }
+        }
+        else
+        {
+            // A calculated filter or sort SQL can't evaluate: every physically matching row is streamed in Id batches, projected
+            // and filtered batch by batch (no row limit — the file holds every match), then put in the report's order.
+            pairs = [];
+            // About to stream every match of the table: the guard says whether it is too big for an interactive request.
+            if (_queryGuard is not null) await _queryGuard.EnsureMayStreamAsync(table, QueryGuardEntry.Export, ct: ct);
+            await foreach (var matches in MatchStream.MatchesAsync(_recordRepo, _relationalProjector, _formulaProjector, table, allFields,
+                               readFields, projectFields, formulaFields, physicalFilterTree, formulaConditions, access.RestrictToCreatedBy, ct))
+                pairs.AddRange(matches);
+            if (sortFields.Count > 0)
+                pairs = FormulaFilterSorter.ApplySort(pairs, sortFields, allFields);
+        }
 
         var userNames = await RunReport.RunReportQueryHandler.ResolveUserNamesAsync(pairs.Select(p => p.Row), allFields, _userRepo, ct, pairs.Select(p => p.Computed));
         var items = pairs.Select(p => RecordResult.FromRow(p.Row, selectedFields, userNames, p.Computed)).ToList();
 
-        var columns = selectedFields.Select(f => new ColumnInfo((f.Fid ?? f.Id).ToString(), string.IsNullOrWhiteSpace(f.Label) ? f.Name : f.Label, f.TypeCode)).ToList();
-        return BuildExport(columns, items.Select(r => r.Fields).ToList(), safeName, format);
+        var columns = selectedFields.Select(f => new ColumnInfo((f.Fid ?? f.Id).ToString(), string.IsNullOrWhiteSpace(f.Label) ? f.Name : f.Label, f.TypeCode, f.Settings)).ToList();
+        return BuildExport(columns, items.Select(r => r.Fields).ToList(), safeName, format, await ExportDisplayAsync(table.AppId, ct));
     }
+
+    /// <summary>The sorts with Record ID# (Fid 3) appended when it isn't already a sort key: a total order, so OFFSET pages are stable.</summary>
+    public static IReadOnlyList<SortSpec> WithIdTiebreak(IReadOnlyList<SortSpec> sorts) =>
+        sorts.Any(s => s.FieldId == 3) ? sorts : [.. sorts, new SortSpec { FieldId = 3, Desc = false }];
+
+    /// <summary>Makes sure the field list resolves Fid 3 to the Id column (the repository's ORDER BY looks sort keys up by Fid).</summary>
+    public static IReadOnlyList<AppField> WithRecordIdField(IReadOnlyList<AppField> fields) =>
+        fields.Any(f => f.Fid == 3)
+            ? fields
+            : [.. fields, new AppField { Id = -3, Fid = 3, TypeCode = "Number", IsSystem = true, PhysicalColumnName = "Id", Name = "Record ID#" }];
 
     private async Task<ExportResult> ExportSummaryAsync(
         AppTable table,
@@ -245,16 +347,22 @@ public class ExportReportQueryHandler
 
         // Formula/Lookup/Summary fields have no column to group or aggregate in SQL — summarize those in memory
         // (see RunReportQueryHandler.RunSummaryAsync).
-        var rows = InMemorySummarizer.IsRequired(rowGroupSpecs, queryAggregations, seriesField, allFields, summaryFilterTree)
+        // Ready stored Lookup / Summary / Formula fields are grouped and aggregated in SQL through c_ (see RunReportQueryHandler).
+        var ready = _materialized is null ? new HashSet<long>() : await _materialized.ReadyFieldIdsAsync(ct);
+        var sql = Compute.SummarySqlFields.For(ready, allFields, rowGroupSpecs, seriesField);
+        var summaryZone = (await ExportDisplayAsync(table.AppId, ct))?.Zone;
+        var rows = InMemorySummarizer.IsRequired(sql.RowGroups, queryAggregations, sql.Series, sql.Fields, summaryFilterTree)
             ? await InMemorySummarizer.SummarizeAsync(
                 _recordRepo, _relationalProjector, _formulaProjector,
                 table, rowGroupSpecs, queryAggregations, allFields,
-                summaryFilterTree, access.RestrictToCreatedBy, seriesField, seriesMode, summarySort, ct)
+                summaryFilterTree, access.RestrictToCreatedBy, seriesField, seriesMode, summarySort, ct,
+                new InMemorySummarizer.SummaryRunSettings(_logger, _summaryWorkers, _summaryOptions, Kind: "export", Monitor: _summaryMonitor, TenantId: _queryContext.TenantId),
+                summaryZone)
             : await _recordRepo.SummarizeAsync(
-                table, rowGroupSpecs, queryAggregations, allFields,
+                table, sql.RowGroups, queryAggregations, sql.Fields,
                 filterTree: summaryFilterTree, restrictToCreatedBy: access.RestrictToCreatedBy,
-                seriesField: seriesField, seriesMode: seriesMode, sort: summarySort, ct: ct);
-        rows = SummaryFormulaEvaluator.Apply(rows, summaryFormulaPlan);
+                seriesField: sql.Series, seriesMode: seriesMode, sort: summarySort, ct: ct);
+        rows = SummaryFormulaEvaluator.Apply(rows, summaryFormulaPlan, summaryZone);
         if (definition.SummarySortFields.Any(f => f.AggregationFieldId is { } id && SummaryFormulaFields.IsSummaryFormulaFid(id)))
             rows = SummaryFormulaEvaluator.Sort(rows, definition.SummarySortFields, rowGroupSpecs.Count, fieldMap);
 
@@ -337,31 +445,44 @@ public class ExportReportQueryHandler
             return fields;
         }).ToList();
 
-        return BuildExport(columns, dataRows, safeName, format);
+        return BuildExport(columns, dataRows, safeName, format, await ExportDisplayAsync(table.AppId, ct));
+    }
+
+    /// <summary>How the file shows a value: a Date &amp; Time is an instant, written as the wall clock of the app's zone in the app's date
+    /// format (what the grid shows); a Date and a Time of Day are written as they are.</summary>
+    private sealed record ExportDisplay(TimeZoneInfo Zone, AppFormattingSettings Formatting);
+
+    private async Task<ExportDisplay?> ExportDisplayAsync(long appId, CancellationToken ct)
+    {
+        if (_appRepo is null) return null;
+        var app = await _appRepo.GetByIdAsync(appId, ct);
+        return new ExportDisplay(AppTimeZone.ResolveOrUtc(app.TimeZoneId), DisplayValueFormatter.ParseAppFormatting(app.Formatting));
     }
 
     private static ExportResult BuildExport(
         List<ColumnInfo> columns,
         List<Dictionary<string, object?>> rows,
         string safeName,
-        string format)
+        string format,
+        ExportDisplay? display = null)
     {
         return format == "xlsx"
-            ? BuildXlsx(columns, rows, safeName)
-            : BuildCsv(columns, rows, safeName);
+            ? BuildXlsx(columns, rows, safeName, display)
+            : BuildCsv(columns, rows, safeName, display);
     }
 
     private static ExportResult BuildCsv(
         List<ColumnInfo> columns,
         List<Dictionary<string, object?>> rows,
-        string safeName)
+        string safeName,
+        ExportDisplay? display)
     {
         var sb = new StringBuilder();
         sb.AppendLine(string.Join(",", columns.Select(c => EscapeCsvField(c.Name))));
         foreach (var row in rows)
         {
             sb.AppendLine(string.Join(",", columns.Select(c =>
-                EscapeCsvField(FormatFieldValue(row.TryGetValue(c.Key, out var v) ? v : null, c.TypeCode)))));
+                EscapeCsvField(FormatFieldValue(row.TryGetValue(c.Key, out var v) ? v : null, c, display)))));
         }
         return new ExportResult
         {
@@ -374,7 +495,8 @@ public class ExportReportQueryHandler
     private static ExportResult BuildXlsx(
         List<ColumnInfo> columns,
         List<Dictionary<string, object?>> rows,
-        string safeName)
+        string safeName,
+        ExportDisplay? display)
     {
         using var wb = new XLWorkbook();
         var ws = wb.Worksheets.Add("Report");
@@ -391,7 +513,7 @@ public class ExportReportQueryHandler
             for (var ci = 0; ci < columns.Count; ci++)
             {
                 var raw = rows[ri].TryGetValue(columns[ci].Key, out var v) ? v : null;
-                var formatted = FormatFieldValue(raw, columns[ci].TypeCode);
+                var formatted = FormatFieldValue(raw, columns[ci], display);
                 ws.Cell(ri + 2, ci + 1).Value = formatted is null ? XLCellValue.FromObject(string.Empty) : XLCellValue.FromObject(formatted);
             }
         }
@@ -416,9 +538,13 @@ public class ExportReportQueryHandler
         return value;
     }
 
-    private static string? FormatFieldValue(object? value, string typeCode)
+    private static string? FormatFieldValue(object? value, ColumnInfo column, ExportDisplay? display)
     {
+        var typeCode = column.TypeCode;
         if (value is null) return null;
+
+        if (display is not null && typeCode is "DateTime" or "Formula_DateTime")
+            return DisplayValueFormatter.Format(value, "DateTime", column.Settings, display.Formatting, zone: display.Zone);
 
         if (typeCode is "DateRange" or "NumericRange")
         {
@@ -455,5 +581,5 @@ public class ExportReportQueryHandler
         return value.ToString();
     }
 
-    private record ColumnInfo(string Key, string Name, string TypeCode = "");
+    private record ColumnInfo(string Key, string Name, string TypeCode = "", string? Settings = null);
 }

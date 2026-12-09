@@ -8,6 +8,7 @@ public class AppRoleTableFormOverride
     public long? AppRoleId { get; set; }
     public long? EditFormId { get; set; }
     public long? AddFormId { get; set; }
+    public long? ViewFormId { get; set; }
     public DateTime CreatedOn { get; set; }
     public long CreatedBy { get; set; }
     public DateTime? ModifiedOn { get; set; }

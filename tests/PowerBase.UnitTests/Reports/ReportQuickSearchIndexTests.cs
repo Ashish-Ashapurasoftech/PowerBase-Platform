@@ -3,6 +3,7 @@ using FluentAssertions;
 using Microsoft.Extensions.Logging;
 using NSubstitute;
 using NSubstitute.ExceptionExtensions;
+using PowerBase.Application.Common.Configurations;
 using PowerBase.Application.Common.Interfaces;
 using PowerBase.Application.Formulas;
 using PowerBase.Application.Reports;
@@ -88,12 +89,15 @@ public class ReportQuickSearchIndexTests
         _recordRepo.GetIdsByPublicIdsAsync(Arg.Any<AppTable>(), Arg.Any<IReadOnlyCollection<Guid>>(), Arg.Any<CancellationToken>())
             .Returns(new List<long> { 1, 2 });
 
-        _searchService.IsGridSearchEnabled.Returns(true);
+        _searchService.UseAzure(grid: true);
         _searchService.IsHealthyAsync(Arg.Any<CancellationToken>()).Returns(true);
         NoRecentChanges();
-        // The fast path (the index pages the report itself) is not what these tests are about: make it give way.
+        // The fast path (the index pages the report itself) is not what these tests are about: make it give way. The index answers it, and the
+        // SQL read of its page fails (a failure of the index call itself would make the rest of the run skip the index, which is its own test below).
         _searchService.SearchRecordsPagedAsync(Arg.Any<long>(), Arg.Any<long>(), Arg.Any<string?>(), Arg.Any<string?>(), Arg.Any<int>(), Arg.Is(20),
                 Arg.Any<IReadOnlyList<string>?>(), Arg.Any<string?>(), Arg.Any<CancellationToken>())
+            .Returns((new List<Guid> { Guid.NewGuid() }, 1L));
+        _recordRepo.ListByPublicIdsAsync(Arg.Any<AppTable>(), Arg.Any<IReadOnlyList<AppField>>(), Arg.Any<IReadOnlyList<Guid>>(), Arg.Any<CancellationToken>())
             .ThrowsAsync(new InvalidOperationException("fast path not under test"));
 
         return new RunReportQueryHandler(_reportRepo, _tableRepo, _fieldRepo, _recordRepo, _enforcer, _userRepo, _formulaProjector,
@@ -149,6 +153,56 @@ public class ReportQuickSearchIndexTests
 
     private static FilterGroup DepartmentIs(string value) =>
         new() { Logic = "and", Nodes = [new FilterNode { Condition = new FilterCondition { FieldId = Department, Operator = "eq", Value = value } }] };
+
+    // ---- DataProviders:QuickSearch = Sql, with the rest of the report still on the index
+
+    [Fact]
+    public async Task Quick_search_set_to_Sql_never_reaches_the_index_even_while_the_report_page_uses_it()
+    {
+        var sut = Handler();
+        _searchService.UseProvider(DataFeature.QuickSearch, DataProvider.Sql);   // ReportGrid and ReportFilter stay AzureAiSearch
+        IndexQuickSearchFinds(handedOver: 1, total: 1);
+
+        await sut.HandleAsync(new RunReportQuery(ReportId, 1, 20, QuickSearch: "alpha"));
+
+        await _searchService.DidNotReceiveWithAnyArgs().SearchRecordsPagedAsync(default, default, default, default, default, default, default, default, default);
+        await _searchService.DidNotReceiveWithAnyArgs().SearchRecordsWithDocumentsPagedAsync(default, default, default, default, default, default, default!, default, default, default);
+        SqlFilter().Should().Contain(c => c.Operator == "contains" && c.Value == "alpha");
+    }
+
+    [Fact]
+    public async Task A_report_filter_set_to_Sql_is_not_sent_to_the_index_as_an_id_list()
+    {
+        var sut = Handler(filter: DepartmentIs("Acme"));
+        _searchService.UseProvider(DataFeature.ReportFilter, DataProvider.Sql);
+        _searchService.UseProvider(DataFeature.ReportGrid, DataProvider.Sql);
+        IndexFilterFinds(handedOver: 1, total: 1);
+
+        await sut.HandleAsync(new RunReportQuery(ReportId, 1, 20));
+
+        await _searchService.DidNotReceiveWithAnyArgs().SearchRecordsByFilterPagedAsync(default, default, default!, default, default, default, default);
+        SqlFilter().Should().Contain(c => c.FieldId == Department && c.Operator == "eq" && c.Value == "Acme");
+    }
+
+    // ---- an index call that failed is not repeated by the next step of the same run
+
+    [Fact]
+    public async Task A_failed_index_call_of_the_fast_path_is_not_repeated_by_the_quick_search()
+    {
+        var sut = Handler();
+        // The index itself fails for the fast path's question (the page of 20)...
+        _searchService.SearchRecordsPagedAsync(Arg.Any<long>(), Arg.Any<long>(), Arg.Any<string?>(), Arg.Any<string?>(), Arg.Any<int>(), Arg.Is(20),
+                Arg.Any<IReadOnlyList<string>?>(), Arg.Any<string?>(), Arg.Any<CancellationToken>())
+            .ThrowsAsync(new InvalidOperationException("index unavailable"));
+        IndexQuickSearchFinds(handedOver: 1, total: 1);
+
+        await sut.HandleAsync(new RunReportQuery(ReportId, 1, 20, QuickSearch: "alpha"));
+
+        // ...so the quick search does not ask it again: the SQL LIKE answers.
+        await _searchService.DidNotReceive().SearchRecordsPagedAsync(Arg.Any<long>(), Arg.Any<long>(), Arg.Any<string?>(), Arg.Any<string?>(), Arg.Any<int>(),
+            Arg.Is<int>(n => n != 20), Arg.Any<IReadOnlyList<string>?>(), Arg.Any<string?>(), Arg.Any<CancellationToken>());
+        SqlFilter().Should().Contain(c => c.Operator == "contains" && c.Value == "alpha");
+    }
 
     // ---- bug 16: the recent-change check covers every place that asks the index
 
@@ -240,7 +294,7 @@ public class ReportQuickSearchIndexTests
     public async Task The_sql_quick_search_covers_only_searchable_fields_like_the_index()
     {
         var sut = Handler();
-        _searchService.IsGridSearchEnabled.Returns(false);
+        _searchService.UseAzure(grid: false);
 
         await sut.HandleAsync(new RunReportQuery(ReportId, 1, 20, QuickSearch: "urgent"));
 
@@ -394,6 +448,77 @@ public class ReportQuickSearchIndexTests
         return jobs;
     }
 
+    private static ISearchFieldJobs ParkedJobOn(long fid)
+    {
+        var jobs = Substitute.For<ISearchFieldJobs>();
+        jobs.ListForTableAsync(TableId, Arg.Any<CancellationToken>())
+            .Returns(new List<SearchFieldJobEntry> { new(1, TableId, AppId, PowerBase.Application.Common.Models.IndexAction.BackfillField, fid, null, null, 500, Parked: true) });
+        return jobs;
+    }
+
+    /// <summary>Whether the fast path (the index pages the report itself, 20 rows) was tried.</summary>
+    private bool FastPathTried() => _searchService.ReceivedCalls().Any(c =>
+        c.GetMethodInfo().Name == nameof(IAzureSearchService.SearchRecordsWithDocumentsPagedAsync)
+        || (c.GetMethodInfo().Name == nameof(IAzureSearchService.SearchRecordsPagedAsync) && c.GetArguments()[5] is 20));
+
+    [Fact]
+    public async Task A_field_job_on_a_field_the_report_does_not_use_leaves_the_fast_path_on()
+    {
+        var sut = Handler(filter: DepartmentIs("Engineering"), jobs: JobRunningOn(3));
+        IndexFilterFinds(2, 2);
+
+        await sut.HandleAsync(new RunReportQuery(ReportId, 1, 20));
+
+        FastPathTried().Should().BeTrue();
+    }
+
+    [Fact]
+    public async Task A_field_job_on_a_filtered_field_keeps_the_fast_path_off()
+    {
+        var sut = Handler(filter: DepartmentIs("Engineering"), jobs: JobRunningOn(Department));
+        IndexFilterFinds(2, 2);
+
+        await sut.HandleAsync(new RunReportQuery(ReportId, 1, 20));
+
+        FastPathTried().Should().BeFalse();
+    }
+
+    [Fact]
+    public async Task A_parked_field_job_does_not_hold_up_quick_search()
+    {
+        var sut = Handler(jobs: ParkedJobOn(3));
+        IndexQuickSearchFinds(2, 2);
+
+        await sut.HandleAsync(new RunReportQuery(ReportId, 1, 20, QuickSearch: "Acme"));
+
+        FastPathTried().Should().BeTrue();
+    }
+
+    [Fact]
+    public async Task Parked_outbox_records_do_not_switch_the_fast_path_off()
+    {
+        var sut = Handler(filter: DepartmentIs("Engineering"), withOutbox: true);
+        _outbox.ListParkedRecordsAsync(TableId, Arg.Any<int>(), Arg.Any<CancellationToken>())
+            .Returns(Task.FromResult<IReadOnlyList<Guid>>(new List<Guid> { PendingRecord }));
+        IndexFilterFinds(2, 2);
+
+        await sut.HandleAsync(new RunReportQuery(ReportId, 1, 20));
+
+        FastPathTried().Should().BeTrue();
+    }
+
+    [Fact]
+    public async Task Pending_outbox_records_still_switch_the_fast_path_off()
+    {
+        var sut = Handler(filter: DepartmentIs("Engineering"), withOutbox: true);
+        OutboxHasPending();
+        IndexFilterFinds(2, 2);
+
+        await sut.HandleAsync(new RunReportQuery(ReportId, 1, 20));
+
+        FastPathTried().Should().BeFalse();
+    }
+
     [Fact]
     public async Task Quick_search_waits_in_sql_while_a_field_job_is_still_rewriting_the_tables_records()
     {
@@ -435,7 +560,7 @@ public class ReportQuickSearchIndexTests
     public async Task The_sql_quick_search_never_looks_in_a_field_hidden_from_the_role()
     {
         var sut = Handler(hidden: Diagnosis);
-        _searchService.IsGridSearchEnabled.Returns(false);
+        _searchService.UseAzure(grid: false);
 
         await sut.HandleAsync(new RunReportQuery(ReportId, 1, 20, QuickSearch: "diabetes"));
 

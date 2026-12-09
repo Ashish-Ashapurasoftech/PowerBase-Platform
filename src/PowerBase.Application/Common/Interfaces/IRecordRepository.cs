@@ -52,7 +52,10 @@ public interface IRecordRepository
     /// <paramref name="roleFilter"/>; <paramref name="orderBy"/> (the report's sort) replaces the default order by the first
     /// label column — sort levels on computed fields are skipped, and when none remain the default order applies.
     /// <paramref name="keyField"/> (the parent's Set Key / Display Key field, a stored field) is projected as
-    /// <see cref="ReferenceOption.KeyValue"/>, never as a column.</summary>
+    /// <see cref="ReferenceOption.KeyValue"/>, never as a column.
+    /// <paramref name="unsorted"/> (big parent tables): the page is the first records by record number (Id) instead of A–Z by the
+    /// first label column, so the database does not have to sort the whole table to find the first rows; the search still filters,
+    /// and its matches also come in record-number order. A report-based picker's own sort (<paramref name="orderBy"/>) is kept.</summary>
     Task<IReadOnlyList<ReferenceOption>> SearchForReferenceAsync(
         AppTable parentTable, IReadOnlyList<AppField> labelFields, string? search, int take,
         AppField? primaryLabelField = null, CancellationToken ct = default,
@@ -64,7 +67,10 @@ public interface IRecordRepository
         IReadOnlyList<AppField>? allParentFields = null,
         FilterGroup? extraFilter = null,
         IReadOnlyList<SortSpec>? orderBy = null,
-        AppField? keyField = null);
+        AppField? keyField = null,
+        IReadOnlyList<AppField>? filterFields = null,
+        int skip = 0,
+        bool unsorted = false);
 
     /// <summary>Fast lookup of matching row Ids only (1 column, bounded, with timeout) for security filtering.</summary>
     Task<IReadOnlyList<long>> ListMatchingRowIdsAsync(
@@ -172,6 +178,12 @@ public interface IRecordRepository
     Task<int> SetReferenceColumnAsync(
         AppTable child, AppField reference, IReadOnlyDictionary<long, long?> parentIdByRowId, CancellationToken ct = default);
 
+    /// <summary>Sets a text column of each listed row (row Id → stored text, or null to clear) exactly as given: the caller encrypts
+    /// first (<see cref="EncryptColumnTextsAsync"/>). Only live rows whose value actually changes are written; Date Modified is not
+    /// touched. Used to keep a calculated Reference's hidden "(original)" field in step with its formula. Returns the rows changed.</summary>
+    Task<int> SetTextColumnAsync(
+        AppTable table, AppField field, IReadOnlyDictionary<long, string?> storedTextByRowId, CancellationToken ct = default);
+
     /// <summary>Points each row of <paramref name="parentIdByRowId"/> (row Id → parent Record ID) at its parent and clears its
     /// <paramref name="original"/> text — only while its reference is still blank, so a link made in the meantime is never
     /// overwritten. Returns the rows changed (PublicId and the parent Record ID they now hold).</summary>
@@ -197,6 +209,12 @@ public interface IRecordRepository
     Task<IReadOnlyList<IReadOnlyDictionary<string, object?>>> ListByPublicIdsAsync(
         AppTable table, IReadOnlyList<AppField> fields, IReadOnlyList<Guid> publicIds, CancellationToken ct = default);
 
+    /// <summary>Dynamic minimal SQL fetch for ONLY the fields/system columns not already hydrated from Azure AI Search.</summary>
+    Task<IReadOnlyList<IReadOnlyDictionary<string, object?>>> ListColumnsByPublicIdsAsync(
+        AppTable table, IReadOnlyList<AppField> fields, IReadOnlyList<Guid> publicIds,
+        bool includeRecordId = true, bool includeAuditColumns = true, CancellationToken ct = default)
+        => ListByPublicIdsAsync(table, fields, publicIds, ct);
+
     /// <summary>The live rows matching <paramref name="filterTree"/> in ONE query — no paging and no command timeout (the
     /// request's cancellation token still aborts it), but at most <see cref="Records.InMemoryReadLimit.Rows"/> of them, in
     /// <paramref name="sortFields"/> order. Rows are decrypted. For reports that filter, sort or total computed (Formula)
@@ -213,11 +231,19 @@ public interface IRecordRepository
     /// ordered by Id (keyset paging), decrypted, with no command timeout. Call repeatedly with the last Id
     /// returned until a batch comes back short or empty to stream every matching record without holding them
     /// all in memory — a summary over computed (Formula) fields accumulates its groups batch by batch.</summary>
+    /// <param name="sqlLookupFids">As for <see cref="ListAsync"/>: conditions on these Lookups compare the parent column in SQL.</param>
+    /// <param name="upToId">When set, only rows with Id up to and including it: lets several workers each read their own id range.</param>
     Task<IReadOnlyList<IReadOnlyDictionary<string, object?>>> ListBatchAfterIdAsync(
         AppTable table, IReadOnlyList<AppField> fields, long afterId, int batchSize,
         FilterGroup? filterTree = null,
         long? restrictToCreatedBy = null,
-        CancellationToken ct = default);
+        CancellationToken ct = default,
+        IReadOnlySet<long>? sqlLookupFids = null,
+        long? upToId = null);
+
+    /// <summary>The lowest and highest Id the table's physical table holds (deleted rows included: a range, not a count), or null when
+    /// the table is empty or the repository cannot tell. Two index lookups, whatever the table's size.</summary>
+    Task<(long Min, long Max)?> GetIdBoundsAsync(AppTable table, CancellationToken ct = default) => Task.FromResult<(long Min, long Max)?>(null);
 
     /// <summary>Like <see cref="ListBatchAfterIdAsync"/> but returns only (Id, PublicId) — no field columns, no
     /// decryption — so a background delete can walk millions of matching records cheaply. The filter must be
@@ -236,8 +262,11 @@ public interface IRecordRepository
         Action<PowerBase.Application.Common.Models.SearchIndexMessage>? onIndexMessageCreated = null);
 
     /// <param name="sqlLookupFids">As for <see cref="ListAsync"/>.</param>
+    /// <param name="cap">Null (the default) is the exact count. With a cap, at most <c>cap + 1</c> matching rows are read: a result
+    /// above <paramref name="cap"/> means "more than the cap" (see <see cref="Records.CountCap.Apply"/>), and the query stops there
+    /// however large the table is.</param>
     Task<int> CountAsync(AppTable table, IReadOnlyList<AppField> fields, FilterGroup? filterTree = null, long? restrictToCreatedBy = null, CancellationToken ct = default,
-        IReadOnlySet<long>? sqlLookupFids = null);
+        IReadOnlySet<long>? sqlLookupFids = null, int? cap = null);
 
     /// <summary>
     /// Sum / non-blank count / row count of the given physical numeric (or checkbox) columns across
@@ -281,6 +310,11 @@ public interface IRecordRepository
     /// <summary>The record id the table's next new record will get: its id counter + 1 (deleted records keep their ids,
     /// so they still count); 1 for a table that never had a record.</summary>
     Task<long> GetNextRecordIdAsync(AppTable table, CancellationToken ct = default);
+    /// <summary>
+    /// The newest change on any live record: the latest of MAX(ModifiedOn) and MAX(CreatedOn), each answered by its filtered
+    /// index (IX_t_X_ModifiedOn / IX_t_X_CreatedOn) instead of sorting the table; null for a table without live records.
+    /// </summary>
+    Task<DateTime?> GetLastRecordChangeAsync(AppTable table, CancellationToken ct = default);
     Task<long> GetRecordIdByPublicIdAsync(AppTable table, Guid publicId, System.Data.IDbTransaction? transaction = null, CancellationToken ct = default);
     /// <summary>The PublicId of the live (not deleted) row whose numeric Record ID# is <paramref name="recordId"/>, or null when there is none.</summary>
     Task<Guid?> FindPublicIdByRecordIdAsync(AppTable table, long recordId, CancellationToken ct = default);
@@ -328,10 +362,23 @@ public interface IRecordRepository
     /// <summary>Returns true if any non-deleted rows have a duplicate non-null value in the field's column.</summary>
     Task<bool> HasDuplicatesAsync(AppTable table, AppField field, CancellationToken ct = default);
 
+    /// <summary>
+    /// One page of non-deleted rows (Id, the system columns and every f_ column of <paramref name="fields"/>, decrypted in an encrypted
+    /// app), ordered by Id and starting after <paramref name="afterId"/>. What a unique formula's "Check existing entries" scan
+    /// evaluates the formula over (StoredFormulaEvaluator reads exactly these columns). <paramref name="parentKeys"/>: References replaced by
+    /// their parent's key value (ParentKeyValues), as the save does.
+    /// </summary>
+    Task<IReadOnlyList<IReadOnlyDictionary<string, object?>>> ReadRowsForFormulaAsync(AppTable table, IReadOnlyList<AppField> fields,
+        long afterId, int take, CancellationToken ct = default, IReadOnlyList<PowerBase.Application.Compute.ParentKeyRead>? parentKeys = null);
+
     /// <summary>Returns true if any other non-deleted row already has <paramref name="value"/> in the
     /// field's column — the per-write check behind the Unique constraint. <paramref name="excludeRecordId"/>
     /// (the record's internal row Id, not PublicId) excludes the record being updated from the check.</summary>
     Task<bool> HasValueDuplicateAsync(AppTable table, AppField field, object value, long? excludeRecordId = null, System.Data.IDbTransaction? transaction = null, CancellationToken ct = default);
+
+    /// <summary>The Record ID# of one other non-deleted row that already has <paramref name="value"/> (the lowest), or null when none —
+    /// same comparison as <see cref="HasValueDuplicateAsync"/>. Used to name the duplicate record in the Unique error.</summary>
+    Task<long?> FindValueDuplicateIdAsync(AppTable table, AppField field, object value, long? excludeRecordId = null, System.Data.IDbTransaction? transaction = null, CancellationToken ct = default);
 
     /// <summary>True when the field's values are stored encrypted (so SQL cannot compare them).</summary>
     Task<bool> FieldValuesAreEncryptedAsync(AppTable table, AppField field, System.Data.IDbTransaction? transaction = null, CancellationToken ct = default);
@@ -373,11 +420,15 @@ public interface IRecordRepository
         CancellationToken ct = default);
 
     /// <param name="onlyRowIds">When given, only these rows are read (the rows the user's role may view).</param>
+    /// <param name="scopeFilter">When given, only rows matching this filter are read (a role's View rule run in SQL — no id
+    /// list, so no limit on the table size), resolved against <paramref name="scopeFields"/> (stand-ins of Ready stored
+    /// columns included). <paramref name="scopeRestrictToCreatedBy"/>: only that owner's rows.</param>
     /// <param name="dropUndecryptable">For an encrypted field, leave out a value that cannot be decrypted instead of
     /// returning it as stored (ciphertext).</param>
     Task<(IReadOnlyList<string> Values, bool ExceedsLimit)> GetDistinctFieldValuesAsync(
         AppTable table, AppField field, int limit, string? subField = null, CancellationToken ct = default,
-        IReadOnlyCollection<long>? onlyRowIds = null, bool dropUndecryptable = false);
+        IReadOnlyCollection<long>? onlyRowIds = null, bool dropUndecryptable = false,
+        FilterGroup? scopeFilter = null, IReadOnlyList<AppField>? scopeFields = null, long? scopeRestrictToCreatedBy = null);
 
     Task<int> SanitizeTableEncryptedDataAsync(AppTable table, IReadOnlyList<AppField> fields, CancellationToken ct = default);
 }

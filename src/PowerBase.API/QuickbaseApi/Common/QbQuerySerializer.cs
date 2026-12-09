@@ -1,5 +1,6 @@
 using System.Text;
 using PowerBase.Application.Reports;
+using PowerBase.Domain.ValueObjects;
 
 namespace PowerBase.API.QuickbaseApi.Common;
 
@@ -10,27 +11,30 @@ namespace PowerBase.API.QuickbaseApi.Common;
 public static class QbQuerySerializer
 {
     /// <param name="isDateField">Returns true for a fid whose comparisons use Quickbase's date operators (AF/BF/OAF/OBF).</param>
-    public static string? Serialize(FilterGroup? tree, Func<long, bool>? isDateField = null)
+    /// <param name="zone">The app's time zone: "the last N days" counts back from the app zone's today (UTC when null).</param>
+    /// <param name="utcNow">The clock, for tests.</param>
+    public static string? Serialize(FilterGroup? tree, Func<long, bool>? isDateField = null, TimeZoneInfo? zone = null, DateTime? utcNow = null)
     {
         if (tree is null) return null;
         var asks = 0;
-        var text = WriteGroup(tree, isDateField ?? (_ => false), top: true, () => ++asks);
+        var today = AppTimeZone.LocalToday(zone ?? TimeZoneInfo.Utc, utcNow);
+        var text = WriteGroup(tree, isDateField ?? (_ => false), top: true, () => ++asks, today);
         return string.IsNullOrEmpty(text) ? null : text;
     }
 
-    private static string WriteGroup(FilterGroup group, Func<long, bool> isDate, bool top, Func<int> nextAsk)
+    private static string WriteGroup(FilterGroup group, Func<long, bool> isDate, bool top, Func<int> nextAsk, DateTime today)
     {
         var parts = new List<string>();
         foreach (var node in group.Nodes)
         {
             if (node.Condition is { } c)
             {
-                var s = WriteCondition(c, isDate, nextAsk);
+                var s = WriteCondition(c, isDate, nextAsk, today);
                 if (!string.IsNullOrEmpty(s)) parts.Add(s);
             }
             else if (node.Group is { } g)
             {
-                var s = WriteGroup(g, isDate, top: false, nextAsk);
+                var s = WriteGroup(g, isDate, top: false, nextAsk, today);
                 if (!string.IsNullOrEmpty(s)) parts.Add(s);
             }
         }
@@ -40,7 +44,7 @@ public static class QbQuerySerializer
         return top || parts.Count == 1 ? joined : "(" + joined + ")";
     }
 
-    private static string WriteCondition(FilterCondition c, Func<long, bool> isDate, Func<int> nextAsk)
+    private static string WriteCondition(FilterCondition c, Func<long, bool> isDate, Func<int> nextAsk, DateTime today)
     {
         var fid = c.FieldId;
         var date = isDate(fid);
@@ -58,8 +62,8 @@ public static class QbQuerySerializer
             "today" => "today",
             "yesterday" => "yesterday",
             "tomorrow" => "tomorrow",
-            "pastdays" => int.TryParse(c.Value, out var pd) ? DateValue(DateTime.UtcNow.Date.AddDays(-pd).ToString("yyyy-MM-dd")) : c.Value,
-            "futuredays" => int.TryParse(c.Value, out var fd) ? DateValue(DateTime.UtcNow.Date.AddDays(fd).ToString("yyyy-MM-dd")) : c.Value,
+            "pastdays" => int.TryParse(c.Value, out var pd) ? DateValue(today.AddDays(-pd).ToString("yyyy-MM-dd")) : c.Value,
+            "futuredays" => int.TryParse(c.Value, out var fd) ? DateValue(today.AddDays(fd).ToString("yyyy-MM-dd")) : c.Value,
             _ => date ? DateValue(c.Value) : c.Value,
         };
 

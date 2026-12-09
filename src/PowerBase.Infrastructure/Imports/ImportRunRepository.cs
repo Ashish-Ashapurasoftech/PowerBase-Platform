@@ -9,11 +9,14 @@ using PowerBase.Infrastructure.Repositories;
 
 namespace PowerBase.Infrastructure.Imports;
 
-public sealed class ImportRunRepository(ITenantConnectionFactory connections, IQueryContext context)
+public sealed class ImportRunRepository(ITenantConnectionFactory connections, IQueryContext context, IMetadataCache? cache = null)
     : TenantRepositoryBase(connections, context), IImportRunRepository
 {
     public async Task<long> CreateAsync(ImportRun run, CancellationToken ct = default)
     {
+        // Before the insert (see IMetadataCache.Invalidate): the cached "this user has no runs" answers of import-runs/mine must not
+        // survive the run that is about to exist, or the app's watcher would hear "nothing active" and stop before the first poll.
+        cache?.Invalidate(QueryContext.TenantId, MetadataCacheGroups.ImportRuns);
         run.PublicId = Guid.NewGuid();
         // A key already used for this import adds nothing. Two requests racing past the check are stopped by the unique index.
         const string sql = """

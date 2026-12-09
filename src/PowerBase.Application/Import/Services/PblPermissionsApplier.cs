@@ -1,5 +1,6 @@
 using PowerBase.Application.Apps.Commands.UpdateRecordFilters;
 using PowerBase.Application.Apps.Commands.UpdateTablePermissions;
+using PowerBase.Application.Apps.RoleUi;
 using PowerBase.Application.Common.Interfaces;
 using PowerBase.Application.Common.Models;
 using PowerBase.Application.Import.Commands.ImportAppFromPbl;
@@ -91,6 +92,8 @@ public class PblPermissionsApplier
         {
             if (!roleByName.TryGetValue(role.Name, out var created))
                 continue;
+
+            await ApplyUiAsync(role, created, tableNameByRef, tableByName, skipped, ct);
 
             if (created.IsSystem)
             {
@@ -193,6 +196,53 @@ public class PblPermissionsApplier
 
             await RestrictInsteadAsync(role, created, failedTables, skipped, ct);
         }
+    }
+
+    /// <summary>
+    /// The role's "User interface" settings (hidden table bar buttons, add, import / export, save as spreadsheet, multi-record options,
+    /// app settings, users, search, personal settings link). UI only, so built-in roles get them too — except Administrator: the importing
+    /// user is an Administrator and the import must not hide their own menus.
+    /// </summary>
+    private async Task ApplyUiAsync(PblRole role, AppRoleDetail created, Dictionary<string, string> tableNameByRef,
+        Dictionary<string, AppTable> tableByName, List<ImportSkippedItem> skipped, CancellationToken ct)
+    {
+        if (role.Ui is not { HidesAnything: true } ui)
+            return;
+
+        if (string.Equals(created.Name, "Administrator", StringComparison.OrdinalIgnoreCase))
+        {
+            skipped.Add(new ImportSkippedItem { LogicalRef = role.LogicalRef, Name = role.Name,
+                Reason = "'Administrator' is the importing user's role: its User interface settings (hidden menus and table buttons) were not applied." });
+            return;
+        }
+
+        var settings = ToRoleUiSettings(ui, tableNameByRef, tableByName);
+        try
+        {
+            await _roleRepo.SetUiSettingsJsonAsync(created.Id, RoleUiSettings.Serialize(settings), ct);
+        }
+        catch (DomainException ex)
+        {
+            skipped.Add(new ImportSkippedItem { LogicalRef = role.LogicalRef, Name = role.Name, Reason = $"User interface settings not applied: {Describe(ex)}" });
+        }
+    }
+
+    /// <summary>The PBL UI settings over the created tables; rows for tables that were not created are dropped.</summary>
+    public static RoleUiSettings ToRoleUiSettings(PblRoleUi ui, IReadOnlyDictionary<string, string> tableNameByRef, IReadOnlyDictionary<string, AppTable> tableByName)
+    {
+        var tables = new List<RoleUiTableSettings>();
+        foreach (var row in ui.Tables)
+        {
+            if (!tableNameByRef.TryGetValue(row.TableRef, out var tableName) || !tableByName.TryGetValue(tableName, out var table))
+                continue;
+            tables.Add(new RoleUiTableSettings(table.PublicId, row.HideInTableBar, row.HideAdd, row.HideImportExport, row.HideSaveAsSpreadsheet, row.HideMultiRecord));
+        }
+
+        return new RoleUiSettings(tables,
+            HidePersonalSettingsLink: ui.HidePersonalSettingsLink,
+            HideAppAndTableSettings: ui.HideAppAndTableSettings,
+            HideUsers: ui.HideUsers,
+            HideSearch: ui.HideSearch);
     }
 
     /// <summary>The role's current table permissions with the given tables set to "no access" — every other table keeps what it had.</summary>

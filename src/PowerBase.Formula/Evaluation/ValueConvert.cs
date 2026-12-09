@@ -13,8 +13,12 @@ internal static class ValueConvert
 {
     private const string DateFormat = "yyyy-MM-dd";
     private const string DateTimeFormat = "yyyy-MM-dd HH:mm:ss";
-    private const string TimeFormat = "HH:mm:ss";
+    // Quickbase shows a time of day as text in 12-hour form: "3:00 PM" (seconds only when set).
+    private const string TimeFormat = "h:mm tt";
+    private const string TimeWithSecondsFormat = "h:mm:ss tt";
     private const string NumberFormat = "0.###############";
+    // After the app's date format, a date-time's time as Quickbase writes it: "11-12-2026 8:17 PM".
+    private const string AppTimeSuffix = " h:mm tt";
 
     /// <summary>Coerce a raw stored value (from the record context) into the field's declared type.</summary>
     public static FormulaValue FromRaw(FormulaType type, object? raw)
@@ -38,14 +42,17 @@ internal static class ValueConvert
 
     // ── Explicit conversions (To* functions) ─────────────────────────────────
 
-    public static string ToTextString(FormulaValue v) => v.IsNull ? string.Empty : v.Type switch
+    /// <summary>Text of a value. A timestamp prints as the wall clock it has in <paramref name="zone"/> (the app's zone, decision D5), so
+    /// <c>ToText(ts)</c> and text built with <c>&amp;</c> read the same for every viewer. Dates use the app's date format
+    /// (<paramref name="dateFormat"/>) when the host gave one, else ISO.</summary>
+    public static string ToTextString(FormulaValue v, TimeZoneInfo zone, string? dateFormat = null) => v.IsNull ? string.Empty : v.Type switch
     {
         FormulaType.Text => v.AsText(),
         FormulaType.Number => v.AsNumber().ToString(NumberFormat, CultureInfo.InvariantCulture),
         FormulaType.Bool => v.AsBool() ? "true" : "false",
-        FormulaType.Date => v.AsDate().ToString(DateFormat, CultureInfo.InvariantCulture),
-        FormulaType.DateTime => v.AsDateTime().ToString(DateTimeFormat, CultureInfo.InvariantCulture),
-        FormulaType.Time => v.AsTime().ToString(TimeFormat, CultureInfo.InvariantCulture),
+        FormulaType.Date => v.AsDate().ToString(dateFormat ?? DateFormat, CultureInfo.InvariantCulture),
+        FormulaType.DateTime => ZoneTime.ToLocal(v.AsDateTime(), zone).ToString(dateFormat is { } appDate ? appDate + AppTimeSuffix : DateTimeFormat, CultureInfo.InvariantCulture),
+        FormulaType.Time => TimeText(v.AsTime()),
         FormulaType.Duration => ((decimal)v.AsDuration().TotalMinutes).ToString(NumberFormat, CultureInfo.InvariantCulture),
         FormulaType.User => v.AsUser().Email ?? v.AsUser().UserId,
         FormulaType.UserList => string.Join(";", v.AsUserList().Select(u => u.Email ?? u.UserId)),
@@ -53,6 +60,9 @@ internal static class ValueConvert
         FormulaType.RecordList => string.Join(";", v.AsRecordList().RecordIds.Select(id => id.ToString(CultureInfo.InvariantCulture))),
         _ => string.Empty,
     };
+
+    private static string TimeText(TimeOnly t) =>
+        t.ToString(t.Second == 0 ? TimeFormat : TimeWithSecondsFormat, CultureInfo.InvariantCulture);
 
     public static FormulaValue ToNumberValue(FormulaValue v)
     {
@@ -70,28 +80,35 @@ internal static class ValueConvert
         }
     }
 
-    public static FormulaValue ToDateValue(FormulaValue v)
+    /// <summary>ToDate. A timestamp becomes the calendar day it is in <paramref name="zone"/>. Text is read in the app's date format
+    /// (<paramref name="dateFormat"/>) first, so a date written by ToText reads back the same (11-12-2026 is 12 November in a DD-MM-YYYY app).</summary>
+    public static FormulaValue ToDateValue(FormulaValue v, TimeZoneInfo zone, string? dateFormat = null)
     {
         if (v.IsNull) return FormulaValue.Null(FormulaType.Date);
         switch (v.Type)
         {
             case FormulaType.Date: return v;
-            case FormulaType.DateTime: return FormulaValue.Date(DateOnly.FromDateTime(v.AsDateTime()));
+            case FormulaType.DateTime: return FormulaValue.Date(DateOnly.FromDateTime(ZoneTime.ToLocal(v.AsDateTime(), zone)));
             case FormulaType.Text:
-                return DateOnly.TryParse(v.AsText(), CultureInfo.InvariantCulture, DateTimeStyles.None, out var dt)
+                var text = v.AsText().Trim();
+                if (dateFormat is { } appDate
+                    && DateOnly.TryParseExact(text, appDate, CultureInfo.InvariantCulture, DateTimeStyles.None, out var inApp))
+                    return FormulaValue.Date(inApp);
+                return DateOnly.TryParse(text, CultureInfo.InvariantCulture, DateTimeStyles.None, out var dt)
                     ? FormulaValue.Date(dt)
                     : FormulaValue.Null(FormulaType.Date);
             default: return FormulaValue.Null(FormulaType.Date);
         }
     }
 
-    public static FormulaValue ToTimeValue(FormulaValue v)
+    /// <summary>ToTimeOfDay. A timestamp becomes the time of day it has in <paramref name="zone"/>.</summary>
+    public static FormulaValue ToTimeValue(FormulaValue v, TimeZoneInfo zone)
     {
         if (v.IsNull) return FormulaValue.Null(FormulaType.Time);
         switch (v.Type)
         {
             case FormulaType.Time: return v;
-            case FormulaType.DateTime: return FormulaValue.Time(TimeOnly.FromDateTime(v.AsDateTime()));
+            case FormulaType.DateTime: return FormulaValue.Time(TimeOnly.FromDateTime(ZoneTime.ToLocal(v.AsDateTime(), zone)));
             case FormulaType.Text:
                 return TimeOnly.TryParse(v.AsText(), CultureInfo.InvariantCulture, DateTimeStyles.None, out var t)
                     ? FormulaValue.Time(t)
@@ -100,15 +117,23 @@ internal static class ValueConvert
         }
     }
 
-    public static FormulaValue ToDateTimeValue(FormulaValue v)
+    /// <summary>ToTimestamp(value). A date is its midnight in <paramref name="zone"/>; text with Z or an offset is that exact instant and
+    /// text without one is a wall clock in <paramref name="zone"/> (it used to depend on the server's own zone). Text in the app's date
+    /// format (<paramref name="dateFormat"/>) is read first, as a wall clock in <paramref name="zone"/>.</summary>
+    public static FormulaValue ToDateTimeValue(FormulaValue v, TimeZoneInfo zone, string? dateFormat = null)
     {
         if (v.IsNull) return FormulaValue.Null(FormulaType.DateTime);
         switch (v.Type)
         {
             case FormulaType.DateTime: return v;
-            case FormulaType.Date: return FormulaValue.DateTime(v.AsDate().ToDateTime(TimeOnly.MinValue));
+            case FormulaType.Date: return FormulaValue.DateTime(ZoneTime.ToUtc(v.AsDate().ToDateTime(TimeOnly.MinValue), zone));
             case FormulaType.Text:
-                return DateTime.TryParse(v.AsText(), CultureInfo.InvariantCulture, DateTimeStyles.None, out var dt)
+                var text = v.AsText().Trim();
+                if (dateFormat is { } appDate
+                    && DateTime.TryParseExact(text, new[] { appDate + AppTimeSuffix, appDate + " h:mm:ss tt", appDate + " H:mm", appDate + " H:mm:ss", appDate },
+                        CultureInfo.InvariantCulture, DateTimeStyles.None, out var inApp))
+                    return FormulaValue.DateTime(ZoneTime.ToUtc(inApp, zone));
+                return TryParseInstantText(text, zone, out var dt)
                     ? FormulaValue.DateTime(dt)
                     : FormulaValue.Null(FormulaType.DateTime);
             default: return FormulaValue.Null(FormulaType.DateTime);
@@ -199,11 +224,34 @@ internal static class ValueConvert
         switch (raw)
         {
             case DateTime dt: value = dt; return true;
+            case DateTimeOffset o: value = o.UtcDateTime; return true;
             case DateOnly d: value = d.ToDateTime(TimeOnly.MinValue); return true;
-            case string s when DateTime.TryParse(s, CultureInfo.InvariantCulture, DateTimeStyles.None, out var p):
+            // A stored text value: with Z or an offset it is an exact instant; without, it is read as UTC (how it was kept before).
+            case string s when TryParseInstantText(s, TimeZoneInfo.Utc, out var p):
                 value = p; return true;
             default: value = default; return false;
         }
+    }
+
+    private static readonly System.Text.RegularExpressions.Regex ZoneSuffix = new(@"(Z|z|[+-]\d{2}(:?\d{2})?)\s*$",
+        System.Text.RegularExpressions.RegexOptions.Compiled | System.Text.RegularExpressions.RegexOptions.CultureInvariant);
+
+    /// <summary>Date-and-time text as a UTC instant: Z or an offset is exact (never converted through the server's own zone), anything
+    /// else is a wall clock in <paramref name="zone"/>. False when the text is not a date.</summary>
+    private static bool TryParseInstantText(string text, TimeZoneInfo zone, out DateTime utc)
+    {
+        utc = default;
+        var s = text.Trim();
+        if (s.Length == 0) return false;
+        if (s.Length > 10 && ZoneSuffix.IsMatch(s) && s.Contains(':'))
+        {
+            if (!DateTimeOffset.TryParse(s, CultureInfo.InvariantCulture, DateTimeStyles.None, out var o)) return false;
+            utc = DateTime.SpecifyKind(o.UtcDateTime, DateTimeKind.Utc);
+            return true;
+        }
+        if (!DateTime.TryParse(s, CultureInfo.InvariantCulture, DateTimeStyles.None, out var wall)) return false;
+        utc = ZoneTime.ToUtc(DateTime.SpecifyKind(wall, DateTimeKind.Unspecified), zone);
+        return true;
     }
 
     /// <summary>A MultiUser cell is stored as a JSON array of ids (<c>[11,22]</c>); older or hand-built values are

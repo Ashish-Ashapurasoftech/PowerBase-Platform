@@ -147,6 +147,7 @@ public partial class PipelineEngine
         AppTable table;
         IReadOnlyList<AppField> fields;
         string? dateFormat;
+        TimeZoneInfo appZone;
         var records = new List<BulkCreateRecord>(items.Count);
         try
         {
@@ -160,6 +161,7 @@ public partial class PipelineEngine
             await EnforceStepAccessAsync(create, _serviceProvider, ct);
             (table, fields) = await GetRecordStepMetadataAsync(_tableRepo, _fieldRepo, tableId, ct);
             dateFormat = await PipelineCreateRecordRules.GetDateFormatAsync(table, CurrentStepServices, ct);
+            appZone = await AppZoneOfAsync(table, ct);
 
             // Records an earlier attempt already wrote keep their result (their receipt), exactly as a replay does record by record.
             var receipts = await _idempotencyRepo.GetManyByExecutionKeysAsync(messageId, create.PublicId, hashes, null, ct);
@@ -189,7 +191,7 @@ public partial class PipelineEngine
                         payloadJson, paths[i], allSteps);
                     // Blank mappings are omitted, as the single-record step does.
                     if (string.IsNullOrWhiteSpace(resolved)) continue;
-                    var parsed = ParseRecordMappingValueWithFormat(resolved, field, mapping.Value, mapping.FormatString);
+                    var parsed = ParseRecordMappingValueInZone(resolved, field, mapping.Value, mapping.FormatString, appZone);
                     values[field.Fid.Value] = parsed;
                     mappings[mapping.Field] = parsed;
                 }

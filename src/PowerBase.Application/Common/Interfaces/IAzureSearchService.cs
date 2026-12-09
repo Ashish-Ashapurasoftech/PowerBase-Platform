@@ -1,3 +1,5 @@
+using PowerBase.Application.Common.Configurations;
+
 namespace PowerBase.Application.Common.Interfaces;
 
 public interface IAzureSearchService
@@ -35,6 +37,14 @@ public interface IAzureSearchService
     Task<(IReadOnlyList<Guid> Ids, long TotalCount)> SearchRecordsPagedAsync(
         long tenantId, long tableId, string? searchText, string? odataFilter, int page, int pageSize,
         IReadOnlyList<string>? orderBy = null, string? indexName = null, CancellationToken ct = default);
+    Task<(IReadOnlyList<SearchDocumentRow> Rows, long TotalCount)?> SearchRecordsWithDocumentsPagedAsync(
+        long tenantId, long tableId, string? searchText, string? odataFilter, int page, int pageSize,
+        IReadOnlyList<string> selectFields, IReadOnlyList<string>? orderBy = null, string? indexName = null, CancellationToken ct = default)
+        => Task.FromResult<(IReadOnlyList<SearchDocumentRow> Rows, long TotalCount)?>(null);
+    Task<IReadOnlyList<SearchDocumentRow>?> SearchDocumentsByFilterAsync(
+        long tenantId, long tableId, string odataFilter, IReadOnlyList<string> selectFields,
+        int maxResults = 2000, string? indexName = null, CancellationToken ct = default)
+        => Task.FromResult<IReadOnlyList<SearchDocumentRow>?>(null);
     Task<(IReadOnlyList<GlobalSearchResult> Items, long? TotalCount)> SearchGlobalAsync(long tenantId, string searchText, long? appId = null, int page = 1, int pageSize = 50, CancellationToken ct = default);
     Task PurgeTableRecordsAsync(long tenantId, long tableId, CancellationToken ct = default);
 
@@ -51,7 +61,15 @@ public interface IAzureSearchService
     Task ResetIndexAsync(string? indexName = null, CancellationToken ct = default);
     Task<bool> CreateIndexAsync(string? indexName = null, bool force = false, CancellationToken ct = default);
     bool IsEnabled { get; }
-    bool IsGridSearchEnabled { get; }
+    /// <summary>
+    /// Where <paramref name="feature"/> reads its data from, as set in appsettings.json (<c>DataProviders:{feature}</c>, else
+    /// <c>DataProviders:Default</c>, else the older <c>UseAzureAiForGridSearch</c> / <c>UseAzureAiForRelationships</c> switches).
+    /// <see cref="DataProvider.Sql"/> means the index is not asked at all for it.
+    /// </summary>
+    DataProvider ProviderFor(DataFeature feature);
+
+    /// <summary>The tuning number <paramref name="limit"/> (<c>DataProviders:Limits:{limit}</c>), or its default.</summary>
+    int LimitFor(DataLimit limit);
     Task<bool> IsHealthyAsync(CancellationToken ct = default);
 }
 
@@ -63,6 +81,9 @@ public record AiSearchIdPage(IReadOnlyList<Guid> Ids, string NextCursor)
 }
 
 public record GlobalSearchResult(Guid PublicId, long AppId, long TableId, IReadOnlyDictionary<string, string> Fields);
+
+/// <summary>One record returned directly from Azure AI Search with its selected slot/column values.</summary>
+public sealed record SearchDocumentRow(Guid PublicId, IReadOnlyDictionary<string, object?> Values);
 
 /// <param name="CompleteText">True when <see cref="SlotValues"/> holds every indexed value of the record (read from the database), so
 /// the free-text field is rebuilt from it, and emptied when no searchable text is left. False for a document that carries only some

@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using Dapper;
 using PowerBase.Application.Common.Interfaces;
 using PowerBase.Application.Common.Models;
@@ -33,6 +34,16 @@ public class AppTableRepository : TenantRepositoryBase, IAppTableRepository
     private const string GetAppIdByPublicIdSql = """
         SELECT AppId FROM meta.AppTable
         WHERE PublicId = @publicId AND IsDeleted = 0
+        """;
+
+    private const string GetIdByPublicIdSql = """
+        SELECT Id FROM meta.AppTable
+        WHERE PublicId = @publicId AND IsDeleted = 0
+        """;
+
+    private const string GetRecordCountSql = """
+        SELECT RecordCount FROM meta.AppTable
+        WHERE Id = @id AND IsDeleted = 0
         """;
 
     private const string ListByAppSql = """
@@ -78,6 +89,21 @@ public class AppTableRepository : TenantRepositoryBase, IAppTableRepository
     // pure waste, and gets expensive on tables with hundreds/thousands of fields.
     private const string ListAliasesByAppSql = """
         SELECT t.PublicId, t.Alias
+        FROM meta.AppTable t
+        WHERE t.AppId = @appId
+          AND t.IsDeleted = 0
+        """;
+
+    // The manage-tables listing without its two moving numbers (see AppTableListRow): paging, search and sort happen in the handler.
+    private const string ListRowsByAppSql = """
+        SELECT t.Id, t.PublicId, t.Name, t.SingularLabel, t.Icon, t.IsShowInBar, t.CreatedOn
+        FROM meta.AppTable t
+        WHERE t.AppId = @appId
+          AND t.IsDeleted = 0
+        """;
+
+    private const string RecordCountsByAppSql = """
+        SELECT t.Id AS TableId, t.RecordCount AS [Count]
         FROM meta.AppTable t
         WHERE t.AppId = @appId
           AND t.IsDeleted = 0
@@ -235,7 +261,37 @@ public class AppTableRepository : TenantRepositoryBase, IAppTableRepository
     /// <summary>Drops the cached tables of this tenant. Called BEFORE each write below that changes what <see cref="GetByIdAsync"/> returns
     /// (see <see cref="IMetadataCache.Invalidate"/>). The record-count counters are deliberately not among them: they change on every record
     /// added or deleted, and nothing reads RecordCount from a table fetched by id (the table detail and lists read it from their own queries).</summary>
-    private void TablesChanging() => _cache.Invalidate(QueryContext.TenantId, TablesCacheGroup);
+    /// <remarks>A write that knows its tables says so: the cached report answers that read other tables keep their keys (see
+    /// <see cref="CacheScope"/>). Without them (<c>default</c>: a table being created, or one that was not found) every cached answer of the
+    /// tenant leaves, as before.</remarks>
+    private void TablesChanging(CacheScope scope = default)
+    {
+        _cache.Invalidate(QueryContext.TenantId, TablesCacheGroup, scope);
+        _cache.Invalidate(QueryContext.TenantId, MetadataCacheGroups.Relationships, scope);
+        // The cached role permission lists join AppTable (name, deleted): see AppRolePermissionRepository.GetTablePermissionsAsync.
+        _cache.Invalidate(QueryContext.TenantId, MetadataCacheGroups.Access, scope);
+        // Cached form lists find their table through meta.AppTable (deleted tables drop out). Forms is not scoped (see AppFieldRepository.FieldsChanging).
+        _cache.Invalidate(QueryContext.TenantId, MetadataCacheGroups.Forms);
+    }
+
+    private static CacheScope TableScope(long tableId) => tableId > 0 ? CacheScope.Tables(tableId) : default;
+
+    /// <summary>The scope of a write to the table with this public id; no scope (an ordinary write) when there is no such table. Read BEFORE the
+    /// write drops the Ids group (a delete does).</summary>
+    private async Task<CacheScope> ScopeOfAsync(Guid publicId, CancellationToken ct)
+    {
+        try { return TableScope((await CachedTableIdAsync(publicId, ct)).Value); }
+        catch (NotFoundException) { return default; }
+    }
+
+    private Task<CachedId> CachedTableIdAsync(Guid publicId, CancellationToken ct) =>
+        _cache.GetOrAddAsync(QueryContext.TenantId, MetadataCacheGroups.Ids, $"tableid:{publicId}", async () =>
+        {
+            await using var connection = await ConnectionFactory.CreateAsync(ct);
+            var id = await connection.ExecuteScalarAsync<long?>(
+                new CommandDefinition(GetIdByPublicIdSql, new { publicId }, cancellationToken: ct));
+            return new CachedId(id ?? throw new NotFoundException("Table", publicId));
+        });
 
     public async Task<Guid?> FindPublicIdByQbTableIdAsync(string qbTableId, CancellationToken ct = default)
     {
@@ -276,10 +332,18 @@ public class AppTableRepository : TenantRepositoryBase, IAppTableRepository
 
     public async Task<AppTable> GetByPublicIdAsync(Guid publicId, CancellationToken ct = default)
     {
+        // Public id → id (Ids group; a delete drops it), then the cached table by id: same columns and filters as GetByPublicIdSql.
+        // Like GetByIdAsync, RecordCount may lag (the counters do not drop the cache): read GetRecordCountAsync where it is shown.
+        var cachedId = await CachedTableIdAsync(publicId, ct);
+        try { return await GetByIdAsync(cachedId.Value, ct); }
+        catch (NotFoundException) { throw new NotFoundException("Table", publicId); }
+    }
+
+    public async Task<int> GetRecordCountAsync(long id, CancellationToken ct = default)
+    {
         await using var connection = await ConnectionFactory.CreateAsync(ct);
-        var table = await connection.QuerySingleOrDefaultAsync<AppTable>(
-            new CommandDefinition(GetByPublicIdSql, new { publicId }, cancellationToken: ct));
-        return table ?? throw new NotFoundException("Table", publicId);
+        return await connection.ExecuteScalarAsync<int>(
+            new CommandDefinition(GetRecordCountSql, new { id }, cancellationToken: ct));
     }
 
     public async Task<long> GetAppIdByPublicIdAsync(Guid tablePublicId, CancellationToken ct = default)
@@ -349,20 +413,80 @@ public class AppTableRepository : TenantRepositoryBase, IAppTableRepository
         return rows.ToList();
     }
 
+    public async Task<IReadOnlyList<AppTableListRow>> ListRowsByAppAsync(long appId, CancellationToken ct = default)
+    {
+        // Asked on every app entry (the page title and the dashboard) and by the tables settings page. Every table write drops the
+        // Tables group first (TablesChanging), exactly as for the nav list; the rows are shared, the handler only reads them.
+        return await _cache.GetOrAddAsync<IReadOnlyList<AppTableListRow>>(QueryContext.TenantId, TablesCacheGroup, $"list:{appId}", async () =>
+        {
+            await using var connection = await ConnectionFactory.CreateAsync(ct);
+            var rows = await connection.QueryAsync<AppTableListRow>(
+                new CommandDefinition(ListRowsByAppSql, new { appId }, cancellationToken: ct));
+            return rows.ToList();
+        });
+    }
+
+    /// <summary>How long one instance reuses the record counters it read for an app. The counters change on every record written or
+    /// deleted and no write drops a cache for them, so a version-based entry would go stale; a few seconds is the same trade the
+    /// other fast-moving counters of this code base make (see MaterializedFieldStateRepository).</summary>
+    internal static readonly TimeSpan RecordCountReuse = TimeSpan.FromSeconds(5);
+
+    private sealed record RecordCountSnapshot(DateTime ReadAtUtc, IReadOnlyDictionary<long, int> Counts);
+
+    private static readonly ConcurrentDictionary<(long Tenant, long App), RecordCountSnapshot> RecordCountSnapshots = new();
+
+    private sealed class RecordCountRow { public long TableId { get; set; } public int Count { get; set; } }
+
+    public async Task<IReadOnlyDictionary<long, int>> GetRecordCountsByAppAsync(long appId, CancellationToken ct = default)
+    {
+        var key = (QueryContext.TenantId, appId);
+        if (RecordCountSnapshots.TryGetValue(key, out var snapshot) && DateTime.UtcNow - snapshot.ReadAtUtc < RecordCountReuse)
+            return snapshot.Counts;
+
+        await using var connection = await ConnectionFactory.CreateAsync(ct);
+        var rows = await connection.QueryAsync<RecordCountRow>(
+            new CommandDefinition(RecordCountsByAppSql, new { appId }, cancellationToken: ct));
+        var counts = rows.ToDictionary(r => r.TableId, r => r.Count);
+
+        var now = DateTime.UtcNow;
+        if (RecordCountSnapshots.Count > 2000)
+            foreach (var stale in RecordCountSnapshots.Where(kv => now - kv.Value.ReadAtUtc >= RecordCountReuse).Select(kv => kv.Key).ToList())
+                RecordCountSnapshots.TryRemove(stale, out _);
+        RecordCountSnapshots[key] = new RecordCountSnapshot(now, counts);
+        return counts;
+    }
+
     public async Task<IReadOnlyList<AppTableNavItemDto>> ListNavByAppAsync(long appId, CancellationToken ct = default)
     {
-        await using var connection = await ConnectionFactory.CreateAsync(ct);
-        var rows = await connection.QueryAsync<AppTableNavItemDto>(
-            new CommandDefinition(ListNavByAppSql, new { appId }, cancellationToken: ct));
-        return rows.ToList();
+        // The app's table bar, asked on every app entry. Every table write here drops the Tables group first (TablesChanging).
+        var cached = await _cache.GetOrAddAsync<IReadOnlyList<AppTableNavItemDto>>(QueryContext.TenantId, TablesCacheGroup, $"nav:{appId}", async () =>
+        {
+            await using var connection = await ConnectionFactory.CreateAsync(ct);
+            var rows = await connection.QueryAsync<AppTableNavItemDto>(
+                new CommandDefinition(ListNavByAppSql, new { appId }, cancellationToken: ct));
+            return rows.ToList();
+        });
+        return cached.Select(CopyOf).ToList();
     }
+
+    // The cached lists are shared: each caller gets its own copies of the (mutable) items.
+    private static AppTableNavItemDto CopyOf(AppTableNavItemDto t) => new()
+    {
+        PublicId = t.PublicId, Name = t.Name, SingularLabel = t.SingularLabel, PluralLabel = t.PluralLabel, Icon = t.Icon, IsShowInBar = t.IsShowInBar,
+    };
+
+    private static AppTableAliasDto CopyOf(AppTableAliasDto t) => new() { PublicId = t.PublicId, Alias = t.Alias };
 
     public async Task<IReadOnlyList<AppTableAliasDto>> ListAliasesByAppAsync(long appId, CancellationToken ct = default)
     {
-        await using var connection = await ConnectionFactory.CreateAsync(ct);
-        var rows = await connection.QueryAsync<AppTableAliasDto>(
-            new CommandDefinition(ListAliasesByAppSql, new { appId }, cancellationToken: ct));
-        return rows.ToList();
+        var cached = await _cache.GetOrAddAsync<IReadOnlyList<AppTableAliasDto>>(QueryContext.TenantId, TablesCacheGroup, $"aliases:{appId}", async () =>
+        {
+            await using var connection = await ConnectionFactory.CreateAsync(ct);
+            var rows = await connection.QueryAsync<AppTableAliasDto>(
+                new CommandDefinition(ListAliasesByAppSql, new { appId }, cancellationToken: ct));
+            return rows.ToList();
+        });
+        return cached.Select(CopyOf).ToList();
     }
 
     public async Task<int> CountByAppAsync(long appId, string? search, bool? isShowInBar = null, CancellationToken ct = default)
@@ -412,7 +536,7 @@ public class AppTableRepository : TenantRepositoryBase, IAppTableRepository
 
     public async Task UpdatePhysicalNameAsync(long id, string physicalTableName, CancellationToken ct = default)
     {
-        TablesChanging();
+        TablesChanging(TableScope(id));
         await using var connection = await ConnectionFactory.CreateAsync(ct);
         await connection.ExecuteAsync(
             new CommandDefinition(UpdatePhysicalNameSql, new { id, physicalTableName }, cancellationToken: ct));
@@ -420,7 +544,7 @@ public class AppTableRepository : TenantRepositoryBase, IAppTableRepository
 
     public async Task<int> UpdateAsync(Guid publicId, string name, string? singularLabel, string? pluralLabel, string? description, string? icon, long? defaultRecordPickerField1Id = null, long? defaultRecordPickerField2Id = null, long? defaultRecordPickerField3Id = null, bool? isShowInBar = null, CancellationToken ct = default)
     {
-        TablesChanging();
+        TablesChanging(await ScopeOfAsync(publicId, ct));
         await using var connection = await ConnectionFactory.CreateAsync(ct);
         return await connection.ExecuteAsync(
             new CommandDefinition(UpdateTableSql, new
@@ -434,7 +558,7 @@ public class AppTableRepository : TenantRepositoryBase, IAppTableRepository
 
     public async Task<IReadOnlyList<(Guid PublicId, string Name)>> SetShowInBarAsync(long appId, IReadOnlyList<Guid> publicIds, bool isShowInBar, CancellationToken ct = default)
     {
-        TablesChanging();
+        TablesChanging();   // not scoped: a handful of tables at once, and nothing a cached answer holds depends on the nav bar
         await using var connection = await ConnectionFactory.CreateAsync(ct);
         var parameters = new { appId, publicIds, isShowInBar, modifiedBy = QueryContext.UserId };
         var changed = (await connection.QueryAsync<(Guid PublicId, string Name)>(
@@ -446,7 +570,7 @@ public class AppTableRepository : TenantRepositoryBase, IAppTableRepository
 
     public async Task SetKeyFieldAsync(long tableId, long? keyFieldId, CancellationToken ct = default)
     {
-        TablesChanging();
+        TablesChanging(TableScope(tableId));
         await using var connection = await ConnectionFactory.CreateAsync(ct);
         await connection.ExecuteAsync(
             new CommandDefinition(SetKeyFieldSql, new { tableId, keyFieldId, modifiedBy = QueryContext.UserId }, cancellationToken: ct));
@@ -454,7 +578,7 @@ public class AppTableRepository : TenantRepositoryBase, IAppTableRepository
 
     public async Task SetDisplayFieldAsync(long tableId, long? displayFieldId, CancellationToken ct = default)
     {
-        TablesChanging();
+        TablesChanging(TableScope(tableId));
         await using var connection = await ConnectionFactory.CreateAsync(ct);
         await connection.ExecuteAsync(
             new CommandDefinition(SetDisplayFieldSql, new { tableId, displayFieldId, modifiedBy = QueryContext.UserId }, cancellationToken: ct));
@@ -462,7 +586,7 @@ public class AppTableRepository : TenantRepositoryBase, IAppTableRepository
 
     public async Task SetDefaultRecordPickerFieldsAsync(long tableId, long? field1Id, long? field2Id, long? field3Id, CancellationToken ct = default)
     {
-        TablesChanging();
+        TablesChanging(TableScope(tableId));
         await using var connection = await ConnectionFactory.CreateAsync(ct);
         await connection.ExecuteAsync(
             new CommandDefinition(SetDefaultRecordPickerFieldsSql, new { tableId, field1Id, field2Id, field3Id, modifiedBy = QueryContext.UserId }, cancellationToken: ct));
@@ -470,7 +594,7 @@ public class AppTableRepository : TenantRepositoryBase, IAppTableRepository
 
     public async Task UpdateDefaultReportSettingsAsync(Guid publicId, string defaultReportSettings, CancellationToken ct = default)
     {
-        TablesChanging();
+        TablesChanging(await ScopeOfAsync(publicId, ct));
         await using var connection = await ConnectionFactory.CreateAsync(ct);
         var affected = await connection.ExecuteAsync(
             new CommandDefinition(UpdateDefaultReportSettingsSql, new
@@ -484,7 +608,7 @@ public class AppTableRepository : TenantRepositoryBase, IAppTableRepository
 
     public async Task UpdateCustomDataRuleAsync(Guid publicId, string? customDataRule, bool isEnabled, CancellationToken ct = default)
     {
-        TablesChanging();
+        TablesChanging(await ScopeOfAsync(publicId, ct));
         await using var connection = await ConnectionFactory.CreateAsync(ct);
         var affected = await connection.ExecuteAsync(
             new CommandDefinition(UpdateCustomDataRuleSql, new
@@ -498,7 +622,7 @@ public class AppTableRepository : TenantRepositoryBase, IAppTableRepository
 
     public async Task SetAutoSaveOnLeaveAsync(Guid publicId, bool isEnabled, CancellationToken ct = default)
     {
-        TablesChanging();
+        TablesChanging(await ScopeOfAsync(publicId, ct));
         await using var connection = await ConnectionFactory.CreateAsync(ct);
         var affected = await connection.ExecuteAsync(
             new CommandDefinition(SetAutoSaveOnLeaveSql, new
@@ -512,8 +636,9 @@ public class AppTableRepository : TenantRepositoryBase, IAppTableRepository
 
     public async Task DeleteAsync(Guid publicId, CancellationToken ct = default)
     {
+        var scope = await ScopeOfAsync(publicId, ct);   // before the Ids group is dropped
         _cache.Invalidate(QueryContext.TenantId, MetadataCacheGroups.Ids);
-        TablesChanging();
+        TablesChanging(scope);
         await using var connection = await ConnectionFactory.CreateAsync(ct);
         var affected = await connection.ExecuteAsync(
             new CommandDefinition(SoftDeleteSql, new { publicId, modifiedBy = QueryContext.UserId }, cancellationToken: ct));

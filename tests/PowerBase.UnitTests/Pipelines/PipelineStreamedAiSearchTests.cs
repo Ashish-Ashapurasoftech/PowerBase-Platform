@@ -81,7 +81,7 @@ public class PipelineStreamedAiSearchTests
 
         public AiFake(params (string Cursor, Guid[] Ids)[] pages)
         {
-            Service.IsGridSearchEnabled.Returns(true);
+            Service.UseAzure(grid: true);
             Service.IsHealthyAsync(Arg.Any<CancellationToken>()).Returns(true);
             Service.SearchRecordIdsByFilterPagedAsync(Arg.Any<long>(), Arg.Any<long>(), Arg.Any<string>(), Arg.Any<string?>(), Arg.Any<CancellationToken>())
                 .Returns(ci => Serve(ci.ArgAt<string?>(3), pages));
@@ -780,7 +780,7 @@ public class PipelineStreamedAiSearchTests
     {
         var data = new List<DataRow> { Data(1) };
         var ai = new AiFake(AiPage("~", data.ToArray()));
-        ai.Service.IsGridSearchEnabled.Returns(false);
+        ai.Service.UseAzure(grid: false);
 
         var o = await RunAsync(data, ai);
 

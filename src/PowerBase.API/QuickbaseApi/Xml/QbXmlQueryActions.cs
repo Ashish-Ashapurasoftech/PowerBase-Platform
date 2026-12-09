@@ -217,12 +217,9 @@ public sealed partial class QbXmlQueryActions
                 }
             else
             {
-                var source = report;
-                if (source is null && await _reports.GetDefaultByTableAsync(table.PublicId, ct) is { } def)
-                {
-                    try { source = await _reportService.GetReportAsync(def.PublicId, table.PublicId, ct); } catch (QbApiException) { }
-                }
-                foreach (var s in source?.Query.SortBy ?? Array.Empty<QbSortBy>())
+                // 2026-12-08 (user decision): no slist = no sort, unless a qid/qname report brings its own sort. The table's
+                // default report sort is not applied by itself (it hung API_DoQuery on a 1.14M-row table).
+                foreach (var s in report?.Query.SortBy ?? Array.Empty<QbSortBy>())
                     if (known.Contains(s.FieldId)) sort.Add(new { fieldId = s.FieldId, order = s.Order == "DESC" ? "DESC" : "ASC" });
             }
         }
@@ -317,6 +314,7 @@ public sealed partial class QbXmlQueryActions
                     Where = plan.Where,
                     SortBy = plan.Sort ?? JsonSerializer.SerializeToElement(false),
                     Options = new QbQueryOptions { Skip = skip, Top = page },
+                    TotalNotNeeded = true,   // only the rows are used, never totalRecords
                 }, ct, (rid, record) => meta[rid] = record);
                 returned = result.Fields.Select(f => f.Id).ToList(); // fields hidden from the caller's role are left out
                 foreach (var cells in result.Data)
@@ -544,7 +542,8 @@ public sealed partial class QbXmlQueryActions
     }
 
     /// <summary>These actions answer errors with Quickbase's line ends too (CRLF everywhere but after &lt;qdbapi&gt;).</summary>
-    public static bool UsesCrlf(string action) => action.ToUpperInvariant() is "API_DOQUERY" or "API_DOQUERYCOUNT" or "API_GETSCHEMA" or "API_GETRECORDINFO" or "API_GETNUMRECORDS" or "API_GETDBINFO";
+    public static bool UsesCrlf(string action) => action.ToUpperInvariant() is "API_DOQUERY" or "API_DOQUERYCOUNT" or "API_GETSCHEMA" or "API_GETRECORDINFO" or "API_GETNUMRECORDS" or "API_GETDBINFO"
+        or "API_GETROLEINFO" or "API_GETAPPDTMINFO";
 
     public static string ToCrlf(string xml) => xml.Replace("\r\n", "\n").Replace("\n", CRLF).Replace("<qdbapi>" + CRLF, "<qdbapi>\n");
 

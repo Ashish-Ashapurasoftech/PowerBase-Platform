@@ -39,6 +39,9 @@ public class PipelineAuditFormatter : IPipelineAuditFormatter
     private readonly Dictionary<Guid, long> _recordIdCache = new();
     private readonly Dictionary<long, string> _stepLabelCache = new();
 
+    /// <summary>The pipeline's app zone (UTC until <see cref="InitializeAsync"/> reads it): a Date &amp; Time in a step's printed value reads as this zone's wall clock.</summary>
+    private TimeZoneInfo _appZone = TimeZoneInfo.Utc;
+
     public PipelineAuditFormatter(
         IPipelineRepository pipelineRepo,
         IAppRepository appRepo,
@@ -73,6 +76,7 @@ public class PipelineAuditFormatter : IPipelineAuditFormatter
                 {
                     _appName = app.Name;
                     _appPublicId = app.PublicId;
+                    _appZone = PowerBase.Domain.ValueObjects.AppTimeZone.ResolveOrUtc(app.TimeZoneId);
                 }
             }
             catch {}
@@ -1539,7 +1543,7 @@ public class PipelineAuditFormatter : IPipelineAuditFormatter
 
             if (matchedField != null && rawVal != null)
             {
-                var printVal = FormatPrintValue(rawVal, matchedField);
+                var printVal = FormatPrintValue(rawVal, matchedField, _appZone);
                 if (printVal != null)
                 {
                     fieldRep["printValue"] = printVal;
@@ -1555,7 +1559,7 @@ public class PipelineAuditFormatter : IPipelineAuditFormatter
         };
     }
 
-    private static string? FormatPrintValue(object value, AppField field)
+    private static string? FormatPrintValue(object value, AppField field, TimeZoneInfo zone)
     {
         if (value == null) return null;
         var type = field.TypeCode?.ToUpperInvariant();
@@ -1590,8 +1594,8 @@ public class PipelineAuditFormatter : IPipelineAuditFormatter
         {
             if (TryParseStoredUtc(value, out var utc))
             {
-                // A Date has no time of day to move; a Date & Time reads in the server's time, whatever form it arrived in.
-                return (type == "DATE" ? utc : utc.ToLocalTime()).ToString("g");
+                // A Date has no time of day to move; a Date & Time reads as the app zone's wall clock, whatever form it arrived in.
+                return (type == "DATE" ? utc : PowerBase.Domain.ValueObjects.AppTimeZone.ToLocal(utc, zone)).ToString("g");
             }
         }
         return null;

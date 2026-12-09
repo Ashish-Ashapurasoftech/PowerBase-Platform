@@ -52,7 +52,7 @@ public class ReportLargeTableTests
             Settings = """{"relationshipId":1,"referenceFid":110,"sourceTableId":99,"sourceFid":8,"sourceTypeCode":"User"}""" },
     ];
 
-    private RunReportQueryHandler Handler(List<SortSpec>? sorts = null, FilterGroup? filter = null)
+    private RunReportQueryHandler Handler(List<SortSpec>? sorts = null, FilterGroup? filter = null, IQueryPlanGuard? guard = null)
     {
         var report = new Report
         {
@@ -76,7 +76,8 @@ public class ReportLargeTableTests
             .Returns(ci => ci.ArgAt<IReadOnlyList<IReadOnlyDictionary<string, object?>>>(1)
                 .Select(r => (IReadOnlyDictionary<long, object?>)new Dictionary<long, object?> { [Doubled] = (decimal)r[PhysicalNaming.ColumnName(Budget)]! * 2 }).ToList());
         return new RunReportQueryHandler(_reportRepo, _tableRepo, _fieldRepo, _recordRepo, _enforcer, _userRepo, _formulaProjector,
-            _relationalProjector, _searchService, _appUserRepo, _queryContext, Substitute.For<ILogger<RunReportQueryHandler>>(), _appRepo);
+            _relationalProjector, _searchService, _appUserRepo, _queryContext, Substitute.For<ILogger<RunReportQueryHandler>>(), _appRepo,
+            queryGuard: guard);
     }
 
     private static readonly Guid ReportId = Guid.NewGuid();
@@ -127,32 +128,104 @@ public class ReportLargeTableTests
         await _recordRepo.DidNotReceiveWithAnyArgs().AggregateColumnsAsync(default!, default!, default!, default, default, default, default);
     }
 
-    [Fact]
-    public async Task Sort_by_a_formula_over_more_records_than_one_read_says_so_and_totals_stored_columns_in_sql()
+    /// <summary>More matches than one read holds: the single read comes back one row past the budget, then every match is
+    /// streamed in Id batches (rows 1..count, Budget = the row number).</summary>
+    private void MoreMatchThanOneRead(int count)
     {
-        var sut = Handler(sorts: [new() { FieldId = Doubled, Desc = true }]);
-        EveryMatchIs(Rows(InMemoryReadLimit.Rows));   // the read stopped at the limit: more records match
-        BudgetTotalInSqlIs(sum: 10_000_000m, rows: 10_000_000);
-
-        var result = await sut.HandleAsync(new RunReportQuery(ReportId, 1, 20));
-
-        result.InMemoryRowLimit.Should().Be(InMemoryReadLimit.Rows);
-        result.Totals[Budget.ToString()].Sum.Should().Be(10_000_000m, "a stored column is totalled in SQL over every match, not the rows read");
-        result.Totals.Should().NotContainKey(Doubled.ToString(), "a calculated total over only the rows read would be wrong");
-        result.TotalsIncomplete.Should().BeTrue();
+        EveryMatchIs(Rows(InMemoryReadLimit.ReadRows));
+        _recordRepo.ListBatchAfterIdAsync(Arg.Any<AppTable>(), Arg.Any<IReadOnlyList<AppField>>(), Arg.Any<long>(), Arg.Any<int>(),
+                Arg.Any<FilterGroup?>(), Arg.Any<long?>(), Arg.Any<CancellationToken>(), Arg.Any<IReadOnlySet<long>?>())
+            .Returns(ci =>
+            {
+                var after = ci.ArgAt<long>(2);
+                var size = ci.ArgAt<int>(3);
+                return (IReadOnlyList<IReadOnlyDictionary<string, object?>>)Enumerable.Range(0, (int)Math.Max(0, Math.Min(size, count - after)))
+                    .Select(i => (IReadOnlyDictionary<string, object?>)new Dictionary<string, object?>
+                    {
+                        ["Id"] = after + i + 1, ["PublicId"] = Guid.NewGuid(), ["CreatedOn"] = new DateTime(2026, 1, 1), ["CreatedBy"] = 1L,
+                        ["ModifiedOn"] = null, ["ModifiedBy"] = null, [PhysicalNaming.ColumnName(Budget)] = (decimal)(after + i + 1),
+                    }).ToList();
+            });
     }
 
     [Fact]
-    public async Task Filter_on_a_formula_over_more_records_than_one_read_shows_no_totals_at_all()
+    public async Task Sort_by_a_formula_over_more_records_than_one_read_is_complete_with_exact_totals()
     {
-        var sut = Handler(filter: new FilterGroup { Logic = "and", Nodes = [new FilterNode { Condition = new FilterCondition { FieldId = Doubled, Operator = "gt", Value = "1" } }] });
-        EveryMatchIs(Rows(InMemoryReadLimit.Rows));
+        const int count = InMemoryReadLimit.Rows + 10_000;
+        var sut = Handler(sorts: [new() { FieldId = Doubled, Desc = true }]);
+        MoreMatchThanOneRead(count);
 
         var result = await sut.HandleAsync(new RunReportQuery(ReportId, 1, 20));
 
-        result.InMemoryRowLimit.Should().Be(InMemoryReadLimit.Rows);
-        result.Totals.Should().BeEmpty("which records match is itself worked out over only the rows read");
-        result.TotalsIncomplete.Should().BeTrue();
+        result.InMemoryRowLimit.Should().BeNull("every match was looked at");
+        result.TotalCount.Should().Be(count);
+        result.Items.Should().HaveCount(20);
+        result.Items[0].Fields[Doubled.ToString()].Should().Be((decimal)count * 2, "the highest Doubled is on the last row, past the old 50,000 cut");
+        result.Totals[Budget.ToString()].Sum.Should().Be((decimal)count * (count + 1) / 2);
+        result.Totals[Doubled.ToString()].Sum.Should().Be((decimal)count * (count + 1), "a calculated total over every match");
+        result.TotalsIncomplete.Should().BeFalse();
+        await _recordRepo.DidNotReceiveWithAnyArgs().AggregateColumnsAsync(default!, default!, default!);
+    }
+
+    // ── The interactive cost guard (QueryGuard) ────────────────────────────────────────────────
+
+    [Fact]
+    public async Task The_guard_is_consulted_with_the_report_before_the_table_is_streamed()
+    {
+        const int count = InMemoryReadLimit.Rows + 10;
+        var guard = Substitute.For<IQueryPlanGuard>();
+        var sut = Handler(sorts: [new() { FieldId = Doubled, Desc = true }], guard: guard);
+        MoreMatchThanOneRead(count);
+
+        var result = await sut.HandleAsync(new RunReportQuery(ReportId, 1, 20));
+
+        result.TotalCount.Should().Be(count, "a guard that allows changes nothing");
+        await guard.Received(1).EnsureMayStreamAsync(_table, QueryGuardEntry.RunReport, ReportId.ToString(), Arg.Any<CancellationToken>());
+    }
+
+    [Fact]
+    public async Task A_refusing_guard_stops_the_report_before_any_batch_is_streamed()
+    {
+        const int count = InMemoryReadLimit.Rows + 10;
+        var guard = Substitute.For<IQueryPlanGuard>();
+        guard.EnsureMayStreamAsync(Arg.Any<AppTable>(), Arg.Any<string>(), Arg.Any<string?>(), Arg.Any<CancellationToken>())
+            .Returns(Task.FromException(new BadRequestException(QueryPlanGuard.ErrorCode, "too big")));
+        var sut = Handler(sorts: [new() { FieldId = Doubled, Desc = true }], guard: guard);
+        MoreMatchThanOneRead(count);
+
+        await sut.Invoking(h => h.HandleAsync(new RunReportQuery(ReportId, 1, 20))).Should().ThrowAsync<BadRequestException>();
+
+        await _recordRepo.DidNotReceiveWithAnyArgs().ListBatchAfterIdAsync(default!, default!, default, default, default, default, default, default);
+    }
+
+    [Fact]
+    public async Task A_report_that_fits_one_read_never_reaches_the_guard()
+    {
+        var guard = Substitute.For<IQueryPlanGuard>();
+        var sut = Handler(sorts: [new() { FieldId = Doubled, Desc = true }], guard: guard);
+        EveryMatchIs(Rows(3));
+
+        await sut.HandleAsync(new RunReportQuery(ReportId, 1, 20));
+
+        await guard.DidNotReceiveWithAnyArgs().EnsureMayStreamAsync(default!, default!, default, default);
+    }
+
+    [Fact]
+    public async Task Filter_on_a_formula_over_more_records_than_one_read_counts_and_totals_every_match()
+    {
+        const int count = InMemoryReadLimit.Rows + 10_000;
+        // Doubled > 100,000 holds for Budget > 50,000: exactly the rows the old 50,000-row read never looked at.
+        var sut = Handler(filter: new FilterGroup { Logic = "and", Nodes = [new FilterNode { Condition = new FilterCondition { FieldId = Doubled, Operator = "gt", Value = "100000" } }] });
+        MoreMatchThanOneRead(count);
+
+        var result = await sut.HandleAsync(new RunReportQuery(ReportId, 2, 20));
+
+        result.InMemoryRowLimit.Should().BeNull();
+        result.TotalCount.Should().Be(count - InMemoryReadLimit.Rows);
+        result.Items.Should().HaveCount(20);
+        result.Items[0].Fields[Budget.ToString()].Should().Be((decimal)(InMemoryReadLimit.Rows + 21), "page 2 in Id order");
+        result.Totals[Budget.ToString()].NonBlankCount.Should().Be(count - InMemoryReadLimit.Rows);
+        result.TotalsIncomplete.Should().BeFalse();
     }
 
     // ── Totals on a plain report ───────────────────────────────────────────────────────────────
@@ -234,7 +307,7 @@ public class ReportLargeTableTests
 
     private void SearchIsOnAndMatches(long totalMatches)
     {
-        _searchService.IsGridSearchEnabled.Returns(true);
+        _searchService.UseAzure(grid: true);
         _searchService.IsHealthyAsync(Arg.Any<CancellationToken>()).Returns(true);
         _recordRepo.ListRecordsChangedSinceAsync(Arg.Any<AppTable>(), Arg.Any<DateTime>(), Arg.Any<long>(), Arg.Any<long>(), Arg.Any<int>(), Arg.Any<CancellationToken>())
             .Returns(new List<(long Id, DateTime ChangedOn)>());
@@ -347,5 +420,201 @@ public class ReportLargeTableTests
 
         await _recordRepo.Received(1).ListAllMatchingAsync(Arg.Any<AppTable>(), Arg.Any<IReadOnlyList<AppField>>(), Arg.Any<FilterGroup?>(),
             Arg.Any<IReadOnlyList<SortSpec>?>(), Arg.Any<long?>(), Arg.Any<CancellationToken>(), Arg.Is<IReadOnlySet<long>?>(l => l == null));
+    }
+
+    [Fact]
+    public async Task Paging_with_SkipCount_and_SkipTotals_skips_both_count_and_totals_queries()
+    {
+        var fields = Fields().Where(f => f.Fid != Doubled).ToList();
+        var report = new Report
+        {
+            Id = 1, PublicId = ReportId, AppTableId = TableId, ReportType = "Table",
+            Definition = JsonSerializer.Serialize(new ReportDefinition { Columns = [Department, Budget] }),
+        };
+        _reportRepo.GetVisibleReportAsync(ReportId, Arg.Any<CancellationToken>()).Returns(report);
+        _tableRepo.GetByIdAsync(TableId, Arg.Any<CancellationToken>()).Returns(_table);
+        _appRepo.GetByIdAsync(AppId, Arg.Any<CancellationToken>()).Returns(_app);
+        _fieldRepo.ListByTableAsync(TableId, Arg.Any<CancellationToken>()).Returns(fields);
+        _enforcer.GetTableAccessAsync(Arg.Any<AppTable>(), Arg.Any<IReadOnlyList<AppField>>(), Arg.Any<CancellationToken>())
+            .Returns(new TableAccessContext { Unrestricted = true, ViewScope = RecordScopes.AllRecords, VisibleFields = fields, EditableFieldIds = new HashSet<long>() });
+        _recordRepo.ListAsync(Arg.Any<AppTable>(), Arg.Any<IReadOnlyList<AppField>>(), 2, 20,
+                Arg.Any<FilterGroup?>(), Arg.Any<IReadOnlyList<SortSpec>?>(), Arg.Any<long?>(), Arg.Any<CancellationToken>(), Arg.Any<IReadOnlySet<long>?>())
+            .Returns(Rows(20));
+        var sut = new RunReportQueryHandler(_reportRepo, _tableRepo, _fieldRepo, _recordRepo, _enforcer, _userRepo, _formulaProjector,
+            _relationalProjector, _searchService, _appUserRepo, _queryContext, Substitute.For<ILogger<RunReportQueryHandler>>(), _appRepo);
+
+        var result = await sut.HandleAsync(new RunReportQuery(ReportId, Page: 2, PageSize: 20, SkipCount: true, SkipTotals: true));
+
+        result.Items.Should().HaveCount(20);
+        result.TotalCount.Should().Be(-1);
+        result.TotalsSkipped.Should().BeTrue();
+        await _recordRepo.DidNotReceiveWithAnyArgs().CountAsync(default!, default!, default, default, default, default);
+        await _recordRepo.DidNotReceiveWithAnyArgs().AggregateColumnsAsync(default!, default!, default!, default, default, default, default);
+    }
+
+    [Fact]
+    public async Task Sql_only_totals_derive_totalCount_without_running_duplicate_CountAsync()
+    {
+        var fields = Fields().Where(f => f.Fid != Doubled).ToList();
+        var report = new Report
+        {
+            Id = 1, PublicId = ReportId, AppTableId = TableId, ReportType = "Table",
+            Definition = JsonSerializer.Serialize(new ReportDefinition { Columns = [Department, Budget] }),
+        };
+        _reportRepo.GetVisibleReportAsync(ReportId, Arg.Any<CancellationToken>()).Returns(report);
+        _tableRepo.GetByIdAsync(TableId, Arg.Any<CancellationToken>()).Returns(_table);
+        _appRepo.GetByIdAsync(AppId, Arg.Any<CancellationToken>()).Returns(_app);
+        _fieldRepo.ListByTableAsync(TableId, Arg.Any<CancellationToken>()).Returns(fields);
+        _enforcer.GetTableAccessAsync(Arg.Any<AppTable>(), Arg.Any<IReadOnlyList<AppField>>(), Arg.Any<CancellationToken>())
+            .Returns(new TableAccessContext { Unrestricted = true, ViewScope = RecordScopes.AllRecords, VisibleFields = fields, EditableFieldIds = new HashSet<long>() });
+        _recordRepo.ListAsync(Arg.Any<AppTable>(), Arg.Any<IReadOnlyList<AppField>>(), 1, 20,
+                Arg.Any<FilterGroup?>(), Arg.Any<IReadOnlyList<SortSpec>?>(), Arg.Any<long?>(), Arg.Any<CancellationToken>(), Arg.Any<IReadOnlySet<long>?>())
+            .Returns(Rows(20));
+        BudgetTotalInSqlIs(sum: 87_713m, rows: 87_713);
+        var sut = new RunReportQueryHandler(_reportRepo, _tableRepo, _fieldRepo, _recordRepo, _enforcer, _userRepo, _formulaProjector,
+            _relationalProjector, _searchService, _appUserRepo, _queryContext, Substitute.For<ILogger<RunReportQueryHandler>>(), _appRepo);
+
+        var result = await sut.HandleAsync(new RunReportQuery(ReportId, Page: 1, PageSize: 20));
+
+        result.TotalCount.Should().Be(87_713);
+        result.Totals[Budget.ToString()].Sum.Should().Be(87_713m);
+        await _recordRepo.Received(1).AggregateColumnsAsync(Arg.Any<AppTable>(), Arg.Any<IReadOnlyList<AppField>>(), Arg.Any<IReadOnlyList<AppField>>(),
+            Arg.Any<FilterGroup?>(), Arg.Any<long?>(), Arg.Any<CancellationToken>(), Arg.Any<IReadOnlySet<long>?>());
+        await _recordRepo.DidNotReceiveWithAnyArgs().CountAsync(default!, default!, default, default, default, default);
+    }
+
+    [Fact]
+    public async Task Phase5_indexed_summary_report_hydrates_from_ai_search_with_zero_sql_row_reads()
+    {
+        const int TotalHours = 120;
+        var summaryField = new AppField
+        {
+            Id = TotalHours, Fid = TotalHours, Name = "Total Hours", TypeCode = "Summary",
+            Settings = """{"relationshipId":1,"function":"Sum","targetTypeCode":"Number"}""",
+            IsReportable = true, IsFilterable = true, SearchExact = true, SearchSlot = "num_02",
+            MaterializeMode = MaterializeModes.On, MaterializeState = MaterializeStates.Ready,
+            SearchIndexState = SearchIndexStates.Indexed, MaterializeVersion = 1, SearchIndexVersion = 1
+        };
+        var deptField = new AppField
+        {
+            Id = Department, Fid = Department, Name = "Department", TypeCode = "Text",
+            IsReportable = true, IsSearchable = true, IsFilterable = true, SearchSlot = "str_01"
+        };
+        var fields = new List<AppField>
+        {
+            new() { Id = 1, Fid = 1, Name = "Date Created", TypeCode = "DateTime", IsSystem = true, PhysicalColumnName = "CreatedOn", IsFilterable = true, SearchSlot = "date_01" },
+            new() { Id = 2, Fid = 2, Name = "Date Modified", TypeCode = "DateTime", IsSystem = true, PhysicalColumnName = "ModifiedOn", IsFilterable = true, SearchSlot = "date_02" },
+            new() { Id = 3, Fid = 3, Name = "Record ID#", TypeCode = "Number", IsSystem = true, PhysicalColumnName = "Id", IsFilterable = true, SearchExact = true, SearchSlot = "num_01" },
+            new() { Id = 4, Fid = 4, Name = "Record Owner", TypeCode = "User", IsSystem = true, PhysicalColumnName = "CreatedBy", IsFilterable = true, SearchExact = true, SearchSlot = "str_02" },
+            deptField,
+            summaryField
+        };
+
+        var report = new Report
+        {
+            Id = 1, PublicId = ReportId, AppTableId = TableId, ReportType = "Table",
+            Definition = JsonSerializer.Serialize(new ReportDefinition
+            {
+                Columns = [Department, TotalHours],
+                SortFields = [new SortSpec { FieldId = TotalHours, Desc = true }]
+            }),
+        };
+
+        _reportRepo.GetVisibleReportAsync(ReportId, Arg.Any<CancellationToken>()).Returns(report);
+        _tableRepo.GetByIdAsync(TableId, Arg.Any<CancellationToken>()).Returns(_table);
+        _appRepo.GetByIdAsync(AppId, Arg.Any<CancellationToken>()).Returns(_app);
+        _fieldRepo.ListByTableAsync(TableId, Arg.Any<CancellationToken>()).Returns(fields);
+        _enforcer.GetTableAccessAsync(Arg.Any<AppTable>(), Arg.Any<IReadOnlyList<AppField>>(), Arg.Any<CancellationToken>())
+            .Returns(new TableAccessContext { Unrestricted = true, ViewScope = RecordScopes.AllRecords, VisibleFields = fields, EditableFieldIds = new HashSet<long>() });
+        _searchService.UseAzure(grid: true);
+        _searchService.IsHealthyAsync(Arg.Any<CancellationToken>()).Returns(true);
+        _recordRepo.ListRecordsChangedSinceAsync(Arg.Any<AppTable>(), Arg.Any<DateTime>(), Arg.Any<long>(), Arg.Any<long>(), Arg.Any<int>(), Arg.Any<CancellationToken>())
+            .Returns(new List<(long Id, DateTime ChangedOn)>());
+
+        var pid1 = Guid.NewGuid();
+        var pid2 = Guid.NewGuid();
+        _searchService.SearchRecordsWithDocumentsPagedAsync(
+                Arg.Any<long>(), TableId, Arg.Any<string?>(), Arg.Any<string?>(), 1, 20,
+                Arg.Any<IReadOnlyList<string>>(), Arg.Is<IReadOnlyList<string>?>(o => o != null && o.Contains("num_02 desc")),
+                Arg.Any<string?>(), Arg.Any<CancellationToken>())
+            .Returns((
+                (IReadOnlyList<SearchDocumentRow>)
+                [
+                    new SearchDocumentRow(pid1, new Dictionary<string, object?> { ["num_01"] = 101d, ["str_01"] = "Eng", ["num_02"] = 15d, ["date_01"] = DateTimeOffset.UtcNow, ["date_02"] = DateTimeOffset.UtcNow, ["str_02"] = "1" }),
+                    new SearchDocumentRow(pid2, new Dictionary<string, object?> { ["num_01"] = 102d, ["str_01"] = "Ops", ["num_02"] = 8d, ["date_01"] = DateTimeOffset.UtcNow, ["date_02"] = DateTimeOffset.UtcNow, ["str_02"] = "1" })
+                ],
+                TotalCount: 2L));
+
+        var sut = new RunReportQueryHandler(_reportRepo, _tableRepo, _fieldRepo, _recordRepo, _enforcer, _userRepo, _formulaProjector,
+            _relationalProjector, _searchService, _appUserRepo, _queryContext, Substitute.For<ILogger<RunReportQueryHandler>>(), _appRepo);
+
+        var result = await sut.HandleAsync(new RunReportQuery(ReportId, Page: 1, PageSize: 20, SkipTotals: true));
+
+        result.Items.Should().HaveCount(2);
+        result.TotalCount.Should().Be(2);
+        await _recordRepo.DidNotReceiveWithAnyArgs().ListByPublicIdsAsync(default!, default!, default!, default);
+        await _recordRepo.DidNotReceiveWithAnyArgs().ListColumnsByPublicIdsAsync(default!, default!, default!, default, default, default);
+        await _relationalProjector.DidNotReceiveWithAnyArgs().ProjectAsync(default!, default!, default!, default);
+    }
+
+    [Fact]
+    public async Task AiSearch_document_hydration_fetches_only_missing_columns_when_one_field_is_not_indexed()
+    {
+        const int Notes = 121;
+        var notesField = new AppField { Id = Notes, Fid = Notes, Name = "Notes", TypeCode = "RichText", IsReportable = true, IsSearchable = false, IsFilterable = false };
+        var deptField = new AppField { Id = Department, Fid = Department, Name = "Department", TypeCode = "Text", IsReportable = true, IsSearchable = true, IsFilterable = true, SearchSlot = "str_01" };
+        var fields = new List<AppField>
+        {
+            new() { Id = 1, Fid = 1, Name = "Date Created", TypeCode = "DateTime", IsSystem = true, PhysicalColumnName = "CreatedOn", IsFilterable = true, SearchSlot = "date_01" },
+            new() { Id = 2, Fid = 2, Name = "Date Modified", TypeCode = "DateTime", IsSystem = true, PhysicalColumnName = "ModifiedOn", IsFilterable = true, SearchSlot = "date_02" },
+            new() { Id = 3, Fid = 3, Name = "Record ID#", TypeCode = "Number", IsSystem = true, PhysicalColumnName = "Id", IsFilterable = true, SearchExact = true, SearchSlot = "num_01" },
+            new() { Id = 4, Fid = 4, Name = "Record Owner", TypeCode = "User", IsSystem = true, PhysicalColumnName = "CreatedBy", IsFilterable = true, SearchExact = true, SearchSlot = "str_02" },
+            deptField,
+            notesField
+        };
+
+        var report = new Report
+        {
+            Id = 1, PublicId = ReportId, AppTableId = TableId, ReportType = "Table",
+            Definition = JsonSerializer.Serialize(new ReportDefinition { Columns = [Department, Notes] }),
+        };
+
+        _reportRepo.GetVisibleReportAsync(ReportId, Arg.Any<CancellationToken>()).Returns(report);
+        _tableRepo.GetByIdAsync(TableId, Arg.Any<CancellationToken>()).Returns(_table);
+        _appRepo.GetByIdAsync(AppId, Arg.Any<CancellationToken>()).Returns(_app);
+        _fieldRepo.ListByTableAsync(TableId, Arg.Any<CancellationToken>()).Returns(fields);
+        _enforcer.GetTableAccessAsync(Arg.Any<AppTable>(), Arg.Any<IReadOnlyList<AppField>>(), Arg.Any<CancellationToken>())
+            .Returns(new TableAccessContext { Unrestricted = true, ViewScope = RecordScopes.AllRecords, VisibleFields = fields, EditableFieldIds = new HashSet<long>() });
+        _searchService.UseAzure(grid: true);
+        _searchService.IsHealthyAsync(Arg.Any<CancellationToken>()).Returns(true);
+        _recordRepo.ListRecordsChangedSinceAsync(Arg.Any<AppTable>(), Arg.Any<DateTime>(), Arg.Any<long>(), Arg.Any<long>(), Arg.Any<int>(), Arg.Any<CancellationToken>())
+            .Returns(new List<(long Id, DateTime ChangedOn)>());
+
+        var pid1 = Guid.NewGuid();
+        _searchService.SearchRecordsWithDocumentsPagedAsync(
+                Arg.Any<long>(), TableId, Arg.Any<string?>(), Arg.Any<string?>(), 1, 20,
+                Arg.Any<IReadOnlyList<string>>(), Arg.Any<IReadOnlyList<string>?>(), Arg.Any<string?>(), Arg.Any<CancellationToken>())
+            .Returns((
+                (IReadOnlyList<SearchDocumentRow>)[new SearchDocumentRow(pid1, new Dictionary<string, object?> { ["num_01"] = 101d, ["str_01"] = "Eng", ["date_01"] = DateTimeOffset.UtcNow, ["date_02"] = DateTimeOffset.UtcNow, ["str_02"] = "1" })],
+                TotalCount: 1L));
+        _recordRepo.ListColumnsByPublicIdsAsync(Arg.Any<AppTable>(), Arg.Any<IReadOnlyList<AppField>>(), Arg.Any<IReadOnlyList<Guid>>(),
+                Arg.Any<bool>(), Arg.Any<bool>(), Arg.Any<CancellationToken>())
+            .Returns([new Dictionary<string, object?> { ["PublicId"] = pid1, [PhysicalNaming.ColumnName(Notes)] = "SQL note" }]);
+
+        var sut = new RunReportQueryHandler(_reportRepo, _tableRepo, _fieldRepo, _recordRepo, _enforcer, _userRepo, _formulaProjector,
+            _relationalProjector, _searchService, _appUserRepo, _queryContext, Substitute.For<ILogger<RunReportQueryHandler>>(), _appRepo);
+
+        var result = await sut.HandleAsync(new RunReportQuery(ReportId, Page: 1, PageSize: 20, SkipTotals: true));
+
+        result.Items.Should().HaveCount(1);
+        result.Items[0].Fields[Notes.ToString()].Should().Be("SQL note");
+        await _recordRepo.Received(1).ListColumnsByPublicIdsAsync(
+            _table,
+            Arg.Is<IReadOnlyList<AppField>>(missing => missing.Count == 1 && missing[0].Fid == Notes),
+            Arg.Is<IReadOnlyList<Guid>>(ids => ids.Count == 1 && ids[0] == pid1),
+            includeRecordId: false,
+            includeAuditColumns: false,
+            Arg.Any<CancellationToken>());
+        await _recordRepo.DidNotReceiveWithAnyArgs().ListByPublicIdsAsync(default!, default!, default!, default);
     }
 }

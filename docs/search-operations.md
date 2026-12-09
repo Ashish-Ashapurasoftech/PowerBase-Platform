@@ -15,10 +15,27 @@ A change is therefore lost only if the database transaction itself is lost.
 
 Not covered by an event: direct SQL edits and migrations. Use the admin backfill (below) after those.
 
+## Which queue
+
+| Queue | Worker takes | What goes in |
+|---|---|---|
+| `search-indexing-priority-queue` | 50 at a time | A single record's add, edit or delete; a bulk create of 100 records or fewer; a relay round of 100 messages or fewer |
+| `search-indexing-queue` | up to 500 at a time | Bulk work (imports, mass updates, pipelines, bigger relay rounds) **and** heavy pages: field jobs and table moves, each page a rewrite of up to `Search:Indexer:PageSize` whole records |
+
+There is no third queue. The standard worker splits every batch by weight: record changes first, together; then at most
+`MaxHeavyPagesPerBatch` heavy pages, **one at a time** (each is uploaded and completed before the next starts); heavy pages past that go
+back to the end of the queue (a copy first, then the original is completed) so other work is not stuck behind them. Right after a batch
+that sent pages back, the next receive takes a few messages instead of 500. The worker logs one line per batch that had heavy pages.
+
 ## Settings (appsettings.json)
 
 | Key | Default | Meaning |
 |---|---|---|
+| `DataProviders:{Feature}` | `Auto` | **The central switchboard.** Per functionality: `Sql` (the index is not asked at all), `AzureAiSearch`, or `Auto` (take `DataProviders:Default`, then the two older switches below). Features: `ReportGrid`, `ReportFilter`, `QuickSearch`, `ComputedFields`, `Lookup`, `Summary`, `GlobalSearch`, `PipelineSearchRecords`, `PipelineCopyRecords`. App Service: `DataProviders__ReportGrid=Sql`. Needs a restart. Writing to the index is not affected. |
+| `DataProviders:Limits:{Name}` | see file | Tuning numbers (`RelationshipMaxParents` 50, `RelationshipMaxDocuments` 2000, `ReportMaxHandOver` 2000, `ReportLagRecheckLimit` 100, `ReportIndexVisibilitySeconds` 5, `GlobalSearchCandidateBatch` 100, `GlobalSearchMaxCandidates` 1000, `GlobalSearchPendingLimit` 200, `GlobalSearchSqlMaxTables` 100, `GlobalSearchSqlPerTable` 50). |
+| `PipelineExecution:AiSearch*` | see file | Pipeline index guards: lag seconds, pattern operators, minimum table rows, count guard, field settle hours, limited-read matches, guard cache seconds. |
+| `AzureAiSearch:UseAzureAiForGridSearch` | `false` | Older switch: report page, report filters, quick search, pipeline Search / Copy Records. Used only for a feature `DataProviders` leaves on `Auto`. |
+| `AzureAiSearch:UseAzureAiForRelationships` | follows the one above | Older switch: stored Lookup / Summary / Formula values, Lookups and Summaries. Used only for a feature left on `Auto`. |
 | `AzureAiSearch:IndexName` | `powerbase-records-index` | The shared index. |
 | `AzureAiSearch:ShardCount` | `1` | `N > 1`: tenants spread over `pb-shard-001..N` by tenant id. A tenant is never split. Changing it needs a full reindex. |
 | `AzureAiSearch:IsMultipleIndex` + `DedicatedTenantIds` | `false` / empty | Listed tenants get their own index `pb-tenant-{id}`. |
@@ -30,7 +47,10 @@ Not covered by an event: direct SQL edits and migrations. Use the admin backfill
 | `AzureServiceBus:SearchIndexPriorityQueueEnabled` | `true` | `false` where the priority queue does not exist. |
 | `AzureServiceBus:MaxDeliveryAttempts` | `10` | Deliveries after which the worker dead-letters with the error text. Keep at or below the queue's own limit. |
 | `Search:Indexer:Enabled` | `true` | Run the indexer in this instance. |
-| `Search:Outbox:*` | see file | Relay timing and limits. `Enabled=false` stops the relay. |
+| `Search:Outbox:*` | see file | Relay timing and limits. `Enabled=false` stops the relay. `RetryAfterSeconds` is the first wait; it doubles with every attempt (1x, 1x, 2x, 4x, 8x, 16x, then 32x). A round of `PriorityMaxMessages` (100) messages or fewer goes to the priority queue, a bigger one to the standard queue. A process with no Service Bus connection claims nothing. |
+| `Search:Indexer:PageSize` | `100` | Records per page of a field job or table move (10..500). A page rewrites each record in full, so a small page is a few seconds of work. The admin backfill keeps its own 500. |
+| `Search:Indexer:MaxHeavyPagesPerBatch` | `5` | Most heavy pages (field jobs, table moves) one batch of the standard queue works on; the rest go back to the end of the queue. |
+| `Search:Indexer:PrefetchCount` | `0` | Messages the standard queue's receiver fetches ahead. Fetched-ahead messages have their lock running while the batch before them is worked on; a long batch loses them. Raise it only if bulk throughput needs it and batches stay well under the 1-minute lock. |
 
 ## Health endpoint
 

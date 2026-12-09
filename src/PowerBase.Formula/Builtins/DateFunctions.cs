@@ -8,18 +8,19 @@ internal static class DateFunctions
 {
     public static void Register(FunctionRegistry r)
     {
-        r.Add(Fn.Nullary("Today", FormulaType.Date, opt => FormulaValue.Date(opt.Today)));
-        r.Add(Fn.Nullary("Now", FormulaType.DateTime, opt => FormulaValue.DateTime(opt.UtcNow)));
+        r.Add(Fn.Nullary("Today", FormulaType.Date, opt => { EvaluationOptions.ClockRead(); return FormulaValue.Date(opt.Today); }));
+        r.Add(Fn.Nullary("Now", FormulaType.DateTime, opt => { EvaluationOptions.ClockRead(); return FormulaValue.DateTime(opt.UtcNow); }));
 
-        r.Add(Fn.Exact("Year", FormulaType.Number, new[] { P.DateLike }, (a, _) => Part(a[0], d => d.Year)));
-        r.Add(Fn.Exact("Month", FormulaType.Number, new[] { P.DateLike }, (a, _) => Part(a[0], d => d.Month)));
-        r.Add(Fn.Exact("Day", FormulaType.Number, new[] { P.DateLike }, (a, _) => Part(a[0], d => d.Day)));
-        r.Add(Fn.Exact("Quarter", FormulaType.Number, new[] { P.DateLike }, (a, _) => Part(a[0], d => (d.Month - 1) / 3 + 1)));
-        r.Add(Fn.Exact("WeekDay", FormulaType.Number, new[] { P.DateLike }, (a, _) => Part(a[0], d => (int)d.DayOfWeek + 1)));
-        r.Add(Fn.Exact("DayOfWeek", FormulaType.Number, new[] { P.DateLike }, (a, _) => Part(a[0], d => (int)d.DayOfWeek + 1)));
+        r.Add(Fn.Exact("Year", FormulaType.Number, new[] { P.DateLike }, (a, o) => Part(a[0], o.TimeZone, d => d.Year)));
+        r.Add(Fn.Exact("Month", FormulaType.Number, new[] { P.DateLike }, (a, o) => Part(a[0], o.TimeZone, d => d.Month)));
+        r.Add(Fn.Exact("Day", FormulaType.Number, new[] { P.DateLike }, (a, o) => Part(a[0], o.TimeZone, d => d.Day)));
+        r.Add(Fn.Exact("Quarter", FormulaType.Number, new[] { P.DateLike }, (a, o) => Part(a[0], o.TimeZone, d => (d.Month - 1) / 3 + 1)));
+        r.Add(Fn.Exact("WeekDay", FormulaType.Number, new[] { P.DateLike }, (a, o) => Part(a[0], o.TimeZone, d => (int)d.DayOfWeek + 1)));
+        // Quickbase: DayOfWeek is 0 = Sunday … 6 = Saturday (WeekDay keeps 1 = Sunday … 7 = Saturday).
+        r.Add(Fn.Exact("DayOfWeek", FormulaType.Number, new[] { P.DateLike }, (a, o) => Part(a[0], o.TimeZone, d => (int)d.DayOfWeek)));
 
         r.Add(Fn.Exact("Date", FormulaType.Date, new[] { P.Number, P.Number, P.Number }, (a, _) => MakeDate(a)));
-        r.Add(Fn.Exact("ToDate", FormulaType.Date, new[] { P.Any }, (a, _) => ValueConvert.ToDateValue(a[0])));
+        r.Add(Fn.Exact("ToDate", FormulaType.Date, new[] { P.Any }, (a, o) => ValueConvert.ToDateValue(a[0], o.TimeZone, o.DateFormat)));
         r.Add(Fn.Exact("AdjustMonth", FormulaType.Date, new[] { P.Date, P.Number },
             (a, _) => a[0].IsNull || a[1].IsNull ? NullDate : FormulaValue.Date(a[0].AsDate().AddMonths(ToInt(a[1])))));
         r.Add(Fn.Exact("AdjustYear", FormulaType.Date, new[] { P.Date, P.Number },
@@ -37,28 +38,28 @@ internal static class DateFunctions
         r.Add(Fn.Range("DateDiff", FormulaType.Number, new[] { P.Date, P.Date }, new[] { P.Text }, (a, _) => DateDiff(a)));
 
         // ── Wave 1: register-only date/time additions ──
-        r.Add(Fn.Exact("DayOfYear", FormulaType.Number, new[] { P.DateLike }, (a, _) => Part(a[0], d => d.DayOfYear)));
-        r.Add(Fn.Exact("Hour", FormulaType.Number, new[] { P.TimeLike }, (a, _) => TimePart(a[0], t => t.Hour)));
-        r.Add(Fn.Exact("Minute", FormulaType.Number, new[] { P.TimeLike }, (a, _) => TimePart(a[0], t => t.Minute)));
-        r.Add(Fn.Exact("Second", FormulaType.Number, new[] { P.TimeLike }, (a, _) => TimePart(a[0], t => t.Second)));
+        r.Add(Fn.Exact("DayOfYear", FormulaType.Number, new[] { P.DateLike }, (a, o) => Part(a[0], o.TimeZone, d => d.DayOfYear)));
+        r.Add(Fn.Exact("Hour", FormulaType.Number, new[] { P.TimeLike }, (a, o) => TimePart(a[0], o.TimeZone, t => t.Hour)));
+        r.Add(Fn.Exact("Minute", FormulaType.Number, new[] { P.TimeLike }, (a, o) => TimePart(a[0], o.TimeZone, t => t.Minute)));
+        r.Add(Fn.Exact("Second", FormulaType.Number, new[] { P.TimeLike }, (a, o) => TimePart(a[0], o.TimeZone, t => t.Second)));
 
-        r.Add(Fn.Exact("NameOfDay", FormulaType.Text, new[] { P.DateLike }, (a, _) => Name(a[0], d => Inv.GetDayName(d.DayOfWeek))));
-        r.Add(Fn.Exact("NameOfMonth", FormulaType.Text, new[] { P.DateLike }, (a, _) => Name(a[0], d => Inv.GetMonthName(d.Month))));
+        r.Add(Fn.Exact("NameOfDay", FormulaType.Text, new[] { P.DateLike }, (a, o) => Name(a[0], o.TimeZone, d => Inv.GetDayName(d.DayOfWeek))));
+        r.Add(Fn.Exact("NameOfMonth", FormulaType.Text, new[] { P.DateLike }, (a, o) => Name(a[0], o.TimeZone, d => Inv.GetMonthName(d.Month))));
 
-        r.Add(Fn.Exact("FirstDayOfMonth", FormulaType.Date, new[] { P.DateLike }, (a, _) => Map(a[0], d => new DateOnly(d.Year, d.Month, 1))));
-        r.Add(Fn.Exact("LastDayOfMonth", FormulaType.Date, new[] { P.DateLike }, (a, _) => Map(a[0], d => new DateOnly(d.Year, d.Month, DateTime.DaysInMonth(d.Year, d.Month)))));
-        r.Add(Fn.Exact("FirstDayOfWeek", FormulaType.Date, new[] { P.DateLike }, (a, _) => Map(a[0], d => d.AddDays(-(int)d.DayOfWeek))));
-        r.Add(Fn.Exact("LastDayOfWeek", FormulaType.Date, new[] { P.DateLike }, (a, _) => Map(a[0], d => d.AddDays(6 - (int)d.DayOfWeek))));
-        r.Add(Fn.Exact("FirstDayOfYear", FormulaType.Date, new[] { P.DateLike }, (a, _) => Map(a[0], d => new DateOnly(d.Year, 1, 1))));
-        r.Add(Fn.Exact("LastDayOfYear", FormulaType.Date, new[] { P.DateLike }, (a, _) => Map(a[0], d => new DateOnly(d.Year, 12, 31))));
+        r.Add(Fn.Exact("FirstDayOfMonth", FormulaType.Date, new[] { P.DateLike }, (a, o) => Map(a[0], o.TimeZone, d => new DateOnly(d.Year, d.Month, 1))));
+        r.Add(Fn.Exact("LastDayOfMonth", FormulaType.Date, new[] { P.DateLike }, (a, o) => Map(a[0], o.TimeZone, d => new DateOnly(d.Year, d.Month, DateTime.DaysInMonth(d.Year, d.Month)))));
+        r.Add(Fn.Exact("FirstDayOfWeek", FormulaType.Date, new[] { P.DateLike }, (a, o) => Map(a[0], o.TimeZone, d => d.AddDays(-(int)d.DayOfWeek))));
+        r.Add(Fn.Exact("LastDayOfWeek", FormulaType.Date, new[] { P.DateLike }, (a, o) => Map(a[0], o.TimeZone, d => d.AddDays(6 - (int)d.DayOfWeek))));
+        r.Add(Fn.Exact("FirstDayOfYear", FormulaType.Date, new[] { P.DateLike }, (a, o) => Map(a[0], o.TimeZone, d => new DateOnly(d.Year, 1, 1))));
+        r.Add(Fn.Exact("LastDayOfYear", FormulaType.Date, new[] { P.DateLike }, (a, o) => Map(a[0], o.TimeZone, d => new DateOnly(d.Year, 12, 31))));
 
-        r.Add(Fn.Exact("NextDayOfWeek", FormulaType.Date, new[] { P.DateLike, P.Number }, (a, _) => NearestDayOfWeek(a, forward: true)));
-        r.Add(Fn.Exact("PrevDayOfWeek", FormulaType.Date, new[] { P.DateLike, P.Number }, (a, _) => NearestDayOfWeek(a, forward: false)));
+        r.Add(Fn.Exact("NextDayOfWeek", FormulaType.Date, new[] { P.DateLike, P.Number }, (a, o) => NearestDayOfWeek(a, o.TimeZone, forward: true)));
+        r.Add(Fn.Exact("PrevDayOfWeek", FormulaType.Date, new[] { P.DateLike, P.Number }, (a, o) => NearestDayOfWeek(a, o.TimeZone, forward: false)));
 
         r.Add(Fn.Exact("IsWeekday", FormulaType.Bool, new[] { P.DateLike },
-            (a, _) => { var d = AsDateOnly(a[0]); return d is null ? FormulaValue.Bool(false) : FormulaValue.Bool(IsWeekdayDate(d.Value)); }));
-        r.Add(Fn.Exact("WeekdayAdd", FormulaType.Date, new[] { P.DateLike, P.Number }, (a, _) => WeekdayAdd(a[0], ToInt(a[1]))));
-        r.Add(Fn.Exact("WeekdaySub", FormulaType.Date, new[] { P.DateLike, P.Number }, (a, _) => WeekdayAdd(a[0], -ToInt(a[1]))));
+            (a, o) => { var d = AsDateOnly(a[0], o.TimeZone); return d is null ? FormulaValue.Bool(false) : FormulaValue.Bool(IsWeekdayDate(d.Value)); }));
+        r.Add(Fn.Exact("WeekdayAdd", FormulaType.Date, new[] { P.DateLike, P.Number }, (a, o) => WeekdayAdd(a[0], o.TimeZone, ToInt(a[1]))));
+        r.Add(Fn.Exact("WeekdaySub", FormulaType.Date, new[] { P.DateLike, P.Number }, (a, o) => WeekdayAdd(a[0], o.TimeZone, -ToInt(a[1]))));
 
         r.Add(Fn.Exact("ToHours", FormulaType.Number, new[] { P.Duration }, (a, _) => DurNum(a[0], t => (decimal)t.TotalHours)));
         r.Add(Fn.Exact("ToMinutes", FormulaType.Number, new[] { P.Duration }, (a, _) => DurNum(a[0], t => (decimal)t.TotalMinutes)));
@@ -66,44 +67,47 @@ internal static class DateFunctions
         r.Add(Fn.Exact("ToWeeks", FormulaType.Number, new[] { P.Duration }, (a, _) => DurNum(a[0], t => (decimal)t.TotalDays / 7)));
 
         // ToTimestamp(value) converts; ToTimestamp(date, time) joins a date (or the date part of a timestamp) with a time of day.
-        r.Add(Fn.Range("ToTimestamp", FormulaType.DateTime, new[] { P.Any }, new[] { P.Time }, (a, _) => ToTimestamp(a)));
+        r.Add(Fn.Range("ToTimestamp", FormulaType.DateTime, new[] { P.Any }, new[] { P.Time }, (a, o) => ToTimestamp(a, o.TimeZone, o.DateFormat)));
 
         // ToTimeOfDay accepts a time, a timestamp (its time part) or text such as "11:30 AM" / "13:05".
-        r.Add(Fn.Exact("ToTimeOfDay", FormulaType.Time, new[] { P.Any }, (a, _) => ValueConvert.ToTimeValue(a[0])));
+        r.Add(Fn.Exact("ToTimeOfDay", FormulaType.Time, new[] { P.Any }, (a, o) => ValueConvert.ToTimeValue(a[0], o.TimeZone)));
     }
 
-    private static FormulaValue ToTimestamp(IReadOnlyList<FormulaValue> a)
+    // A timestamp is a UTC instant. A date (with or without a time of day) is a wall clock in the app's zone, so it is turned into the
+    // instant it names there: ToTimestamp(date, 11:59 PM) is 11:59 PM in the app's zone. Text is read in the app's date format first.
+    private static FormulaValue ToTimestamp(IReadOnlyList<FormulaValue> a, TimeZoneInfo zone, string? dateFormat)
     {
-        if (a.Count == 1) return ValueConvert.ToDateTimeValue(a[0]);
+        if (a.Count == 1) return ValueConvert.ToDateTimeValue(a[0], zone, dateFormat);
 
-        var date = ValueConvert.ToDateValue(a[0]);
+        var date = ValueConvert.ToDateValue(a[0], zone, dateFormat);
         if (date.IsNull || a[1].IsNull) return FormulaValue.Null(FormulaType.DateTime);
-        return FormulaValue.DateTime(date.AsDate().ToDateTime(a[1].AsTime()));
+        return FormulaValue.DateTime(ZoneTime.ToUtc(date.AsDate().ToDateTime(a[1].AsTime()), zone));
     }
 
     private static readonly System.Globalization.DateTimeFormatInfo Inv = System.Globalization.CultureInfo.InvariantCulture.DateTimeFormat;
 
-    private static FormulaValue TimePart(FormulaValue v, Func<DateTime, int> f)
+    private static FormulaValue TimePart(FormulaValue v, TimeZoneInfo zone, Func<DateTime, int> f)
     {
-        var dt = AsDateTimeOrNull(v);
+        var dt = AsDateTimeOrNull(v, zone);
         return dt is null ? FormulaValue.Null(FormulaType.Number) : FormulaValue.Number(f(dt.Value));
     }
 
-    private static DateTime? AsDateTimeOrNull(FormulaValue v) => v.IsNull ? null
-        : v.Type == FormulaType.DateTime ? v.AsDateTime()
+    // The wall clock of a timestamp in the app's zone (a date is its midnight, a time of day is as it is).
+    private static DateTime? AsDateTimeOrNull(FormulaValue v, TimeZoneInfo zone) => v.IsNull ? null
+        : v.Type == FormulaType.DateTime ? ZoneTime.ToLocal(v.AsDateTime(), zone)
         : v.Type == FormulaType.Date ? v.AsDate().ToDateTime(TimeOnly.MinValue)
         : v.Type == FormulaType.Time ? DateOnly.MinValue.ToDateTime(v.AsTime())
         : null;
 
-    private static FormulaValue Name(FormulaValue v, Func<DateOnly, string> f)
+    private static FormulaValue Name(FormulaValue v, TimeZoneInfo zone, Func<DateOnly, string> f)
     {
-        var d = AsDateOnly(v);
+        var d = AsDateOnly(v, zone);
         return d is null ? FormulaValue.Text(string.Empty) : FormulaValue.Text(f(d.Value));
     }
 
-    private static FormulaValue Map(FormulaValue v, Func<DateOnly, DateOnly> f)
+    private static FormulaValue Map(FormulaValue v, TimeZoneInfo zone, Func<DateOnly, DateOnly> f)
     {
-        var d = AsDateOnly(v);
+        var d = AsDateOnly(v, zone);
         return d is null ? NullDate : FormulaValue.Date(f(d.Value));
     }
 
@@ -112,17 +116,17 @@ internal static class DateFunctions
 
     private static bool IsWeekdayDate(DateOnly d) => d.DayOfWeek is not (DayOfWeek.Saturday or DayOfWeek.Sunday);
 
-    // weekday param is 1–7 with Sunday = 1 (matches WeekDay()/DayOfWeek()).
+    // NextDayOfWeek / PrevDayOfWeek day number, as in Quickbase: 0 = Sunday … 6 = Saturday (matches DayOfWeek()).
     private static DayOfWeek? Weekday(FormulaValue v)
     {
         if (v.IsNull) return null;
         int n = ToInt(v);
-        return n is >= 1 and <= 7 ? (DayOfWeek)((n - 1) % 7) : null;
+        return n is >= 0 and <= 6 ? (DayOfWeek)n : null;
     }
 
-    private static FormulaValue NearestDayOfWeek(IReadOnlyList<FormulaValue> a, bool forward)
+    private static FormulaValue NearestDayOfWeek(IReadOnlyList<FormulaValue> a, TimeZoneInfo zone, bool forward)
     {
-        var d = AsDateOnly(a[0]);
+        var d = AsDateOnly(a[0], zone);
         var target = Weekday(a[1]);
         if (d is null || target is null) return NullDate;
         for (int i = 1; i <= 7; i++)
@@ -133,9 +137,9 @@ internal static class DateFunctions
         return NullDate;
     }
 
-    private static FormulaValue WeekdayAdd(FormulaValue v, int n)
+    private static FormulaValue WeekdayAdd(FormulaValue v, TimeZoneInfo zone, int n)
     {
-        var d = AsDateOnly(v);
+        var d = AsDateOnly(v, zone);
         if (d is null) return NullDate;
         var cur = d.Value;
         int step = n >= 0 ? 1 : -1;
@@ -152,14 +156,15 @@ internal static class DateFunctions
 
     private static int ToInt(FormulaValue v) => v.IsNull ? 0 : (int)Math.Truncate(v.AsNumber());
 
-    private static DateOnly? AsDateOnly(FormulaValue v) => v.IsNull ? null
+    // The calendar day of a date, or of a timestamp in the app's zone (the day it is THERE, which is not always the UTC day).
+    private static DateOnly? AsDateOnly(FormulaValue v, TimeZoneInfo zone) => v.IsNull ? null
         : v.Type == FormulaType.Date ? v.AsDate()
-        : v.Type == FormulaType.DateTime ? DateOnly.FromDateTime(v.AsDateTime())
+        : v.Type == FormulaType.DateTime ? DateOnly.FromDateTime(ZoneTime.ToLocal(v.AsDateTime(), zone))
         : null;
 
-    private static FormulaValue Part(FormulaValue v, Func<DateOnly, int> f)
+    private static FormulaValue Part(FormulaValue v, TimeZoneInfo zone, Func<DateOnly, int> f)
     {
-        var d = AsDateOnly(v);
+        var d = AsDateOnly(v, zone);
         return d is null ? FormulaValue.Null(FormulaType.Number) : FormulaValue.Number(f(d.Value));
     }
 

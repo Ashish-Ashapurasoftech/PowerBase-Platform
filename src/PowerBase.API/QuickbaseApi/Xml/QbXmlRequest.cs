@@ -43,7 +43,7 @@ public sealed class QbXmlRequest
         {
             XDocument doc;
             try { doc = SafeParse(body); }
-            catch (System.Xml.XmlException ex) { throw new QbXmlException(QbXmlErrors.XML_PARSE, "Could not parse XML input", ex.Message); }
+            catch (System.Xml.XmlException ex) { throw ParseError(body, ex); }
             var root = doc.Root;
             if (root is null || !root.Name.LocalName.Equals("qdbapi", StringComparison.OrdinalIgnoreCase))
                 throw new QbXmlException(QbXmlErrors.XML_PARSE, "Could not parse XML input", "Root element must be <qdbapi>");
@@ -53,7 +53,7 @@ public sealed class QbXmlRequest
                 if (name.Equals("field", StringComparison.OrdinalIgnoreCase))
                 {
                     int? fid = int.TryParse((string?)el.Attribute("fid"), out var f) ? f : null;
-                    fields.Add(new QbXmlField(fid, (string?)el.Attribute("name"), (string?)el.Attribute("filename"), el.Value));
+                    fields.Add(new QbXmlField(fid, (string?)el.Attribute("name"), (string?)el.Attribute("filename"), FieldText(el)));
                 }
                 else if (name.StartsWith("_fid_", StringComparison.OrdinalIgnoreCase) && int.TryParse(name[5..], out var fid2))
                     fields.Add(new QbXmlField(fid2, null, null, el.Value));
@@ -69,6 +69,39 @@ public sealed class QbXmlRequest
             : !string.IsNullOrWhiteSpace(request.Get("a")) ? request.Get("a")!.Trim()
             : request.Get("act")?.Trim() ?? "";
         return new QbXmlRequest { Action = action, DbId = dbid, Fields = fields }.WithParams(request._params);
+    }
+
+    /// <summary>
+    /// A field's text. Quickbase keeps raw child markup as written: &lt;field&gt;&lt;p&gt;Hi &lt;b&gt;x&lt;/b&gt;&lt;/p&gt;&lt;/field&gt;
+    /// stores "&lt;p&gt;Hi &lt;b&gt;x&lt;/b&gt;&lt;/p&gt;" (live realm, 2026-12-08); plain text is the element's value.
+    /// </summary>
+    public static string FieldText(XElement el)
+        => el.HasElements ? string.Concat(el.Nodes().Select(n => n.ToString(SaveOptions.DisableFormatting))) : el.Value;
+
+    /// <summary>
+    /// Quickbase (expat) wording for a body that is not well-formed, with its 0-based column and byte offset, and the
+    /// request's &lt;udata&gt; echoed back (live realm, 2026-12-08).
+    /// </summary>
+    public static QbXmlException ParseError(string body, System.Xml.XmlException ex)
+    {
+        var line = Math.Max(1, ex.LineNumber);
+        var column = Math.Max(0, ex.LinePosition - 1);
+        var lines = body.Split('\n');
+        var charOffset = 0;
+        for (var i = 0; i < line - 1 && i < lines.Length; i++) charOffset += lines[i].Length + 1;
+        charOffset = Math.Min(body.Length, charOffset + column);
+        var bytes = System.Text.Encoding.UTF8.GetByteCount(body.AsSpan(0, charOffset));
+        var m = ex.Message;
+        var what = m.Contains("does not match the end tag", StringComparison.OrdinalIgnoreCase) ? "mismatched tag"
+            : m.Contains("Unexpected end of file", StringComparison.OrdinalIgnoreCase) || m.Contains("Root element is missing", StringComparison.OrdinalIgnoreCase) ? "no element found"
+            : m.Contains("multiple root", StringComparison.OrdinalIgnoreCase) ? "junk after document element"
+            : "not well-formed (invalid token)";
+        var udata = System.Text.RegularExpressions.Regex.Match(body, "<udata>(.*?)</udata>", System.Text.RegularExpressions.RegexOptions.Singleline);
+        return new QbXmlException(QbXmlErrors.XML_PARSE, "Could not parse XML input",
+            $"XML Parsing Error. {what} at line {line} column {column} (which is byte {bytes})")
+        {
+            Extra = udata.Success ? new[] { new XElement("udata", System.Net.WebUtility.HtmlDecode(udata.Groups[1].Value)) } : Array.Empty<XElement>(),
+        };
     }
 
     /// <summary>Parses request XML with DTDs prohibited (no entity expansion / external entities).</summary>

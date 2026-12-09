@@ -219,14 +219,8 @@ public class ReportRepository : TenantRepositoryBase, IReportRepository
 
     // Form-designer picker: same role-based predicate as the lists, plus Hidden (the point of the
     // picker is that a hidden report can still be chosen/embedded).
-    private const string ListPickerByTableSql = """
-        SELECT r.PublicId AS Id, r.Name, r.ReportType, r.Visibility, rel.PublicId AS RelationshipId
-        FROM meta.Report r
-        LEFT JOIN meta.Relationship rel ON rel.Id = r.RelationshipId
-        WHERE r.AppTableId = (SELECT Id FROM meta.AppTable WHERE PublicId = @tablePublicId AND IsDeleted = 0)
-          AND r.IsDeleted = 0
-          AND r.IsDefaultSettingsRecord = 0
-          AND (
+    private const string PickerVisibilityPredicate = """
+          (
               r.Visibility IN ('Shared', 'Hidden')
               OR (r.Visibility = 'Personal' AND r.OwnerId = @userId)
               OR (r.Visibility IN ('MyRole', 'SpecificRoles', 'Role') AND EXISTS (
@@ -235,7 +229,31 @@ public class ReportRepository : TenantRepositoryBase, IReportRepository
                   WHERE arr.ReportId = r.Id AND au.UserId = @userId AND au.IsDeleted = 0
               ))
           )
+        """;
+
+    private const string ListPickerByTableSql = $"""
+        SELECT r.PublicId AS Id, r.Name, r.ReportType, r.Visibility, rel.PublicId AS RelationshipId
+        FROM meta.Report r
+        LEFT JOIN meta.Relationship rel ON rel.Id = r.RelationshipId
+        WHERE r.AppTableId = (SELECT Id FROM meta.AppTable WHERE PublicId = @tablePublicId AND IsDeleted = 0)
+          AND r.IsDeleted = 0
+          AND r.IsDefaultSettingsRecord = 0
+          AND {PickerVisibilityPredicate}
         ORDER BY r.Name
+        """;
+
+    // Same rows the picker of each relationship's child table would give, for many relationships at once (one query
+    // instead of one picker call per relationship). r.AppTableId = rel.ChildTableId is the picker's "on this table".
+    private const string ListEmbeddedReportsSql = $"""
+        SELECT rel.PublicId AS RelationshipId, r.PublicId AS ReportId
+        FROM meta.Report r
+        JOIN meta.Relationship rel ON rel.Id = r.RelationshipId
+        WHERE rel.PublicId IN @relationshipPublicIds
+          AND r.AppTableId = rel.ChildTableId
+          AND r.IsDeleted = 0
+          AND r.IsDefaultSettingsRecord = 0
+          AND {PickerVisibilityPredicate}
+        ORDER BY r.Name, r.Id
         """;
 
     private const string ListPublicIdsByRelationshipSql = """
@@ -307,24 +325,31 @@ public class ReportRepository : TenantRepositoryBase, IReportRepository
 
     public async Task<Report?> GetVisibleReportAsync(Guid publicId, CancellationToken ct = default)
     {
-        // Visibility depends on the user, so the entry is per user; a report the user may not see (null) is never cached.
+        // Visibility depends on the user, so the entry is per user. "The user may not see it" (null) is an answer too and is held in a
+        // wrapper — the cache stores nothing for a bare null, so a hidden report would go to SQL on every request. The key changed with
+        // the shape (was report:{id}:u{user}): an entry of the previous build read as the wrapper would be empty = "not visible".
+        // Every write that can change who sees a report (report, report roles, role assignments, groups, tables) drops Access first.
         var userId = QueryContext.UserId;
-        var cached = await _cache.GetOrAddAsync<Report?>(QueryContext.TenantId, MetadataCacheGroups.Access, $"report:{publicId}:u{userId}", async () =>
+        var cached = await _cache.GetOrAddAsync(QueryContext.TenantId, MetadataCacheGroups.Access, $"visiblereport2:{publicId}:u{userId}", async () =>
         {
             await using var connection = await ConnectionFactory.CreateAsync(ct);
-            return await connection.QuerySingleOrDefaultAsync<Report>(
-                new CommandDefinition(GetVisibleReportSql, new { publicId, userId }, cancellationToken: ct));
+            return new CachedValue<Report?>(await connection.QuerySingleOrDefaultAsync<Report>(
+                new CommandDefinition(GetVisibleReportSql, new { publicId, userId }, cancellationToken: ct)));
         });
-        return cached?.Clone();
+        return cached.Value?.Clone();
     }
 
     public async Task<Report?> GetFirstVisibleReportByTableAsync(Guid tablePublicId, CancellationToken ct = default)
     {
-        await using var connection = await ConnectionFactory.CreateAsync(ct);
-        return await connection.QuerySingleOrDefaultAsync<Report>(
-            new CommandDefinition(GetFirstVisibleReportByTableSql,
-                new { tablePublicId, userId = QueryContext.UserId },
-                cancellationToken: ct));
+        // The report a user lands on when a table is opened and their default is not visible to them: per user, "none" cached too.
+        var userId = QueryContext.UserId;
+        var cached = await _cache.GetOrAddAsync(QueryContext.TenantId, MetadataCacheGroups.Access, $"firstvisiblereport:{tablePublicId}:u{userId}", async () =>
+        {
+            await using var connection = await ConnectionFactory.CreateAsync(ct);
+            return new CachedValue<Report?>(await connection.QuerySingleOrDefaultAsync<Report>(
+                new CommandDefinition(GetFirstVisibleReportByTableSql, new { tablePublicId, userId }, cancellationToken: ct)));
+        });
+        return cached.Value?.Clone();
     }
 
     public async Task<long> GetAppIdByPublicIdAsync(Guid reportPublicId, CancellationToken ct = default)
@@ -439,7 +464,8 @@ public class ReportRepository : TenantRepositoryBase, IReportRepository
 
     public async Task<(long Id, Guid PublicId)> CreateAsync(Report report, CancellationToken ct = default)
     {
-        _cache.Invalidate(QueryContext.TenantId, MetadataCacheGroups.Access);
+        // Report-only: a new report must not take the cached answers of every other report with it (see IMetadataCache.InvalidateReportDefinitions).
+        _cache.InvalidateReportDefinitions(QueryContext.TenantId);
         await using var connection = await ConnectionFactory.CreateAsync(ct);
         var row = await connection.QuerySingleAsync(
             new CommandDefinition(InsertSql, new
@@ -468,6 +494,24 @@ public class ReportRepository : TenantRepositoryBase, IReportRepository
         return rows.AsList();
     }
 
+    private sealed class EmbeddedReportRow
+    {
+        public Guid RelationshipId { get; set; }
+        public Guid ReportId { get; set; }
+    }
+
+    public async Task<IReadOnlyDictionary<Guid, Guid>> ListEmbeddedReportIdsAsync(IReadOnlyCollection<Guid> relationshipPublicIds, CancellationToken ct = default)
+    {
+        var result = new Dictionary<Guid, Guid>();
+        if (relationshipPublicIds.Count == 0) return result;
+        await using var connection = await ConnectionFactory.CreateAsync(ct);
+        var rows = await connection.QueryAsync<EmbeddedReportRow>(
+            new CommandDefinition(ListEmbeddedReportsSql, new { relationshipPublicIds, userId = QueryContext.UserId }, cancellationToken: ct));
+        foreach (var row in rows)
+            result.TryAdd(row.RelationshipId, row.ReportId);   // rows come ordered like the picker: the first one wins
+        return result;
+    }
+
     public async Task<IReadOnlyList<Guid>> ListPublicIdsByRelationshipAsync(Guid relationshipPublicId, CancellationToken ct = default)
     {
         await using var connection = await ConnectionFactory.CreateAsync(ct);
@@ -479,7 +523,8 @@ public class ReportRepository : TenantRepositoryBase, IReportRepository
     public async Task<int> UpdateAsync(Guid publicId, string name, string? description,
         string visibility, string definition, CancellationToken ct = default)
     {
-        _cache.Invalidate(QueryContext.TenantId, MetadataCacheGroups.Access);
+        // Report-only: UpdateReportSql sets ModifiedOn, which the result cache keys this report's answers on.
+        _cache.InvalidateReportDefinitions(QueryContext.TenantId);
         await using var connection = await ConnectionFactory.CreateAsync(ct);
         return await connection.ExecuteAsync(
             new CommandDefinition(UpdateReportSql,
@@ -489,7 +534,7 @@ public class ReportRepository : TenantRepositoryBase, IReportRepository
 
     public async Task SetDefaultAsync(Guid tablePublicId, Guid reportPublicId, CancellationToken ct = default)
     {
-        _cache.Invalidate(QueryContext.TenantId, MetadataCacheGroups.Access, inTransaction: true);
+        _cache.InvalidateReportDefinitions(QueryContext.TenantId, inTransaction: true);   // both statements set ModifiedOn
         await using var connection = await ConnectionFactory.CreateAsync(ct);
         await connection.OpenAsync(ct);
         await using var transaction = await connection.BeginTransactionAsync(ct);
@@ -507,7 +552,8 @@ public class ReportRepository : TenantRepositoryBase, IReportRepository
     public async Task<int> DeleteAsync(Guid publicId, CancellationToken ct = default)
     {
         _cache.Invalidate(QueryContext.TenantId, MetadataCacheGroups.Ids);
-        _cache.Invalidate(QueryContext.TenantId, MetadataCacheGroups.Access);
+        // Report-only: a deleted report is no longer visible (GetVisibleReportAsync answers null), so its answers are never looked up again.
+        _cache.InvalidateReportDefinitions(QueryContext.TenantId);
         await using var connection = await ConnectionFactory.CreateAsync(ct);
         return await connection.ExecuteAsync(
             new CommandDefinition(SoftDeleteReportSql, new { publicId, deletedBy = QueryContext.UserId }, cancellationToken: ct));
@@ -515,7 +561,7 @@ public class ReportRepository : TenantRepositoryBase, IReportRepository
 
     public async Task UpdateFormOverridesAsync(Guid tablePublicId, IEnumerable<(Guid ReportPublicId, Guid? ViewEditFormPublicId)> overrides, CancellationToken ct = default)
     {
-        _cache.Invalidate(QueryContext.TenantId, MetadataCacheGroups.Access, inTransaction: true);
+        _cache.InvalidateReportDefinitions(QueryContext.TenantId, inTransaction: true);   // both override statements set ModifiedOn
         await using var connection = await ConnectionFactory.CreateAsync(ct);
         await connection.OpenAsync(ct);
         await using var transaction = await connection.BeginTransactionAsync(ct);
@@ -534,7 +580,8 @@ public class ReportRepository : TenantRepositoryBase, IReportRepository
 
     public async Task SetReportRolesAsync(long reportId, IEnumerable<long> roleIds, CancellationToken ct = default)
     {
-        _cache.Invalidate(QueryContext.TenantId, MetadataCacheGroups.Access, inTransaction: true);
+        // Report-only: who may open the report is checked on every lookup (GetVisibleReportAsync); no answer's content depends on it.
+        _cache.InvalidateReportDefinitions(QueryContext.TenantId, inTransaction: true);
         await using var connection = await ConnectionFactory.CreateAsync(ct);
         await connection.OpenAsync(ct);
         await using var transaction = await connection.BeginTransactionAsync(ct);
@@ -720,6 +767,7 @@ public class ReportRepository : TenantRepositoryBase, IReportRepository
     public async Task SetGridEditConfigAsync(Guid reportPublicId, IReadOnlyList<Guid> formIds,
         IReadOnlyList<Guid> appliedRuleIds, IReadOnlyList<Guid> excludedRuleIds, CancellationToken ct = default)
     {
+        _cache.Invalidate(QueryContext.TenantId, MetadataCacheGroups.Forms, inTransaction: true); // the cached grid-edit rule lists
         await using var connection = await ConnectionFactory.CreateAsync(ct);
         await connection.OpenAsync(ct);
         await using var transaction = await connection.BeginTransactionAsync(ct);
@@ -747,6 +795,15 @@ public class ReportRepository : TenantRepositoryBase, IReportRepository
     }
 
     public async Task<IReadOnlyList<GridEditRuntimeRule>> GetGridEditRuntimeAsync(Guid reportPublicId, CancellationToken ct = default)
+    {
+        // Opened with every grid edit. Built from the report's grid-edit config (SetGridEditConfigAsync drops Forms) and the selected
+        // forms' rules and elements (form, rule and field writes drop Forms). Callers get a deep copy.
+        var cached = await _cache.GetOrAddAsync<IReadOnlyList<GridEditRuntimeRule>>(QueryContext.TenantId, MetadataCacheGroups.Forms,
+            $"gridedit:runtime:{reportPublicId}", () => LoadGridEditRuntimeAsync(reportPublicId, ct));
+        return CacheCopy.Deep(cached);
+    }
+
+    private async Task<IReadOnlyList<GridEditRuntimeRule>> LoadGridEditRuntimeAsync(Guid reportPublicId, CancellationToken ct)
     {
         await using var connection = await ConnectionFactory.CreateAsync(ct);
         using var multi = await connection.QueryMultipleAsync(
@@ -778,9 +835,23 @@ public class ReportRepository : TenantRepositoryBase, IReportRepository
 
     public async Task<long?> GetAppTableIdByPublicIdAsync(Guid reportPublicId, CancellationToken ct = default)
     {
-        await using var connection = await ConnectionFactory.CreateAsync(ct);
-        return await connection.QuerySingleOrDefaultAsync<long?>(
-            new CommandDefinition(GetAppTableIdByPublicIdSql, new { reportPublicId }, cancellationToken: ct));
+        // The table of a report, asked by the table-scoped permission check (AppAccessService). A report never moves to another table;
+        // a delete drops Ids (DeleteAsync). A missing report answers null and is never cached, as in GetAppIdByPublicIdAsync.
+        try
+        {
+            var cached = await _cache.GetOrAddAsync(QueryContext.TenantId, MetadataCacheGroups.Ids, $"reporttable:{reportPublicId}", async () =>
+            {
+                await using var connection = await ConnectionFactory.CreateAsync(ct);
+                var tableId = await connection.QuerySingleOrDefaultAsync<long?>(
+                    new CommandDefinition(GetAppTableIdByPublicIdSql, new { reportPublicId }, cancellationToken: ct));
+                return new CachedId(tableId ?? throw new NotFoundException("Report", reportPublicId));
+            });
+            return cached.Value;
+        }
+        catch (NotFoundException)
+        {
+            return null;
+        }
     }
 
     // Same @rules resolution as GetGridEditRuntimeSql (selected forms' applicable active rules,
@@ -818,6 +889,14 @@ public class ReportRepository : TenantRepositoryBase, IReportRepository
         """;
 
     public async Task<IReadOnlyList<PowerBase.Domain.Entities.FormRule>> GetAppliedGridEditRulesAsync(Guid reportPublicId, CancellationToken ct = default)
+    {
+        // Every grid-edit save (FormRuleServerValidator). Same dependencies as GetGridEditRuntimeAsync.
+        var cached = await _cache.GetOrAddAsync<IReadOnlyList<PowerBase.Domain.Entities.FormRule>>(QueryContext.TenantId, MetadataCacheGroups.Forms,
+            $"gridedit:applied:{reportPublicId}", () => LoadAppliedGridEditRulesAsync(reportPublicId, ct));
+        return CacheCopy.Deep(cached);
+    }
+
+    private async Task<IReadOnlyList<PowerBase.Domain.Entities.FormRule>> LoadAppliedGridEditRulesAsync(Guid reportPublicId, CancellationToken ct)
     {
         await using var connection = await ConnectionFactory.CreateAsync(ct);
         using var multi = await connection.QueryMultipleAsync(

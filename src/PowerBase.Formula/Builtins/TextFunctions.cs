@@ -30,7 +30,7 @@ internal static class TextFunctions
         r.Add(Fn.Exact("Part", FormulaType.Text, new[] { P.Text, P.Number, P.Text }, (a, _) => FormulaValue.Text(Part(a[0].AsText(), ToInt(a[1]), a[2].AsText()))));
         r.Add(Fn.Variadic("Concat", FormulaType.Text, P.Text, 1, (a, _) => FormulaValue.Text(string.Concat(a.Select(v => v.AsText())))));
         r.Add(Fn.Variadic("List", FormulaType.Text, P.Text, 1, (a, _) => FormulaValue.Text(ListJoin(a))));
-        r.Add(Fn.Exact("ToText", FormulaType.Text, new[] { P.Any }, (a, _) => FormulaValue.Text(ValueConvert.ToTextString(a[0]))));
+        r.Add(Fn.Exact("ToText", FormulaType.Text, new[] { P.Any }, (a, o) => FormulaValue.Text(ValueConvert.ToTextString(a[0], o.TimeZone, o.DateFormat))));
 
         // Regex (BCL System.Text.RegularExpressions; bad patterns / timeouts degrade to a safe default).
         r.Add(Fn.Exact("RegexMatch", FormulaType.Bool, new[] { P.Text, P.Text }, (a, _) => FormulaValue.Bool(RegexMatch(a[0].AsText(), a[1].AsText()))));
