@@ -188,16 +188,15 @@ public class QblMakeRequestApiImportTests
     }
 
     [Fact]
-    public void QuickbaseChannel_ExternalAddress_BecomesAnHttpRequestWithAnAccount()
+    public void QuickbaseChannel_ExternalAddress_BecomesAWebhooksRequest()
     {
         var (pipeline, _) = Import(File(
             Step("aa", "POST", "https://api.quickbase.com/v1/records/query", """{"from":"bwcrtu9k5","select":[7,20,22]}"""),
             Step("ab", "GET", "https://signature.example.com/")));
 
         var step = pipeline.Steps[1];
-        step.Config["requestMode"].Should().Be("http");
-        step.Config["baseUrl"].Should().Be("https://signature.example.com");
-        step.Config.Should().ContainKey(QblPipelineConverter.AUTO_HTTP_ACCOUNT);
+        step.Config["requestMode"].Should().Be("webhooks");
+        step.Config["url"].Should().Be("https://signature.example.com/");
         step.IsComplete.Should().BeTrue();
     }
 

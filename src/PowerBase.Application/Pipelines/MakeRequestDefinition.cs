@@ -49,16 +49,42 @@ public sealed class MakeRequestDefinition
     public string ValidateResponsePayload { get; set; } = "Yes";
     public string ErrorsOption { get; set; } = "automatic";
     public string? ExemptErrorStatuses { get; set; }
+    // Quickbase Webhooks channel "Make Request" (no account): its own authentication options.
+    /// <summary>None (blank), "http-basic", "http-digest" or "oauth2-client", as Quickbase stores them.</summary>
+    public string? Authentication { get => _authentication; set => _authentication = NormalizeAuthentication(value); }
+    private string? _authentication;
+    /// <summary>The editor's Select tab shows Quickbase's labels; both the label and the stored code are accepted.</summary>
+    public static string? NormalizeAuthentication(string? value) => value?.Trim() switch
+    {
+        null => null,
+        var v when v.Equals("HTTP Basic", StringComparison.OrdinalIgnoreCase) => "http-basic",
+        var v when v.Equals("HTTP Digest", StringComparison.OrdinalIgnoreCase) => "http-digest",
+        var v when v.Equals("OAuth 2.0 Client Credentials", StringComparison.OrdinalIgnoreCase) => "oauth2-client",
+        var v when v.Equals("None", StringComparison.OrdinalIgnoreCase) => "",
+        var v => v.ToLowerInvariant() is "http-basic" or "http-digest" or "oauth2-client" ? v.ToLowerInvariant() : v,
+    };
+    public string? TokenUrl { get; set; }
+    /// <summary>"header", "body" or "both" (Quickbase's default).</summary>
+    public string? OAuthCredentialsPlacement { get; set; }
+    public string ProxyViaAgent { get; set; } = "No";
     public bool IsPowerBase => RequestMode == "quickbase";
+    public bool IsWebhooks => RequestMode == "webhooks";
+    public static readonly string[] WebhookAuthentications = ["http-basic", "http-digest", "oauth2-client"];
     public void Validate()
     {
-        if (RequestMode is not (null or "http" or "quickbase")) throw new InvalidOperationException("Invalid request mode.");
-        var url = IsPowerBase ? Url : string.IsNullOrWhiteSpace(BaseUrl) ? Url : BaseUrl;
+        if (RequestMode is not (null or "http" or "quickbase" or "webhooks")) throw new InvalidOperationException("Invalid request mode.");
+        var url = IsPowerBase || IsWebhooks ? Url : string.IsNullOrWhiteSpace(BaseUrl) ? Url : BaseUrl;
         if (string.IsNullOrWhiteSpace(url)) throw new InvalidOperationException("Request URL is required.");
         if (IsPowerBase && !Guid.TryParse(ConnectionPublicId ?? Connection, out _)) throw new InvalidOperationException("A PowerBase account is required.");
         if (!string.IsNullOrWhiteSpace(Method) && !Method.Contains("{{") && !new[] {"GET","POST","PUT","PATCH","DELETE","HEAD","OPTIONS"}.Contains(Method.ToUpperInvariant())) throw new InvalidOperationException("Invalid request method.");
         // HTTP-only options must not invalidate the account-based Make Request action.
         if (IsPowerBase) return;
+        if (IsWebhooks)
+        {
+            if (!string.IsNullOrWhiteSpace(Authentication) && !WebhookAuthentications.Contains(Authentication)) throw new InvalidOperationException("Invalid authentication.");
+            if (OAuthCredentialsPlacement?.Trim().ToLowerInvariant() is not (null or "" or "header" or "body" or "both")) throw new InvalidOperationException("Invalid OAuth credentials placement.");
+            return;
+        }
         if (string.IsNullOrWhiteSpace(ExpectedPayloadType)) ExpectedPayloadType = "JSON";
         if (string.IsNullOrWhiteSpace(SchemaSampleType)) SchemaSampleType = "JSON sample";
         if (string.IsNullOrWhiteSpace(ErrorsOption)) ErrorsOption = "automatic";

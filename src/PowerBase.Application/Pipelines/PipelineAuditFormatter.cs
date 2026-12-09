@@ -1146,6 +1146,10 @@ public class PipelineAuditFormatter : IPipelineAuditFormatter
                 }
                 logMessage = $"{method} request to {domain} {(status == "Failed" ? "failed" : "completed")}" +
                     (httpStatus == null ? " without an HTTP response." : $" with HTTP {httpStatus}.");
+                // A failed request shows the step's own error, worded like Quickbase ("Remote service reported an error: ...").
+                if (status == "Failed" && outputDict.GetValueOrDefault("ErrorMessage")?.ToString() is { Length: > 0 } requestError
+                    && (requestError.StartsWith("Remote service", StringComparison.Ordinal) || requestError.StartsWith("PowerBase reported", StringComparison.Ordinal)))
+                    logMessage = requestError;
             }
 
             else if (subtype == "prepare-bulk-upsert")
@@ -1897,6 +1901,8 @@ public class PipelineAuditFormatter : IPipelineAuditFormatter
         }
     }
 
+    private static readonly HashSet<string> NotSensitiveKeys = new(StringComparer.OrdinalIgnoreCase) { "LeftToken", "RightToken", "TokenUrl", "token_url" };
+
     private static bool IsSensitiveKey(string key)
     {
         var sensitiveKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
@@ -1905,6 +1911,8 @@ public class PipelineAuditFormatter : IPipelineAuditFormatter
             "password", "passwd", "token", "access_token", "refresh_token", 
             "api-key", "api_key", "x-api-key", "client-secret", "client_secret", "secret"
         };
+        // Names that only contain "token": a Condition's rule tokens ({{steps.a.field}}) and a Token URL are shown in the history.
+        if (NotSensitiveKeys.Contains(key)) return false;
         return sensitiveKeys.Any(sk => key.Contains(sk, StringComparison.OrdinalIgnoreCase));
     }
 
