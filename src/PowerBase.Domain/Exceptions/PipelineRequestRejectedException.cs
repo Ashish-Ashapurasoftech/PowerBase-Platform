@@ -6,7 +6,12 @@ public sealed class PipelineRequestRejectedException : PipelineNonRetryableExcep
     public int StatusCode { get; }
 
     public PipelineRequestRejectedException(int statusCode)
-        : base($"HTTP request failed with status {statusCode}.")
+        : this(statusCode, $"HTTP request failed with status {statusCode}.")
+    {
+    }
+
+    public PipelineRequestRejectedException(int statusCode, string message)
+        : base(message)
     {
         if (statusCode < 400 || statusCode >= 500 || statusCode == 429)
             throw new ArgumentOutOfRangeException(nameof(statusCode));

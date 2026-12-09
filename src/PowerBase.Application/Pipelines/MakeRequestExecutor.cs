@@ -15,6 +15,11 @@ public sealed class MakeRequestExecutor
     public const int MaxBytes = 10 * 1024 * 1024;
     private readonly Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> _send;
     public MakeRequestExecutor(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> send) => _send = send;
+
+    /// <summary>Quickbase HTTP channel, Errors = automatic: a 5xx or 429 response is retried up to 10 times with a back-off
+    /// ("Got a transient error from remote system. Retrying operation (n/10) with a back-off."), then the step fails.</summary>
+    public const int TransientRetries = 10;
+    public Func<int, TimeSpan> RetryDelay { get; set; } = attempt => TimeSpan.FromSeconds(Math.Min(30, Math.Pow(2, attempt)));
     private static InvalidOperationException Invalid(string message) => new(message);
     private static readonly HashSet<string> ForbiddenHeaders = new(StringComparer.OrdinalIgnoreCase) { "Transfer-Encoding", "Content-Encoding", "Content-Length", "Host" };
 
@@ -189,7 +194,19 @@ public sealed class MakeRequestExecutor
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
         timeout.CancelAfter(TimeSpan.FromMinutes(5));
         var watch = System.Diagnostics.Stopwatch.StartNew();
+        var retryTransient = config.RequestMode == "http" && (config.ErrorsOption ?? "automatic") == "automatic";
+        var retries = 0;
+        var pending = retryTransient ? await CloneAsync(request, ct) : null;
         var response = await _send(request, timeout.Token);
+        while (retryTransient && retries < TransientRetries && ((int)response.StatusCode >= 500 || (int)response.StatusCode == 429))
+        {
+            retries++;
+            response.Dispose();
+            await Task.Delay(RetryDelay(retries), ct);
+            var next = await CloneAsync(pending!, ct);
+            response = await _send(pending!, timeout.Token);
+            pending = next;
+        }
         // HTTP Digest (Webhooks channel): the server's 401 challenge is answered once, with the same request.
         if (config.IsWebhooks && config.Authentication == "http-digest" && response.StatusCode == HttpStatusCode.Unauthorized
             && response.Headers.WwwAuthenticate.FirstOrDefault(h => h.Scheme.Equals("Digest", StringComparison.OrdinalIgnoreCase)) is { } challenge)
@@ -226,11 +243,22 @@ public sealed class MakeRequestExecutor
         auditData["ResponseBodyAvailable"] = true;
         audit?.Invoke(auditData);
         var status = (int)response.StatusCode;
-        var exempt = config.ErrorsOption == "none" || config.ErrorsOption == "custom" && (config.ExemptErrorStatuses ?? "").Split(',').Any(x => x.Trim() == status.ToString());
+        // Quickbase's Webhooks channel never fails on the response status (verified: 404 and 500 complete the step with
+        // _metadata.status); the Quickbase channel fails on an error status, the HTTP channel follows its Errors option.
+        var exempt = config.IsWebhooks || config.ErrorsOption == "none" || config.ErrorsOption == "custom" && (config.ExemptErrorStatuses ?? "").Split(',').Any(x => x.Trim() == status.ToString());
         if (status >= 400 && !exempt)
         {
-            if (status < 500 && status != 429) throw new PipelineRequestRejectedException(status);
-            throw new HttpRequestException($"HTTP request failed with status {status}.", null, response.StatusCode);
+            // Quickbase's own wording: Quickbase channel "Quickbase reported an error: <message>; <description>" from the API's
+            // error body; HTTP channel "Remote service reported an error: HTTP status code 404 for URL <url>", and after the
+            // transient retries "Remote service still reports an error after several retries: ...".
+            var reported = config.IsPowerBase ? ReportedError(body) : null;
+            var target = request.RequestUri?.ToString() ?? "";
+            var failure = reported != null ? $"PowerBase reported an error: {reported}"
+                : retries > 0 ? $"Remote service still reports an error after several retries: HTTP status code {status} for URL {target}"
+                : $"Remote service reported an error: HTTP status code {status} for URL {target}";
+            if (status < 500 && status != 429) throw new PipelineRequestRejectedException(status, failure);
+            if (retryTransient) throw new PipelineRemoteServiceException(status, failure);
+            throw new HttpRequestException(failure, null, response.StatusCode);
         }
         var responseMedia = response.Content.Headers.ContentType?.MediaType ?? "";
         string result = body;
@@ -269,6 +297,23 @@ public sealed class MakeRequestExecutor
         return new(result, status, response.ReasonPhrase ?? "", response.Headers.Concat(response.Content.Headers).Where(x => !x.Key.Equals("Set-Cookie", StringComparison.OrdinalIgnoreCase) && !x.Key.Equals("Authorization", StringComparison.OrdinalIgnoreCase)).ToDictionary(x => x.Key, x => string.Join(", ", x.Value), StringComparer.OrdinalIgnoreCase),
             request.RequestUri?.ToString() ?? "", reqHeaders, urlParams, bodyParams)
         { Body = body, Elapsed = Math.Round(watch.Elapsed.TotalSeconds, 6), Json = json };
+    }
+
+    /// <summary>"message; description" of an API error body ({message, description} or {error: {message}}); null otherwise.</summary>
+    public static string? ReportedError(string body)
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(body);
+            var root = doc.RootElement;
+            if (root.ValueKind != JsonValueKind.Object) return null;
+            if (root.TryGetProperty("error", out var error) && error.ValueKind == JsonValueKind.Object) root = error;
+            var parts = new[] { "message", "description" }
+                .Select(n => root.TryGetProperty(n, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null)
+                .Where(x => !string.IsNullOrEmpty(x)).ToArray();
+            return parts.Length == 0 ? null : string.Join("; ", parts);
+        }
+        catch (JsonException) { return null; }
     }
 
     /// <summary>The JSON a response carries: JSON as is, XML as Quickbase converts it (xmltodict: an element with attributes or

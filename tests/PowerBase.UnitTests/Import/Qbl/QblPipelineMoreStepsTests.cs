@@ -701,6 +701,33 @@ public class QblPipelineMoreStepsTests
         pipeline.Issues.Should().NotContain(i => i.Code == "PIPELINE_STEP_UNSUPPORTED" || i.Code == "PIPELINE_SETTING_NOT_IMPORTED");
     }
 
+    [Theory]
+    [InlineData("HTTP Basic", "HTTP Basic")]
+    [InlineData("HTTP Digest", "HTTP Digest")]
+    [InlineData("OAuth 2.0 Client Credentials", "OAuth 2.0 Client Credentials")]
+    [InlineData("http-basic", "HTTP Basic")]
+    public void WebhooksMakeRequest_Authentication_KeepsTheQuickbaseLabel(string inFile, string expected)
+    {
+        var pipeline = Convert(Trigger(), $$"""
+                  - Type: QB::PipelineStep::Webhooks
+                    Properties:
+                      Id: ab
+                      Name: Make Request
+                      Channel: { Resource: request, Id: webhooks, Selector: make }
+                      Inputs:
+                        Method: GET
+                        Url: https://httpbin.org/basic-auth/a/b
+                        Authentication: {{inFile}}
+                        Username: a
+                        Password: b
+            """);
+
+        var request = Step(pipeline, "ref_ab");
+        request.Config["authentication"].Should().Be(expected);
+        request.Config["username"].Should().Be("a");
+        pipeline.Issues.Should().NotContain(i => i.Code == "PIPELINE_INPUT_INVALID");
+    }
+
     [Fact]
     public void MakeRequestOutputs_StatusContentAndHeaders_AreReadFromTheRequestsMetadata()
     {

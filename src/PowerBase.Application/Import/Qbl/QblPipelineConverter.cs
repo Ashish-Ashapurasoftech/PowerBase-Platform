@@ -2456,7 +2456,9 @@ public static class QblPipelineConverter
                 var authentication = Setting("Authentication")?.ToString()?.Trim();
                 if (!string.IsNullOrEmpty(authentication))
                 {
-                    if (MakeRequestDefinition.WebhookAuthentications.Contains(authentication)) Config["authentication"] = authentication;
+                    // Quickbase keeps the label ("HTTP Basic", "HTTP Digest", "OAuth 2.0 Client Credentials"), as the editor does.
+                    if (MakeRequestDefinition.NormalizeAuthentication(authentication) is { } code && MakeRequestDefinition.WebhookAuthentications.Contains(code))
+                        Config["authentication"] = code switch { "http-basic" => "HTTP Basic", "http-digest" => "HTTP Digest", _ => "OAuth 2.0 Client Credentials" };
                     else Incomplete("PIPELINE_INPUT_INVALID", $"Authentication '{authentication}' cannot be used; choose it before turning the PowerFlow on.");
                 }
                 if (Setting("Username") is { } username) Config["username"] = Text(username, "Username");

@@ -1146,6 +1146,10 @@ public class PipelineAuditFormatter : IPipelineAuditFormatter
                 }
                 logMessage = $"{method} request to {domain} {(status == "Failed" ? "failed" : "completed")}" +
                     (httpStatus == null ? " without an HTTP response." : $" with HTTP {httpStatus}.");
+                // A failed request shows the step's own error, worded like Quickbase ("Remote service reported an error: ...").
+                if (status == "Failed" && outputDict.GetValueOrDefault("ErrorMessage")?.ToString() is { Length: > 0 } requestError
+                    && (requestError.StartsWith("Remote service", StringComparison.Ordinal) || requestError.StartsWith("PowerBase reported", StringComparison.Ordinal)))
+                    logMessage = requestError;
             }
 
             else if (subtype == "prepare-bulk-upsert")

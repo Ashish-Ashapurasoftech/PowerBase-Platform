@@ -126,6 +126,71 @@ public class MakeRequestQuickbaseParityTests
         else Assert.Equal(status, (await run()).StatusCode);
     }
 
+    // Verified in Quickbase 2026-12-09 (HTTP channel, httpbin): automatic + 404 fails at once with "Remote service reported an
+    // error: HTTP status code 404 for URL https://httpbin.org/status/404"; none + 404 (empty body, validate Yes) succeeds with
+    // status_code 404; automatic + 500 retries "(1/10) with a back-off", then "Remote service still reports an error after
+    // several retries: ...".
+    [Fact]
+    public async Task Http_Automatic404_FailsOnceWithTheQuickbaseMessage()
+    {
+        var c = Http(); c.Path = "/status/404";
+        var (executor, sent) = Capture(status: 404, body: "");
+        var ex = await Assert.ThrowsAsync<PipelineRequestRejectedException>(() => executor.ExecuteAsync(c, Resolve, default));
+        Assert.Equal("Remote service reported an error: HTTP status code 404 for URL https://httpbin.org/status/404", ex.Message);
+        Assert.Single(sent);
+    }
+
+    [Fact]
+    public async Task Http_None404_EmptyBody_CompletesWithTheStatus()
+    {
+        var c = Http(); c.Path = "/status/404"; c.ErrorsOption = "none";
+        var result = await Capture(status: 404, body: "").Executor.ExecuteAsync(c, Resolve, default);
+        Assert.Equal(404, result.StatusCode);
+    }
+
+    [Fact]
+    public async Task Http_Automatic500_RetriesTenTimesThenFailsWithTheQuickbaseMessage()
+    {
+        var c = Http(); c.Path = "/status/500"; c.Body = "a=1";
+        var (executor, sent) = Capture(status: 500, body: "");
+        executor.RetryDelay = _ => TimeSpan.Zero;
+        var ex = await Assert.ThrowsAsync<PipelineRemoteServiceException>(() => executor.ExecuteAsync(c, Resolve, default));
+        Assert.Equal("Remote service still reports an error after several retries: HTTP status code 500 for URL https://httpbin.org/status/500", ex.Message);
+        Assert.Equal(1 + MakeRequestExecutor.TransientRetries, sent.Count);
+        Assert.All(sent, x => Assert.Equal("a=1", x.Body));
+        Assert.True(PipelineEngine.IsCatchablePipelineStepError(ex));
+    }
+
+    [Fact]
+    public async Task Http_Automatic503ThenOk_RetriesUntilSuccess()
+    {
+        var c = Http(); var calls = 0;
+        var (executor, sent) = Capture(custom: _ => ++calls < 3 ? new HttpResponseMessage(HttpStatusCode.ServiceUnavailable) { Content = new StringContent("") } : null);
+        executor.RetryDelay = _ => TimeSpan.Zero;
+        Assert.Equal(200, (await executor.ExecuteAsync(c, Resolve, default)).StatusCode);
+        Assert.Equal(3, sent.Count);
+    }
+
+    [Theory]
+    [InlineData("none")] [InlineData("custom")]
+    public async Task Http_NonAutomatic500_IsNotRetried(string option)
+    {
+        var c = Http(); c.ErrorsOption = option; c.ExemptErrorStatuses = "500"; c.ValidateResponsePayload = "No";
+        var (executor, sent) = Capture(status: 500, body: "");
+        executor.RetryDelay = _ => TimeSpan.Zero;
+        Assert.Equal(500, (await executor.ExecuteAsync(c, Resolve, default)).StatusCode);
+        Assert.Single(sent);
+    }
+
+    [Fact]
+    public async Task PowerBase_ErrorBody_FailsWithTheReportedMessage()
+    {
+        var c = new MakeRequestDefinition { RequestMode = "quickbase", Connection = Guid.NewGuid().ToString(), Url = "https://api.example.test/v1/fields?tableId=bad", Method = "GET" };
+        var ex = await Assert.ThrowsAsync<PipelineRequestRejectedException>(() =>
+            Capture(status: 404, body: "{\"message\":\"No such database\",\"description\":\"We can't find it\"}").Executor.ExecuteAsync(c, Resolve, default));
+        Assert.Equal("PowerBase reported an error: No such database; We can't find it", ex.Message);
+    }
+
     // ------------------------------------------------------------------ Webhooks channel
 
     [Theory]
@@ -315,10 +380,15 @@ public class MakeRequestQuickbaseParityTests
     }
 
     [Fact]
-    public async Task Webhooks_ErrorStatus_FailsTheStep()
+    public async Task Webhooks_ErrorStatus_CompletesTheStepWithTheStatus()
     {
-        await Assert.ThrowsAsync<PipelineRequestRejectedException>(() => Capture(status: 404, body: "nope", mediaType: "text/plain").Executor.ExecuteAsync(Webhook(), Resolve, default));
-        await Assert.ThrowsAsync<HttpRequestException>(() => Capture(status: 500, body: "boom", mediaType: "text/plain").Executor.ExecuteAsync(Webhook(), Resolve, default));
+        // Verified in Quickbase 2026-12-09: a Webhooks Make Request to httpbin /status/404 and /status/500 finishes with a
+        // green check and output status 404 / 500, content empty; the pipeline goes on. No retry on 5xx.
+        var notFound = await Capture(status: 404, body: "", mediaType: "text/plain").Executor.ExecuteAsync(Webhook(), Resolve, default);
+        Assert.Equal(404, notFound.StatusCode);
+        Assert.Equal("null", notFound.OutputJson);
+        var serverError = await Capture(status: 500, body: "boom", mediaType: "text/plain").Executor.ExecuteAsync(Webhook(), Resolve, default);
+        Assert.Equal(500, serverError.StatusCode);
     }
 
     [Fact]

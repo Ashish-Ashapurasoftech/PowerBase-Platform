@@ -6439,6 +6439,7 @@ public partial class PipelineEngine : IPipelineEngine
         if (ex == null) return false;
 
         if (ex is PipelineRequestRejectedException) return true;
+        if (ex is PowerBase.Domain.Exceptions.PipelineRemoteServiceException) return true;
 
         if (IsControlFlowOrInfrastructureException(ex))
         {
