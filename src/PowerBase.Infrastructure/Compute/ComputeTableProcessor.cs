@@ -226,7 +226,8 @@ public sealed class ComputeTableProcessor : TenantRepositoryBase
                     if (f.TableId == tableId && change.RecordIds.Count > 0)
                         result.Add((field, plan, new WriteScope.Rows(change.RecordIds)));
                     // A parent whose key the formula sees (ParentKeyValues) changed: its children, as for a Lookup.
-                    if (f.ParentKeys.Any(k => k.ParentTableId == tableId) && change.RecordIds.Count > 0)
+                    // Likewise a parent whose text the formula reads through a Lookup (LookupParentValues).
+                    if ((f.ParentKeys.Any(k => k.ParentTableId == tableId) || f.LookupReads.Any(l => l.ParentTableId == tableId)) && change.RecordIds.Count > 0)
                         result.Add((field, plan, new WriteScope.ChildrenOf(change.RecordIds)));
                     break;
             }
