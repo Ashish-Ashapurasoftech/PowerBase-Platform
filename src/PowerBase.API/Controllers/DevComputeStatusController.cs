@@ -46,6 +46,16 @@ public class DevComputeStatusController : ControllerBase
             ? Ok(new ApiResponse<object>(new { tenantId, computeEnabled = request.Enabled }))
             : NotFound(new { error = new { code = "TENANT_NOT_FOUND", message = "Tenant not found." } });
 
+    /// <summary>
+    /// Runs the nightly "Not allowed re-check" now for one tenant: fields the rules allow today are switched on; the worker builds them on
+    /// its next poll. Same gates as the nightly job (tenant compute on, Compute:StoreAllCalculatedFields, MinRecordsForStoredColumns).
+    /// </summary>
+    [HttpPost("tenants/{tenantId:long}/recheck-not-allowed")]
+    public async Task<IActionResult> RecheckNotAllowed(long tenantId, CancellationToken ct) =>
+        await _reader.RecheckNotAllowedAsync(tenantId, ct) is { } result
+            ? Ok(new ApiResponse<object>(result))
+            : NotFound(new { error = new { code = "TENANT_NOT_FOUND", message = "Tenant not found." } });
+
     /// <summary>The app the caller has open (its public id) in the caller's own tenant.</summary>
     [HttpGet("apps/{appPublicId:guid}")]
     public async Task<IActionResult> CurrentApp(Guid appPublicId, CancellationToken ct)

@@ -1,4 +1,5 @@
 using Dapper;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using PowerBase.Application.Common.Interfaces;
 using PowerBase.Application.Compute;
@@ -7,8 +8,9 @@ using PowerBase.Infrastructure.Persistence;
 namespace PowerBase.Infrastructure.Compute;
 
 /// <summary>
-/// Read-only status of the stored-column (compute) work for the developer status page: tenant flags from the control database, field
-/// counts from each tenant database (meta tables only, NOLOCK, no data rows read). Writes nothing and changes nothing the worker does.
+/// Status of the stored-column (compute) work for the developer status page: tenant flags from the control database, field counts from
+/// each tenant database (meta tables only, NOLOCK, no data rows read). The only writes are the two SuperAdmin actions: the tenant
+/// compute flag and the "Re-check Not allowed now" button (the nightly re-check, run on demand).
 /// </summary>
 public sealed class ComputeStatusReader : IComputeStatusReader
 {
@@ -16,9 +18,12 @@ public sealed class ComputeStatusReader : IComputeStatusReader
     private readonly IServiceScopeFactory _scopes;
     private readonly IQueryContext _queryContext;
     private readonly IMetadataCache _cache;
+    private readonly IConfiguration _configuration;
 
-    public ComputeStatusReader(IControlConnectionFactory control, IServiceScopeFactory scopes, IQueryContext queryContext, IMetadataCache cache)
+    public ComputeStatusReader(IControlConnectionFactory control, IServiceScopeFactory scopes, IQueryContext queryContext, IMetadataCache cache,
+        IConfiguration configuration)
     {
+        _configuration = configuration;
         _control = control;
         _scopes = scopes;
         _queryContext = queryContext;
@@ -208,6 +213,34 @@ public sealed class ComputeStatusReader : IComputeStatusReader
             new { tenantId, enabled }, cancellationToken: ct));
         _cache.Invalidate(MetadataCacheGroups.GlobalTenant, MetadataCacheGroups.Tenants);
         return rows > 0;
+    }
+
+    public async Task<NotAllowedRecheckResult?> RecheckNotAllowedAsync(long tenantId, CancellationToken ct = default)
+    {
+        if (tenantId <= 0) return null;
+        bool? computeEnabled;
+        await using (var control = _control.Create())
+        {
+            await control.OpenAsync(ct);
+            computeEnabled = await control.QuerySingleOrDefaultAsync<bool?>(new CommandDefinition(
+                "SELECT CAST(ISNULL(ComputeEnabled, 0) AS BIT) FROM meta.Tenant WHERE Id = @tenantId AND IsDeleted = 0",
+                new { tenantId }, cancellationToken: ct));
+        }
+        if (computeEnabled is null) return null;
+        // Same gates as the nightly job (ReconciliationWorker): compute tenants only, and only while every calculated field is stored.
+        if (computeEnabled != true) return new(tenantId, 0, "Compute is off for this tenant.");
+        var options = ComputeConfig.ReadCompute(_configuration);
+        if (!options.StoreAllCalculatedFields) return new(tenantId, 0, "Compute:StoreAllCalculatedFields is off.");
+
+        using var scope = _scopes.CreateScope();
+        var context = scope.ServiceProvider.GetRequiredService<IQueryContext>();
+        context.SetTenantId(tenantId);
+        var connections = scope.ServiceProvider.GetRequiredService<ITenantConnectionFactory>();
+        var model = new ComputeModel(await new ComputeSchemaRepository(connections, context).LoadAsync(ct));
+        await using var conn = await connections.CreateAsync(ct);
+        if (conn.State != System.Data.ConnectionState.Open) await conn.OpenAsync(ct);
+        var switchedOn = await MaterializeBuilder.SwitchOnAllowedAsync(model, conn, options.MinRecordsForStoredColumns, ct);
+        return new(tenantId, switchedOn, null);
     }
 
     private static int StatusOrder(string status) => status switch

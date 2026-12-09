@@ -88,7 +88,16 @@ public interface IComputeStatusReader
 
     /// <summary>Switches compute on or off for one tenant (control meta.Tenant.ComputeEnabled), the same flag as the SQL UPDATE. False when the tenant is not found.</summary>
     Task<bool> SetTenantComputeAsync(long tenantId, bool enabled, CancellationToken ct = default);
+
+    /// <summary>
+    /// Runs the nightly "Not allowed re-check" now for one tenant: fields the rules allow today are switched on (not built; the worker
+    /// builds them on its next poll). Null when the tenant is not found.
+    /// </summary>
+    Task<NotAllowedRecheckResult?> RecheckNotAllowedAsync(long tenantId, CancellationToken ct = default);
 }
+
+/// <summary>Result of the "Re-check Not allowed now" button. Skipped carries the reason nothing was checked (same gates as the nightly job).</summary>
+public sealed record NotAllowedRecheckResult(long TenantId, int SwitchedOn, string? Skipped);
 
 /// <summary>
 /// A report that filters or groups on a "Not allowed" computed field (MaterializeMode 2): these fields never get a stored column, so the
