@@ -37,15 +37,19 @@ public sealed class PreviewFieldTypeChangeQueryHandler
             };
 
         var kind = plan.Check.Kind!.Value;
-        // A reference retype changes settings only and apply skips the analyzer, so the preview lists no dependents or analyzer blockers.
-        var impact = kind == ConversionKind.ReferenceRetype
+        // A reference link change (unlink, relink, a formula type) is applied at once with only the page's caution, as in Quickbase
+        // (spec §8.1): the preview shows no warnings or counts. Its analyzer blockers still show, as apply refuses on them.
+        var isLinkChange = ChangeFieldTypeCommandHandler.IsLinkChange(kind);
+        // A reference retype (and a formula type that fits the key, which keeps the field a Reference) changes no type that dependents
+        // follow, and apply skips the analyzer, so the preview lists no dependents or analyzer blockers.
+        var impact = ChangeFieldTypeCommandHandler.SkipsAnalyzer(kind, plan.Field)
             ? new FieldTypeChangeImpact()
             : await _analyzer.AnalyzeAsync(plan.App, plan.Table, plan.Field, plan.TableFields, plan.TargetTypeCode,
                 FieldTypeChangeSettings.Build(plan.Field, plan.TargetTypeCode, kind), ct);
 
         FieldTypeChangeDryRunResult? dryRun = null;
         // A reference retype changes settings only: there are no values to convert, so no dry run.
-        if (impact.Blockers.Count == 0 && kind != ConversionKind.ReferenceRetype)
+        if (impact.Blockers.Count == 0 && kind != ConversionKind.ReferenceRetype && !isLinkChange)
             dryRun = await FieldTypeChangeDryRun.RunAsync(plan, _columns, SampleSize, ct);
         if (impact.IsUniqueLocked && dryRun is not null && FieldTypeChangeAnalyzer.KeyDuplicatesBlocker(plan.Field, dryRun.DuplicateValues) is { } keyBlocker)
             impact.Blockers.Add(keyBlocker);
@@ -58,7 +62,7 @@ public sealed class PreviewFieldTypeChangeQueryHandler
             DataLoss = plan.Check.Loss.ToString(),
             CanChange = impact.Blockers.Count == 0,
             Blockers = impact.Blockers,
-            Warnings = await BuildWarningsAsync(plan, impact, dryRun, ct),
+            Warnings = isLinkChange ? [] : await BuildWarningsAsync(plan, impact, dryRun, ct),
             TotalRecords = dryRun?.TotalRows ?? 0,
             NonEmpty = dryRun?.NonEmpty ?? 0,
             WillBecomeBlank = dryRun?.WillBecomeBlank ?? 0,

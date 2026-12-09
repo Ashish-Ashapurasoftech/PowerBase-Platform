@@ -274,7 +274,7 @@ public class ExportReportQueryHandler
         }
 
         var userNames = await RunReport.RunReportQueryHandler.ResolveUserNamesAsync(pairs.Select(p => p.Row), allFields, _userRepo, ct, pairs.Select(p => p.Computed));
-        var items = pairs.Select(p => RecordResult.FromRow(p.Row, selectedFields, userNames, p.Computed)).ToList();
+        var items = pairs.Select(p => RecordResult.FromRow(p.Row, selectedFields, userNames, p.Computed, tableFields: allFields)).ToList();
 
         var columns = selectedFields.Select(f => new ColumnInfo((f.Fid ?? f.Id).ToString(), string.IsNullOrWhiteSpace(f.Label) ? f.Name : f.Label, f.TypeCode, f.Settings)).ToList();
         return BuildExport(columns, items.Select(r => r.Fields).ToList(), safeName, format, await ExportDisplayAsync(table.AppId, ct));

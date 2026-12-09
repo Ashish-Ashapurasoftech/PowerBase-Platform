@@ -989,7 +989,7 @@ public class RunReportQueryHandler
                         computed = computedBase;
                     }
                     var userNames = await ResolveUserNamesAsync(pagedRows, allFields, _userRepo, ct, computed);
-                    var itemsFast = pagedRows.Select((row, i) => RecordResult.FromRow(row, selectedFields, userNames, computed[i])).ToList();
+                    var itemsFast = pagedRows.Select((row, i) => RecordResult.FromRow(row, selectedFields, userNames, computed[i], tableFields: allFields)).ToList();
                     var totalFast = _skipCount ? -1 : (int)Math.Min(totalMatches, int.MaxValue);
                     if (!_skipCount && page == 1 && pagedRows.Count < pageSize && totalFast > pagedRows.Count)
                     {
@@ -1318,7 +1318,7 @@ public class RunReportQueryHandler
                     {
                         streamed += matches.Count;
                         if (totalCols.Count > 0 && matches.Count > 0)
-                            foreach (var (key, t) in AggregateInMemory(matches.Select(p => RecordResult.FromRow(p.Row, selectedFields, null, p.Computed)).ToList(), totalCols))
+                            foreach (var (key, t) in AggregateInMemory(matches.Select(p => RecordResult.FromRow(p.Row, selectedFields, null, p.Computed, tableFields: allFields)).ToList(), totalCols))
                                 streamTotals[key] = streamTotals.TryGetValue(key, out var acc)
                                     ? new ColumnTotal { Sum = acc.Sum + t.Sum, NonBlankCount = acc.NonBlankCount + t.NonBlankCount, RowCount = acc.RowCount + t.RowCount }
                                     : t;
@@ -1339,7 +1339,7 @@ public class RunReportQueryHandler
                     streamPage = await ProjectPageOnlyFieldsAsync(table, allFields, projectedFields, streamProjectFields, pageRows, pageRelational, streamPage, usedFields, ct);
                 }
                 var streamUserNames = await ResolveUserNamesAsync(streamPage.Select(p => p.Row), allFields, _userRepo, ct, streamPage.Select(p => p.Computed));
-                items = streamPage.Select(p => RecordResult.FromRow(p.Row, selectedFields, streamUserNames, p.Computed)).ToList();
+                items = streamPage.Select(p => RecordResult.FromRow(p.Row, selectedFields, streamUserNames, p.Computed, tableFields: allFields)).ToList();
                 Step("page", streamPage.Count);
             }
             else
@@ -1374,7 +1374,7 @@ public class RunReportQueryHandler
                     if (readEveryMatch)
                     {
                         // Every matching row is already in memory here, so aggregate them directly.
-                        totals = AggregateInMemory(pairs.Select(p => RecordResult.FromRow(p.Row, selectedFields, null, p.Computed)).ToList(), totalCols);
+                        totals = AggregateInMemory(pairs.Select(p => RecordResult.FromRow(p.Row, selectedFields, null, p.Computed, tableFields: allFields)).ToList(), totalCols);
                     }
                     else if (formulaConditions == null)
                     {
@@ -1396,7 +1396,7 @@ public class RunReportQueryHandler
                     ? await WidenPageAsync(table, allFields, readFields, projectedFields, usedFields, pagePairs, ct)
                     : await ProjectPageOnlyFieldsAsync(table, allFields, projectedFields, everyRowFields, allRows, allRelationalRaw, pagePairs, usedFields, ct);
                 var userNames = await ResolveUserNamesAsync(pagePairs.Select(p => p.Row), allFields, _userRepo, ct, pagePairs.Select(p => p.Computed));
-                items = pagePairs.Select(p => RecordResult.FromRow(p.Row, selectedFields, userNames, p.Computed)).ToList();
+                items = pagePairs.Select(p => RecordResult.FromRow(p.Row, selectedFields, userNames, p.Computed, tableFields: allFields)).ToList();
                 Step("page", pagePairs.Count);
             }
         }
@@ -1476,7 +1476,7 @@ public class RunReportQueryHandler
                 using (_timing.Measure("names"))
                     userNames = await ResolveUserNamesAsync(rows, allFields, _userRepo, ct, computed);
             }
-            items = rows.Select((row, i) => RecordResult.FromRow(row, selectedFields, userNames, computed[i])).ToList();
+            items = rows.Select((row, i) => RecordResult.FromRow(row, selectedFields, userNames, computed[i], tableFields: allFields)).ToList();
         }
 
         if (isMaskedPreview)
@@ -1541,7 +1541,7 @@ public class RunReportQueryHandler
             sqlLookupFids: sqlLookupFids);
         var everyRelational = await _relationalProjector.ProjectAsync(table, FieldsToProject(allFields, used), everyRow, ct);
         var everyComputed = _formulaProjector.Project(FieldsForFormulas(allFields, used), everyRow, everyRelational, table);
-        var everyResult = everyRow.Select((r, i) => RecordResult.FromRow(r, selectedFields, null, everyComputed[i])).ToList();
+        var everyResult = everyRow.Select((r, i) => RecordResult.FromRow(r, selectedFields, null, everyComputed[i], tableFields: allFields)).ToList();
         foreach (var kv in AggregateInMemory(everyResult, memoryCols))
             totals[kv.Key] = kv.Value;
         return (totals, false);
@@ -2402,6 +2402,13 @@ public class RunReportQueryHandler
 
             // "fid__rid:value" — a parent's Record ID# scoping a Reference (Report Link, embedded child report): an exact
             // match on the stored column, never the display-key rewrite nor a "contains" (1 would also match 10, 11…).
+            if (firstSubField == ReferenceDisplayFilter.RecordIdSubField && field is not null && !ReferenceLinkState.IsLinked(field))
+            {
+                // The field is no longer a Reference (converted to Text, ...): its column holds plain data, so no record is "of" that
+                // parent — match none, without a condition on the column (a JSON read of "Acme" would fail in SQL).
+                runtimeNodes.Add(new FilterNode { Condition = new FilterCondition { FieldId = 3, Operator = "eq", Value = "-1" } });
+                continue;
+            }
             if (firstSubField == ReferenceDisplayFilter.RecordIdSubField && field?.TypeCode == "Reference")
             {
                 var ridNodes = group.Select(rf => rf.Value).Where(v => long.TryParse(v, out _))

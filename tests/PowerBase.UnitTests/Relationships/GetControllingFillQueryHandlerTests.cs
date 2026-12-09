@@ -118,4 +118,27 @@ public class GetControllingFillQueryHandlerTests
 
         (await Fill()).Should().BeEmpty();
     }
+
+    [Fact]
+    public async Task Fill_WhenReferenceIsUnlinked_FillsNothing()
+    {
+        // Same relationship as PickedActivity_FillsTheTaskTypeWithItsTaskType, but the reference field is Text now; parent row 8 exists.
+        TasksWith();
+        _records.ExistsAsync(Activities, 8, Arg.Any<CancellationToken>()).Returns(true);
+        _records.GetRowsByIdsAsync(Activities, Arg.Any<IReadOnlyList<AppField>>(), Arg.Any<IReadOnlyCollection<long>>(), Arg.Any<CancellationToken>())
+            .Returns(new Dictionary<long, IReadOnlyDictionary<string, object?>> { [8] = new Dictionary<string, object?> { ["Id"] = 8L, ["f_7"] = "Design" } });
+        var tree = new FilterGroup
+        {
+            Logic = "and",
+            Nodes = [new FilterNode { Condition = new FilterCondition { FieldId = 7, Operator = "eq", ValueMode = "parentField", ValueFieldId = 7 } }],
+        };
+        var settings = JsonSerializer.Serialize(new ReferenceSettings { ParentTableId = 5, FilterTree = JsonSerializer.Serialize(tree), ShowAllWhenBlank = true });
+        _fields.ListByTableAsync(20, Arg.Any<CancellationToken>()).Returns(new List<AppField>
+        {
+            new() { Id = 70, Fid = 7, Name = "Task_Type", TypeCode = "SingleSelect" },
+            new() { Id = 80, Fid = 8, Name = "Activity", TypeCode = "Text", Settings = settings },
+        });
+
+        (await Fill("8")).Should().BeEmpty();
+    }
 }

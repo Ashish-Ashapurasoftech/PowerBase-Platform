@@ -170,4 +170,19 @@ public class ReferenceWriteValidatorLookupTests
 
         await _records.DidNotReceiveWithAnyArgs().MatchesReferenceFilterAsync(default!, default, default!, default);
     }
+
+    [Fact]
+    public async Task Validate_WhenTheLookupsReferenceIsUnlinked_TheLookupIsBlank_NotTheParentItWouldReadAs8()
+    {
+        // Project (fid 10) was converted to Text and holds "8"; a Project with Id 8 (type "Start") exists.
+        ProjectTypeIs(8, "Start");
+        SmokeTestingMatches(false);
+        var fields = SubTaskFields.Select(f => f.Fid == 10 ? new AppField { Id = 110, Fid = 10, Name = "Project", TypeCode = "Text" } : f).ToList();
+
+        var act = () => ReferenceWriteValidator.ValidateAsync(fields, new Dictionary<long, object?> { [9] = SmokeTesting, [10] = "8" }, _tables, _fields, _records, relRepo: null, default, existingValues: null);
+
+        await act.Should().ThrowAsync<ValidationException>();
+        JudgedValue().Should().NotBe("Start");   // blank, not the type of Project 8
+        await _records.DidNotReceive().GetRowsByIdsAsync(Projects, Arg.Any<IReadOnlyList<AppField>>(), Arg.Any<IReadOnlyCollection<long>>(), Arg.Any<CancellationToken>());
+    }
 }

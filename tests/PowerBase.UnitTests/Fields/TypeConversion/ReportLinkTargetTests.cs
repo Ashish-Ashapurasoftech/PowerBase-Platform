@@ -161,18 +161,100 @@ public class ReportLinkTargetTests
     }
 
     [Fact]
-    public async Task ToReportLink_FromReference_IsBlocked()
+    public async Task ToReportLink_FromReference_UnlinksIt_EveryValueGone()
     {
         var reference = new AppField { Id = 103, PublicId = Guid.NewGuid(), AppTableId = Child.Id, Fid = 6, Name = "ref", TypeCode = "Reference" };
         Table(reference);
         _rels.ListByChildTableAsync(Child.Id, Arg.Any<CancellationToken>())
-            .Returns(new[] { new Relationship { Id = 9, ParentTableId = 2, ChildTableId = Child.Id, ReferenceFid = 6, DisplayKeyFieldId = 50 } });
+            .Returns(new[] { new Relationship { Id = 9, ParentTableId = 2, ChildTableId = Child.Id, ReferenceFid = 6, ReferenceFieldId = 103, DisplayKeyFieldId = 50 } });
         _fields.GetByIdInTableAsync(50, 2, Arg.Any<CancellationToken>()).Returns(new AppField { Id = 50, TypeCode = "Text" });
+        _tables.GetByIdAsync(Parent.Id, Arg.Any<CancellationToken>()).Returns(Parent);
+        var handler = new ChangeFieldTypeCommandHandler(
+            Planner(), Analyzer(), _columns, _fields, Substitute.For<ISchemaEngineService>(), _records,
+            Substitute.For<IAzureSearchService>(), Substitute.For<IMessagePublisher>(), Substitute.For<IQueryContext>(),
+            Substitute.For<IAuditRepository>(), relRepo: _rels, tableRepo: _tables,
+            linkConverter: new ReferenceLinkConverter(_columns, _records, _tables, _fields, _types));
 
-        var act = () => Change(reference, Target);
+        await handler.HandleAsync(new ChangeFieldTypeCommand(Child.PublicId, reference.PublicId, "ReportLink", "make link", Target));
 
-        await act.Should().ThrowAsync<ValidationException>();
+        // A Report Link has no column (exact Quickbase: every value blank); the field stays the relationship's (unlinked) reference.
+        await _columns.Received(1).DropAsync(Child, reference,
+            Arg.Is<FieldTypeMetadata>(m => m.TargetTypeCode == "ReportLink" && m.Settings != null && m.Settings.Contains("\"targetFid\":6")),
+            Arg.Any<CancellationToken>());
+        await _rels.DidNotReceiveWithAnyArgs().SoftDeleteAsync(default, default);
+    }
+
+    private ChangeFieldTypeCommandHandler LinkHandler() => new(
+        Planner(), Analyzer(), _columns, _fields, Substitute.For<ISchemaEngineService>(), _records,
+        Substitute.For<IAzureSearchService>(), Substitute.For<IMessagePublisher>(), Substitute.For<IQueryContext>(),
+        Substitute.For<IAuditRepository>(), relRepo: _rels, tableRepo: _tables,
+        linkConverter: new ReferenceLinkConverter(_columns, _records, _tables, _fields, _types));
+
+    [Fact]
+    public async Task ToReportLink_FromUnlinkedTextWithAColumn_DropsTheColumn()
+    {
+        // An unlinked reference (Text, holding data): the Report Link has no column, so the stored one goes (else it would stay behind).
+        var unlinked = new AppField { Id = 103, PublicId = Guid.NewGuid(), AppTableId = Child.Id, Fid = 6, Name = "ref", TypeCode = "Text" };
+        Table(unlinked);
+        _rels.ListByChildTableAsync(Child.Id, Arg.Any<CancellationToken>())
+            .Returns(new[] { new Relationship { Id = 9, ParentTableId = 2, ChildTableId = Child.Id, ReferenceFid = 6, ReferenceFieldId = 103, DisplayKeyFieldId = 50 } });
+        _fields.GetByIdInTableAsync(50, 2, Arg.Any<CancellationToken>()).Returns(new AppField { Id = 50, TypeCode = "Text" });
+        _tables.GetByIdAsync(Parent.Id, Arg.Any<CancellationToken>()).Returns(Parent);
+
+        await LinkHandler().HandleAsync(new ChangeFieldTypeCommand(Child.PublicId, unlinked.PublicId, "ReportLink", "make link", Target));
+
+        await _columns.Received(1).DropAsync(Child, unlinked,
+            Arg.Is<FieldTypeMetadata>(m => m.TargetTypeCode == "ReportLink"), Arg.Any<CancellationToken>());
         await _columns.DidNotReceiveWithAnyArgs().ApplyMetadataAsync(default!, default!, default);
+    }
+
+    [Fact]
+    public async Task ToReportLink_FromUnlinkedFormula_IsMetadataOnly()
+    {
+        // No column to drop for a formula, even an unlinked one.
+        var unlinked = new AppField
+        {
+            Id = 103, PublicId = Guid.NewGuid(), AppTableId = Child.Id, Fid = 6, Name = "ref", TypeCode = "Formula_Text", Settings = """{"expression":"1"}""",
+        };
+        Table(unlinked);
+        _rels.ListByChildTableAsync(Child.Id, Arg.Any<CancellationToken>())
+            .Returns(new[] { new Relationship { Id = 9, ParentTableId = 2, ChildTableId = Child.Id, ReferenceFid = 6, ReferenceFieldId = 103, DisplayKeyFieldId = 50 } });
+        _fields.GetByIdInTableAsync(50, 2, Arg.Any<CancellationToken>()).Returns(new AppField { Id = 50, TypeCode = "Text" });
+        _tables.GetByIdAsync(Parent.Id, Arg.Any<CancellationToken>()).Returns(Parent);
+
+        await LinkHandler().HandleAsync(new ChangeFieldTypeCommand(Child.PublicId, unlinked.PublicId, "ReportLink", "make link", Target));
+
+        await _columns.DidNotReceiveWithAnyArgs().DropAsync(default!, default!, default!, default);
+        await _columns.Received(1).ApplyMetadataAsync(unlinked, Arg.Is<FieldTypeMetadata>(m => m.TargetTypeCode == "ReportLink"), Arg.Any<CancellationToken>());
+    }
+
+    [Fact]
+    public async Task ToReportLink_FromLinkedReference_IsBlocked_WhenAGrandchildLookupReadsIt()
+    {
+        var reference = new AppField { Id = 103, PublicId = Guid.NewGuid(), AppTableId = Child.Id, Fid = 6, Name = "ref", TypeCode = "Reference" };
+        Table(reference);
+        var grand = new AppTable { Id = 3, AppId = 7, Name = "Grand", PublicId = Guid.NewGuid() };
+        _tables.GetByIdAsync(grand.Id, Arg.Any<CancellationToken>()).Returns(grand);
+        _fields.ListByTableAsync(grand.Id, Arg.Any<CancellationToken>()).Returns(new[]
+        {
+            new AppField
+            {
+                Id = 300, AppTableId = grand.Id, Fid = 30, Name = "lk", TypeCode = "Lookup",
+                Settings = $$"""{"relationshipId":11,"referenceFid":5,"sourceTableId":{{Child.Id}},"sourceFid":6,"sourceTypeCode":"Reference","resultTypeCode":"Text"}""",
+            },
+        });
+        _rels.ListByChildTableAsync(Child.Id, Arg.Any<CancellationToken>())
+            .Returns(new[] { new Relationship { Id = 9, ParentTableId = 2, ChildTableId = Child.Id, ReferenceFid = 6, ReferenceFieldId = 103, DisplayKeyFieldId = 50 } });
+        _rels.ListByParentTableAsync(Child.Id, Arg.Any<CancellationToken>())
+            .Returns(new[] { new Relationship { Id = 11, ParentTableId = Child.Id, ChildTableId = grand.Id, ReferenceFid = 5 } });
+        _fields.GetByIdInTableAsync(50, 2, Arg.Any<CancellationToken>()).Returns(new AppField { Id = 50, TypeCode = "Text" });
+        _tables.GetByIdAsync(Parent.Id, Arg.Any<CancellationToken>()).Returns(Parent);
+
+        var act = () => LinkHandler().HandleAsync(new ChangeFieldTypeCommand(Child.PublicId, reference.PublicId, "ReportLink", "make link", Target));
+
+        var ex = (await act.Should().ThrowAsync<ConflictException>()).Which;
+        ex.Message.Should().Contain("lookup(s) read this field");
+        await _columns.DidNotReceiveWithAnyArgs().DropAsync(default!, default!, default!, default);
     }
 
     [Fact]

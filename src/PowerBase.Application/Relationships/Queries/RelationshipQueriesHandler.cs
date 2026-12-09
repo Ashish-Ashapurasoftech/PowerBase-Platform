@@ -86,7 +86,7 @@ public class RelationshipQueriesHandler
             var refField = childFields.FirstOrDefault(f => f.Id == rel.ReferenceFieldId);
             var fields = new List<RelationshipFieldDto>();
             if (refField is not null)
-                fields.Add(new(refField.PublicId, refField.Fid ?? 0, refField.Label ?? refField.Name, "reference", "Reference")
+                fields.Add(new(refField.PublicId, refField.Fid ?? 0, refField.Label ?? refField.Name, "reference", refField.TypeCode)
                 {
                     ResultTypeCode = FormulaTypeMap.ParseReferenceSettings(refField.Settings)?.ResultTypeCode,
                 });
@@ -217,6 +217,7 @@ public class RelationshipQueriesHandler
                 ProxyFid = proxyField?.Fid,
                 ProxyFieldName = proxyField is null ? null : proxyField.Label ?? proxyField.Name,
                 DisplayKeyFid = displayKeyFid,
+                IsLinked = ReferenceLinkState.IsLinked(refField),
                 Fields = fields,
             });
         }

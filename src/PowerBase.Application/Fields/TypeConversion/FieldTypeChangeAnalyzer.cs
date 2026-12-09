@@ -123,7 +123,8 @@ public sealed class FieldTypeChangeAnalyzer
         await CollectSummaryUpdatesAsync(table, field, targetTypeCode, impact, ct);
 
         // A Report Link has no column or value type, so nothing can read it: lookups and summaries over the field would break.
-        if (check.IsAllowed && check.Kind == ConversionKind.ToReportLink)
+        // (Also a linked Reference unlinking into one: its value was readable by lookups and summaries just the same.)
+        if (check.IsAllowed && (check.Kind == ConversionKind.ToReportLink || targetTypeCode == FieldTypeConversionMatrix.ReportLinkTypeCode))
         {
             if (impact.LookupUpdates.Count > 0)
                 impact.Blockers.Add($"{impact.LookupUpdates.Count} lookup(s) read this field: change or remove them before it becomes a Report Link.");

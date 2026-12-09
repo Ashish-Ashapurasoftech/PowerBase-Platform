@@ -70,8 +70,14 @@ public static class FieldTypeConversionMatrix
     public static string ValueTypeOf(string typeCode) =>
         FormulaScalarTwins.TryGetValue(typeCode, out var twin) ? twin : typeCode;
 
+    private const string KeyBlockedMessage = "This field is a relationship key; it can only become Text, Numeric, Currency, Percent, Rating or Date.";
+    private const string UniqueBlockedMessage = "This field is a key and must stay unique; a field of this type can't be unique.";
+
     /// <summary>Report Link is only ever a target: it needs a table and field to match, supplied with the request.</summary>
     public const string ReportLinkTypeCode = "ReportLink";
+
+    /// <summary>Why a Multi-select Text field can't change type (PowerBase can't convert its list values back to a scalar, as in Quickbase).</summary>
+    public const string MultiSelectSourceMessage = "You can't change the type of a Multi-select Text field";
 
     public static IReadOnlyList<string> AllSupportedTypes { get; } =
         [.. SupportedScalarTypes, .. FormulaScalarTwins.Keys, ReportLinkTypeCode];
@@ -89,11 +95,15 @@ public static class FieldTypeConversionMatrix
 
         if (constraints.IsSystemField)
             return ConversionCheck.Blocked(sourceTypeCode, targetTypeCode, "System fields can't change type.");
-        if (constraints.Role != RelationshipRole.None)
+        if (sourceTypeCode == "MultiSelect")
+            return ConversionCheck.Blocked(sourceTypeCode, targetTypeCode, MultiSelectSourceMessage);
+        if (constraints.Role == RelationshipRole.UnlinkedReference)
+        {
+            if (CheckUnlinkedReference(sourceTypeCode, targetTypeCode, constraints) is { } unlinked) return unlinked;
+        }
+        else if (constraints.Role != RelationshipRole.None)
             return CheckRelationshipRole(sourceTypeCode, targetTypeCode, constraints);
         if (!IsSupported(sourceTypeCode))
-            return ConversionCheck.Blocked(sourceTypeCode, targetTypeCode, $"Changing the type of a {sourceTypeCode} field isn't supported.");
-        if (TargetOnlyTypes.Contains(sourceTypeCode))
             return ConversionCheck.Blocked(sourceTypeCode, targetTypeCode, $"Changing the type of a {sourceTypeCode} field isn't supported.");
         if (targetTypeCode == ReportLinkTypeCode)
         {
@@ -138,24 +148,57 @@ public static class FieldTypeConversionMatrix
         return ConversionCheck.Allowed(sourceTypeCode, targetTypeCode, kind, LossFor(sourceTypeCode, targetTypeCode));
     }
 
+    /// <summary>The check for an unlinked reference field (a plain field that is still a relationship's reference): a type that fits the
+    /// parent's key links it again; any other type is an ordinary Change Type (null — the caller carries on with the regular rules).</summary>
+    private static ConversionCheck? CheckUnlinkedReference(string source, string target, FieldConversionConstraints c)
+    {
+        if (c.RoleBlockedReason is { } reason) return ConversionCheck.Blocked(source, target, reason);
+
+        if (ReferenceTypeFit.Fits(c.ReferenceKeyTypeCode ?? "Text", target))
+        {
+            // Linking again (or a formula) makes the field a Reference / formula: neither can be a relationship key or stay unique.
+            if (c.IsRelationshipKey)
+                return ConversionCheck.Blocked(source, target, KeyBlockedMessage);
+            if (c.IsUniqueLocked)
+                return ConversionCheck.Blocked(source, target, UniqueBlockedMessage);
+            return ConversionCheck.Allowed(source, target,
+                IsFormula(target) ? ConversionKind.ReferenceToFormula : ConversionKind.ReferenceRelink, DataLossLevel.Possible);
+        }
+
+        // A Report Link holds no stored values, but (as in Quickbase) it can still become any type: a regular type is a new empty
+        // column that stays unlinked, a formula type an empty formula. The ordinary rules don't take a Report Link as a source.
+        if (source == ReportLinkTypeCode)
+        {
+            if (target == ReportLinkTypeCode)
+                return ConversionCheck.Blocked(source, target, "The field already has this type.");
+            if (!IsSupported(target))
+                return ConversionCheck.Blocked(source, target, $"Changing a field to {target} isn't supported.");
+            if (c.IsRelationshipKey && !KeyEligibleTypes.Contains(target))
+                return ConversionCheck.Blocked(source, target, KeyBlockedMessage);
+            if (c.IsUniqueLocked && !CanBeUnique(target))
+                return ConversionCheck.Blocked(source, target, UniqueBlockedMessage);
+            return ConversionCheck.Allowed(source, target,
+                IsFormula(target) ? ConversionKind.ReferenceUnlinkToFormula : ConversionKind.ReferenceUnlink, DataLossLevel.Possible);
+        }
+        return null;
+    }
+
     private static ConversionCheck CheckRelationshipRole(string source, string target, FieldConversionConstraints c)
     {
         if (c.RoleBlockedReason is { } reason) return ConversionCheck.Blocked(source, target, reason);
 
         if (c.Role == RelationshipRole.Reference)
         {
-            var keyType = c.ReferenceKeyTypeCode ?? "Text";
-            if (target == ReportLinkTypeCode)
-                return ConversionCheck.Blocked(source, target,
-                    "A relationship's reference field can't become a Report Link. Delete the relationship first.");
-            if (target == "MultiSelect")
-                return ConversionCheck.Blocked(source, target,
-                    "A relationship's reference field can't become Multi-select Text: it couldn't be changed back, so its records could never link again.");
-            if (!ReferenceTypeFit.Fits(keyType, target))
-                return ConversionCheck.Blocked(source, target,
-                    $"This type doesn't fit the parent's key ({keyType}), so records would stop linking. This isn't available yet.");
-            return ConversionCheck.Allowed(source, target,
-                IsFormula(target) ? ConversionKind.ReferenceToFormula : ConversionKind.ReferenceRetype, DataLossLevel.None);
+            // A type that fits the parent's key keeps the link; any other type (a Report Link and Multi-select Text included) unlinks it.
+            var fits = ReferenceTypeFit.Fits(c.ReferenceKeyTypeCode ?? "Text", target);
+            var kind = (fits, IsFormula(target)) switch
+            {
+                (true, true) => ConversionKind.ReferenceToFormula,
+                (true, false) => ConversionKind.ReferenceRetype,
+                (false, true) => ConversionKind.ReferenceUnlinkToFormula,
+                _ => ConversionKind.ReferenceUnlink,
+            };
+            return ConversionCheck.Allowed(source, target, kind, fits && !IsFormula(target) ? DataLossLevel.None : DataLossLevel.Possible);
         }
 
         if (target == ReportLinkTypeCode && c.Role == RelationshipRole.ReportLink)

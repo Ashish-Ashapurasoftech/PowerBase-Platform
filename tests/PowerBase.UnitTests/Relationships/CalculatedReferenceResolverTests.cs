@@ -81,6 +81,29 @@ public class CalculatedReferenceResolverTests
     }
 
     [Fact]
+    public async Task EmptyFormula_IsCalculated_APickedParentIsNotStored()
+    {
+        // Change Type to a formula type that fits the key: a calculated Reference with an empty formula box (Quickbase live test 2).
+        var fields = ChildFields("", "Text");
+        var submitted = new Dictionary<long, object?> { [ReferenceFid] = 999L, [10] = "A1" };
+
+        CalculatedReferenceResolver.CalculatedFields(fields).Select(c => c.Field.Fid).Should().Equal(ReferenceFid);
+        CalculatedReferenceResolver.IsCalculatedField(fields[^1]).Should().BeTrue();
+        PowerBase.Application.Compute.ReferenceFormulaValue.IsCalculated(fields[^1].Settings).Should().BeTrue();
+        CalculatedReferenceResolver.WithoutCalculated(fields, submitted).Should().NotContainKey(ReferenceFid);
+        var resolved = await Resolve(fields, submitted);
+        resolved.Should().ContainKey(ReferenceFid).WhoseValue.Should().BeNull();
+        await _recordRepo.DidNotReceiveWithAnyArgs().GetIdsByColumnValuesAsync(default!, default!, default!, default);
+    }
+
+    [Fact]
+    public void ABlankFormulaWithoutAResultType_IsStillANormalReference()
+    {
+        CalculatedReferenceResolver.CalculatedFields(ChildFields("", null)).Should().BeEmpty();
+        CalculatedReferenceResolver.CalculatedFields(ChildFields("  ", "Text")).Should().BeEmpty();
+    }
+
+    [Fact]
     public void WithoutCalculated_ANormalReference_IsLeftAlone()
     {
         var values = new Dictionary<long, object?> { [ReferenceFid] = 999L };

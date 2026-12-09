@@ -118,7 +118,7 @@ public class GetRecordQueryHandler
                 throw new NotFoundException("Record", query.RecordPublicId);
         }
 
-        return Records.RecordResult.FromRow(row, visibleFields, userNames, computed[0], userPublicIds);
+        return Records.RecordResult.FromRow(row, visibleFields, userNames, computed[0], userPublicIds, fields);
     }
 
     private static IEnumerable<long> FilterFids(PowerBase.Application.Reports.FilterGroup? tree)

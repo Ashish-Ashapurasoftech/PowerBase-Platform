@@ -23,17 +23,20 @@ public class GetChildRecordsForParentQueryHandler
     private readonly IRelationshipRepository _relRepo;
     private readonly IAppTableRepository _tableRepo;
     private readonly IRecordRepository _recordRepo;
+    private readonly IAppFieldRepository _fieldRepo;
     private readonly ListRecordsQueryHandler _listHandler;
 
     public GetChildRecordsForParentQueryHandler(
         IRelationshipRepository relRepo,
         IAppTableRepository tableRepo,
+        IAppFieldRepository fieldRepo,
         IRecordRepository recordRepo,
         ListRecordsQueryHandler listHandler)
     {
         _relRepo = relRepo;
         _tableRepo = tableRepo;
         _recordRepo = recordRepo;
+        _fieldRepo = fieldRepo;
         _listHandler = listHandler;
     }
 
@@ -66,6 +69,12 @@ public class GetChildRecordsForParentQueryHandler
         var childTable = await _tableRepo.GetByIdAsync(rel.ChildTableId, ct);
         if (childTable == null)
             throw new NotFoundException("Table", rel.ChildTableId);
+
+        // An unlinked relationship (its reference field is now Text, Number, ...) holds plain data, not parent row Ids:
+        // no child belongs to any parent, so the filter below must not run (it would match "8" to parent row 8).
+        var childFields = await _fieldRepo.ListByTableAsync(childTable.Id, ct);
+        if (!ReferenceLinkState.IsLinked(childFields, rel.ReferenceFid))
+            return new PagedRecordResult { Items = [], TotalCount = 0, Page = page, PageSize = pageSize };
 
         long parentRowId = 0;
         if (long.TryParse(parentRecordIdString, out var numericId) && numericId > 0)

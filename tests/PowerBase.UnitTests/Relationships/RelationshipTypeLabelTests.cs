@@ -41,6 +41,7 @@ public class RelationshipTypeLabelTests
     [Theory]
     [InlineData("Reference", """{"relationshipId":4,"resultTypeCode":"Number","formulaExpression":"[fid_11|Code]","formulaResultType":"Number"}""", "Number")]
     [InlineData("Reference", """{"relationshipId":4,"formulaExpression":"  ","formulaResultType":"Number"}""", null)]   // no formula
+    [InlineData("Reference", """{"relationshipId":4,"formulaExpression":"","formulaResultType":"Number"}""", "Number")] // an empty formula box
     [InlineData("Reference", """{"relationshipId":4,"resultTypeCode":"Number"}""", null)]                                // a normal Reference
     [InlineData("Lookup", """{"formulaExpression":"[x]","formulaResultType":"Number"}""", null)]                         // not a Reference
     [InlineData("Reference", null, null)]

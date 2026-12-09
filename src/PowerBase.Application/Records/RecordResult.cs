@@ -25,9 +25,12 @@ public class RecordResult
         IReadOnlyList<AppField> fields,
         IReadOnlyDictionary<long, string>? userNames = null,
         IReadOnlyDictionary<long, object?>? computedValues = null,
-        IReadOnlyDictionary<long, Guid>? userPublicIds = null)
+        IReadOnlyDictionary<long, Guid>? userPublicIds = null,
+        IReadOnlyList<AppField>? tableFields = null)
     {
         var fieldData = new Dictionary<string, object?>();
+        AppField? ReferenceFieldOf(int fid) =>
+            tableFields?.FirstOrDefault(f => f.Fid == fid) ?? fields.FirstOrDefault(f => f.Fid == fid);
         foreach (var field in fields)
         {
             // Formula fields have no physical column — take the projected value.
@@ -48,7 +51,10 @@ public class RecordResult
                 };
                 // A Lookup links to the record its Reference points at: the Record ID# its reference column holds (see
                 // the Reference case below), when that column was read with the row.
+                // An unlinked reference (its field is now Text, Number, ...) holds plain data, not a parent row Id: no link. A reference
+                // missing from both `tableFields` (the table's full list, which callers that read a subset pass) and `fields` is taken as linked.
                 if (field.TypeCode == "Lookup" && SummaryLookupSources.Settings(field)?.ReferenceFid is int lookupRefFid
+                    && !(ReferenceFieldOf(lookupRefFid) is { } lookupRefField && !ReferenceLinkState.IsLinked(lookupRefField))
                     && row.TryGetValue(PhysicalNaming.ColumnName(lookupRefFid), out var lookupRefVal) && lookupRefVal is not null
                     && long.TryParse(lookupRefVal.ToString(), out var lookupParentRid))
                     fieldData[$"{cfid}__rid"] = lookupParentRid;

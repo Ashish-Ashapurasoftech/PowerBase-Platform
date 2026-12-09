@@ -62,6 +62,8 @@ public class UpdateLookupSourceCommandHandler
         var childFields = await _fieldRepo.ListByTableAsync(table.Id, ct);
         if (!childFields.Any(f => f.Id == rel.ReferenceFieldId && !f.IsDeleted))
             throw Invalid("relationshipId", "The reference field of that relationship no longer exists.");
+        if (!ReferenceLinkState.IsLinked(childFields, rel.ReferenceFid))
+            throw Invalid("relationshipId", ReferenceLinkState.UnlinkedMessage);
 
         // Value field: a field of that relationship's parent table that can be pulled down.
         var parent = await _tableRepo.GetByIdAsync(rel.ParentTableId, ct);

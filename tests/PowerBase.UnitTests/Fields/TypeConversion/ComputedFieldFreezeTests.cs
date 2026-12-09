@@ -293,22 +293,6 @@ public class ComputedFieldFreezeTests
     }
 
     [Fact]
-    public async Task Reference_ToFormula_IsRejectedUntilTheHandOffIsWired()
-    {
-        var reference = new AppField { Id = 103, PublicId = Guid.NewGuid(), AppTableId = Child.Id, Fid = 6, Name = "ref", TypeCode = "Reference" };
-        Table(reference);
-        _rels.ListByChildTableAsync(Child.Id, Arg.Any<CancellationToken>())
-            .Returns(new[] { new Relationship { Id = 9, ParentTableId = 2, ChildTableId = Child.Id, ReferenceFid = 6, DisplayKeyFieldId = 50 } });
-        _fields.GetByIdInTableAsync(50, 2, Arg.Any<CancellationToken>()).Returns(new AppField { Id = 50, TypeCode = "Text" });
-
-        var act = () => Change(reference, "Formula_Text");
-
-        var ex = (await act.Should().ThrowAsync<ValidationException>()).Which;
-        ex.Errors["targetTypeCode"].Should().Equal("Write the formula on the field page. The type changes when the formula is saved.");
-        await _columns.DidNotReceiveWithAnyArgs().ApplyMetadataAsync(default!, default!, default);
-    }
-
-    [Fact]
     public async Task Lookup_EncryptionCheck_TreatsTheSourceAsHavingNoColumn()
     {
         var lookup = LookupField();

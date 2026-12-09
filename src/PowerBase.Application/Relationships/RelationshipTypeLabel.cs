@@ -45,7 +45,9 @@ public static class RelationshipTypeLabel
     {
         if (typeCode != nameof(Domain.Enums.FieldTypeCode.Reference) || string.IsNullOrWhiteSpace(settingsJson)) return null;
         var settings = Formulas.FormulaTypeMap.ParseReferenceSettings(settingsJson);
-        return string.IsNullOrWhiteSpace(settings?.FormulaExpression) || string.IsNullOrWhiteSpace(settings.FormulaResultType)
+        // A formula, or an empty formula box (CalculatedReferenceResolver.HasEmptyFormula), with its result type.
+        return (string.IsNullOrWhiteSpace(settings?.FormulaExpression) && !CalculatedReferenceResolver.HasEmptyFormula(settings))
+               || string.IsNullOrWhiteSpace(settings!.FormulaResultType)
             ? null
             : settings.FormulaResultType;
     }

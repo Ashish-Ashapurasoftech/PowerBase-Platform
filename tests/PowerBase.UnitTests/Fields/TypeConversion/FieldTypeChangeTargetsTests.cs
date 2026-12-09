@@ -11,17 +11,37 @@ public class FieldTypeChangeTargetsTests
         .ToList();
 
     [Fact]
-    public void Targets_ForReference_IncludeBlockedTypesWithReason()
+    public void Targets_ForReference_ListEveryTypeAsAllowed()
     {
         var constraints = new FieldConversionConstraints(Role: RelationshipRole.Reference, ReferenceKeyTypeCode: "Number");
         var targets = GetFieldTypeChangeTargetsQueryHandler.BuildTargets("Reference", constraints, Catalog);
 
-        targets.Single(t => t.Code == "Text").BlockedReason.Should().Be(
-            "This type doesn't fit the parent's key (Number), so records would stop linking. This isn't available yet.");
-        targets.Single(t => t.Code == "Currency").BlockedReason.Should().BeNull();
-        targets.Single(t => t.Code == "ReportLink").BlockedReason.Should().Be(
-            "A relationship's reference field can't become a Report Link. Delete the relationship first.");
-        targets.Single(t => t.Code == "MultiSelect").BlockedReason.Should().NotBeNull();
+        targets.Should().OnlyContain(t => t.BlockedReason == null);
+        targets.Single(t => t.Code == "Text").Kind.Should().Be("ReferenceUnlink");
+        targets.Single(t => t.Code == "Currency").Kind.Should().Be("ReferenceRetype");
+        targets.Single(t => t.Code == "ReportLink").Kind.Should().Be("ReferenceUnlink");
+        targets.Single(t => t.Code == "MultiSelect").Kind.Should().Be("ReferenceUnlink");
+        targets.Single(t => t.Code == "Formula_Text").Kind.Should().Be("ReferenceUnlinkToFormula");
+    }
+
+    [Fact]
+    public void Targets_ForUnlinkedReference_ListEveryType()
+    {
+        var constraints = new FieldConversionConstraints(Role: RelationshipRole.UnlinkedReference, ReferenceKeyTypeCode: "Number");
+        var targets = GetFieldTypeChangeTargetsQueryHandler.BuildTargets("Text", constraints, Catalog);
+
+        targets.Single(t => t.Code == "Number").Kind.Should().Be("ReferenceRelink");
+        targets.Single(t => t.Code == "Date").Kind.Should().Be("ScalarToScalar");
+        targets.Single(t => t.Code == "Text").BlockedReason.Should().Be("The field already has this type.");
+    }
+
+    [Fact]
+    public void Targets_ForMultiSelectUnlinkedReference_AreEmpty_AndTheReasonIsTheMultiSelectMessage()
+    {
+        var constraints = new FieldConversionConstraints(Role: RelationshipRole.UnlinkedReference, ReferenceKeyTypeCode: "Text");
+        GetFieldTypeChangeTargetsQueryHandler.BuildTargets("MultiSelect", constraints, Catalog).Should().BeEmpty();
+        FieldTypeConversionMatrix.Check("MultiSelect", "Text", constraints).BlockedReason
+            .Should().Be("You can't change the type of a Multi-select Text field");
     }
 
     [Fact]
