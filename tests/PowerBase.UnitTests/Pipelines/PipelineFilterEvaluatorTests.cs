@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Linq;
 using FluentAssertions;
 using PowerBase.Application.Pipelines;
+using PowerBase.Application.Reports;
 using PowerBase.Domain.Entities;
 using Xunit;
 
@@ -21,6 +22,98 @@ public class PipelineFilterEvaluatorTests
             new() { Id = 3, Fid = 3, Name = "Category", TypeCode = "TEXT" },
             new() { Id = 4, Fid = 4, Name = "Active", TypeCode = "BOOLEAN" }
         };
+    }
+
+    // Quickbase (pipeline FTC, field changed Number → Text, rule "number greater 5"): numeric text compares as a number,
+    // other text is in no numeric order and fails every ordering rule.
+    // Real Quickbase results (app "Test", table "Filter Matrix", 2026-12-09): one trigger pipeline per rule, ten records,
+    // the records each rule let through. Values are the record values Quickbase handed the pipeline.
+    private static readonly string[] QbText = { "", "abc", "ab mid yz", "5", "ABC", "7", "aXc", "test 7", " 8 ", "Abd mid" };
+    private static readonly string[] QbNum = { "", "7", "5", "3", "8", "10", "0", "-2", "5.0001", "5.5" };
+    private static readonly string[] QbCheck = { "false", "true", "false", "false", "false", "false", "false", "false", "false", "false" };
+    private static readonly string[] QbChoice = { "", "Red", "Green", "Blue", "", "", "", "", "red", "" };
+    private static readonly string[] QbMulti = { "", "Red", "Green;Blue", "Red;Blue", "", "", "", "", "", "" };
+    private static readonly string[] QbDate = { "", "2026-12-09", "2026-12-05", "2026-12-10", "2026-12-01", "2026-12-07", "2026-11-01", "2026-12-08", "", "2026-12-11" };
+
+    [Theory]
+    [InlineData("TEXT", "starts_with", "ab", "2,3,5,10")]
+    [InlineData("TEXT", "not_starts_with", "ab", "1,4,6,7,8,9")]
+    [InlineData("TEXT", "ends_with", "yz", "3")]
+    [InlineData("TEXT", "contains", "mid", "3,10")]
+    [InlineData("TEXT", "not_contains", "mid", "1,2,4,5,6,7,8,9")]
+    [InlineData("TEXT", "equals", "abc", "2,5")]
+    [InlineData("TEXT", "not_equals", "abc", "1,3,4,6,7,8,9,10")]
+    [InlineData("TEXT", "is_not_blank", "", "2,3,4,5,6,7,8,9,10")]
+    [InlineData("TEXT", "is_blank", "", "1")]
+    [InlineData("TEXT", "greater_than", "5", "6")]
+    [InlineData("TEXT", "less_than", "5", "")]
+    [InlineData("TEXT", "equals", "5", "4")]
+    [InlineData("NUMBER", "greater_than", "5", "2,5,6,9,10")]
+    [InlineData("NUMBER", "less_than", "5", "4,7,8")]
+    [InlineData("NUMBER", "equals", "5", "3")]
+    [InlineData("NUMBER", "not_equals", "5", "1,2,4,5,6,7,8,9,10")]
+    [InlineData("NUMBER", "is_not_blank", "", "2,3,4,5,6,7,8,9,10")]
+    [InlineData("NUMBER", "is_blank", "", "1")]
+    [InlineData("BOOLEAN", "is_true", "", "2")]
+    [InlineData("BOOLEAN", "is_false", "", "1,3,4,5,6,7,8,9,10")]
+    [InlineData("CHOICE", "equals", "Red", "2,9")]
+    [InlineData("CHOICE", "contains", "re", "2,3,9")]
+    [InlineData("MULTI", "contains", "Red", "2,4")]
+    [InlineData("MULTI", "not_contains", "Red", "1,3,5,6,7,8,9,10")]
+    [InlineData("MULTI", "is_blank", "", "1,5,6,7,8,9,10")]
+    [InlineData("MULTI", "is_not_blank", "", "2,3,4")]
+    [InlineData("DATE", "less_than", "2026-12-09", "3,5,6,7,8")]
+    [InlineData("DATE", "greater_than", "2026-12-09", "4,10")]
+    [InlineData("DATE", "equals", "2026-12-09", "2")]
+    [InlineData("DATE", "is_not_blank", "", "2,3,4,5,6,7,8,10")]
+    [InlineData("DATE", "is_blank", "", "1,9")]
+    public void EvaluateConditionOperator_QuickbaseFilterMatrix_PassesSameRecords(string field, string op, string right, string expected)
+    {
+        var (values, category) = field switch
+        {
+            "TEXT" => (QbText, "TEXT"),
+            "NUMBER" => (QbNum, "NUMBER"),
+            "BOOLEAN" => (QbCheck, "BOOLEAN"),
+            "CHOICE" => (QbChoice, "TEXT"),
+            "MULTI" => (QbMulti, "TEXT"),
+            _ => (QbDate, "DATE")
+        };
+        var passed = Enumerable.Range(0, values.Length)
+            .Where(i => PipelineFilterEvaluator.EvaluateConditionOperator(values[i], op, right, category))
+            .Select(i => (i + 1).ToString());
+        string.Join(",", passed).Should().Be(expected);
+    }
+
+    [Theory]
+    [InlineData("7", "greater_than", "5", true)]
+    [InlineData("10", "greater_than", "5", true)]
+    [InlineData("5", "greater_than", "5", false)]
+    [InlineData("5", "greater_than_or_equals", "5", true)]
+    [InlineData("test 7", "greater_than", "5", false)]
+    [InlineData("test 7", "less_than", "5", false)]
+    [InlineData("test 7", "greater_than_or_equals", "5", false)]
+    [InlineData("test 7", "less_than_or_equals", "5", false)]
+    [InlineData("", "greater_than", "5", false)]
+    [InlineData("3", "less_than", "5", true)]
+    [InlineData(" 7.5 ", "greater_than", "5", false)]
+    [InlineData("7.5", "greater_than", "5", true)]
+    [InlineData("b", "greater_than", "a", true)]
+    [InlineData("a", "greater_than", "b", false)]
+    public void EvaluateConditionOperator_TextField_NumericRule_ComparesAsQuickbase(string left, string op, string right, bool expected)
+    {
+        PipelineFilterEvaluator.EvaluateConditionOperator(left, op, right, "TEXT").Should().Be(expected);
+    }
+
+    [Theory]
+    [InlineData("7", "gt", "5", true)]
+    [InlineData("10", "gt", "5", true)]
+    [InlineData("test 7", "gt", "5", false)]
+    [InlineData("test 7", "lte", "5", false)]
+    [InlineData("b", "gt", "a", true)]
+    public void EvaluateFilterGroup_TextField_NumericRule_ComparesAsQuickbase(string value, string op, string right, bool expected)
+    {
+        var group = new FilterGroup { Logic = "and", Nodes = new List<FilterNode> { new() { Condition = new FilterCondition { FieldId = 1, Operator = op, Value = right } } } };
+        PipelineFilterEvaluator.EvaluateFilterGroup(group, new Dictionary<long, object?> { [1] = value }, _fields).Should().Be(expected);
     }
 
     [Fact]

@@ -26,6 +26,8 @@ public class TriggerFilterRule
     public string? ValueEnd { get; set; }
     /// <summary>The app's date format (MM-DD-YYYY, DD-MM-YYYY, …) a typed "is between" date is written in.</summary>
     public string? FormatString { get; set; }
+    /// <summary>The timezone (IANA id) a record trigger's "is on a date" reads a Date &amp; Time in, as Quickbase's [day, zone].</summary>
+    public string? TimeZone { get; set; }
     public string? Type { get; set; } // "rule" or "nested"
     public List<TriggerFilterGroup>? Groups { get; set; }
 }
@@ -66,12 +68,12 @@ public static class PipelineFilterEvaluator
 {
     public static readonly Dictionary<string, string[]> AllowedOperatorsByTypeCategory = new()
     {
-        ["NUMBER"] = new[] { "equals", "=", "is", "not_equals", "not-equals", "<>", "!=", "is_not", "is-not", "greater_than", "greater-than", ">", "is-after", "after", "greater_than_or_equals", "greater-than-or-equal", "greater-than-or-equals", ">=", "is-on-or-after", "on-or-after", "on_or_after", "less_than", "less-than", "<", "is-before", "before", "less_than_or_equals", "less-than-or-equal", "less-than-or-equals", "<=", "is-on-or-before", "on-or-before", "on_or_before", "is_blank", "is-blank", "is-null", "is-empty", "is_empty", "is_not_blank", "is-not-blank", "is-not-null", "is-not-empty", "is_not_empty" },
-        ["DATE"] = new[] { "equals", "=", "is", "not_equals", "not-equals", "<>", "!=", "is_not", "is-not", "greater_than", "greater-than", ">", "is-after", "after", "greater_than_or_equals", "greater-than-or-equal", "greater-than-or-equals", ">=", "is-on-or-after", "on-or-after", "on_or_after", "less_than", "less-than", "<", "is-before", "before", "less_than_or_equals", "less-than-or-equal", "less-than-or-equals", "<=", "is-on-or-before", "on-or-before", "on_or_before", "is_blank", "is-blank", "is-null", "is-empty", "is_empty", "is_not_blank", "is-not-blank", "is-not-null", "is-not-empty", "is_not_empty", "during", "not-during", "not_during" , "between", "is-between", "not-between", "is-not-between" },
+        ["NUMBER"] = new[] { "between", "is-between", "not-between", "is-not-between", "equals", "=", "is", "not_equals", "not-equals", "<>", "!=", "is_not", "is-not", "greater_than", "greater-than", ">", "is-after", "after", "greater_than_or_equals", "greater-than-or-equal", "greater-than-or-equals", ">=", "is-on-or-after", "on-or-after", "on_or_after", "less_than", "less-than", "<", "is-before", "before", "less_than_or_equals", "less-than-or-equal", "less-than-or-equals", "<=", "is-on-or-before", "on-or-before", "on_or_before", "is_blank", "is-blank", "is-null", "is-empty", "is_empty", "is_not_blank", "is-not-blank", "is-not-null", "is-not-empty", "is_not_empty" },
+        ["DATE"] = new[] { "equals", "=", "is", "not_equals", "not-equals", "<>", "!=", "is_not", "is-not", "greater_than", "greater-than", ">", "is-after", "after", "greater_than_or_equals", "greater-than-or-equal", "greater-than-or-equals", ">=", "is-on-or-after", "on-or-after", "on_or_after", "less_than", "less-than", "<", "is-before", "before", "less_than_or_equals", "less-than-or-equal", "less-than-or-equals", "<=", "is-on-or-before", "on-or-before", "on_or_before", "is_blank", "is-blank", "is-null", "is-empty", "is_empty", "is_not_blank", "is-not-blank", "is-not-null", "is-not-empty", "is_not_empty", "during", "not-during", "not_during" , "between", "is-between", "not-between", "is-not-between", "relative-more-than", "relative-less-than" },
         // A time of day (Time, Formula_Time, a Lookup of a Time): equal / before / after — no "is during", a time is in no period.
-        ["TIME"] = new[] { "equals", "=", "is", "not_equals", "not-equals", "<>", "!=", "is_not", "is-not", "greater_than", "greater-than", ">", "is-after", "after", "greater_than_or_equals", "greater-than-or-equal", "greater-than-or-equals", ">=", "is-on-or-after", "on-or-after", "on_or_after", "less_than", "less-than", "<", "is-before", "before", "less_than_or_equals", "less-than-or-equal", "less-than-or-equals", "<=", "is-on-or-before", "on-or-before", "on_or_before", "is_blank", "is-blank", "is-null", "is-empty", "is_empty", "is_not_blank", "is-not-blank", "is-not-null", "is-not-empty", "is_not_empty" },
+        ["TIME"] = new[] { "contains", "not_contains", "not-contains", "starts_with", "starts-with", "not_starts_with", "not-starts-with", "ends_with", "ends-with", "not_ends_with", "not-ends-with", "matches-regex", "not-matches-regex", "equals", "=", "is", "not_equals", "not-equals", "<>", "!=", "is_not", "is-not", "greater_than", "greater-than", ">", "is-after", "after", "greater_than_or_equals", "greater-than-or-equal", "greater-than-or-equals", ">=", "is-on-or-after", "on-or-after", "on_or_after", "less_than", "less-than", "<", "is-before", "before", "less_than_or_equals", "less-than-or-equal", "less-than-or-equals", "<=", "is-on-or-before", "on-or-before", "on_or_before", "is_blank", "is-blank", "is-null", "is-empty", "is_empty", "is_not_blank", "is-not-blank", "is-not-null", "is-not-empty", "is_not_empty" },
         ["BOOLEAN"] = new[] { "equals", "=", "is", "not_equals", "not-equals", "<>", "!=", "is_not", "is-not", "is_true", "is-true", "is_false", "is-false", "is_blank", "is-blank", "is-null", "is-empty", "is_empty", "is_not_blank", "is-not-blank", "is-not-null", "is-not-empty", "is_not_empty" },
-        ["TEXT"] = new[] { "equals", "=", "is", "not_equals", "not-equals", "<>", "!=", "is_not", "is-not", "contains", "not_contains", "not-contains", "starts_with", "starts-with", "not_starts_with", "not-starts-with", "ends_with", "ends-with", "not_ends_with", "not-ends-with", "is_blank", "is-blank", "is-null", "is-empty", "is_empty", "is_not_blank", "is-not-blank", "is-not-null", "is-not-empty", "is_not_empty", "is_true", "is-true", "is_false", "is-false",
+        ["TEXT"] = new[] { "matches-regex", "not-matches-regex", "equals", "=", "is", "not_equals", "not-equals", "<>", "!=", "is_not", "is-not", "contains", "not_contains", "not-contains", "starts_with", "starts-with", "not_starts_with", "not-starts-with", "ends_with", "ends-with", "not_ends_with", "not-ends-with", "is_blank", "is-blank", "is-null", "is-empty", "is_empty", "is_not_blank", "is-not-blank", "is-not-null", "is-not-empty", "is_not_empty", "is_true", "is-true", "is_false", "is-false",
             "wildcard", "not-wildcard", "not_wildcard", "includes", "not-includes", "not_includes", "is-current-user", "is_current_user", "is-not-current-user", "is_not_current_user" }
     };
 
@@ -540,22 +542,36 @@ public static class PipelineFilterEvaluator
                             return !left.EndsWith(right, StringComparison.OrdinalIgnoreCase);
                         case "greater_than":
                         case ">":
-                            return string.Compare(left, right, StringComparison.OrdinalIgnoreCase) > 0;
+                            return TryNumericTextOrder(left, right, out var gt) ? gt > 0 : string.Compare(left, right, StringComparison.OrdinalIgnoreCase) > 0;
                         case "greater_than_or_equals":
                         case ">=":
-                            return string.Compare(left, right, StringComparison.OrdinalIgnoreCase) >= 0;
+                            return TryNumericTextOrder(left, right, out var gte) ? gte >= 0 : string.Compare(left, right, StringComparison.OrdinalIgnoreCase) >= 0;
                         case "less_than":
                         case "<":
-                            return string.Compare(left, right, StringComparison.OrdinalIgnoreCase) < 0;
+                            return TryNumericTextOrder(left, right, out var lt) ? lt < 0 : string.Compare(left, right, StringComparison.OrdinalIgnoreCase) < 0;
                         case "less_than_or_equals":
                         case "<=":
-                            return string.Compare(left, right, StringComparison.OrdinalIgnoreCase) <= 0;
+                            return TryNumericTextOrder(left, right, out var lte) ? lte <= 0 : string.Compare(left, right, StringComparison.OrdinalIgnoreCase) <= 0;
                         default:
                             logger?.LogWarning("Unknown operator '{Operator}' in filter step evaluation.", op);
                             return false;
                     }
                 }
         }
+    }
+
+    /// <summary>Quickbase compares a Text value with a number rule ("greater than 5" — typically a rule written while the field was a
+    /// Number) as numbers: "7" and "10" are greater than 5, "test 7" is in no numeric order, so no comparison holds for it (Quickbase
+    /// pipeline FTC, 2026-12-09: "Discarded due to filter conditions"). True when the rule value is a number; <paramref name="order"/> is
+    /// then the numeric order, or null when the record's value is not a number.</summary>
+    private static bool TryNumericTextOrder(string left, string right, out int? order)
+    {
+        order = null;
+        const NumberStyles style = NumberStyles.Number | NumberStyles.AllowExponent;
+        if (!decimal.TryParse(right?.Trim(), style, CultureInfo.InvariantCulture, out var r)) return false;
+        // No trim on the record's value: Quickbase (Filter Matrix, 2026-12-09) does not count " 8 " as a number, so "greater than 5" fails for it.
+        if (left is not null && decimal.TryParse(left, NumberStyles.AllowLeadingSign | NumberStyles.AllowDecimalPoint | NumberStyles.AllowExponent, CultureInfo.InvariantCulture, out var l)) order = l.CompareTo(r);
+        return true;
     }
 
     /// <summary>
@@ -938,6 +954,8 @@ public static class PipelineFilterEvaluator
         // Text in order: case-insensitive and culture-aware, close to SQL Server's collation ("a_b" comes before "apple").
         if (typeCategory == "TEXT" && condition.Operator is "gt" or "gte" or "lt" or "lte")
         {
+            if (TryNumericTextOrder(leftVal, rightVal, out var numericOrder))
+                return numericOrder is { } n && (condition.Operator switch { "gt" => n > 0, "gte" => n >= 0, "lt" => n < 0, _ => n <= 0 });
             var order = string.Compare(leftVal, rightVal, CultureInfo.InvariantCulture, CompareOptions.IgnoreCase);
             return condition.Operator switch { "gt" => order > 0, "gte" => order >= 0, "lt" => order < 0, _ => order <= 0 };
         }
@@ -1036,7 +1054,7 @@ public static class PipelineFilterEvaluator
     /// <summary>The field a trigger rule names ("fid_9", or its name). "fid_N" is a FID: it is matched against FIDs first, and only
     /// then against an internal id — the two number spaces coincide, and a single combined match picked whichever field came first
     /// (a rule on "fid_9" could end up reading the field whose internal id is 9).</summary>
-    private static AppField? ResolveRuleField(IEnumerable<AppField> fields, string fieldRef)
+    internal static AppField? ResolveRuleField(IEnumerable<AppField> fields, string fieldRef)
     {
         var list = fields as IReadOnlyCollection<AppField> ?? fields.ToList();
         return list.FirstOrDefault(f => $"fid_{f.Fid}".Equals(fieldRef, StringComparison.OrdinalIgnoreCase))
@@ -1044,7 +1062,7 @@ public static class PipelineFilterEvaluator
             ?? list.FirstOrDefault(f => $"fid_{f.Id}".Equals(fieldRef, StringComparison.OrdinalIgnoreCase));
     }
 
-    private static string ReadFieldValue(AppField field, IReadOnlyDictionary<long, object?> valuesSource)
+    internal static string ReadFieldValue(AppField field, IReadOnlyDictionary<long, object?> valuesSource)
     {
         object? valObj = null;
         // FID first: a change is keyed by FID, or by FID and internal id alike; an internal id can coincide with ANOTHER field's FID.
@@ -1150,25 +1168,30 @@ public static class PipelineFilterEvaluator
     }
 
     public static bool EvaluateRule(TriggerFilterRule rule, IReadOnlyDictionary<long, object?> valuesSource, IReadOnlyList<AppField> fields, ILogger? logger = null,
-        IReadOnlyDictionary<long, PipelineUserDetails>? users = null, long? currentUserId = null)
+        IReadOnlyDictionary<long, PipelineUserDetails>? users = null, long? currentUserId = null, PipelineFilterMode mode = PipelineFilterMode.Default)
     {
         if (IsRuleCompletelyBlank(rule)) return true;
 
         if (rule.Type == "nested")
         {
             if (rule.Groups == null || !rule.Groups.Any()) return true;
-            return rule.Groups.Any(g => EvaluateGroup(g, valuesSource, fields, logger, users, currentUserId));
+            return rule.Groups.Any(g => EvaluateGroup(g, valuesSource, fields, logger, users, currentUserId, mode));
         }
 
         if (string.IsNullOrEmpty(rule.Field)) return true;
+
+        // A record trigger compares as Quickbase pipelines do (see PipelineQuickbaseTriggerFilter).
+        if (mode != PipelineFilterMode.Default && PipelineQuickbaseTriggerFilter.Evaluate(rule, ResolveRuleField(fields, rule.Field),
+                f => ReadFieldValue(f, valuesSource), mode) is { } quickbaseResult)
+            return quickbaseResult;
 
         // "is between": on or after the start AND on or before the end (both ends included); "is not between" is the opposite.
         if (IsBetweenOperator(rule.Operator, out var notBetween))
         {
             var from = new TriggerFilterRule { Field = rule.Field, Operator = "is-on-or-after", Value = BetweenDate(rule.Value, rule.FormatString) };
             var to = new TriggerFilterRule { Field = rule.Field, Operator = "is-on-or-before", Value = BetweenDate(rule.ValueEnd, rule.FormatString) };
-            var inside = EvaluateRule(from, valuesSource, fields, logger, users, currentUserId)
-                && EvaluateRule(to, valuesSource, fields, logger, users, currentUserId);
+            var inside = EvaluateRule(from, valuesSource, fields, logger, users, currentUserId, mode)
+                && EvaluateRule(to, valuesSource, fields, logger, users, currentUserId, mode);
             return notBetween ? !inside : inside;
         }
 
@@ -1250,7 +1273,7 @@ public static class PipelineFilterEvaluator
     }
 
     public static bool EvaluateGroup(TriggerFilterGroup group, IReadOnlyDictionary<long, object?> valuesSource, IReadOnlyList<AppField> fields, ILogger? logger = null,
-        IReadOnlyDictionary<long, PipelineUserDetails>? users = null, long? currentUserId = null)
+        IReadOnlyDictionary<long, PipelineUserDetails>? users = null, long? currentUserId = null, PipelineFilterMode mode = PipelineFilterMode.Default)
     {
         if (group.Rules == null || !group.Rules.Any()) return true;
 
@@ -1259,7 +1282,7 @@ public static class PipelineFilterEvaluator
 
         foreach (var rule in activeRules)
         {
-            bool ruleResult = EvaluateRule(rule, valuesSource, fields, logger, users, currentUserId);
+            bool ruleResult = EvaluateRule(rule, valuesSource, fields, logger, users, currentUserId, mode);
 
             if (!ruleResult) return false;
         }

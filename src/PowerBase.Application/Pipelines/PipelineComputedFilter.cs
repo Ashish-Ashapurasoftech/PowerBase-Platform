@@ -108,6 +108,9 @@ public static class PipelineComputedFilter
                 var anyName = PipelineFilterEvaluator.FileNames(ToText(val)).Any(name => Evaluate(fileCheck.Op, name, operand));
                 return fileCheck.Negated ? !anyName : anyName;
             }
+            // Plain text in order (greater / less than) as Quickbase orders it: collation at primary strength, a blank lowest.
+            if (PipelineQuickbaseTextOrder.IsTextField(field) && PipelineQuickbaseTextOrder.Evaluate(c.Operator, ToText(val), operand) is { } textOrder)
+                return textOrder;
             // A time of day (a Formula_Time, a Lookup of a Time) compares as one, whatever form it arrives in.
             if (PipelineFilterEvaluator.GetTypeCategory(field) == "TIME" && c.Operator is "eq" or "ne" or "gt" or "gte" or "lt" or "lte")
                 return MatchesTime(c.Operator, val, operand);
