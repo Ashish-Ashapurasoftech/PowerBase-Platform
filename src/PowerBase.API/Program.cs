@@ -365,6 +365,7 @@ builder.Services.AddScoped<PowerBase.Application.Fields.TypeConversion.FieldType
 builder.Services.AddScoped<PowerBase.Application.Fields.TypeConversion.FieldTypeChangePlanner>();
 builder.Services.AddScoped<PowerBase.Application.Fields.TypeConversion.GetFieldTypeChangeTargetsQueryHandler>();
 builder.Services.AddScoped<PowerBase.Application.Fields.TypeConversion.PreviewFieldTypeChangeQueryHandler>();
+builder.Services.AddScoped<PowerBase.Application.Fields.TypeConversion.GetLookupTargetOptionsQueryHandler>();
 builder.Services.AddScoped<PowerBase.Application.Fields.TypeConversion.ReferenceLinkConverter>();
 builder.Services.AddScoped<PowerBase.Application.Fields.TypeConversion.ChangeFieldTypeCommandHandler>();
 var storageProvider = builder.Configuration["Storage:Provider"] ?? "Local";

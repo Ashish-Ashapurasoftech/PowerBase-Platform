@@ -46,7 +46,8 @@ public sealed class GetFieldTypeChangeTargetsQueryHandler
             && !constraints.IsSystemField && constraints.RoleBlockedReason is null && sourceTypeCode != "MultiSelect";
         var checks = FieldTypeConversionMatrix.AllSupportedTypes
             .Select(t => FieldTypeConversionMatrix.Check(sourceTypeCode, t, constraints))
-            .Where(c => c.IsAllowed || includeBlocked)
+            // A reference field lists every type with its reason, but not "Lookup": it can never become one, and the list stays as before.
+            .Where(c => c.IsAllowed || (includeBlocked && c.TargetTypeCode != FieldTypeConversionMatrix.LookupTypeCode))
             .ToDictionary(c => c.TargetTypeCode);
         return catalog
             .Where(t => checks.ContainsKey(t.Code))

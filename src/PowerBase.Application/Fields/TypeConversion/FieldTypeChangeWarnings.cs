@@ -20,6 +20,7 @@ public static class FieldTypeChangeWarnings
 
         if (kind == ConversionKind.ScalarToFormula && dryRun is { NonEmpty: > 0 })
             warnings.Add($"All {dryRun.NonEmpty} stored value(s) will be discarded: a formula field computes its values. The formula starts empty.");
+        else if (kind == ConversionKind.ToLookup) { } // the preview's own warning says the values are replaced (spec §5.3)
         else if (kind == ConversionKind.ToReportLink && dryRun is { NonEmpty: > 0 })
             warnings.Add($"All {dryRun.NonEmpty} stored value(s) will be discarded: a report link has no values of its own.");
         else if (dryRun is { WillBecomeBlank: > 0 })
@@ -41,14 +42,14 @@ public static class FieldTypeChangeWarnings
             warnings.Add(ReportLinkNeedsTarget);
 
         var capabilities = FieldGeneralSettingsCapability.Resolve(plan.TargetTypeCode, null);
-        var targetIsFormula = FieldTypeConversionMatrix.IsFormula(plan.TargetTypeCode) || kind == ConversionKind.ToReportLink;
+        var targetIsFormula = FieldTypeConversionMatrix.IsFormula(plan.TargetTypeCode) || kind is ConversionKind.ToReportLink or ConversionKind.ToLookup;
         // A key never loses Unique: its repeats are a blocker instead (PreviewFieldTypeChangeQueryHandler).
         var uniqueCanTurnOff = plan.Field.IsUnique && !impact.IsUniqueLocked;
         if (uniqueCanTurnOff && dryRun is { DuplicateValues: > 0 })
             warnings.Add($"{dryRun.DuplicateValues} converted value(s) repeat, so \"Must be unique\" will be turned off.");
         else if (uniqueCanTurnOff && (targetIsFormula || capabilities?.Unique == false))
             warnings.Add("The new type can't be unique, so \"Must be unique\" will be turned off.");
-        if (plan.Field.IsRequired && (capabilities?.Required == false || kind == ConversionKind.ToReportLink))
+        if (plan.Field.IsRequired && (capabilities?.Required == false || kind is ConversionKind.ToReportLink or ConversionKind.ToLookup))
             warnings.Add("The new type can't be required, so \"Must be filled in\" will be turned off.");
 
         if (dryRun?.Choices is { Overflowed: true } choices)
