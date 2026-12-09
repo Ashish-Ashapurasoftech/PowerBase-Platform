@@ -91,6 +91,9 @@ public sealed class StoredFormulaEvaluator
                 var seed = new Dictionary<long, object?>();
                 foreach (var fid in plan.StoredReads)
                     seed[fid] = row.TryGetValue(PhysicalNaming.MaterializedColumnName(fid), out var v) && v is not DBNull ? v : null;
+                // Text Lookups read whole from the parent row by the worker (LookupParentValues), as the report's RelationalProjector seeds them.
+                foreach (var lookup in plan.LookupReads)
+                    seed[lookup.LookupFid] = row.TryGetValue(lookup.RowKey, out var lv) && lv is not DBNull ? lv : null;
                 var context = new SeededContext(new StructuredValueContext(new RowRecordContext(row, fidToColumn), structuredKinds!), seed);
                 try { value = FormulaRawValue.ToRaw(Engine.Evaluate(compiled, context, options)); }
                 catch (FormulaEvaluationException) { value = null; }
