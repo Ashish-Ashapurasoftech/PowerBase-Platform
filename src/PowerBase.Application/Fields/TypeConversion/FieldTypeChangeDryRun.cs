@@ -75,6 +75,13 @@ public static class FieldTypeChangeDryRun
                 var preview = await columns.PreviewAsync(plan.Table, plan.Field, _ => new ConvertedValue(null, true), sampleSize, ct);
                 return Result(preview.TotalRows, preview.NonEmpty, preview.NonEmpty, preview.Samples);
             }
+            case ConversionKind.ToLookup when !FieldTypeConversionMatrix.IsFormula(plan.Field.TypeCode):
+            {
+                // A stored column is dropped and the lookup shows the parent's value instead: the preview shows no new values.
+                var preview = await columns.PreviewAsync(plan.Table, plan.Field, _ => new ConvertedValue(null, true), sampleSize, ct);
+                return Result(preview.TotalRows, preview.NonEmpty, preview.NonEmpty, preview.Samples);
+            }
+            case ConversionKind.ToLookup:
             case ConversionKind.ToReportLink: // from a formula / Lookup / Summary: nothing is stored
             case ConversionKind.FormulaToFormula or ConversionKind.ComputedToFormula:
                 // No stored values before or after: the new formula starts computing its own.

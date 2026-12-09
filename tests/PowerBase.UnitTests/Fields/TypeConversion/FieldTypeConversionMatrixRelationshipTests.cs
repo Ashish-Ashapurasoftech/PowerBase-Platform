@@ -262,7 +262,7 @@ public class FieldTypeConversionMatrixRelationshipTests
     public void Reference_NumberKey_AllowedTargets_AreEveryType_FittingOnesKeepTheLink()
     {
         var allowed = FieldTypeConversionMatrix.GetAllowedTargets("Reference", RefKey("Number"));
-        allowed.Select(t => t.TargetTypeCode).Should().BeEquivalentTo(FieldTypeConversionMatrix.AllSupportedTypes.Where(t => t != "Reference"));
+        allowed.Select(t => t.TargetTypeCode).Should().BeEquivalentTo(FieldTypeConversionMatrix.AllSupportedTypes.Where(t => t is not ("Reference" or "Lookup")));
         allowed.Where(t => t.Kind is ConversionKind.ReferenceRetype or ConversionKind.ReferenceToFormula).Select(t => t.TargetTypeCode)
             .Should().BeEquivalentTo("Number", "Currency", "Percent", "Rating", "Formula_Number");
     }

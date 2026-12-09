@@ -79,8 +79,11 @@ public static class FieldTypeConversionMatrix
     /// <summary>Why a Multi-select Text field can't change type (PowerBase can't convert its list values back to a scalar, as in Quickbase).</summary>
     public const string MultiSelectSourceMessage = "You can't change the type of a Multi-select Text field";
 
+    /// <summary>Lookup is only ever a target ("Lookup - &lt;type&gt;"): the relationship and parent field come with the request.</summary>
+    public const string LookupTypeCode = "Lookup";
+
     public static IReadOnlyList<string> AllSupportedTypes { get; } =
-        [.. SupportedScalarTypes, .. FormulaScalarTwins.Keys, ReportLinkTypeCode];
+        [.. SupportedScalarTypes, .. FormulaScalarTwins.Keys, ReportLinkTypeCode, LookupTypeCode];
 
     /// <summary>Every target <paramref name="sourceTypeCode"/> may change into, in dropdown order, with its check.</summary>
     public static IReadOnlyList<ConversionCheck> GetAllowedTargets(string sourceTypeCode, FieldConversionConstraints? constraints = null) =>
@@ -97,6 +100,8 @@ public static class FieldTypeConversionMatrix
             return ConversionCheck.Blocked(sourceTypeCode, targetTypeCode, "System fields can't change type.");
         if (sourceTypeCode == "MultiSelect")
             return ConversionCheck.Blocked(sourceTypeCode, targetTypeCode, MultiSelectSourceMessage);
+        if (targetTypeCode == LookupTypeCode)
+            return CheckToLookup(sourceTypeCode, constraints);
         if (constraints.Role == RelationshipRole.UnlinkedReference)
         {
             if (CheckUnlinkedReference(sourceTypeCode, targetTypeCode, constraints) is { } unlinked) return unlinked;
@@ -146,6 +151,26 @@ public static class FieldTypeConversionMatrix
             ? ConversionKind.NumericFamily
             : ConversionKind.ScalarToScalar;
         return ConversionCheck.Allowed(sourceTypeCode, targetTypeCode, kind, LossFor(sourceTypeCode, targetTypeCode));
+    }
+
+    /// <summary>A regular field (stored or formula) becoming a Lookup of the same type (spec 2026-12-09-change-type-to-lookup §5.1).
+    /// Relationship fields, keys and fields whose table has no same-type parent field to look up are refused.</summary>
+    private static ConversionCheck CheckToLookup(string source, FieldConversionConstraints c)
+    {
+        var reason = c.Role switch
+        {
+            RelationshipRole.Reference or RelationshipRole.UnlinkedReference => "A relationship's reference field can't become a lookup.",
+            RelationshipRole.Lookup => "The field already has this type.",
+            RelationshipRole.Summary or RelationshipRole.ReportLink => "A summary or report link field can't become a lookup.",
+            _ when !IsSupported(source) => $"Changing the type of a {source} field isn't supported.",
+            _ when c.IsRelationshipKey => "This field is a relationship key; it can't become a lookup.",
+            _ when c.IsUniqueLocked => UniqueBlockedMessage,
+            _ when !c.CanBecomeLookup => c.LookupBlockedReason ?? LookupTargetSources.NoRelationshipMessage,
+            _ => null,
+        };
+        return reason is null
+            ? ConversionCheck.Allowed(source, LookupTypeCode, ConversionKind.ToLookup, DataLossLevel.Destructive)
+            : ConversionCheck.Blocked(source, LookupTypeCode, reason);
     }
 
     /// <summary>The check for an unlinked reference field (a plain field that is still a relationship's reference): a type that fits the

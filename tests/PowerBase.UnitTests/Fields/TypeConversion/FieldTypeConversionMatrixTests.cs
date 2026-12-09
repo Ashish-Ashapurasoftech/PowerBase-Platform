@@ -148,7 +148,7 @@ public class FieldTypeConversionMatrixTests
     {
         var targets = FieldTypeConversionMatrix.GetAllowedTargets("Text").Select(t => t.TargetTypeCode);
 
-        targets.Should().BeEquivalentTo(FieldTypeConversionMatrix.AllSupportedTypes.Where(t => t != "Text"));
+        targets.Should().BeEquivalentTo(FieldTypeConversionMatrix.AllSupportedTypes.Where(t => t is not ("Text" or "Lookup")));
     }
 
     [Theory]
