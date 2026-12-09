@@ -310,6 +310,11 @@ public interface IRecordRepository
     /// <summary>The record id the table's next new record will get: its id counter + 1 (deleted records keep their ids,
     /// so they still count); 1 for a table that never had a record.</summary>
     Task<long> GetNextRecordIdAsync(AppTable table, CancellationToken ct = default);
+    /// <summary>
+    /// The newest change on any live record: the latest of MAX(ModifiedOn) and MAX(CreatedOn), each answered by its filtered
+    /// index (IX_t_X_ModifiedOn / IX_t_X_CreatedOn) instead of sorting the table; null for a table without live records.
+    /// </summary>
+    Task<DateTime?> GetLastRecordChangeAsync(AppTable table, CancellationToken ct = default);
     Task<long> GetRecordIdByPublicIdAsync(AppTable table, Guid publicId, System.Data.IDbTransaction? transaction = null, CancellationToken ct = default);
     /// <summary>The PublicId of the live (not deleted) row whose numeric Record ID# is <paramref name="recordId"/>, or null when there is none.</summary>
     Task<Guid?> FindPublicIdByRecordIdAsync(AppTable table, long recordId, CancellationToken ct = default);

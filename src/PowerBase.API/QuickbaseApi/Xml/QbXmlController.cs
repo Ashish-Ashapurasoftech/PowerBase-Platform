@@ -53,7 +53,10 @@ public sealed class QbXmlController : ControllerBase
                 throw new QbXmlException(QbXmlErrors.NO_SUCH_OPERATION, "No Such Operation", "This operation does not exist. Please check the URL.");
             if (_identity.UserId <= 0 || _identity.TenantId <= 0)
                 throw NoIdentity(req);
-            var response = await _dispatcher.DispatchAsync(req, ct);
+            QbXmlResponse response;
+            // Quickbase never runs form rules on an API call (live realm 2026-12-08): none of the writes below checks them.
+            using (Application.Records.FormRuleBypass.Begin())
+                response = await _dispatcher.DispatchAsync(req, ct);
             if (response.Html is { } html)
                 return new ContentResult { Content = html, ContentType = "text/html; charset=utf-8", StatusCode = 200 };
             if (response.Raw is { } raw) return Xml(raw, 200);
@@ -90,6 +93,10 @@ public sealed class QbXmlController : ControllerBase
     private static ContentResult Xml(string xml, int status) => new() { Content = AsciiEntities(xml), ContentType = "text/xml; charset=utf-8", StatusCode = status };
 
     /// <summary>Quickbase XML writes every non-ASCII character as a decimal character reference (live realm: "Ü" → "&amp;#220;").</summary>
+    /// <remarks>
+    /// This matches a Unicode (UTF-8) Quickbase app. A legacy Windows-1252 app (e.g. the realm's "Test" app, 2026-12-08) instead stores
+    /// unmappable characters as "?" and writes 1252 codes ("“" → "&amp;#147;"); PowerBase keeps full Unicode like a UTF-8 app.
+    /// </remarks>
     public static string AsciiEntities(string xml)
     {
         if (xml.All(c => c < 128)) return xml;

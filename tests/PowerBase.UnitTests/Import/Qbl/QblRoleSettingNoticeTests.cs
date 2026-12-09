@@ -78,8 +78,9 @@ public class QblRoleSettingNoticeTests
     {
         var notices = Convert(App).Issues.Where(i => i.Code == "QBL_ROLE_SETTING_NOT_CARRIED").Select(i => i.Message).ToList();
 
-        notices.Should().Contain(m => m.Contains("Role 'Viewer'") && m.Contains("search") && m.Contains("help") && !m.Contains("settings"));
-        notices.Should().Contain(m => m.Contains("Role 'Viewer'") && m.Contains("every table") && m.Contains("new record") && !m.Contains("print"));
+        // Search and "new record" are carried onto the role's User interface settings; help and the per-table print button are not.
+        notices.Should().Contain(m => m.Contains("Role 'Viewer'") && m.Contains("help") && !m.Contains("search") && !m.Contains("settings"));
+        notices.Should().NotContain(m => m.Contains("Role 'Viewer'") && m.Contains("every table"));
         notices.Should().Contain(m => m.Contains("Role 'Viewer'") && m.Contains("1 specific table"));
     }
 

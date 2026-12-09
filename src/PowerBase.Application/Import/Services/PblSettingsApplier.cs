@@ -102,6 +102,42 @@ public class PblSettingsApplier
         }
     }
 
+    // ---- default value of reference fields ----
+
+    /// <summary>The source Reference field's default value (a new child record starts linked to that parent). The relationship handler creates
+    /// the reference field without a default, so it is set afterwards through the same update the field page uses; a value the field rejects
+    /// is reported, not silently dropped.</summary>
+    public virtual async Task ApplyReferenceDefaultValuesAsync(PblDocument document, Guid appPublicId, List<ImportSkippedItem> skipped, CancellationToken ct)
+    {
+        var rels = (document.Relationships ?? []).Where(r => !string.IsNullOrWhiteSpace(r.ReferenceFieldDefaultValue)).ToList();
+        if (rels.Count == 0) return;
+
+        var appId = await _appRepo.GetIdByPublicIdAsync(appPublicId, ct);
+        var tables = (await _tableRepo.ListByAppAsync(appId, ct)).ToDictionary(t => t.Name, StringComparer.OrdinalIgnoreCase);
+        var tableNameByRef = (document.Tables ?? []).ToDictionary(t => t.LogicalRef, t => t.Name, StringComparer.Ordinal);
+
+        foreach (var rel in rels)
+        {
+            if (!tableNameByRef.TryGetValue(rel.ChildTableRef, out var tableName) || !tables.TryGetValue(tableName, out var table)) continue;
+            var fields = await _fieldRepo.ListByTableAsync(table.Id, ct);
+            var field = fields.FirstOrDefault(f => rel.ReferenceFieldSourceId.HasValue && f.Fid == rel.ReferenceFieldSourceId && f.TypeCode == "Reference")
+                ?? fields.FirstOrDefault(f => f.TypeCode == "Reference"
+                    && string.Equals(f.Label ?? f.Name, rel.ReferenceFieldLabel ?? rel.ReferenceFieldName, StringComparison.OrdinalIgnoreCase));
+            if (field is null || !string.IsNullOrWhiteSpace(field.DefaultValue)) continue;
+            try
+            {
+                await _updateFieldHandler.HandleAsync(new UpdateFieldCommand(
+                    table.PublicId, field.PublicId, field.Label ?? field.Name, field.Description, field.IsRequired, rel.ReferenceFieldDefaultValue,
+                    field.IsSearchable, field.IsSortable, field.IsFilterable, field.IsReportable, field.IsAuditable,
+                    field.IsUnique, field.IsEncrypted, field.IsAutoFill, field.Settings, UPDATE_COMMIT_MESSAGE), ct);
+            }
+            catch (DomainException ex)
+            {
+                skipped.Add(new ImportSkippedItem { LogicalRef = rel.LogicalRef, Name = field.Label ?? field.Name, Reason = $"Default value '{rel.ReferenceFieldDefaultValue}' not applied: {ex.Message}" });
+            }
+        }
+    }
+
     // ---- searchable / allowed in reports / unique on lookup, summary and reference fields ----
 
     /// <summary>Applies the source's "searchable", "allowed in reports" and "unique" choices to the reference, lookup and summary fields. The

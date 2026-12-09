@@ -201,7 +201,7 @@ public class PipelineOnlyImportService(
                 .GroupBy(f => (f.AppTableId, f.Fid!.Value)).ToDictionary(g => g.Key, g => (g.First().TypeCode, g.First().Settings));
             tables = tables.Select(t => t with
             {
-                Fields = t.Fields.Select(f => f.TypeCode == "Lookup" && f.ResultTypeCode == "Reference" && LookedUpParentTable(t.Id, f.Fid, settingsOf) is { } parent
+                Fields = t.Fields.Select(f => f.TypeCode == "Lookup" && LookedUpParentTable(t.Id, f.Fid, settingsOf) is { } parent
                     ? f with { ParentTableId = parent } : f).ToList(),
             }).ToList();
             result.Add(new PipelineOnlyApp(app.PublicId, app.Id, app.Name, tables, qbAppIdOf.GetValueOrDefault(app.Id)));

@@ -2058,6 +2058,17 @@ public class RecordRepository : TenantRepositoryBase, IRecordRepository
             new CommandDefinition(sql, new { name = PhysicalNaming.FullTableName(table.Id) }, cancellationToken: ct)) ?? 1;
     }
 
+    public async Task<DateTime?> GetLastRecordChangeAsync(AppTable table, CancellationToken ct = default)
+    {
+        var name = PhysicalNaming.FullTableName(table.Id);
+        var sql = $@"
+            SELECT MAX(v) FROM (VALUES
+                ((SELECT MAX(ModifiedOn) FROM {name} WHERE IsDeleted = 0 AND ModifiedOn IS NOT NULL)),
+                ((SELECT MAX(CreatedOn) FROM {name} WHERE IsDeleted = 0))) AS x(v)";
+        await using var connection = await ConnectionFactory.CreateAsync(ct);
+        return await connection.ExecuteScalarAsync<DateTime?>(new CommandDefinition(sql, cancellationToken: ct));
+    }
+
     public async Task<long> GetRecordIdByPublicIdAsync(AppTable table, Guid publicId, IDbTransaction? transaction = null, CancellationToken ct = default)
     {
         var sql = $"SELECT Id FROM {PhysicalNaming.FullTableName(table.Id)} WHERE PublicId = @publicId";
@@ -4020,6 +4031,17 @@ public class RecordRepository : TenantRepositoryBase, IRecordRepository
                 var sameSet = $"({string.Join(" AND ", checks)})";
                 return cond.Operator == "eq" ? sameSet : $"NOT {sameSet}";
             }
+        }
+
+        // A checkbox never set is empty (NULL), and Quickbase reads it as not checked: "= false" / "≠ true" match it too
+        // (Quickbase's "is false", e.g. an imported connected-table filter "DuplicateBSQ is false"); "= true" / "≠ false"
+        // stay checked only. Plain SQL "= 0" / "<> 1" would skip every empty checkbox.
+        if (isBooleanCol && string.IsNullOrWhiteSpace(cond.SubField) && cond.Operator is "eq" or "ne"
+            && formatVal(cond.Value) is bool checkedValue)
+        {
+            var wantsChecked = cond.Operator == "eq" ? checkedValue : !checkedValue;
+            p.Add(pname, true);
+            return wantsChecked ? $"{colExpr} = @{pname}" : $"({colExpr} IS NULL OR {colExpr} <> @{pname})";
         }
 
         switch (cond.Operator)

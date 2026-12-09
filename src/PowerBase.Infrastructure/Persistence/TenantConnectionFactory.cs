@@ -54,8 +54,11 @@ public class TenantConnectionFactory : ITenantConnectionFactory
         }
 
         // An import (hundreds of CREATE/ALTERs) runs with a longer command timeout than a normal request; so does a background process that
-        // sets ProcessCommandTimeoutSeconds (the compute worker: the read code's summaries over a million child rows exceed the 30 s default).
-        if ((PowerBase.Application.Import.Jobs.ImportRuntime.CommandTimeoutSeconds ?? ProcessCommandTimeoutSeconds) is { } seconds)
+        // sets ProcessCommandTimeoutSeconds (the compute worker: the read code's summaries over a million child rows exceed the 30 s default);
+        // a Quickbase-compatible API request runs with none at all (SqlTimeoutScope).
+        if ((PowerBase.Application.Import.Jobs.ImportRuntime.CommandTimeoutSeconds
+             ?? PowerBase.Application.Common.SqlTimeoutScope.CommandTimeoutSeconds
+             ?? ProcessCommandTimeoutSeconds) is { } seconds)
         {
             var builder = new SqlConnectionStringBuilder(_resolvedConnStr) { CommandTimeout = seconds };
             return new SqlConnection(builder.ConnectionString);
@@ -81,6 +84,8 @@ public class TenantConnectionFactory : ITenantConnectionFactory
         var lag = await _lagMonitor.GetLagSecondsAsync(_queryContext.TenantId, readOnly, ct);
         if (ReadReplicaRouting.IsTooFarBehind(lag, intent, options)) return await CreateAsync(ct);
         PowerBase.Application.Common.Caching.CacheRequestStats.TenantConnection();
+        if (PowerBase.Application.Common.SqlTimeoutScope.CommandTimeoutSeconds is { } seconds)
+            return new SqlConnection(new SqlConnectionStringBuilder(readOnly) { CommandTimeout = seconds }.ConnectionString);
         return new SqlConnection(readOnly);
     }
 }

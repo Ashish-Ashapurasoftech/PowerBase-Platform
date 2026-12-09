@@ -314,6 +314,7 @@ public sealed partial class QbXmlQueryActions
                     Where = plan.Where,
                     SortBy = plan.Sort ?? JsonSerializer.SerializeToElement(false),
                     Options = new QbQueryOptions { Skip = skip, Top = page },
+                    TotalNotNeeded = true,   // only the rows are used, never totalRecords
                 }, ct, (rid, record) => meta[rid] = record);
                 returned = result.Fields.Select(f => f.Id).ToList(); // fields hidden from the caller's role are left out
                 foreach (var cells in result.Data)
@@ -541,7 +542,8 @@ public sealed partial class QbXmlQueryActions
     }
 
     /// <summary>These actions answer errors with Quickbase's line ends too (CRLF everywhere but after &lt;qdbapi&gt;).</summary>
-    public static bool UsesCrlf(string action) => action.ToUpperInvariant() is "API_DOQUERY" or "API_DOQUERYCOUNT" or "API_GETSCHEMA" or "API_GETRECORDINFO" or "API_GETNUMRECORDS" or "API_GETDBINFO";
+    public static bool UsesCrlf(string action) => action.ToUpperInvariant() is "API_DOQUERY" or "API_DOQUERYCOUNT" or "API_GETSCHEMA" or "API_GETRECORDINFO" or "API_GETNUMRECORDS" or "API_GETDBINFO"
+        or "API_GETROLEINFO" or "API_GETAPPDTMINFO";
 
     public static string ToCrlf(string xml) => xml.Replace("\r\n", "\n").Replace("\n", CRLF).Replace("<qdbapi>" + CRLF, "<qdbapi>\n");
 

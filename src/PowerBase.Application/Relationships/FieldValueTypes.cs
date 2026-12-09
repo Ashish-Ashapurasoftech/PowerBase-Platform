@@ -40,6 +40,20 @@ public static class FieldValueTypes
         return OfTypeCode(field.TypeCode, field.Settings);
     }
 
+    /// <summary>The type of value a lookup of <paramref name="source"/> shows. For a Reference that is the parent key it holds
+    /// (its saved <see cref="ReferenceSettings.ResultTypeCode"/>): a Reference to a table keyed by a text "Program ID" holds
+    /// text, so its lookup is Text, as in Quickbase. A Reference keyed by Record ID# (or one that saved no type) keeps
+    /// "Reference", which is shown as Number and lets readers follow it to the parent record. Anything else as <see cref="Of"/>.</summary>
+    public static string? OfLookupSource(AppField source)
+    {
+        if (source.TypeCode == nameof(Domain.Enums.FieldTypeCode.Reference)
+            && FormulaTypeMap.ParseReferenceSettings(source.Settings)?.ResultTypeCode is { } keyType
+            && !string.IsNullOrWhiteSpace(keyType)
+            && keyType is not (nameof(Domain.Enums.FieldTypeCode.Number) or nameof(Domain.Enums.FieldTypeCode.Reference)))
+            return keyType;
+        return Of(source);
+    }
+
     /// <summary>The type a new Reference field is shown as (<see cref="ReferenceSettings.ResultTypeCode"/>): the type of
     /// the parent's key field <paramref name="parentKeyField"/> — Number when that is Record ID# (null or fid 3), what a
     /// formula / lookup / summary key produces otherwise.</summary>

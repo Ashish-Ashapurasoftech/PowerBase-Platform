@@ -206,7 +206,7 @@ public sealed class TypeChecker
     private FormulaType CheckConcat(BinaryExpr b, FormulaType lt, FormulaType rt)
     {
         if (IsError(lt) || IsError(rt)) return FormulaType.Text;
-        if (lt == FormulaType.Text && rt == FormulaType.Text) return FormulaType.Text;
+        if (IsConcatOperand(lt) && IsConcatOperand(rt)) return FormulaType.Text;
         Mismatch(b.Span, $"'&' requires text on both sides (got {lt} and {rt}); wrap non-text values in ToText().");
         return FormulaType.Text;
     }
@@ -262,6 +262,12 @@ public sealed class TypeChecker
         return FormulaType.Null;
     }
 
+    /// <summary>What '&amp;' joins without ToText, as in Quickbase: text, and numbers, dates and times, which it turns
+    /// into text the way ToText does ([Record ID#] &amp; "TS-" &amp; [Start Date]). Checkboxes, durations, users and lists
+    /// still need ToText: Quickbase writes them differently, so the text would not match.</summary>
+    internal static bool IsConcatOperand(FormulaType t) =>
+        t is FormulaType.Text or FormulaType.Number or FormulaType.Date or FormulaType.DateTime or FormulaType.Time;
+
     internal static bool IsOrderable(FormulaType t) =>
         t is FormulaType.Number or FormulaType.Date or FormulaType.DateTime or FormulaType.Time or FormulaType.Duration or FormulaType.Text;
 
@@ -279,7 +285,7 @@ public sealed class TypeChecker
             case BinaryOp.Add or BinaryOp.Subtract or BinaryOp.Multiply or BinaryOp.Divide or BinaryOp.Power:
                 return ResolveArithmetic(op, lt, rt) is null ? $"Operator '{Sym(op)}' cannot be applied to {lt} and {rt}." : null;
             case BinaryOp.Concat:
-                return lt == FormulaType.Text && rt == FormulaType.Text
+                return IsConcatOperand(lt) && IsConcatOperand(rt)
                     ? null
                     : $"'&' requires text on both sides (got {lt} and {rt}); wrap non-text values in ToText().";
             case BinaryOp.Less or BinaryOp.Greater or BinaryOp.LessEqual or BinaryOp.GreaterEqual:

@@ -102,6 +102,25 @@ public class ImportFixPlanConnectedTests
         connected.FilterConditions.Should().ContainSingle().Which.Should().Match<PowerBase.Application.Import.Pbl.PblConnectedFilter>(f => f.SourceFid == 9 && f.Operator == "notContains" && f.Value == "Closed");
     }
 
+    [Theory]
+    [InlineData("IsFalse", "false")]
+    [InlineData("IsTrue", "true")]
+    public void CheckboxFilter_IsCarried_AsEqualToFalseOrTrue(string quickbaseOperator, string value)
+    {
+        // BSQ (Beacon Financial): "DuplicateBSQ is false" was dropped as an operator with no PowerBase equivalent.
+        var yaml = Yaml
+            .Replace("Operator: DoesNotContain", $"Operator: {quickbaseOperator}")
+            .Replace("Value: Closed", "Value: ")
+            .Replace("ValueType: Text", "ValueType: Boolean");
+        yaml.Should().Contain($"Operator: {quickbaseOperator}");
+        var result = QblToPblConverter.Convert(QblSerializer.Deserialize(yaml));
+
+        var connected = result.Document.ConnectedTables.Should().ContainSingle().Subject;
+        connected.FilterConditions.Should().ContainSingle().Which.Should()
+            .Match<PowerBase.Application.Import.Pbl.PblConnectedFilter>(f => f.SourceFid == 9 && f.Operator == "eq" && f.Value == value);
+        result.Issues.Should().NotContain(i => i.Code == "QBL_CONNECTED_FILTER_OPERATOR");
+    }
+
     [Fact]
     public void BuildCommand_CarriesTheRefreshKey()
     {

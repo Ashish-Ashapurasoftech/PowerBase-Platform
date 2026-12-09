@@ -990,6 +990,7 @@ app.UseStaticFiles(new StaticFileOptions
 
 // Quickbase REST (/v1/*): 415 for non-JSON bodies, 404 "Path not found" for unknown paths / methods. Other paths untouched.
 app.UseMiddleware<PowerBase.API.QuickbaseApi.Common.QbRestShellMiddleware>();
+app.UseMiddleware<PowerBase.API.QuickbaseApi.Common.QbNoTimeoutMiddleware>();
 app.UseMiddleware<QueryContextMiddleware>();
 app.UseMiddleware<PowerBase.API.Middleware.CacheVersionScopeMiddleware>();
 // Quickbase XML API (/db/*): copies a usertoken/ticket request parameter into the Authorization header. Other paths untouched.

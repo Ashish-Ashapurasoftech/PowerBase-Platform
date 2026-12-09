@@ -539,6 +539,25 @@ public class ImportFormRuleGapsTests
         (change.ActionType, change.ValueSource, change.ActionValue).Should().Be(("ChangeValue", expectedSource, expectedValue));
     }
 
+    [Fact]
+    public void ChangeActionCopyingADeletedField_IsSkippedNotClearValue()
+    {
+        // Quickbase exports a copy from a field it deleted as Value: !BadRef. That action copies nothing in Quickbase; read as an empty
+        // value it became "Clear value" and wiped the target each time the rule ran (5.yaml "Set Edit Form By", on every save).
+        var actions = FieldAction + "\n" + """
+            - Type: QB::FormV2::Rule::Action::Change
+              Properties:
+                Field: !Ref
+                  Field: $Field_Name
+                Value: !BadRef "Referenced field was deleted"
+            """;
+        var yaml = App(1, Rule(Group("All", Field("Field_Name", "IsEqualTo", "Value: y")), actions));
+        var result = QblToPblConverter.Convert(QblSerializer.Deserialize(yaml));
+
+        result.Document.Forms[0].Rules.Single().Actions.Select(a => a.ActionType).Should().Equal("Disable");
+        result.Issues.Should().Contain(i => i.Code == "QBL_FORM_RULE_ACTION_VALUE_UNRESOLVABLE" && i.Message.Contains("deleted in Quickbase"));
+    }
+
     [Theory]
     [InlineData("Field_Start", "Current: true", "Today()")]
     [InlineData("Field_Name", "Formula: '[Name] & \"!\"'", "[Name] & \"!\"")]

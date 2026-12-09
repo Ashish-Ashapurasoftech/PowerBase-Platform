@@ -66,31 +66,19 @@ public class ResolveFormQueryHandler
             // Ignore if user not found in app
         }
 
-        Guid? overrideFormPublicId = null;
-
-        // Try user's specific role override
-        if (userRoleId.HasValue)
+        // The user's role first, then "Everyone" (RolePublicId null); a missing row is default, so it gives null. In view mode each
+        // looks at its View form (Quickbase's per-role "View" form) before its Edit form, so a role or app without View forms views
+        // with the Edit form, as before View forms existed.
+        var mode = request.Mode.ToLowerInvariant();
+        Guid? Pick((Guid? RolePublicId, Guid? EditFormPublicId, Guid? AddFormPublicId, Guid? ViewFormPublicId) o) => mode switch
         {
-            var userRoleOverride = roleOverrides.FirstOrDefault(r => r.RolePublicId == userRoleId.Value);
-            if (userRoleOverride != default)
-            {
-                overrideFormPublicId = request.Mode.ToLowerInvariant() == "edit" || request.Mode.ToLowerInvariant() == "view"
-                    ? userRoleOverride.EditFormPublicId
-                    : userRoleOverride.AddFormPublicId;
-            }
-        }
-
-        // Try "Everyone" override (RolePublicId is null) if still no form found
-        if (!overrideFormPublicId.HasValue)
-        {
-            var everyoneOverride = roleOverrides.FirstOrDefault(r => r.RolePublicId == null);
-            if (everyoneOverride != default)
-            {
-                overrideFormPublicId = request.Mode.ToLowerInvariant() == "edit" || request.Mode.ToLowerInvariant() == "view"
-                    ? everyoneOverride.EditFormPublicId
-                    : everyoneOverride.AddFormPublicId;
-            }
-        }
+            "view" => o.ViewFormPublicId ?? o.EditFormPublicId,
+            "edit" => o.EditFormPublicId,
+            _ => o.AddFormPublicId,
+        };
+        var userRoleOverride = userRoleId.HasValue ? roleOverrides.FirstOrDefault(r => r.RolePublicId == userRoleId.Value) : default;
+        var everyoneOverride = roleOverrides.FirstOrDefault(r => r.RolePublicId == null);
+        var overrideFormPublicId = Pick(userRoleOverride) ?? Pick(everyoneOverride);
 
         // If we found an override form, return it
         if (overrideFormPublicId.HasValue)

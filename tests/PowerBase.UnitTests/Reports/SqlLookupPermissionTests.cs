@@ -54,7 +54,7 @@ public class SqlLookupPermissionTests
             Substitute.For<IUserRepository>(), Substitute.For<PowerBase.Application.Formulas.IFormulaProjector>(),
             Substitute.For<PowerBase.Application.Relationships.IRelationalProjector>(), Substitute.For<IAzureSearchService>(), Substitute.For<IAppUserRepository>(),
             Substitute.For<IQueryContext>(), Substitute.For<ILogger<RunReportQueryHandler>>(), _appRepo);
-        var method = typeof(RunReportQueryHandler).GetMethod("SqlReadableLookupFidsAsync", BindingFlags.NonPublic | BindingFlags.Instance)!;
+        var method = typeof(RunReportQueryHandler).GetMethod("SqlReadableLookupFidsAsync", BindingFlags.Public | BindingFlags.Instance)!;
         var task = (Task<IReadOnlySet<long>?>)method.Invoke(sut, [_child, _childFields, false, new long[] { LookupFid }, CancellationToken.None])!;
         return await task;
     }

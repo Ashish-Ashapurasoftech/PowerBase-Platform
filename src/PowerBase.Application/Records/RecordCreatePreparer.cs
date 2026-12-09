@@ -1,5 +1,6 @@
 using System.Text.Json;
 using PowerBase.Application.Common.Interfaces;
+using PowerBase.Application.Formulas;
 using PowerBase.Application.Relationships;
 using PowerBase.Domain.Constants;
 using PowerBase.Domain.Entities;
@@ -149,11 +150,22 @@ public sealed class RecordCreatePreparer
         // Calculated References: the parent each one's formula points at, worked out from the values about to be stored.
         foreach (var (fid, parentRecordId) in await CalculatedReferenceResolver.ResolveAsync(
                      table, fields, effectiveValues, null, _tableRepo, _fieldRepo, _recordRepo, _relRepo, _engine, ct,
-                     new ReferenceFilterUsers(_userRepo, _appUserRepo, TimeZone: zone), zone))
+                     new ReferenceFilterUsers(_userRepo, _appUserRepo, TimeZone: zone), zone, await FormulaDateFormatAsync(table, ct)))
             effectiveValues[fid] = parentRecordId;
 
         return effectiveValues;
     }
+
+    /// <summary>The app's date format for formulas (ToText of a date, as in Quickbase), looked up once per app.</summary>
+    public async Task<string> FormulaDateFormatAsync(AppTable table, CancellationToken ct)
+    {
+        if (_formulaDateFormat is { } cached && cached.AppId == table.AppId) return cached.Format;
+        var format = FormulaDateFormat.ForApp((await _appRepo.GetByIdAsync(table.AppId, ct)).Formatting);
+        _formulaDateFormat = (table.AppId, format);
+        return format;
+    }
+
+    private (long AppId, string Format)? _formulaDateFormat;
 
     /// <summary>The app's configured Date Formatting, looked up (not hard-coded) so Date/DateTime text
     /// values sent by a client that bypasses the UI are validated against this specific app's format.</summary>
@@ -177,7 +189,8 @@ public sealed class RecordCreatePreparer
         // Delete or other tables' writes). Runs after the built-in constraints above so a plain
         // Required/Unique violation is reported first.
         var zone = await AppZoneAsync(table, ct);
-        await CustomDataRuleValidator.ValidateAsync(table, fields, effectiveValues, _tableRepo, _fieldRepo, _recordRepo, _engine, ct, zone);
+        var formulaDateFormat = await FormulaDateFormatAsync(table, ct);
+        await CustomDataRuleValidator.ValidateAsync(table, fields, effectiveValues, _tableRepo, _fieldRepo, _recordRepo, _engine, ct, zone, formulaDateFormat);
 
         // Form Rules — server-side mirror of the Add/Edit Record form's client-side rule
         // evaluation, so a client that bypasses the UI and calls this API directly still can't
@@ -185,7 +198,7 @@ public sealed class RecordCreatePreparer
         // 'changed'/'notChanged' conditions never match here.
         await FormRuleServerValidator.ValidateAsync(
             table, fields, effectiveValues, oldValuesByFid: null, _queryContext.UserId,
-            _formRuleRepo, _formRepo, _tableRepo, _fieldRepo, _recordRepo, _userRepo, _appUserRepo, _engine, ct, timeZone: zone);
+            _formRuleRepo, _formRepo, _tableRepo, _fieldRepo, _recordRepo, _userRepo, _appUserRepo, _engine, ct, timeZone: zone, dateFormat: formulaDateFormat);
     }
 
     /// <summary>The same checks as <see cref="ValidateAsync"/>, but every failure is collected instead of
@@ -202,9 +215,10 @@ public sealed class RecordCreatePreparer
             showDuplicateRecordId: true);
 
         var zone = await AppZoneAsync(table, ct);
+        var formulaDateFormat = await FormulaDateFormatAsync(table, ct);
         try
         {
-            await CustomDataRuleValidator.ValidateAsync(table, fields, effectiveValues, _tableRepo, _fieldRepo, _recordRepo, _engine, ct, zone);
+            await CustomDataRuleValidator.ValidateAsync(table, fields, effectiveValues, _tableRepo, _fieldRepo, _recordRepo, _engine, ct, zone, formulaDateFormat);
         }
         catch (ValidationException e)
         {
@@ -215,7 +229,7 @@ public sealed class RecordCreatePreparer
         violations.AddRange(await FormRuleServerValidator.CollectViolationsAsync(
             table, fields, effectiveValues, oldValuesByFid: null, _queryContext.UserId,
             _formRuleRepo, _formRepo, _tableRepo, _fieldRepo, _recordRepo, _userRepo, _appUserRepo, _engine, ct,
-            reportRepo: _reportRepo, reportId: reportId, isGridEditSave: isGridEditSave, timeZone: zone));
+            reportRepo: _reportRepo, reportId: reportId, isGridEditSave: isGridEditSave, timeZone: zone, dateFormat: formulaDateFormat));
 
         return violations;
     }

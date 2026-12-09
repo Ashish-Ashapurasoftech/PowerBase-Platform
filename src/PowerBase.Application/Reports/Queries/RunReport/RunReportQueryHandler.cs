@@ -1561,7 +1561,8 @@ public class RunReportQueryHandler
     /// column through this table's own Reference: a stored (not calculated), unencrypted source of a
     /// <see cref="SqlLookupSourceTypes"/> type, still of the type the lookup was saved with. Null when there are none, and
     /// whenever the parent app's encryption can't be known.</summary>
-    private async Task<IReadOnlySet<long>?> SqlReadableLookupFidsAsync(
+    /// <remarks>Public for the Quickbase-compatible records query (QbRecordService), which reads Lookups in SQL the same way.</remarks>
+    public async Task<IReadOnlySet<long>?> SqlReadableLookupFidsAsync(
         AppTable table, IReadOnlyList<AppField> allFields, bool isAppEncrypted, IEnumerable<long> usedFids, CancellationToken ct)
     {
         var used = usedFids.ToHashSet();

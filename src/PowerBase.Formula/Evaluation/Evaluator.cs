@@ -113,7 +113,7 @@ internal sealed class Evaluator
         switch (b.Op)
         {
             case BinaryOp.Concat:
-                return FormulaValue.Text(ValueConvert.ToTextString(l, opt.TimeZone) + ValueConvert.ToTextString(r, opt.TimeZone));
+                return FormulaValue.Text(ValueConvert.ToTextString(l, opt.TimeZone, opt.DateFormat) + ValueConvert.ToTextString(r, opt.TimeZone, opt.DateFormat));
             case BinaryOp.Add:
             case BinaryOp.Subtract:
             case BinaryOp.Multiply:

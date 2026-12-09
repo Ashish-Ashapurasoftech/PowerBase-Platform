@@ -47,6 +47,11 @@ public sealed class EvaluationOptions
     /// <summary>The current date in <see cref="TimeZone"/>, derived from <see cref="UtcNow"/>.</summary>
     public DateOnly Today => DateOnly.FromDateTime(TimeZoneInfo.ConvertTimeFromUtc(UtcNow, TimeZone));
 
+    /// <summary>How a date is written as text (ToText, '&amp;') and read back (ToDate), as a .NET custom date format
+    /// such as <c>MM'-'dd'-'yyyy</c>: the app's date format, as Quickbase writes dates in its formulas. A date-time
+    /// adds " h:mm tt". Null keeps yyyy-MM-dd (and yyyy-MM-dd HH:mm:ss), which pipelines and imports rely on.</summary>
+    public string? DateFormat { get; init; }
+
     public static EvaluationOptions Default => new();
 
     /// <summary>Told every time a formula reads the clock (<c>Now()</c>, <c>Today()</c>). The host sets it once; whoever keeps what a formula

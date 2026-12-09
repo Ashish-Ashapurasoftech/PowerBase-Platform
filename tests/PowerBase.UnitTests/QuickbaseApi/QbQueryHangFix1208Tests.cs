@@ -63,4 +63,26 @@ public class QbQueryHangFix1208Tests
         var pre = QbRecordService.SqlSafePrefilter(new FilterGroup { Logic = "AND", Nodes = { new FilterNode { Group = innerAnd } } }, NotSql);
         pre!.Nodes.Should().ContainSingle().Which.Group!.Nodes.Should().ContainSingle().Which.Condition!.FieldId.Should().Be(6);
     }
+
+    [Fact]
+    public void TotalNotNeeded_CannotBeSetFromRequestJson()
+    {
+        // Only XML API_DoQuery sets it; a REST caller must not be able to turn off totalRecords.
+        var r = System.Text.Json.JsonSerializer.Deserialize<PowerBase.API.QuickbaseApi.V1.Models.QbQueryRequest>(
+            "{\"from\":\"x\",\"TotalNotNeeded\":true,\"totalNotNeeded\":true}",
+            new System.Text.Json.JsonSerializerOptions { PropertyNameCaseInsensitive = true });
+        r!.TotalNotNeeded.Should().BeFalse();
+        System.Text.Json.JsonSerializer.Serialize(r).Should().NotContain("TotalNotNeeded");
+    }
+
+    [Fact]
+    public void ScanFields_KeepsOnlyFilterAndSortFields()
+    {
+        var all = new[] { 2L, 3, 6, 7, FORMULA }.Select(f => new PowerBase.Domain.Entities.AppField { Fid = (int)f, Name = "f" + f }).ToList();
+        QbRecordService.ScanFields(all, new HashSet<long> { 2, 3 }).Select(f => (long)f.Fid!).Should().Equal(2, 3);
+    }
+
+    [Fact]
+    public void ScanFields_NoFilterNoSort_ReadsNoFieldColumns() =>
+        QbRecordService.ScanFields(new[] { new PowerBase.Domain.Entities.AppField { Fid = 6, Name = "a" } }, new HashSet<long>()).Should().BeEmpty();
 }

@@ -46,6 +46,8 @@ public sealed class FormulaProjector : IFormulaProjector
     // An app's time zone, kept like its public id for this projector's lifetime (the request or job scope). A zone change is a write that
     // starts a new request, so a stale zone cannot outlive the scope that read it.
     private readonly System.Collections.Concurrent.ConcurrentDictionary<long, TimeZoneInfo> _appZones = new();
+    // An app's formula date format (from its Formatting settings), kept like its zone; null = ISO.
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<long, string?> _appDateFormats = new();
     private PreloadedVariables? _preloadedVariables;
     private int _crossTableBudgetExhausted;
     private int _crossTableRowCapHit;
@@ -338,6 +340,8 @@ public sealed class FormulaProjector : IFormulaProjector
             _appPublicIds[table.AppId] = await StageProfile.TimeAsync("formula.p1 prefetch app public id", () => _appRepo.GetPublicIdByIdAsync(table.AppId, ct));
         if (table is not null && !_appZones.ContainsKey(table.AppId))
             _appZones[table.AppId] = AppTimeZone.ResolveOrUtc(await StageProfile.TimeAsync("formula.p1 prefetch app time zone", () => _appRepo.GetTimeZoneIdByIdAsync(table.AppId, ct)));
+        if (table is not null && !_appDateFormats.ContainsKey(table.AppId))
+            _appDateFormats[table.AppId] = FormulaDateFormat.ForApp((await _appRepo.GetByIdAsync(table.AppId, ct))?.Formatting);
 
         // Variables can change while a scope lives (a pipeline sets one, then re-reads), so they are handed to the very next Project
         // call only, never kept.
@@ -516,6 +520,8 @@ public sealed class FormulaProjector : IFormulaProjector
         // build links like /app/{AppId}/tables/{Dbid()}/records/new. Read once per app and kept: ProjectAsync loads it
         // without blocking, and only a caller that did not, or an app not seen yet, waits for it here.
         AppId = table is null ? string.Empty : AppPublicId(table.AppId).ToString(),
+        // Dates written as text (ToText, '&') follow the app's date format, as in Quickbase.
+        DateFormat = table is null ? null : AppDateFormat(table.AppId),
         TableId = table?.PublicId.ToString() ?? string.Empty,
         UrlRoot = _runtime.UrlRoot,
         ReturnUrl = _runtime.ReturnUrl,
@@ -542,6 +548,12 @@ public sealed class FormulaProjector : IFormulaProjector
     {
         if (_appPublicIds.TryGetValue(appId, out var cached)) return cached;
         return _appPublicIds[appId] = Block(_appRepo.GetPublicIdByIdAsync(appId));
+    }
+
+    private string? AppDateFormat(long appId)
+    {
+        if (_appDateFormats.TryGetValue(appId, out var cached)) return cached;
+        return _appDateFormats[appId] = FormulaDateFormat.ForApp(Block(_appRepo.GetByIdAsync(appId))?.Formatting);
     }
 
     private TimeZoneInfo AppZone(long appId)

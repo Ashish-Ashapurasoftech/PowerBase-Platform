@@ -42,6 +42,7 @@ public class ImportFixPlanMappingTests
                     Properties:
                       Label: Related Role
                       Comments: Pick the role
+                      DefaultValue: 1
                       Reference:
                         Relationship: !Ref
                           Relationship: $Relationship_To_Roles
@@ -84,6 +85,22 @@ public class ImportFixPlanMappingTests
         rel.ReferenceFilterFormFieldName.Should().Be("File Type");
         rel.ReferenceFilterParentFieldName.Should().Be("Related File Type");
         rel.ReferenceFieldDescription.Should().Be("Pick the role");
+    }
+
+    [Fact]
+    public void ReferenceDefaultValue_IsCarried()
+    {
+        var result = QblToPblConverter.Convert(QblSerializer.Deserialize(App));
+
+        result.Document.Relationships.Should().ContainSingle().Which.ReferenceFieldDefaultValue.Should().Be("1");
+    }
+
+    [Fact]
+    public void ReferenceDefaultValue_None_IsNoDefault()
+    {
+        var result = QblToPblConverter.Convert(QblSerializer.Deserialize(App.Replace("DefaultValue: 1", "DefaultValue: None")));
+
+        result.Document.Relationships.Should().ContainSingle().Which.ReferenceFieldDefaultValue.Should().BeNull();
     }
 
     [Fact]
@@ -143,7 +160,8 @@ public class ImportFixPlanMappingTests
                   Properties:
                     RoleDefaults:
                       Everyone:
-                        ViewForm: Default
+                        ViewForm: !Ref
+                          FormV2: $FormV2_Short
                         EditForm: !Ref
                           FormV2: $FormV2_Main
                         AddForm: !Ref
@@ -175,6 +193,16 @@ public class ImportFixPlanMappingTests
         var clerk = defaults.Single(d => d.RoleRef == "$Role_Clerk");
         clerk.EditFormRef.Should().Be("$Table_Files::$FormV2_Short");
         clerk.AddFormRef.Should().BeNull();
+    }
+
+    [Fact]
+    public void FormRoleDefaults_ViewForm_IsCarried()
+    {
+        var result = QblToPblConverter.Convert(QblSerializer.Deserialize(TwoFormsApp));
+
+        var defaults = result.Document.FormRoleDefaults;
+        defaults.Single(d => d.RoleRef is null).ViewFormRef.Should().Be("$Table_Files::$FormV2_Short");
+        defaults.Single(d => d.RoleRef == "$Role_Clerk").ViewFormRef.Should().BeNull();
     }
 
     private const string CommentedIdApp = """
