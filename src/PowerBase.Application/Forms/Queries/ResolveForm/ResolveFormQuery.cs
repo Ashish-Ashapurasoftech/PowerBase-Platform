@@ -1,5 +1,6 @@
 using PowerBase.Application.Common.Interfaces;
 using PowerBase.Domain.Entities;
+using PowerBase.Application.Forms;
 
 namespace PowerBase.Application.Forms.Queries.ResolveForm;
 
@@ -24,72 +25,10 @@ public class ResolveFormQueryHandler
 
     public async Task<FormDetail?> HandleAsync(ResolveFormQuery request, CancellationToken ct)
     {
-        var forms = await _formRepo.ListByTableAsync(request.TableId, ct);
-        if (!forms.Any()) return null;
-
-        // 0. Explicit form (?dfid=) — only a form of this table counts.
-        if (request.FormId.HasValue)
-        {
-            var explicitForm = forms.FirstOrDefault(f => f.PublicId == request.FormId.Value);
-            if (explicitForm != null) return MapToDetail(explicitForm);
-        }
-
-        // 1. Report override
-        if (request.ReportId.HasValue)
-        {
-            try
-            {
-                var report = await _reportRepo.GetByPublicIdAsync(request.ReportId.Value, ct);
-                if (report.ViewEditFormId.HasValue)
-                {
-                    var reportForm = forms.FirstOrDefault(f => f.Id == report.ViewEditFormId.Value);
-                    if (reportForm != null) return MapToDetail(reportForm);
-                }
-            }
-            catch
-            {
-                // Ignore if report not found
-            }
-        }
-
-        // 2. Role override
-        var roleOverrides = await _formRepo.GetRoleFormOverridesAsync(request.TableId, ct);
-
-        Guid? userRoleId = null;
-        try
-        {
-            var appId = await _formRepo.GetAppIdByPublicIdAsync(forms.First().PublicId, ct);
-            userRoleId = await _appUserRepo.GetUserRolePublicIdAsync(appId, _queryContext.UserId, ct);
-        }
-        catch
-        {
-            // Ignore if user not found in app
-        }
-
-        // The user's role first, then "Everyone" (RolePublicId null); a missing row is default, so it gives null. In view mode each
-        // looks at its View form (Quickbase's per-role "View" form) before its Edit form, so a role or app without View forms views
-        // with the Edit form, as before View forms existed.
-        var mode = request.Mode.ToLowerInvariant();
-        Guid? Pick((Guid? RolePublicId, Guid? EditFormPublicId, Guid? AddFormPublicId, Guid? ViewFormPublicId) o) => mode switch
-        {
-            "view" => o.ViewFormPublicId ?? o.EditFormPublicId,
-            "edit" => o.EditFormPublicId,
-            _ => o.AddFormPublicId,
-        };
-        var userRoleOverride = userRoleId.HasValue ? roleOverrides.FirstOrDefault(r => r.RolePublicId == userRoleId.Value) : default;
-        var everyoneOverride = roleOverrides.FirstOrDefault(r => r.RolePublicId == null);
-        var overrideFormPublicId = Pick(userRoleOverride) ?? Pick(everyoneOverride);
-
-        // If we found an override form, return it
-        if (overrideFormPublicId.HasValue)
-        {
-            var overrideForm = forms.FirstOrDefault(f => f.PublicId == overrideFormPublicId.Value);
-            if (overrideForm != null) return MapToDetail(overrideForm);
-        }
-
-        // 3. Fallback to default
-        var resolved = forms.FirstOrDefault(f => f.IsDefault) ?? forms.FirstOrDefault();
-        return resolved == null ? null : MapToDetail(resolved);
+        // Shared with the save-time rule check (FormRuleServerValidator), so the form shown here is the form whose rules a save checks.
+        var form = await FormPicker.PickAsync(request.TableId, appId: null, request.Mode, request.ReportId, request.FormId,
+            _queryContext.UserId, _formRepo, _reportRepo, _appUserRepo, ct);
+        return form == null ? null : MapToDetail(form);
     }
 
     private static FormDetail MapToDetail(Form f) => new()

@@ -3458,7 +3458,9 @@ public static class QblToPblConverter
                     ShowOnEdit = reportShowOnEdit,
                     ShowOnView = reportShowOnView,
                     ShowToolbar = !elementNode.PropertyBool("HideToolbar"),
-                    AllowCreateRecords = elementNode.PropertyBool("AllowCreateRecords", true),
+                    // Quickbase's add button lives in the toolbar: a hidden toolbar shows none, whatever AllowCreateRecords says.
+                    // PowerBase shows its "New record" button on its own, so it is on only when Quickbase would show it.
+                    AllowCreateRecords = !elementNode.PropertyBool("HideToolbar") && elementNode.PropertyBool("AllowCreateRecords", true),
                     OpenInSubForm = elementNode.PropertyBool("ShouldOpenInEmbedded", true),
                     GroupRef = groupRef,
                 });

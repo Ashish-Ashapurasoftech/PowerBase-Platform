@@ -1114,6 +1114,47 @@ public class QblToPblConverterTests
         result.Issues.Should().NotContain(i => i.Code == "QBL_FORM_ELEMENT_GROUP_FLATTENED");
     }
 
+    [Theory]
+    // 8 Dec feedback: Quickbase's add button sits in the embedded report's toolbar, so a hidden toolbar shows no
+    // "New record" button even though the export says AllowCreateRecords: true.
+    [InlineData("true", "true", false, false)]
+    [InlineData("false", "true", true, true)]
+    [InlineData("false", "false", true, false)]
+    public void Convert_FormElementReport_CreateButtonFollowsTheToolbar(string hideToolbar, string allowCreate, bool showToolbar, bool showCreate)
+    {
+        var result = Convert(TableWithForm($"""
+              $FormV2_Main_Form:
+                Type: QB::FormV2
+                Properties:
+                  Name: Main Form
+                Pages:
+                  $FormV2Page_1:
+                    Type: QB::FormV2::Page
+                    Sections:
+                      $FormV2Section_1:
+                        Type: QB::FormV2::Section
+                        Properties:
+                          Title: Section 1
+                        Columns:
+                          $FormV2Column_1:
+                            Type: QB::FormV2::Column
+                            Elements:
+                              $FormV2Element_1:
+                                Type: QB::FormV2::Element::Report
+                                Properties:
+                                  ShouldOpenInEmbedded: true
+                                  HideToolbar: {hideToolbar}
+                                  AllowCreateRecords: {allowCreate}
+                                  Report: !Ref
+                                    Table: $Table_Clients
+                                    Report: $Report_List_All
+            """));
+
+        var element = result.Document.Forms[0].Sections[0].Blocks[0].Elements.Should().ContainSingle(e => e.ElementType == "Report").Which;
+        element.ShowToolbar.Should().Be(showToolbar);
+        element.AllowCreateRecords.Should().Be(showCreate);
+    }
+
     [Fact]
     public void Convert_FormElementReport_WithoutReportRef_DroppedWithoutError()
     {

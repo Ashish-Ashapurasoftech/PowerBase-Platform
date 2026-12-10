@@ -58,7 +58,7 @@ public class FormRuleRepository : TenantRepositoryBase, IFormRuleRepository
                r.IsDeleted, r.CreatedOn, r.CreatedBy, r.ModifiedOn, r.ModifiedBy, r.RowVersion
         FROM meta.FormRule r
         JOIN meta.Form f ON f.Id = r.FormId
-        WHERE f.AppTableId = @appTableId AND r.IsDeleted = 0 AND r.IsActive = 1
+        WHERE f.AppTableId = @appTableId AND f.IsDeleted = 0 AND r.IsDeleted = 0 AND r.IsActive = 1
         ORDER BY r.FormId, r.DisplayOrder, r.Id
         """;
 
@@ -69,7 +69,7 @@ public class FormRuleRepository : TenantRepositoryBase, IFormRuleRepository
         FROM meta.FormRuleCondition c
         JOIN meta.FormRule r ON r.Id = c.FormRuleId
         JOIN meta.Form f ON f.Id = r.FormId
-        WHERE f.AppTableId = @appTableId AND r.IsDeleted = 0 AND r.IsActive = 1
+        WHERE f.AppTableId = @appTableId AND f.IsDeleted = 0 AND r.IsDeleted = 0 AND r.IsActive = 1
         ORDER BY c.FormRuleId, c.DisplayOrder
         """;
 
@@ -81,7 +81,7 @@ public class FormRuleRepository : TenantRepositoryBase, IFormRuleRepository
         FROM meta.FormRuleAction a
         JOIN meta.FormRule r ON r.Id = a.FormRuleId
         JOIN meta.Form f ON f.Id = r.FormId
-        WHERE f.AppTableId = @appTableId AND r.IsDeleted = 0 AND r.IsActive = 1
+        WHERE f.AppTableId = @appTableId AND f.IsDeleted = 0 AND r.IsDeleted = 0 AND r.IsActive = 1
         ORDER BY a.FormRuleId, a.DisplayOrder
         """;
 

@@ -69,7 +69,7 @@ public class CreateRecordCommandHandler
         await _preparer.EnsureWritableAsync(table, fields, command.FieldValues.Keys.ToList(), ct);
         var effectiveValues = await _preparer.BuildEffectiveValuesAsync(table, fields, command.FieldValues, ct);
         var dateFormat = await _preparer.GetAppDateFormatAsync(table, ct);
-        await _preparer.ValidateAsync(table, fields, effectiveValues, dateFormat, ct);
+        await _preparer.ValidateAsync(table, fields, effectiveValues, dateFormat, ct, command.ReportId, command.FormId);
 
         Guid publicId;
         PowerBase.Application.Common.Models.SearchIndexMessage? indexMessage = null;

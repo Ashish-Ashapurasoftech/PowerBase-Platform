@@ -264,8 +264,12 @@ public class GetParentOptionsQueryHandler
             options = matches.Take(effectiveTake).ToList();
         }
 
-        // If a previously selected record is outside the current page, resolve it securely (first page only):
-        if (skip == 0 && !string.IsNullOrWhiteSpace(selectedRecordId) && !options.Any(o => string.Equals(o.Id, selectedRecordId, StringComparison.OrdinalIgnoreCase)))
+        // If a previously selected record is outside the current page, resolve it securely (first page only). With a Set Key /
+        // Display Key the value is the key text the API reads back ("7762" = Client ID 7762), so "already on the page" means an
+        // option with that key — an option whose row Id happens to be 7762 is another record.
+        if (skip == 0 && !string.IsNullOrWhiteSpace(selectedRecordId) && !options.Any(o => displayKey is not null
+                ? string.Equals(o.KeyValue, selectedRecordId, StringComparison.OrdinalIgnoreCase)
+                : string.Equals(o.Id, selectedRecordId, StringComparison.OrdinalIgnoreCase)))
         {
             var selectedOption = await ResolveSelectedRecordOptionAsync(
                 parent, parentFields, labelFields, primaryLabelField, selectedRecordId, filters, roleRowIds, roleFilter, restrictToCreatedBy, displayKey, ct);
@@ -458,6 +462,15 @@ public class GetParentOptionsQueryHandler
         AppField? keyField,
         CancellationToken ct)
     {
+        // A parent with a Set Key / Display Key: the value is that key's text (what a record read back from the API holds), so it
+        // is found through the key column first — Client ID 7762 is row 7501, while row 7762 may be a different client. Only a
+        // value no key matches is taken as a row Id (Record ID#).
+        if (keyField is not null && KeyFieldResolver.ConvertToColumnType(keyField, selectedRecordId) is { } typedKey)
+        {
+            var byKey = await _recordRepo.GetIdsByColumnValuesAsync(parent, KeyFieldResolver.ColumnName(keyField), [typedKey], ct);
+            if (byKey.Count > 0) selectedRecordId = byKey.Values.First().ToString(CultureInfo.InvariantCulture);
+        }
+
         if (onlyRowIds != null && long.TryParse(selectedRecordId, out var numId) && !onlyRowIds.Contains(numId))
             return null;
 

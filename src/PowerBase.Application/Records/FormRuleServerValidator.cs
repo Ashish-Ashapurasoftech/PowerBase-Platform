@@ -1,5 +1,6 @@
 using PowerBase.Application.Common.Interfaces;
 using PowerBase.Application.Formulas;
+using PowerBase.Application.Forms;
 using PowerBase.Domain.Constants;
 using PowerBase.Domain.Entities;
 using PowerBase.Domain.Exceptions;
@@ -19,9 +20,9 @@ namespace PowerBase.Application.Records;
 /// DisplayMessage) is a UI-presentation concern with no server-side meaning and is silently
 /// skipped — see FormRuleActionType's doc comment for the full list.
 ///
-/// Scope is table-wide, not form-wide: a direct API write carries no "which form" context, so
-/// unlike the client's single-form evaluation, this enforces the union of every active rule
-/// across every form on the table (IFormRuleRepository.ListActiveByTableIdAsync).
+/// Scope is one form, the same one the record page shows: the write's explicit form (?dfid=), else
+/// its report's form, else the user's role form for the mode (Add on create, Edit on update), else
+/// the table's default form — see FormPicker. Rules on the table's other forms are not checked.
 ///
 /// Mirrors RecordConstraintValidator's dual-method shape (throwing ValidateAsync for
 /// single-record callers, non-throwing CollectViolationsAsync for mass-update's aggregate-then-
@@ -51,12 +52,13 @@ public static class FormRuleServerValidator
         Guid? reportId = null,
         bool isGridEditSave = false,
         TimeZoneInfo? timeZone = null,
-        string? dateFormat = null)
+        string? dateFormat = null,
+        Guid? formId = null)
     {
         var violations = await CollectViolationsAsync(
             table, fields, effectiveValues, oldValuesByFid, currentUserId,
             ruleRepo, formRepo, tableRepo, fieldRepo, recordRepo, userRepo, appUserRepo, engine, ct,
-            reportRepo: reportRepo, reportId: reportId, isGridEditSave: isGridEditSave, timeZone: timeZone, dateFormat: dateFormat);
+            reportRepo: reportRepo, reportId: reportId, isGridEditSave: isGridEditSave, timeZone: timeZone, dateFormat: dateFormat, formId: formId);
         if (violations.Count > 0)
             // Grouped, not a plain ToDictionary — more than one rule can flag the same field
             // (e.g. two separate Require rules), which a flat ToDictionary can't hold.
@@ -99,15 +101,16 @@ public static class FormRuleServerValidator
         Guid? reportId = null,
         bool isGridEditSave = false,
         TimeZoneInfo? timeZone = null,
-        string? dateFormat = null)
+        string? dateFormat = null,
+        Guid? formId = null)
     {
         var violations = new List<RecordConstraintViolation>();
 
         // Grid Edit is the ONLY caller that can ever narrow or skip this check — isGridEditSave is
         // set exclusively by the report grid's own inline save (see UpdateRecordRequest.IsGridEditSave).
         // Every other write (the Add/Edit Record form, Quick Peek, child-record grids, Action
-        // Buttons, pipelines, Mass Update, or a direct API call that doesn't set the flag) always
-        // gets today's full table-wide active-rule check, completely unaffected by anything below.
+        // Buttons, pipelines, Mass Update, or a direct API call that doesn't set the flag) is checked
+        // against the active rules of its one form (see the first branch below).
         //
         // For a Grid Edit save specifically: a reportId that resolves to a report on THIS table
         // narrows enforcement to just that report's CONFIGURED Grid Edit rules — so a rule the
@@ -119,7 +122,14 @@ public static class FormRuleServerValidator
         IReadOnlyList<FormRule> rules;
         if (!isGridEditSave)
         {
-            rules = await ruleRepo.ListActiveByTableIdAsync(table.Id, ct);
+            // Only the rules of the form this write is made through — the same form the record page shows
+            // (FormPicker: ?dfid=, then the report's form, then the role's Add/Edit form, then the default form).
+            // Rules on the table's other forms belong to those forms and never block this save. A write with
+            // no page behind it (pipeline, Action Button, Mass Update, API) gets the role's form for the mode.
+            var form = await FormPicker.PickAsync(table.PublicId, table.AppId, oldValuesByFid is null ? "add" : "edit",
+                reportId, formId, currentUserId, formRepo, reportRepo, appUserRepo, ct);
+            var tableRules = await ruleRepo.ListActiveByTableIdAsync(table.Id, ct);
+            rules = form == null ? tableRules : tableRules.Where(r => r.FormId == form.Id).ToList();
         }
         else
         {

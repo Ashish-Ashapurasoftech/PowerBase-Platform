@@ -97,7 +97,7 @@ public class RecordsController : ControllerBase
     [ProducesResponseType(StatusCodes.Status404NotFound)]
     public async Task<IActionResult> Create(Guid tableId, [FromBody] CreateRecordRequest request, CancellationToken ct)
     {
-        var command = new CreateRecordCommand(tableId, ParseFieldValues(request.Fields));
+        var command = new CreateRecordCommand(tableId, ParseFieldValues(request.Fields), request.ReportId, request.FormId);
         var result = await _createHandler.HandleAsync(command, ct);
         return StatusCode(StatusCodes.Status201Created, new ApiResponse<RecordResponse>(MapToResponse(result)));
     }
@@ -155,7 +155,7 @@ public class RecordsController : ControllerBase
     [ProducesResponseType(StatusCodes.Status404NotFound)]
     public async Task<IActionResult> Update(Guid tableId, Guid id, [FromBody] UpdateRecordRequest request, CancellationToken ct)
     {
-        var command = new UpdateRecordCommand(tableId, id, ParseFieldValues(request.Fields), request.ReportId, request.IsGridEditSave);
+        var command = new UpdateRecordCommand(tableId, id, ParseFieldValues(request.Fields), request.ReportId, request.IsGridEditSave, request.FormId);
         await _updateHandler.HandleAsync(command, ct);
         return NoContent();
     }

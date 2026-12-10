@@ -294,8 +294,28 @@ public class PblSettingsApplier
                     continue;
                 }
 
-                await _updateReferenceFilterHandler.HandleAsync(new UpdateReferenceFilterCommand(
-                    relationship.PublicId, [new ReferenceFilterConditionInput((int)formFid, (int)parentFid, null, null, null)]), ct);
+                // A stored parent field: the simple condition. A Formula / Lookup / Summary one (Quickbase's MatchField is often a
+                // formula, e.g. Client Programs' "Preadmit Program") has no column, and the simple condition refuses it — it goes in
+                // as the filter tree the field's settings screen builds: "<parent field> is equal to the value in <form field>".
+                var parentField = parentFields.FirstOrDefault(f => f.Fid == parentFid);
+                var command = parentField is not null && PowerBase.Domain.Constants.PhysicalNaming.IsComputedTypeCode(parentField.TypeCode)
+                    ? new UpdateReferenceFilterCommand(relationship.PublicId, [], new Reports.FilterGroup
+                    {
+                        Logic = "and",
+                        Nodes =
+                        [
+                            new Reports.FilterNode
+                            {
+                                Condition = new Reports.FilterCondition
+                                {
+                                    FieldId = parentFid, Operator = "eq", ValueMode = Relationships.ParentFieldScope.ValueMode, ValueFieldId = formFid,
+                                },
+                            },
+                        ],
+                    })
+                    : new UpdateReferenceFilterCommand(
+                        relationship.PublicId, [new ReferenceFilterConditionInput((int)formFid, (int)parentFid, null, null, null)]);
+                await _updateReferenceFilterHandler.HandleAsync(command, ct);
             }
             catch (DomainException ex)
             {
