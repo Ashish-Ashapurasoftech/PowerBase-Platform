@@ -36,6 +36,12 @@ internal static class LoopBatchProfile
 
     internal static void OnFirstChance(object? sender, System.Runtime.ExceptionServices.FirstChanceExceptionEventArgs e)
     {
+        // Process-wide: it sees the exceptions of every thread, so it must never throw itself.
+        try { RecordFirstChance(e); } catch (Exception) { }
+    }
+
+    private static void RecordFirstChance(System.Runtime.ExceptionServices.FirstChanceExceptionEventArgs e)
+    {
         Interlocked.Increment(ref FirstChanceExceptions);
         var type = e.Exception.GetType().Name;
         ExceptionTypes.AddOrUpdate(type, 1, (_, count) => count + 1);
@@ -52,15 +58,25 @@ internal static class LoopBatchProfile
 
     internal static double Ms(long ticks) => ticks * 1000.0 / Stopwatch.Frequency;
 
+    /// <summary>The profile line. The counters are shared by every loop running on this host (and the first-chance handler adds
+    /// to them from any thread), so they are read through ToArray, which takes a consistent copy: sorting the live dictionaries
+    /// with LINQ copied them while another loop added a key and threw ArgumentException — which failed the Loop step itself.
+    /// A diagnostic never fails a loop: anything else that goes wrong gives "unavailable".</summary>
     internal static string Summary()
+    {
+        try { return BuildSummary(); }
+        catch (Exception ex) { return $"unavailable ({ex.GetType().Name})"; }
+    }
+
+    private static string BuildSummary()
     {
         var items = Math.Max(1, Interlocked.Read(ref Items));
         var item = Ms(Interlocked.Read(ref ItemTicks)) / items;
         var pre = Ms(Interlocked.Read(ref PreStepTicks)) / items;
         var step = Ms(Interlocked.Read(ref StepTicks)) / items;
-        var types = string.Join(", ", ExceptionTypes.OrderByDescending(kv => kv.Value).Take(4).Select(kv => $"{kv.Key} x{kv.Value}"));
-        var phases = string.Join(", ", PhaseTicks.OrderByDescending(kv => kv.Value).Select(kv => $"{kv.Key} {Ms(kv.Value) / items:F1}"));
-        var stacks = string.Join(" || ", ExceptionStacks.Select(kv => $"{kv.Key}: {kv.Value}"));
+        var types = string.Join(", ", ExceptionTypes.ToArray().OrderByDescending(kv => kv.Value).Take(4).Select(kv => $"{kv.Key} x{kv.Value}"));
+        var phases = string.Join(", ", PhaseTicks.ToArray().OrderByDescending(kv => kv.Value).Select(kv => $"{kv.Key} {Ms(kv.Value) / items:F1}"));
+        var stacks = string.Join(" || ", ExceptionStacks.ToArray().Select(kv => $"{kv.Key}: {kv.Value}"));
         return $"per record: {item:F1} ms in total = {pre:F1} before the step + {step:F1} in the step + {item - pre - step:F1} after; " +
                $"first-chance exceptions: {Interlocked.Read(ref FirstChanceExceptions)}{(types.Length > 0 ? " (" + types + ")" : "")}; " +
                $"create-record phases (ms/record): {phases}; exception origin: {stacks}";

@@ -38,7 +38,9 @@ public class MakeRequestExecutorTests
         c.AuthType = "API Key"; c.ApiKeyName = "Custom-Credential"; c.ApiKeyValue = "private-value";
         c.QueryParams.Add(new() { Key = "page", Value = "2" });
         Dictionary<string, object?>? captured = null;
-        try { await Executor(status: status, body: body).ExecuteAsync(c, Resolve, default, data => captured = data); }
+        var executor = Executor(status: status, body: body);
+        executor.RetryDelay = _ => TimeSpan.Zero;                    // the 503 case retries 10 times: no real back-off in a unit test
+        try { await executor.ExecuteAsync(c, Resolve, default, data => captured = data); }
         catch (Exception ex) when (ex is HttpRequestException or PipelineNonRetryableException) { }
         Assert.NotNull(captured);
         Assert.Equal(status, captured["HTTPStatus"]);
