@@ -1211,7 +1211,8 @@ public static class QblToPblConverter
     private static string? ReferenceDefault(string? raw) =>
         string.IsNullOrWhiteSpace(raw) || string.Equals(raw.Trim(), "None", StringComparison.OrdinalIgnoreCase) ? null : raw.Trim();
 
-    private sealed record LookupFieldInfo(string FieldRef, string Name, string? Label, string? TargetFieldRef, int? SourceId = null, string? Description = null, bool LinkToParent = false, PblFieldFlags? Flags = null);
+    private sealed record LookupFieldInfo(string FieldRef, string Name, string? Label, string? TargetFieldRef, int? SourceId = null, string? Description = null, bool LinkToParent = false, PblFieldFlags? Flags = null,
+        PowerBase.Domain.FieldSettings.RelationshipDisplaySettings? UrlDisplay = null);
     private sealed record SummaryFieldInfo(string FieldRef, string Name, string? Label, string Function, string? TargetFieldRef, string? Query = null, int? SourceId = null, string? Description = null, PblFieldFlags? Flags = null);
 
     /// <summary>If the raw target ref is one of <paramref name="tableRef"/>'s Address shadow
@@ -1290,7 +1291,8 @@ public static class QblToPblConverter
                 }
                 if (!collector.Lookups.TryGetValue(relRef, out var list))
                     collector.Lookups[relRef] = list = [];
-                list.Add(new LookupFieldInfo(fieldRef, name, NullIfBlank(label), targetFieldRef, fieldNode.SourceId, NullIfBlank(ResolveScalar(fieldNode, "Comments")), NestedBool(fieldNode, "Lookup", "DisplayAsLinkToParent"), FlagsOf(fieldNode)));
+                list.Add(new LookupFieldInfo(fieldRef, name, NullIfBlank(label), targetFieldRef, fieldNode.SourceId, NullIfBlank(ResolveScalar(fieldNode, "Comments")), NestedBool(fieldNode, "Lookup", "DisplayAsLinkToParent"), FlagsOf(fieldNode),
+                    QblFieldMapper.LookupUrlDisplay(fieldNode)));
                 return;
             }
             case "QB::Field::Summary":
@@ -1539,7 +1541,7 @@ public static class QblToPblConverter
                     }
                 }
 
-                rel.Lookups.Add(new PblLookupField { LogicalRef = lookup.FieldRef, Name = lookup.Name, Label = lookup.Label, DisplayAsLinkToParent = lookup.LinkToParent, Flags = lookup.Flags, SourceFieldName = sourceFieldName, SourceSubField = lookupTargetSubField, SourceId = lookup.SourceId, Description = lookup.Description });
+                rel.Lookups.Add(new PblLookupField { LogicalRef = lookup.FieldRef, Name = lookup.Name, Label = lookup.Label, DisplayAsLinkToParent = lookup.LinkToParent, Flags = lookup.Flags, SourceFieldName = sourceFieldName, SourceSubField = lookupTargetSubField, SourceId = lookup.SourceId, Description = lookup.Description, UrlDisplay = lookup.UrlDisplay });
                 fieldNameByRefPerTable[rel.ChildTableRef][lookup.FieldRef] = lookup.Name;
                 if (relFieldsPerTable.TryGetValue(rel.ChildTableRef, out var lookupOwner)) lookupOwner.Materialized.Add(lookup.FieldRef);
                 pendingLookups.RemoveAt(i);

@@ -14,6 +14,8 @@ public static class QblUnmappedSettings
     private static bool NotBlank(string? value) => !string.IsNullOrWhiteSpace(value);
 
     private static readonly string[] Urls = ["QB::Field::URL", "QB::Field::URL::Formula", "QB::Field::Lookup"];
+    /// <summary>"Abbreviate" ("Don't show 'http://'") is carried on a lookup (its own link options), not yet on a URL field.</summary>
+    private static readonly string[] UrlFieldsOnly = ["QB::Field::URL", "QB::Field::URL::Formula"];
     private static readonly string[] Phones = ["QB::Field::PhoneNumber", "QB::Field::PhoneNumber::Formula", "QB::Field::Lookup"];
     private static readonly string[] Emails = ["QB::Field::Email", "QB::Field::Email::Formula", "QB::Field::Lookup"];
 
@@ -23,7 +25,7 @@ public static class QblUnmappedSettings
             _ => "\"Allow data to be copied\" is turned off in Quickbase; PowerBase has no per-field switch for it, so the field's data is copied with the app."),
         new("Summary.DisplayAsLinkToChildren", v => Is(v, "true"),
             _ => "Quickbase shows this summary as a link to the child records; PowerBase shows the plain value.", ["QB::Field::Summary"]),
-        new("Abbreviate", v => Is(v, "true"), _ => "\"Abbreviate\" is on in Quickbase; PowerBase does not abbreviate the value.", Urls),
+        new("Abbreviate", v => Is(v, "true"), _ => "\"Abbreviate\" is on in Quickbase; PowerBase does not abbreviate the value.", UrlFieldsOnly),
         new("ButtonColor", NotBlank, v => $"The button colour ({v}) is not carried; PowerBase uses its own button colour.", Urls),
         new("InputOptions.AllowCreateChoices", v => Is(v, "true"),
             _ => "Quickbase lets users add new choices while entering data; PowerBase has no such option.", ["QB::Field::TextMultipleChoice", "QB::Field::MultiselectText"]),

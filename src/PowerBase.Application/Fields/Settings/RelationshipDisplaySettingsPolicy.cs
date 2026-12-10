@@ -58,6 +58,12 @@ public static class RelationshipDisplaySettingsPolicy
             display.ShowTotalInReports = null;
             display.ShowAverageInReports = null;
             display.ShowTotalsRow = null;
+            // Nor is it a link of its own: the URL link options are a URL lookup's.
+            display.LinkText = null;
+            display.HideProtocol = null;
+            display.DisplayAsButton = null;
+            display.EmbedAsIframe = null;
+            display.OpenTarget = null;
         }
         var displayJson = display is null ? null : JsonSerializer.Serialize(display, WriteOpts);
         if (displayJson == "{}") displayJson = null;

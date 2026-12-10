@@ -59,6 +59,49 @@ public class RelationshipDisplaySettingsPolicyTests
     }
 
     [Fact]
+    public void Merge_UrlLookup_KeepsItsOwnLinkOptions()
+    {
+        // Quickbase: a URL lookup has its own link text, "Don't show http://", button, iframe and open target (checked live 10 Dec).
+        var merged = RelationshipDisplaySettingsPolicy.Merge("Lookup", LookupSettingsJson,
+            "{\"display\":{\"linkText\":\"Goals And Objectives 1\",\"hideProtocol\":true,\"displayAsButton\":true,"
+            + "\"embedAsIframe\":true,\"openTarget\":\"Popup\"}}");
+
+        var d = Lookup(merged).Display!;
+        d.LinkText.Should().Be("Goals And Objectives 1");
+        d.HideProtocol.Should().BeTrue();
+        d.DisplayAsButton.Should().BeTrue();
+        d.EmbedAsIframe.Should().BeTrue();
+        d.OpenTarget.Should().Be("Popup");
+    }
+
+    [Fact]
+    public void Merge_UnknownOpenTarget_IsRefused()
+    {
+        var act = () => RelationshipDisplaySettingsPolicy.Merge("Lookup", LookupSettingsJson, "{\"display\":{\"openTarget\":\"Elsewhere\"}}");
+
+        act.Should().Throw<ValidationException>().Which.Errors.Should().ContainKey("Settings.Display.OpenTarget");
+    }
+
+    [Fact]
+    public void Merge_TooLongLinkText_IsRefused()
+    {
+        var act = () => RelationshipDisplaySettingsPolicy.Merge("Lookup", LookupSettingsJson,
+            "{\"display\":{\"linkText\":\"" + new string('x', 501) + "\"}}");
+
+        act.Should().Throw<ValidationException>().Which.Errors.Should().ContainKey("Settings.Display.LinkText");
+    }
+
+    [Fact]
+    public void Merge_Reference_DropsLinkOptions()
+    {
+        // A Reference shows its parent's key, never a link of its own: link options don't apply to it.
+        var merged = RelationshipDisplaySettingsPolicy.Merge("Reference", "{\"relationshipId\":7}",
+            "{\"display\":{\"linkText\":\"x\",\"displayAsButton\":true,\"openTarget\":\"Popup\",\"displayBold\":true}}");
+
+        merged.Should().NotContain("linkText").And.NotContain("displayAsButton").And.NotContain("openTarget").And.Contain("displayBold");
+    }
+
+    [Fact]
     public void Merge_NullOrEmptyDisplay_RemovesIt()
     {
         var withDisplay = RelationshipDisplaySettingsPolicy.Merge("Lookup", LookupSettingsJson, "{\"display\":{\"noWrap\":true}}");
