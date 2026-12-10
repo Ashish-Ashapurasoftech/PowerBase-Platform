@@ -966,9 +966,25 @@ public class AppFieldRepository : TenantRepositoryBase, IAppFieldRepository
             affected = await connection.ExecuteAsync(new CommandDefinition(UpdateFieldSql, parameters, cancellationToken: ct));
         }
 
-        if (affected > 0 && before is { } b && (!string.Equals(b.Settings, settings, StringComparison.Ordinal) || b.IsEncrypted != isEncrypted || b.IsUnique != isUnique))
+        if (affected > 0 && before is { } b && (!SameSettings(b.Settings, settings) || b.IsEncrypted != isEncrypted || b.IsUnique != isUnique))
             await InvalidateMaterializedAsync([b.Id], transaction, ct);
         return affected;
+    }
+
+    /// <summary>Same settings JSON, ignoring key order and white space: a field saved again with nothing changed keeps its stored
+    /// column and everything that reads it.</summary>
+    internal static bool SameSettings(string? before, string? after)
+    {
+        if (string.Equals(before, after, StringComparison.Ordinal)) return true;
+        if (string.IsNullOrWhiteSpace(before) || string.IsNullOrWhiteSpace(after)) return false;
+        try
+        {
+            return System.Text.Json.Nodes.JsonNode.DeepEquals(System.Text.Json.Nodes.JsonNode.Parse(before), System.Text.Json.Nodes.JsonNode.Parse(after));
+        }
+        catch (System.Text.Json.JsonException)
+        {
+            return false;
+        }
     }
 
     public async Task<int> DeleteAsync(Guid publicId, long tableId, CancellationToken ct = default, IDbTransaction? transaction = null)

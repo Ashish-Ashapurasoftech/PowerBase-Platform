@@ -49,10 +49,27 @@ public sealed record SummaryPlan(long ParentTableId, int SummaryFid, long FieldI
 /// formula sees the parent's key value there, read from the parent row (ParentKeyValues), as the report projection shows it.</summary>
 public sealed record FormulaPlan(long FormulaTableId, int FormulaFid, long FieldId, string Expression, PowerBase.Formula.Types.FormulaType ResultType,
     IReadOnlyList<int> PhysicalReads, IReadOnlyList<int> StoredReads, bool IsUnique, long? DecryptAppId = null,
-    IReadOnlyList<ParentKeyRead>? ParentKeyReads = null)
+    IReadOnlyList<ParentKeyRead>? ParentKeyReads = null, IReadOnlyList<LookupParentRead>? LookupParentReads = null)
     : MaterializePlan(FormulaTableId, FormulaFid, FieldId, DecryptAppId)
 {
     public IReadOnlyList<ParentKeyRead> ParentKeys => ParentKeyReads ?? [];
+    /// <summary>Text Lookups the formula reads from the parent row itself (whole value), not from their 400-character c_ sort key.</summary>
+    public IReadOnlyList<LookupParentRead> LookupReads => LookupParentReads ?? [];
+}
+
+/// <summary>
+/// A text Lookup a stored formula reads straight from the parent row: the value of the parent's plain <paramref name="Source"/> column
+/// through the row's <paramref name="ReferenceColumn"/> (a missing or deleted parent gives NULL), exactly the value RelationalProjector
+/// hands the formula in a report. The Lookup's own c_ column is never read: for text it is a sort key cut to 400 characters, and a report
+/// never shows text from it either (MaterializedReadFields.StoresExactValue). <paramref name="DecryptAppId"/>: the source may hold
+/// ciphertext of the parent's app.
+/// </summary>
+public sealed record LookupParentRead(int LookupFid, int ReferenceFid, string ReferenceColumn, long ParentTableId, AppField Source, long? DecryptAppId)
+{
+    public string SourceColumn => PhysicalNaming.GetPhysicalColumnName(Source);
+
+    /// <summary>The key the worker puts the parent's value under in a formula row (never a real column name: c_/f_ are the only ones).</summary>
+    public string RowKey => "lk_" + LookupFid.ToString(System.Globalization.CultureInfo.InvariantCulture);
 }
 
 /// <summary>A Reference a formula reads as its parent's key value: the row's <paramref name="ReferenceColumn"/> (the parent Id) is replaced by
@@ -108,6 +125,13 @@ public static class MaterializeRules
     {
         "Text", "TextMultiLine", "Email", "Phone", "Url", "SingleSelect", "MultiSelect",
         "Number", "Currency", "Percent", "Rating", "Duration", "Date", "DateTime", "Time", "Boolean", "Address"
+    };
+
+    /// <summary>Plain source types of a text Lookup a stored formula may read from the parent row: the parent column holds the string the
+    /// report hands the formula, and a stored text c_ is never shown, so the dynamic path reads that same parent column.</summary>
+    private static readonly HashSet<string> ParentReadTextTypes = new(StringComparer.Ordinal)
+    {
+        "Text", "TextMultiLine", "Email", "Phone", "Url", "SingleSelect"
     };
 
     private static readonly Regex VolatileCall = new(
@@ -372,6 +396,7 @@ public static class MaterializeRules
         var physical = new List<int>();
         var stored = new List<int>();
         var parentKeys = new List<ParentKeyRead>();
+        var lookupReads = new List<LookupParentRead>();
         var readsCiphertext = false;
         foreach (var read in info.Reads.Distinct())
         {
@@ -381,9 +406,10 @@ public static class MaterializeRules
             if (schema.StoresCiphertext(input)) readsCiphertext = true;
             if (PhysicalNaming.IsComputedTypeCode(input.TypeCode))
             {
-                if (!IsStoredChainInput(input))
-                    return MaterializeDecision.Deny($"The formula reads the calculated field '{input.Name}', which is not stored (or is text, which is stored cut to 400 characters).");
-                stored.Add((int)read);
+                if (IsStoredChainInput(input)) stored.Add((int)read);
+                // A text Lookup of a plain parent field: read whole from the parent row (its own c_ is a cut sort key).
+                else if (LookupParentReadOf(input, schema) is { } lookupRead) lookupReads.Add(lookupRead);
+                else return MaterializeDecision.Deny($"The formula reads the calculated field '{input.Name}', which is not stored (or is text, which is stored cut to 400 characters).");
             }
             else if (input.TypeCode == "Reference")
             {
@@ -412,7 +438,7 @@ public static class MaterializeRules
         }
 
         // Design section 5: a unique formula must be computable inside the save, from the record alone.
-        if (field.IsUnique && stored.Count > 0)
+        if (field.IsUnique && (stored.Count > 0 || lookupReads.Count > 0))
             return MaterializeDecision.Deny("A unique formula may only read fields of the same record (not lookups, summaries or other formulas).");
         // A unique formula that reads encrypted fields is allowed (PLAN_Formula_Field_Unique.md, decision Q6): the save decrypts the row it
         // just wrote before working the value out (RecordRepository.ApplyUniqueFormulasAsync), as the worker does through DecryptAppId, and
@@ -420,7 +446,25 @@ public static class MaterializeRules
 
         var decryptApp = readsCiphertext ? schema.AppIdOf(field.AppTableId) : null;
         return MaterializeDecision.Allow(new FormulaPlan(field.AppTableId, fid, field.Id, info.Expression, info.ResultType, physical, stored, field.IsUnique,
-            decryptApp, parentKeys));
+            decryptApp, parentKeys, lookupReads.Count > 0 ? lookupReads : null));
+    }
+
+    /// <summary>
+    /// The parent-row read of <paramref name="input"/> when it is a Lookup a formula may read whole from the parent: a linked Reference, a live
+    /// parent table, a plain (not calculated) source of a text type, no Address part. Null for anything else (the formula keeps today's rules).
+    /// </summary>
+    private static LookupParentRead? LookupParentReadOf(AppField input, ComputeSchema schema)
+    {
+        if (input.TypeCode != "Lookup" || input.Fid is not int lookupFid) return null;
+        if (FormulaTypeMap.ParseLookupSettings(input.Settings) is not { SourceTableId: long parentId, ReferenceFid: int refFid, SourceFid: int sourceFid } s
+            || !string.IsNullOrWhiteSpace(s.SourceSubField))
+            return null;
+        // A Reference converted to another type is unlinked: the report shows the lookup blank (ReferenceLinkState), so it is not read here.
+        if (schema.Field(input.AppTableId, refFid) is not { TypeCode: "Reference" } reference || !schema.TableExists(parentId)) return null;
+        if (sourceFid is >= 1 and <= 5 || schema.Field(parentId, sourceFid) is not { } source) return null;
+        if (PhysicalNaming.IsComputedTypeCode(source.TypeCode) || !ParentReadTextTypes.Contains(source.TypeCode)) return null;
+        var decryptApp = schema.StoresCiphertext(source) ? schema.AppIdOf(parentId) : null;
+        return new LookupParentRead(lookupFid, refFid, reference.PhysicalColumnName ?? PhysicalNaming.ColumnName(refFid), parentId, source, decryptApp);
     }
 
     internal static string? FormulaExpression(string? settingsJson)

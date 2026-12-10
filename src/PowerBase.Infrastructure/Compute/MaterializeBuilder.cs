@@ -588,7 +588,8 @@ public sealed class MaterializeBuilder : TenantRepositoryBase
     {
         SummaryPlan s => new[] { s.ChildTableId, s.ParentTableId }.Distinct().ToList(),
         LookupPlan l => new[] { l.ParentTableId, l.ChildTableId }.Distinct().ToList(),
-        FormulaPlan f when f.ParentKeys.Count > 0 => f.ParentKeys.Select(k => k.ParentTableId).Prepend(f.TableId).Distinct().ToList(),
+        FormulaPlan f when f.ParentKeys.Count > 0 || f.LookupReads.Count > 0 =>
+            f.ParentKeys.Select(k => k.ParentTableId).Concat(f.LookupReads.Select(l => l.ParentTableId)).Prepend(f.TableId).Distinct().ToList(),
         _ => [plan.TableId]
     };
 
