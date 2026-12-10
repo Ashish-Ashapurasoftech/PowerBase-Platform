@@ -898,4 +898,261 @@ public class PipelineNestedLoopSearchTests
             LoopBatchProfile.Reset();
         }
     }
+
+    // ───────────── Loops over a bulk trigger's records ─────────────
+
+    private readonly List<PipelineBulkEventRecord> _bulk = new();
+
+    /// <summary>meta.PipelineBulkEventRecord for this run's bulk event, as PipelineRepository reads and marks it.</summary>
+    private void SeedBulkEvent(params string[] names)
+    {
+        foreach (var name in names)
+            _bulk.Add(new PipelineBulkEventRecord { Id = 9000 + _bulk.Count + 1, BulkEventId = _messageId, Ordinal = _bulk.Count + 1,
+                RecordPublicId = Guid.NewGuid(), EventType = "Added", AfterValuesJson = JsonSerializer.Serialize(new Dictionary<string, object?> { ["fid_1"] = name, ["fid_4"] = name.EndsWith("!") ? "rush" : "normal" }) });
+        _pipelineRepo.GetBulkEventRecordsPreviewAsync(_messageId, Arg.Any<int>(), Arg.Any<CancellationToken>())
+            .Returns(call => { lock (_bulk) return (IReadOnlyList<PipelineBulkEventRecord>)_bulk.OrderBy(r => r.Ordinal).Take(call.ArgAt<int>(1)).ToList(); });
+        _pipelineRepo.GetPendingBulkEventRecordsPageAsync(_messageId, Arg.Any<int>(), Arg.Any<int>(), Arg.Any<CancellationToken>())
+            .Returns(call => { lock (_bulk) return (IReadOnlyList<PipelineBulkEventRecord>)_bulk.Where(r => r.Processed is 0 or 2).OrderBy(r => r.Ordinal)
+                .Skip((call.ArgAt<int>(1) - 1) * call.ArgAt<int>(2)).Take(call.ArgAt<int>(2)).ToList(); });
+        _pipelineRepo.GetBulkEventRecordsAfterOrdinalAsync(_messageId, Arg.Any<int>(), Arg.Any<int>(), Arg.Any<CancellationToken>())
+            .Returns(call => { lock (_bulk) return (IReadOnlyList<PipelineBulkEventRecord>)_bulk.Where(r => r.Ordinal > call.ArgAt<int>(1)).OrderBy(r => r.Ordinal)
+                .Take(call.ArgAt<int>(2)).ToList(); });
+        _pipelineRepo.When(r => r.MarkBulkEventRecordsProcessedAsync(Arg.Any<List<long>>(), Arg.Any<byte>(), Arg.Any<System.Data.IDbTransaction?>(), Arg.Any<CancellationToken>()))
+            .Do(call => { lock (_bulk) foreach (var id in call.ArgAt<List<long>>(0)) _bulk.Single(r => r.Id == id).Processed = call.ArgAt<byte>(1); });
+    }
+
+    private static PipelineStep BulkTrigger() => new()
+    {
+        Id = 100, PublicId = Guid.NewGuid(), PipelineId = 1, RefId = "ref_t", Type = "trigger", Subtype = "new-bulk-event", DisplayOrder = -1,
+        ConfigJson = JsonSerializer.Serialize(new { TableId = ThirdTableId })
+    };
+
+    private async Task RunBulkAsync(List<PipelineStep> steps)
+    {
+        _pipelineRepo.GetStepsByPipelineIdAsync(1, Arg.Any<CancellationToken>()).Returns(steps);
+        using var scope = _services.CreateScope();
+        var engine = scope.ServiceProvider.GetRequiredService<IPipelineEngine>();
+        await engine.ExecuteAsync(new PipelineExecutionTask { PipelineId = 1, TenantId = 1, TriggerEvent = "new-bulk-event",
+            TriggerPayloadJson = JsonSerializer.Serialize(new { Count = _bulk.Count, TriggerStepRefId = "ref_t" }),
+            MessageId = _messageId.ToString() }, CancellationToken.None);
+    }
+
+    private static string[] Pairs(IEnumerable<string> outer, IEnumerable<string> inner) =>
+        outer.SelectMany(o => inner.Select(i => $"{o}|{i}")).ToArray();
+
+    /// <summary>The usual layout: one Loop over the trigger records at the top. It checks every record off, as before.</summary>
+    [Theory]
+    [InlineData(LoopMode.Classic)]
+    [InlineData(LoopMode.BatchedSequential)]
+    [InlineData(LoopMode.Production)]
+    public async Task BulkLoop_TopLevel_EveryRecordOnceAndCheckedOff(LoopMode mode)
+    {
+        Use(mode);
+        SeedBulkEvent("O1", "O2", "O3");
+
+        await RunBulkAsync(new()
+        {
+            BulkTrigger(),
+            Loop(2, "ref_1", "ref_t", order: 1),
+            Create(3, "ref_c", 2, "children", 0, ("fid_1", "{{steps.ref_t.fid_1}}"), ("fid_2", "top"))
+        });
+
+        AssertExactly(mode, CreatedPairs(), "O1|top", "O2|top", "O3|top");
+        _bulk.Should().OnlyContain(r => r.Processed == 1, EngineProblems());
+    }
+
+    /// <summary>Search → Loop → Loop over the trigger records: every searched record gets every trigger record. Before the fix the
+    /// inner loop checked the records off for the first outer item, and found none left for the others.</summary>
+    [Theory]
+    [InlineData(LoopMode.Classic)]
+    [InlineData(LoopMode.BatchedSequential)]
+    [InlineData(LoopMode.Production)]
+    public async Task BulkLoop_InsideAnotherLoop_RunsForEveryOuterItem(LoopMode mode)
+    {
+        Use(mode);
+        SeedBulkEvent("O1", "O2", "O3");
+        Seed(OuterTableId, ("A1", "", ""), ("A2", "", ""), ("A3", "", ""), ("A4", "", ""));
+
+        await RunBulkAsync(new()
+        {
+            BulkTrigger(),
+            Search(1, "ref_a", OuterTableId, order: 1),
+            Loop(2, "ref_1", "ref_a", order: 2),
+            Loop(3, "ref_2", "ref_t", 2, "children", 0),
+            Create(4, "ref_c", 3, "children", 0, ("fid_1", "{{steps.ref_a.fid_1}}"), ("fid_2", "{{steps.ref_t.fid_1}}"))
+        });
+
+        AssertExactly(mode, CreatedPairs(), Pairs(new[] { "A1", "A2", "A3", "A4" }, new[] { "O1", "O2", "O3" }));
+        AssertWorksetsFinished();
+    }
+
+    /// <summary>Two loops over the same trigger records, one after the other: the second one sees every record too.</summary>
+    [Theory]
+    [InlineData(LoopMode.Classic)]
+    [InlineData(LoopMode.BatchedSequential)]
+    [InlineData(LoopMode.Production)]
+    public async Task BulkLoop_TwoSiblingLoops_BothSeeEveryRecord(LoopMode mode)
+    {
+        Use(mode);
+        SeedBulkEvent("O1", "O2", "O3");
+
+        await RunBulkAsync(new()
+        {
+            BulkTrigger(),
+            Loop(2, "ref_1", "ref_t", order: 1),
+            Create(3, "ref_c", 2, "children", 0, ("fid_1", "{{steps.ref_t.fid_1}}"), ("fid_2", "first")),
+            Loop(4, "ref_2", "ref_t", order: 2),
+            Create(5, "ref_d", 4, "children", 0, ("fid_1", "{{steps.ref_t.fid_1}}"), ("fid_2", "second"))
+        });
+
+        var created = CreatedPairs();
+        created.Where(p => p.EndsWith("|first")).Should().BeEquivalentTo("O1|first", "O2|first", "O3|first");
+        created.Where(p => p.EndsWith("|second")).Should().BeEquivalentTo("O1|second", "O2|second", "O3|second");
+        created.Should().HaveCount(6);
+        _bulk.Should().OnlyContain(r => r.Processed == 1, "the first loop checks them off");
+    }
+
+    /// <summary>Loop → Condition → Loop over the trigger records, with a condition on each trigger record inside (yes / else).</summary>
+    [Theory]
+    [InlineData(LoopMode.Classic)]
+    [InlineData(LoopMode.BatchedSequential)]
+    [InlineData(LoopMode.Production)]
+    public async Task BulkLoop_InsideConditionInsideLoop_WithConditionInside(LoopMode mode)
+    {
+        Use(mode);
+        SeedBulkEvent("O1", "O2!", "O3");
+        Seed(OuterTableId, ("A1", "", "yes"), ("A2", "", "no"), ("A3", "", "yes"));
+
+        await RunBulkAsync(new()
+        {
+            BulkTrigger(),
+            Search(1, "ref_a", OuterTableId, order: 1),
+            Loop(2, "ref_1", "ref_a", order: 2),
+            Condition(3, "ref_3", 2, "children", 0, "{{steps.ref_a.fid_4}}", "equals", "yes"),
+            Loop(4, "ref_2", "ref_t", 3, "children", 0),
+            Condition(5, "ref_4", 4, "children", 0, "{{steps.ref_t.fid_4}}", "equals", "rush"),
+            Create(6, "ref_c", 5, "children", 0, ("fid_1", "{{steps.ref_a.fid_1}}"), ("fid_2", "rush {{steps.ref_t.fid_1}}")),
+            Create(7, "ref_d", 5, "elseChildren", 0, ("fid_1", "{{steps.ref_a.fid_1}}"), ("fid_2", "{{steps.ref_t.fid_1}}"))
+        });
+
+        AssertExactly(mode, CreatedPairs(), "A1|O1", "A1|rush O2!", "A1|O3", "A3|O1", "A3|rush O2!", "A3|O3");
+    }
+
+    /// <summary>More trigger records and outer records than one batch / page.</summary>
+    [Theory]
+    [InlineData(LoopMode.Classic)]
+    [InlineData(LoopMode.BatchedSequential)]
+    [InlineData(LoopMode.Production)]
+    public async Task BulkLoop_InsideAnotherLoop_MoreThanOneBatchAndPage(LoopMode mode)
+    {
+        Use(mode);
+        _options.LoopBatchSize = 5;
+        _options.BulkEventPageSize = 4;
+        _options.SearchRecordsPageSize = 5;
+        var orders = Enumerable.Range(1, 13).Select(i => $"O{i}").ToArray();
+        var outer = Enumerable.Range(1, 7).Select(i => $"A{i}").ToArray();
+        SeedBulkEvent(orders);
+        Seed(OuterTableId, outer.Select(a => (a, "", "")).ToArray());
+
+        await RunBulkAsync(new()
+        {
+            BulkTrigger(),
+            Search(1, "ref_a", OuterTableId, order: 1),
+            Loop(2, "ref_1", "ref_a", order: 2),
+            Loop(3, "ref_2", "ref_t", 2, "children", 0),
+            Create(4, "ref_c", 3, "children", 0, ("fid_1", "{{steps.ref_a.fid_1}}"), ("fid_2", "{{steps.ref_t.fid_1}}"))
+        });
+
+        AssertExactly(mode, CreatedPairs(), Pairs(outer, orders));
+        AssertWorksetsFinished();
+    }
+
+    /// <summary>The top-level loop over the trigger records with a search loop inside, and the same records looped again inside it
+    /// — the layout where one loop checks the records off while another reads them all.</summary>
+    [Theory]
+    [InlineData(LoopMode.Classic)]
+    [InlineData(LoopMode.BatchedSequential)]
+    [InlineData(LoopMode.Production)]
+    public async Task BulkLoop_TopLevelAndNestedTogether_BothComplete(LoopMode mode)
+    {
+        Use(mode);
+        SeedBulkEvent("O1", "O2");
+        Seed(OuterTableId, ("A1", "", ""), ("A2", "", ""), ("A3", "", ""));
+
+        await RunBulkAsync(new()
+        {
+            BulkTrigger(),
+            Loop(2, "ref_1", "ref_t", order: 1),
+            Create(3, "ref_c", 2, "children", 0, ("fid_1", "{{steps.ref_t.fid_1}}"), ("fid_2", "top")),
+            Search(4, "ref_a", OuterTableId, order: 2),
+            Loop(5, "ref_2", "ref_a", order: 3),
+            Loop(6, "ref_3", "ref_t", 5, "children", 0),
+            Create(7, "ref_d", 6, "children", 0, ("fid_1", "{{steps.ref_a.fid_1}}"), ("fid_2", "{{steps.ref_t.fid_1}}"))
+        });
+
+        var created = CreatedPairs();
+        created.Where(p => p.EndsWith("|top")).Should().BeEquivalentTo("O1|top", "O2|top");
+        created.Where(p => !p.EndsWith("|top")).Should().BeEquivalentTo(Pairs(new[] { "A1", "A2", "A3" }, new[] { "O1", "O2" }));
+        _bulk.Should().OnlyContain(r => r.Processed == 1);
+        AssertWorksetsFinished();
+    }
+
+    /// <summary>A run stopped part way (a deadlock, a restart) and retried creates each pair exactly once.</summary>
+    [Theory]
+    [InlineData(LoopMode.Classic)]
+    [InlineData(LoopMode.BatchedSequential)]
+    [InlineData(LoopMode.Production)]
+    public async Task BulkLoop_InsideAnotherLoop_RetryAfterInterruption_NoDuplicates(LoopMode mode)
+    {
+        Use(mode);
+        SeedBulkEvent("O1", "O2", "O3");
+        Seed(OuterTableId, ("A1", "", ""), ("A2", "", ""), ("A3", "", ""));
+        var steps = new List<PipelineStep>
+        {
+            BulkTrigger(),
+            Search(1, "ref_a", OuterTableId, order: 1),
+            Loop(2, "ref_1", "ref_a", order: 2),
+            Loop(3, "ref_2", "ref_t", 2, "children", 0),
+            Create(4, "ref_c", 3, "children", 0, ("fid_1", "{{steps.ref_a.fid_1}}"), ("fid_2", "{{steps.ref_t.fid_1}}"))
+        };
+        var writes = 0;
+        void Interrupt()
+        {
+            // Production writes one batch (an outer item's 3 pairs) at a time: stop on the second write there, the fifth elsewhere.
+            if (Interlocked.Increment(ref writes) == (mode == LoopMode.Production ? 2 : 5)) throw new OperationCanceledException("worker restarted");
+        }
+        _recordRepo.When(r => r.CreateAsync(Arg.Any<AppTable>(), Arg.Any<IReadOnlyList<AppField>>(), Arg.Any<IReadOnlyDictionary<long, object?>>(),
+            Arg.Any<System.Data.IDbTransaction?>(), Arg.Any<CancellationToken>(), Arg.Any<Action<PowerBase.Application.Common.Models.SearchIndexMessage>?>())).Do(_ => Interrupt());
+        _recordRepo.When(r => r.CreateManyAsync(Arg.Any<AppTable>(), Arg.Any<IReadOnlyList<AppField>>(), Arg.Any<IReadOnlyList<IReadOnlyDictionary<long, object?>>>(),
+            Arg.Any<System.Data.IDbTransaction>(), Arg.Any<CancellationToken>(), Arg.Any<Action<PowerBase.Application.Common.Models.SearchIndexMessage>?>())).Do(_ => Interrupt());
+
+        try { await RunBulkAsync(steps); } catch (OperationCanceledException) { }
+        CreatedPairs().Count.Should().BeLessThan(9, "the first attempt was interrupted");
+        await RunBulkAsync(steps);
+
+        AssertExactly(LoopMode.Production, CreatedPairs(), Pairs(new[] { "A1", "A2", "A3" }, new[] { "O1", "O2", "O3" }));
+    }
+
+    [Fact]
+    public void IsPrimaryBulkEventLoop_OnlyTheFirstLoopNotInsideALoop()
+    {
+        var topFirst = Loop(2, "ref_1", "ref_t", order: 1);
+        var condition = Condition(3, "ref_3", 9, "children", 0, "x", "equals", "y");
+        var inCondition = Loop(4, "ref_2", "ref_t", 3, "children", 0);
+        var outerSearchLoop = Loop(5, "ref_4", "ref_a", order: 3);
+        var nested = Loop(6, "ref_5", "ref_t", 5, "children", 0);
+        var siblingAfter = Loop(7, "ref_6", "ref_t", order: 4);
+        condition.ParentStepId = null; condition.DisplayOrder = 2;
+        var all = new List<PipelineStep> { BulkTrigger(), siblingAfter, nested, outerSearchLoop, inCondition, condition, topFirst };
+
+        PipelineEngine.IsPrimaryBulkEventLoop(topFirst, all).Should().BeTrue();
+        PipelineEngine.IsPrimaryBulkEventLoop(inCondition, all).Should().BeFalse();
+        PipelineEngine.IsPrimaryBulkEventLoop(nested, all).Should().BeFalse();
+        PipelineEngine.IsPrimaryBulkEventLoop(siblingAfter, all).Should().BeFalse();
+
+        // Without the top-level one, the loop in the condition (still outside every loop) checks the records off.
+        all.Remove(topFirst);
+        PipelineEngine.IsPrimaryBulkEventLoop(inCondition, all).Should().BeTrue();
+        PipelineEngine.IsPrimaryBulkEventLoop(nested, all).Should().BeFalse();
+    }
 }
