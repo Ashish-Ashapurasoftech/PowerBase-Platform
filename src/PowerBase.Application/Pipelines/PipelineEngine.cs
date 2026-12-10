@@ -2154,7 +2154,7 @@ public partial class PipelineEngine : IPipelineEngine
                 recordSearchService is IKeysetPipelineRecordSearchService keysetSearch && messageGuid != Guid.Empty)
             {
                 const int sqlIdChunkSizeForSlim = 2000;
-                var worksetId = CreateDeterministicWorksetId(messageGuid, step.RefId);
+                var worksetId = CreateDeterministicWorksetId(messageGuid, step.RefId, executionPath);
                 var snapshotMaxRecordId = await keysetSearch.GetMaxRecordIdAsync(table, ct);
                 var workset = await _pipelineRepo.GetOrCreateSearchWorksetAsync(
                     worksetId, messageGuid, step.RefId, snapshotMaxRecordId, ct);
@@ -4576,9 +4576,19 @@ public partial class PipelineEngine : IPipelineEngine
         return sessions;
     }
 
-    private static Guid CreateDeterministicWorksetId(Guid messageId, string stepRefId)
+    /// <summary>The id of the workset a chunked Search Records step stages its matches in. It is stable for one place in the run,
+    /// so a retried attempt finds the same workset again and resumes it.
+    /// A search inside a loop runs once per iteration, each time at its own execution path
+    /// (root/ref_1/search_workset_2/ref_b), and every iteration needs its own workset: one workset per step ref made the
+    /// second iteration reopen the first one's finished workset, whose rows were all processed, so a nested loop over the
+    /// search ran for the first outer item only. A search at the top of the flow keeps the id it always had, so a run resumed
+    /// across a deploy still finds its workset.</summary>
+    internal static Guid CreateDeterministicWorksetId(Guid messageId, string stepRefId, string executionPath)
     {
-        var bytes = SHA256.HashData(Encoding.UTF8.GetBytes($"{messageId:N}:{stepRefId}"));
+        var identity = string.IsNullOrEmpty(executionPath) || string.Equals(executionPath, $"root/{stepRefId}", StringComparison.Ordinal)
+            ? $"{messageId:N}:{stepRefId}"
+            : $"{messageId:N}:{stepRefId}:{executionPath}";
+        var bytes = SHA256.HashData(Encoding.UTF8.GetBytes(identity));
         return new Guid(bytes.AsSpan(0, 16));
     }
 
@@ -4797,8 +4807,9 @@ public partial class PipelineEngine : IPipelineEngine
         var activeRules = group.Rules.Where(r => !IsRuleNodeCompletelyBlank(r)).ToList();
         if (!activeRules.Any()) return false;
 
-        bool isAnd = group.LogicalOp?.Equals("AND", StringComparison.OrdinalIgnoreCase) == true;
-
+        // The editor shows the rules inside one box joined by "and" (the boxes themselves are "or"), as Search Records does.
+        // The editor saves a new box — and every box inside "Add group" — with logicalOp "OR" or none, so reading it here
+        // turned "A and B" into "A or B". The rules of a box are always AND-ed; an unknown value is still refused above.
         foreach (var rule in activeRules)
         {
             bool ruleResult = false;
@@ -4867,11 +4878,10 @@ public partial class PipelineEngine : IPipelineEngine
                 ruleResult = false; // Malformed / unknown rule type fails closed
             }
 
-            if (isAnd && !ruleResult) return false;
-            if (!isAnd && ruleResult) return true;
+            if (!ruleResult) return false;
         }
 
-        return isAnd;
+        return true;
     }
 
     /// <summary>One Condition rule. "is the current user" is the user the step runs as; "wildcard match" on a User / User List value
