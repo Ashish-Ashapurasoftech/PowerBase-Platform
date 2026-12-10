@@ -124,6 +124,58 @@ public partial class PipelineEngine : IPipelineEngine
         return merged;
     }
 
+    /// <summary>Whether this Loop over the bulk trigger's records is the one that checks them off (meta.PipelineBulkEventRecord.Processed).
+    /// Only one loop can: the first loop over them, in the step tree's order, that is not inside another loop. It runs at most once
+    /// per run, so an interrupted run resumes it from the first record left. Every other loop over the same records — one inside
+    /// another loop (it runs again for each outer item) or a second loop over them — reads them all, in order, each time it runs:
+    /// the check marks would leave it nothing after the first pass. A retried run replays it from the start, and the
+    /// step receipts keep the actions it already completed from running twice.</summary>
+    internal static bool IsPrimaryBulkEventLoop(PipelineStep loop, IReadOnlyList<PipelineStep> allSteps)
+    {
+        var source = LoopOverStepRef(loop);
+        if (source == null) return false;
+        var byId = allSteps.GroupBy(s => s.Id).ToDictionary(g => g.Key, g => g.First());
+        bool InsideLoop(PipelineStep step)
+        {
+            var seen = new HashSet<long>();
+            for (var parentId = step.ParentStepId; parentId.HasValue && seen.Add(parentId.Value) && byId.TryGetValue(parentId.Value, out var parent);
+                 parentId = parent.ParentStepId)
+                if (parent.Subtype is "loop" or "for-each") return true;
+            return false;
+        }
+        var children = allSteps.ToLookup(s => s.ParentStepId);
+        PipelineStep? First(long? parentId)
+        {
+            // A container's branches in the order the editor shows them; a top-level step carries no branch (or "children").
+            static int BranchRank(string? branch) => branch?.ToLowerInvariant() switch
+            {
+                null or "" or "children" => 0, "elsechildren" => 1, "successchildren" => 2, "errorchildren" => 3, _ => 4
+            };
+            foreach (var step in children[parentId].OrderBy(s => BranchRank(s.ParentBranch)).ThenBy(s => s.DisplayOrder).ThenBy(s => s.Id))
+            {
+                if (step.Subtype is "loop" or "for-each" && string.Equals(LoopOverStepRef(step), source, StringComparison.Ordinal) && !InsideLoop(step))
+                    return step;
+                if (step.Subtype is not ("loop" or "for-each") && First(step.Id) is { } inner) return inner;
+            }
+            return null;
+        }
+        return First(null)?.Id == loop.Id;
+    }
+
+    private static string? LoopOverStepRef(PipelineStep step)
+    {
+        if (step.Subtype is not ("loop" or "for-each") || string.IsNullOrWhiteSpace(step.ConfigJson)) return null;
+        try
+        {
+            using var doc = JsonDocument.Parse(step.ConfigJson);
+            foreach (var property in doc.RootElement.EnumerateObject())
+                if (property.NameEquals("loopOverStepId") || string.Equals(property.Name, "loopOverStepId", StringComparison.OrdinalIgnoreCase))
+                    return property.Value.ValueKind == JsonValueKind.String ? property.Value.GetString() : null;
+        }
+        catch (JsonException) { }
+        return null;
+    }
+
     internal static Dictionary<string, object?> BuildBulkEventRecord(PipelineBulkEventRecord record)
     {
         var valuesJson = string.Equals(record.EventType, "Deleted", StringComparison.OrdinalIgnoreCase)
@@ -238,6 +290,20 @@ public partial class PipelineEngine : IPipelineEngine
     }
 
     private readonly string _workerId = $"worker_engine_{Guid.NewGuid()}";
+
+    internal const string FilterDiscardedNote = "Discarded due to filter conditions";
+
+    internal static bool IsFilterDiscarded(string? triggerPayloadJson)
+    {
+        if (string.IsNullOrEmpty(triggerPayloadJson) || !triggerPayloadJson.Contains("FilterDiscarded", StringComparison.Ordinal)) return false;
+        try
+        {
+            using var doc = JsonDocument.Parse(triggerPayloadJson);
+            return doc.RootElement.ValueKind == JsonValueKind.Object
+                && doc.RootElement.TryGetProperty("FilterDiscarded", out var flag) && flag.ValueKind == JsonValueKind.True;
+        }
+        catch (JsonException) { return false; }
+    }
 
     private class PipelineRunSuccessSkipException : Exception
     {
@@ -607,6 +673,65 @@ public partial class PipelineEngine : IPipelineEngine
                         AttemptNumber = run.AttemptCount,
                         Status = "Success",
                         LastError = $"Skipped: {skipReason}"
+                    }, ct);
+                    suppressScope.Complete();
+                }
+                return;
+            }
+
+            // The trigger's filter turned this event away. Quickbase still lists the run: the trigger step with
+            // "Discarded due to filter conditions" and no output, then the run finishes — no other step runs.
+            if (triggerStep != null && IsFilterDiscarded(task.TriggerPayloadJson))
+            {
+                using (var suppressScope = new TransactionScope(TransactionScopeOption.Suppress, TransactionScopeAsyncFlowOption.Enabled))
+                {
+                    var now = DateTime.UtcNow;
+                    var discardedStepRun = new PipelineStepRun
+                    {
+                        PipelineRunId = run.Id,
+                        StepId = triggerStep.Id,
+                        Status = "Running",
+                        StartedOn = run.StartedOn,
+                        InputContext = task.TriggerPayloadJson,
+                        PipelineRunAttemptId = attemptId,
+                        ExecutionPath = string.Empty,
+                        SequenceNumber = 1,
+                        TransactionOutcome = "NotApplicable",
+                        StepPublicIdSnapshot = triggerStep.PublicId,
+                        StepRefIdSnapshot = triggerStep.RefId,
+                        StepLabelSnapshot = !string.IsNullOrWhiteSpace(triggerStep.Label) ? triggerStep.Label : triggerStep.RefId,
+                        StepTypeSnapshot = triggerStep.Type,
+                        StepSubtypeSnapshot = triggerStep.Subtype
+                    };
+                    discardedStepRun.Id = await _pipelineRepo.CreateStepRunAsync(discardedStepRun, ct);
+                    discardedStepRun.Status = "Success";
+                    discardedStepRun.CompletedOn = now;
+                    // Same input view (and Record ID in Activity) as a run that passed the filter; no output, as in Quickbase.
+                    try
+                    {
+                        discardedStepRun.InputContext = _auditFormatter.FormatStepRun(triggerStep, task.TriggerPayloadJson, null, "Success",
+                            messageGuid?.ToString() ?? string.Empty, run.StartedOn, now).InputContextJson;
+                    }
+                    catch (Exception formatEx)
+                    {
+                        _logger.LogWarning(formatEx, "Could not format the discarded trigger input for run {RunId}; keeping the raw event.", run.Id);
+                    }
+                    discardedStepRun.OutputContext = null;
+                    discardedStepRun.LogMessage = FilterDiscardedNote;
+                    await _pipelineRepo.UpdateStepRunAsync(discardedStepRun, ct);
+
+                    run.Status = "Success";
+                    run.ErrorMessage = null;
+                    run.LockedBy = null;
+                    run.LockedUntil = null;
+                    run.CompletedOn = now;
+                    await _pipelineRepo.UpdateRunAsync(run, ct);
+                    await _pipelineRepo.UpdateRunAttemptAsync(new PipelineRunAttempt
+                    {
+                        Id = attemptId,
+                        PipelineRunId = run.Id,
+                        AttemptNumber = run.AttemptCount,
+                        Status = "Success"
                     }, ct);
                     suppressScope.Complete();
                 }
@@ -1230,6 +1355,44 @@ public partial class PipelineEngine : IPipelineEngine
                 }
                 throw;
             }
+            catch (Exception stepEx) when (stepEx.Data[BranchOutputKey(step.Id)] is string branchOutput)
+            {
+                // A condition whose branch failed: the condition succeeded; the failing step inside it carries the error.
+                stepEx.Data.Remove(BranchOutputKey(step.Id));
+                stepRun.Status = "Success";
+                stepRun.CompletedOn = DateTime.UtcNow;
+                stepRun.TransactionOutcome = "NotApplicable";
+                snapshots.Add(new RawStepAuditSnapshot
+                {
+                    Step = step,
+                    StepRun = stepRun,
+                    RawInputJson = stepRun.InputContext,
+                    RawOutputJson = branchOutput,
+                    Status = "Success",
+                    StartedOn = stepRun.StartedOn,
+                    CompletedOn = stepRun.CompletedOn.Value
+                });
+                using (var suppressScope = new TransactionScope(TransactionScopeOption.Suppress, TransactionScopeAsyncFlowOption.Enabled))
+                {
+                    await _pipelineRepo.UpdateStepRunAsync(new PipelineStepRun
+                    {
+                        Id = stepRun.Id,
+                        PipelineRunId = stepRun.PipelineRunId,
+                        StepId = stepRun.StepId,
+                        Status = "Success",
+                        StartedOn = stepRun.StartedOn,
+                        CompletedOn = stepRun.CompletedOn,
+                        InputContext = stepRun.InputContext,
+                        OutputContext = SerializeAndSanitizeAuditString(branchOutput),
+                        LogMessage = "Step executed. Status: Success.",
+                        ExecutionPath = stepRun.ExecutionPath,
+                        SequenceNumber = stepRun.SequenceNumber,
+                        TransactionOutcome = stepRun.TransactionOutcome
+                    }, ct);
+                    suppressScope.Complete();
+                }
+                throw;
+            }
             catch (Exception stepEx)
             {
                 _logger.LogError("Pipeline step {StepId} ({Subtype}) failed: {Reason}",
@@ -1289,6 +1452,8 @@ public partial class PipelineEngine : IPipelineEngine
             }
         }
     }
+
+    private static string BranchOutputKey(long stepId) => "PowerFlowConditionBranchOutput:" + stepId;
 
     private static int NextStepSequence(Dictionary<string, object> contextDict)
     {
@@ -1530,7 +1695,9 @@ public partial class PipelineEngine : IPipelineEngine
         if (config.IsPowerBase && string.IsNullOrWhiteSpace(config.ConnectionPublicId ?? config.Connection))
             throw new PipelineNonRetryableException("PowerBase requests require a connected account.");
         // Redirects must never forward connection credentials to another endpoint.
-        using var client = _httpClientFactory.CreateClient("PipelineMakeRequest");
+        // "Disable SSL Certificate Validation" (Webhooks / Quickbase channel): a client that accepts any server certificate.
+        var insecure = string.Equals(config.DisableSsl, "Yes", StringComparison.OrdinalIgnoreCase);
+        using var client = _httpClientFactory.CreateClient(insecure ? "PipelineMakeRequestInsecure" : "PipelineMakeRequest");
         client.Timeout = TimeSpan.FromMinutes(5);
         var executor = new MakeRequestExecutor((request, token) => config.IsPowerBase
             ? services.GetRequiredService<IPipelineApiRequestDispatcher>().SendAsync(request, services, token)
@@ -1551,7 +1718,13 @@ public partial class PipelineEngine : IPipelineEngine
             request_headers = result.RequestHeaders,
             url_params = result.RequestUrlParams ?? new Dictionary<string, object?>(),
             body_params = result.RequestBodyParams ?? new Dictionary<string, object?>(),
-            body = new { text = result.OutputJson }
+            body = new { text = result.OutputJson },
+            // Quickbase's own output names: URL, Status, Content (the response text), Headers, Elapsed, JSON.
+            url = result.RequestUrl,
+            status = result.StatusCode,
+            content = result.Body,
+            elapsed = result.Elapsed,
+            json = result.Json == null ? (object?)null : JsonSerializer.Deserialize<JsonElement>(result.Json)
         };
         await RecordResponseFieldNamesAsync(step, result.OutputJson, ct);
         return result.OutputJson;
@@ -1944,11 +2117,15 @@ public partial class PipelineEngine : IPipelineEngine
                 {
                     filterTree = outerGroup.Nodes.Count == 1 ? outerGroup.Nodes[0].Group : outerGroup;
                 }
+                if (PipelineQuickbaseTextOrder.FirstOrderedTextCondition(fields, filterTree) is { } textInOrder)
+                    throw new PipelineNonRetryableException(PipelineQuickbaseTextOrder.SearchStepError(textInOrder));
             }
             else if (config.Filters != null && config.Filters.Any(r => !PipelineFilterEvaluator.IsRuleCompletelyBlank(r)))
             {
                 var mockGroup = new TriggerFilterGroup { LogicalOp = "AND", Rules = config.Filters };
                 filterTree = MapTriggerFilterGroupToDbFilterGroup(mockGroup, fields, payloadJson, executionPath, allSteps);
+                if (PipelineQuickbaseTextOrder.FirstOrderedTextCondition(fields, filterTree) is { } textInOrder)
+                    throw new PipelineNonRetryableException(PipelineQuickbaseTextOrder.SearchStepError(textInOrder));
             }
             else if (!string.IsNullOrWhiteSpace(config.FilterField))
             {
@@ -2010,6 +2187,8 @@ public partial class PipelineEngine : IPipelineEngine
             inMemoryFilterFids.UnionWith(labelReferenceFids);
             // A user-detail rule naming more users than one SQL query can carry.
             if (userDetailFilters != null) inMemoryFilterFids.UnionWith(userDetailFilters.InMemoryFids);
+            // Text in order ("greater than 5" on a Text field): SQL Server's collation does not order text as Quickbase does.
+            inMemoryFilterFids.UnionWith(PipelineQuickbaseTextOrder.OrderedTextFids(fields, filterTree));
             var canStreamFilter = inMemoryFilterFids.Count == 0 ||
                 !FormulaFilterSorter.TreeContainsFormulaField(filterTree, inMemoryFilterFids);
 
@@ -2027,7 +2206,7 @@ public partial class PipelineEngine : IPipelineEngine
                 recordSearchService is IKeysetPipelineRecordSearchService keysetSearch && messageGuid != Guid.Empty)
             {
                 const int sqlIdChunkSizeForSlim = 2000;
-                var worksetId = CreateDeterministicWorksetId(messageGuid, step.RefId);
+                var worksetId = CreateDeterministicWorksetId(messageGuid, step.RefId, executionPath);
                 var snapshotMaxRecordId = await keysetSearch.GetMaxRecordIdAsync(table, ct);
                 var workset = await _pipelineRepo.GetOrCreateSearchWorksetAsync(
                     worksetId, messageGuid, step.RefId, snapshotMaxRecordId, ct);
@@ -2845,9 +3024,20 @@ public partial class PipelineEngine : IPipelineEngine
             }
 
             var branch = isMatched ? "children" : "elsechildren";
-            await ExecuteSiblingStepsAsync(runId, allSteps, step.Id, branch, contextDict, stepsDict, snapshots, $"{executionPath}/{branch}", ct);
+            var conditionOutput = JsonSerializer.Serialize(new { Matched = isMatched, EvaluatedBranch = branch });
+            try
+            {
+                await ExecuteSiblingStepsAsync(runId, allSteps, step.Id, branch, contextDict, stepsDict, snapshots, $"{executionPath}/{branch}", ct);
+            }
+            catch (Exception branchEx)
+            {
+                // The condition itself was evaluated: a step inside the branch failed and has its own Failed entry.
+                // The history shows the condition as it ran (matched / branch), as Quickbase does, not as failed.
+                branchEx.Data[BranchOutputKey(step.Id)] = conditionOutput;
+                throw;
+            }
 
-            return JsonSerializer.Serialize(new { Matched = isMatched, EvaluatedBranch = branch });
+            return conditionOutput;
         }
         else if (subtype == "handle-errors")
         {
@@ -2959,10 +3149,14 @@ public partial class PipelineEngine : IPipelineEngine
                     totalCount = Convert.ToInt32(countVal);
                 }
 
+                // The loop that checks the records off, or one that reads them all again (see IsPrimaryBulkEventLoop).
+                var replayBulk = !IsPrimaryBulkEventLoop(step, allSteps);
+                var bulkAfterOrdinal = 0;
                 stepRun.InputContext = SerializeAndSanitizeAudit(new {
                     LoopOverStepId = config.LoopOverStepId,
                     IsBulkEvent = true,
-                    TotalCount = totalCount
+                    TotalCount = totalCount,
+                    ReadsAllRecords = replayBulk
                 });
 
                 _logger.LogInformation("Loop step {StepId} starting bulk event iteration. MessageId: {MessageId}, Total: {TotalCount}.", step.Id, messageGuid, totalCount);
@@ -2973,8 +3167,11 @@ public partial class PipelineEngine : IPipelineEngine
 
                 while (true)
                 {
-                    var pageRecords = await _pipelineRepo.GetPendingBulkEventRecordsPageAsync(messageGuid, 1, pageSize, ct);
+                    var pageRecords = replayBulk
+                        ? await _pipelineRepo.GetBulkEventRecordsAfterOrdinalAsync(messageGuid, bulkAfterOrdinal, pageSize, ct)
+                        : await _pipelineRepo.GetPendingBulkEventRecordsPageAsync(messageGuid, 1, pageSize, ct);
                     if (pageRecords.Count == 0) break;
+                    if (replayBulk) bulkAfterOrdinal = pageRecords[^1].Ordinal;
 
                     foreach (var r in pageRecords)
                     {
@@ -2998,7 +3195,7 @@ public partial class PipelineEngine : IPipelineEngine
                         catch (Exception ex)
                         {
                             var carryOn = !IsControlFlowOrInfrastructureException(ex);
-                            try
+                            if (!replayBulk) try
                             {
                                 // A record whose own actions failed is marked failed-and-skipped (3) so it is not retried and the
                                 // records after it are still processed; an interruption (stop / pause / cancellation / deadlock)
@@ -3018,7 +3215,7 @@ public partial class PipelineEngine : IPipelineEngine
                         if (interrupted) continue;
 
                         // Mark item Processed = 1 (Success) in database using source tenant repository / fresh connection
-                        await _pipelineRepo.MarkBulkEventRecordsProcessedAsync(new List<long> { r.Id }, 1, transaction: null, ct);
+                        if (!replayBulk) await _pipelineRepo.MarkBulkEventRecordsProcessedAsync(new List<long> { r.Id }, 1, transaction: null, ct);
                         processedCount++;
                     }
                 }
@@ -4438,9 +4635,19 @@ public partial class PipelineEngine : IPipelineEngine
         return sessions;
     }
 
-    private static Guid CreateDeterministicWorksetId(Guid messageId, string stepRefId)
+    /// <summary>The id of the workset a chunked Search Records step stages its matches in. It is stable for one place in the run,
+    /// so a retried attempt finds the same workset again and resumes it.
+    /// A search inside a loop runs once per iteration, each time at its own execution path
+    /// (root/ref_1/search_workset_2/ref_b), and every iteration needs its own workset: one workset per step ref made the
+    /// second iteration reopen the first one's finished workset, whose rows were all processed, so a nested loop over the
+    /// search ran for the first outer item only. A search at the top of the flow keeps the id it always had, so a run resumed
+    /// across a deploy still finds its workset.</summary>
+    internal static Guid CreateDeterministicWorksetId(Guid messageId, string stepRefId, string executionPath)
     {
-        var bytes = SHA256.HashData(Encoding.UTF8.GetBytes($"{messageId:N}:{stepRefId}"));
+        var identity = string.IsNullOrEmpty(executionPath) || string.Equals(executionPath, $"root/{stepRefId}", StringComparison.Ordinal)
+            ? $"{messageId:N}:{stepRefId}"
+            : $"{messageId:N}:{stepRefId}:{executionPath}";
+        var bytes = SHA256.HashData(Encoding.UTF8.GetBytes(identity));
         return new Guid(bytes.AsSpan(0, 16));
     }
 
@@ -4659,8 +4866,9 @@ public partial class PipelineEngine : IPipelineEngine
         var activeRules = group.Rules.Where(r => !IsRuleNodeCompletelyBlank(r)).ToList();
         if (!activeRules.Any()) return false;
 
-        bool isAnd = group.LogicalOp?.Equals("AND", StringComparison.OrdinalIgnoreCase) == true;
-
+        // The editor shows the rules inside one box joined by "and" (the boxes themselves are "or"), as Search Records does.
+        // The editor saves a new box — and every box inside "Add group" — with logicalOp "OR" or none, so reading it here
+        // turned "A and B" into "A or B". The rules of a box are always AND-ed; an unknown value is still refused above.
         foreach (var rule in activeRules)
         {
             bool ruleResult = false;
@@ -4729,11 +4937,10 @@ public partial class PipelineEngine : IPipelineEngine
                 ruleResult = false; // Malformed / unknown rule type fails closed
             }
 
-            if (isAnd && !ruleResult) return false;
-            if (!isAnd && ruleResult) return true;
+            if (!ruleResult) return false;
         }
 
-        return isAnd;
+        return true;
     }
 
     /// <summary>One Condition rule. "is the current user" is the user the step runs as; "wildcard match" on a User / User List value
@@ -6380,6 +6587,7 @@ public partial class PipelineEngine : IPipelineEngine
         if (ex == null) return false;
 
         if (ex is PipelineRequestRejectedException) return true;
+        if (ex is PowerBase.Domain.Exceptions.PipelineRemoteServiceException) return true;
 
         if (IsControlFlowOrInfrastructureException(ex))
         {
@@ -7447,6 +7655,8 @@ public partial class PipelineEngine : IPipelineEngine
         return obj;
     }
 
+    private static readonly HashSet<string> NotSensitiveKeys = new(StringComparer.OrdinalIgnoreCase) { "LeftToken", "RightToken", "TokenUrl", "token_url" };
+
     private static bool IsSensitiveKey(string key)
     {
         var sensitiveKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
@@ -7455,6 +7665,8 @@ public partial class PipelineEngine : IPipelineEngine
             "password", "passwd", "token", "access_token", "refresh_token", 
             "api-key", "api_key", "x-api-key", "client-secret", "client_secret", "secret"
         };
+        // Names that only contain "token": a Condition's rule tokens ({{steps.a.field}}) and a Token URL are shown in the history.
+        if (NotSensitiveKeys.Contains(key)) return false;
         return sensitiveKeys.Any(sk => key.Contains(sk, StringComparison.OrdinalIgnoreCase));
     }
 
@@ -7709,4 +7921,5 @@ public class PipelineBulkUpsertException : InvalidOperationException
         FieldName = fieldName;
         IsRetryable = isRetryable;
     }
+
 }

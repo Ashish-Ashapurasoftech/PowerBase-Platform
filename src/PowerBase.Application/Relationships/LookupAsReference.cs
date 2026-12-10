@@ -46,6 +46,29 @@ public static class LookupAsReference
         return null;
     }
 
+    private static string DisplayName(AppField field) => string.IsNullOrWhiteSpace(field.Label) ? field.Name : field.Label;
+
+    /// <summary>Why <paramref name="field"/> (one of <paramref name="tableFields"/>) can't change type at all, whatever the new type, because of Lookups used as reference fields,
+    /// or null: it is such a Lookup, it is the hidden Reference worked out from one, or it is the upstream Reference a Lookup used as a
+    /// reference pulls through (deleting the other relationship releases it).</summary>
+    public static string? FindReferenceLock(IReadOnlyList<AppField> tableFields, AppField field)
+    {
+        var name = DisplayName(field);
+        if (field.TypeCode == "Lookup" && FormulaTypeMap.ParseLookupSettings(field.Settings)?.UsedAsReferenceFid is not null)
+            return $"'{name}' is the reference field of a relationship. Delete that relationship before changing its type.";
+        if (field.TypeCode == "Reference" && FormulaTypeMap.ParseReferenceSettings(field.Settings)?.SourceLookupFid is not null)
+            return $"'{name}' is worked out from a lookup field used as a reference; its type can't be changed.";
+        if (field.Fid is not int fid) return null;
+
+        // The upstream reference can be a Reference or, once its relationship was unlinked, a field of another type.
+        var usedByALookupAsReference = tableFields.Any(f =>
+            f.TypeCode == "Lookup" && !f.IsDeleted && FormulaTypeMap.ParseLookupSettings(f.Settings) is { } ls
+            && ls.ReferenceFid == fid && ls.UsedAsReferenceFid is not null);
+        return usedByALookupAsReference
+            ? $"'{name}' is used by a lookup field that is the reference of another relationship. Delete that relationship before changing its type."
+            : null;
+    }
+
     /// <summary>Why <paramref name="field"/> can't become <paramref name="newTypeCode"/>, or null when it can, as far as Lookups used as
     /// reference fields go: the field is such a Lookup (or its hidden Reference), or a Lookup used as a reference shows it and the new
     /// type no longer suits that relationship's parent key (or has no stored value the Lookup could match).</summary>
@@ -53,12 +76,9 @@ public static class LookupAsReference
         AppTable table, AppField field, string newTypeCode,
         IRelationshipRepository relRepo, IAppTableRepository tableRepo, IAppFieldRepository fieldRepo, CancellationToken ct)
     {
-        var name = string.IsNullOrWhiteSpace(field.Label) ? field.Name : field.Label;
         if (string.Equals(field.TypeCode, newTypeCode, StringComparison.OrdinalIgnoreCase)) return null;
-        if (field.TypeCode == "Lookup" && FormulaTypeMap.ParseLookupSettings(field.Settings)?.UsedAsReferenceFid is not null)
-            return $"'{name}' is the reference field of a relationship. Delete that relationship before changing its type.";
-        if (field.TypeCode == "Reference" && FormulaTypeMap.ParseReferenceSettings(field.Settings)?.SourceLookupFid is not null)
-            return $"'{name}' is worked out from a lookup field used as a reference; its type can't be changed.";
+        if (FindReferenceLock(await fieldRepo.ListByTableAsync(table.Id, ct), field) is { } locked) return locked;
+        var name = DisplayName(field);
         if (field.Fid is not int fid) return null;
 
         foreach (var childTableId in (await relRepo.ListByParentTableAsync(table.Id, ct)).Where(r => !r.IsDeleted).Select(r => r.ChildTableId).Distinct())

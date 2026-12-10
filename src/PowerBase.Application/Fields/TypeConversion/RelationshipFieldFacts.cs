@@ -17,6 +17,12 @@ public static class RelationshipFieldFacts
         FieldConversionConstraints baseline, AppTable table, AppField field, IReadOnlyList<AppField> tableFields,
         IRelationshipRepository rels, IAppTableRepository tables, IAppFieldRepository fields, CancellationToken ct)
     {
+        // A Lookup / Summary / Report Link / Reference reads as its own role; any other type (Text, a formula, Multi-select, ...)
+        // may be a reference field that was unlinked.
+        if (field.TypeCode is not ("Lookup" or "Summary" or "Reference") && !baseline.IsSystemField
+            && await UnlinkedReferenceAsync(baseline, table, field, tableFields, rels, tables, fields, ct) is { } unlinked)
+            return unlinked;
+
         switch (field.TypeCode)
         {
             case "Lookup":
@@ -88,11 +94,26 @@ public static class RelationshipFieldFacts
                         RoleBlockedReason = "This reference's relationship is missing; it can't change type.",
                     };
                 var keyType = await ReferenceKeyTypeAsync(rel, tables, fields, ct);
-                return baseline with { Role = RelationshipRole.Reference, ReferenceKeyTypeCode = keyType };
+                // The hidden Reference of a Lookup used as a reference, or the upstream Reference such a Lookup pulls through.
+                var locked = LookupAsReference.FindReferenceLock(tableFields, field);
+                return baseline with { Role = RelationshipRole.Reference, ReferenceKeyTypeCode = keyType, RoleBlockedReason = locked };
             }
             default:
                 return baseline;
         }
+    }
+
+    /// <summary>A field of another type that is still a relationship's reference field (its reference was changed to a type
+    /// that doesn't link): the unlinked reference, with the parent's key type it would have to fit to link again. Null otherwise.</summary>
+    private static async Task<FieldConversionConstraints?> UnlinkedReferenceAsync(
+        FieldConversionConstraints baseline, AppTable table, AppField field, IReadOnlyList<AppField> tableFields,
+        IRelationshipRepository rels, IAppTableRepository tables, IAppFieldRepository fields, CancellationToken ct)
+    {
+        var rel = (await rels.ListByChildTableAsync(table.Id, ct)).FirstOrDefault(r => !r.IsDeleted && r.ReferenceFieldId == field.Id);
+        if (rel is null) return null;
+        var keyType = await ReferenceKeyTypeAsync(rel, tables, fields, ct);
+        var locked = LookupAsReference.FindReferenceLock(tableFields, field);
+        return baseline with { Role = RelationshipRole.UnlinkedReference, ReferenceKeyTypeCode = keyType, RoleBlockedReason = locked };
     }
 
     private static string Normalize(string typeCode) => typeCode == "RecordId" ? "Number" : typeCode;

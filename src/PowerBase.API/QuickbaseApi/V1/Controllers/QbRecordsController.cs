@@ -49,7 +49,10 @@ public sealed class QbRecordsController : ControllerBase
     public async Task<IActionResult> Upsert([FromBody] QbUpsertRequest? request, CancellationToken ct)
     {
         request = Body(request, () => new QbUpsertRequest());
-        var outcome = await _records.UpsertAsync(request, ct);
+        // Quickbase never runs form rules on an API call (live realm 2026-12-08).
+        V1.Services.QbRecordService.UpsertOutcome outcome;
+        using (Application.Records.FormRuleBypass.Begin())
+            outcome = await _records.UpsertAsync(request, ct);
         return StatusCode(outcome.HasLineErrors ? StatusCodes.Status207MultiStatus : StatusCodes.Status200OK, outcome.Response);
     }
 

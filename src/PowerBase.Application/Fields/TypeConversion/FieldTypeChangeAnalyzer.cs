@@ -62,7 +62,9 @@ public sealed class FieldTypeChangeAnalyzer
         var isUniqueLocked = field.IsUnique && RelationshipKeyRules.IsUniqueLocked(table, field, relationships);
         var baseline = new FieldConversionConstraints(field.IsSystem, isKey, isUniqueLocked);
         var tableFields = await _fieldRepo.ListByTableAsync(table.Id, ct);
-        return await RelationshipFieldFacts.ApplyAsync(baseline, table, field, tableFields, _relRepo, _tableRepo, _fieldRepo, ct);
+        var facts = await RelationshipFieldFacts.ApplyAsync(baseline, table, field, tableFields, _relRepo, _tableRepo, _fieldRepo, ct);
+        // Change Type → Lookup: whether the field's table has a same-type parent field to look up (regular fields only).
+        return await LookupTargetSources.ApplyAsync(facts, table, field, _relRepo, _tableRepo, _fieldRepo, ct);
     }
 
     /// <summary>Why a unique key can't take the change: its converted values would repeat. Null when they don't.</summary>
@@ -88,7 +90,7 @@ public sealed class FieldTypeChangeAnalyzer
         // so the preview shows why and nothing starts.
         // A Lookup / Summary / Report Link has no column (like a formula), so only the new type can store ciphertext: it is
         // checked as a column-less field, not by its own type code (which isn't on the encryption-exempt list).
-        if (check.IsAllowed && check.Kind is not (ConversionKind.FormulaToFormula or ConversionKind.ComputedToFormula or ConversionKind.ToReportLink) && _columns is not null
+        if (check.IsAllowed && check.Kind is not (ConversionKind.FormulaToFormula or ConversionKind.ComputedToFormula or ConversionKind.ToReportLink or ConversionKind.ToLookup) && _columns is not null
             && await _columns.GetEncryptionBlockerAsync(table, AsEncryptionProbe(field, constraints), targetTypeCode, ct) is { } encryptionBlocker)
             impact.Blockers.Add(encryptionBlocker);
 
@@ -110,8 +112,10 @@ public sealed class FieldTypeChangeAnalyzer
         // Formulas on the field's own table (and the field itself when it stays a formula).
         CollectBrokenFormulas(table, tableFields, Replace(tableFields, asNew), impact, selfId: field.Id);
 
-        // Lookups (and lookup chains) carrying the field into child tables, then the formulas reading them.
-        await CollectLookupUpdatesAsync(table, field.Fid, targetTypeCode, impact, depth: 1, ct);
+        // Lookups (and lookup chains) carrying the field into child tables, then the formulas reading them. They store the chain's root
+        // type: for a field becoming a lookup, the type of the parent field it will show (its new SourceTypeCode).
+        var newLookup = check.Kind == ConversionKind.ToLookup ? FormulaTypeMap.ParseLookupSettings(newSettings) : null;
+        await CollectLookupUpdatesAsync(table, field.Fid, newLookup?.SourceTypeCode ?? targetTypeCode, impact, depth: 1, ct);
         foreach (var group in impact.LookupUpdates.GroupBy(u => u.Field.AppTableId))
         {
             var childTable = await _tableRepo.GetByIdAsync(group.Key, ct);
@@ -123,7 +127,8 @@ public sealed class FieldTypeChangeAnalyzer
         await CollectSummaryUpdatesAsync(table, field, targetTypeCode, impact, ct);
 
         // A Report Link has no column or value type, so nothing can read it: lookups and summaries over the field would break.
-        if (check.IsAllowed && check.Kind == ConversionKind.ToReportLink)
+        // (Also a linked Reference unlinking into one: its value was readable by lookups and summaries just the same.)
+        if (check.IsAllowed && (check.Kind == ConversionKind.ToReportLink || targetTypeCode == FieldTypeConversionMatrix.ReportLinkTypeCode))
         {
             if (impact.LookupUpdates.Count > 0)
                 impact.Blockers.Add($"{impact.LookupUpdates.Count} lookup(s) read this field: change or remove them before it becomes a Report Link.");
@@ -132,10 +137,62 @@ public sealed class FieldTypeChangeAnalyzer
                 impact.Blockers.Add($"{impact.SummaryUpdates.Count} summary field(s) summarise this field: change or remove them before it becomes a Report Link.");
         }
 
+        if (check.Kind == ConversionKind.ToLookup)
+            await AddToLookupBlockersAsync(table, field, asNew, impact, ct);
+
         if (field.Fid is int fid)
             impact.Usage = await _fieldRepo.GetFieldUsageAsync(table.Id, field.Id, fid, table.AppId, ct);
 
         return impact;
+    }
+
+    /// <summary>Change Type → Lookup (spec 2026-12-09 §5.5): a Report Link matching on the field, or lookups reading it that would make
+    /// a lookup chain longer than <see cref="LookupChain.MaxLength"/>, block the change.</summary>
+    private async Task AddToLookupBlockersAsync(AppTable table, AppField field, AppField asLookup, FieldTypeChangeImpact impact, CancellationToken ct)
+    {
+        if (field.Fid is not int fid) return;
+
+        var reportLinks = 0;
+        foreach (var t in await _tableRepo.ListByAppAsync(table.AppId, ct))
+            foreach (var f in await _fieldRepo.ListByTableAsync(t.Id, ct))
+            {
+                if (f.IsDeleted || f.TypeCode != FieldTypeConversionMatrix.ReportLinkTypeCode || f.Id == field.Id) continue;
+                var s = FormulaTypeMap.ParseReportLinkSettings(f.Settings);
+                if (s is null) continue;
+                var matchesOwn = f.AppTableId == table.Id && s.SourceFid == fid;
+                var matchesTarget = s.TargetFid == fid
+                                    && Guid.TryParse(s.TargetTablePublicId, out var targetTable) && targetTable == table.PublicId;
+                if (matchesOwn || matchesTarget) reportLinks++;
+            }
+        if (reportLinks > 0)
+            impact.Blockers.Add($"{reportLinks} report link(s) match on this field: change them before it becomes a lookup.");
+
+        var below = await DeepestLookupBelowAsync(table, fid, depth: 1, ct);
+        if (below == 0) return;
+        var (_, ownLength) = await LookupChain.ResolveAsync(asLookup, _fieldRepo, ct);
+        if (ownLength + below > LookupChain.MaxLength)
+            impact.Blockers.Add($"Lookups read this field {below} level(s) down; as a lookup it would make a lookup chain longer than "
+                                + $"{LookupChain.MaxLength}. Remove those lookups first.");
+    }
+
+    /// <summary>How many levels of lookups read <paramref name="sourceFid"/> on <paramref name="sourceTable"/> (0 when none), as
+    /// <see cref="CollectLookupUpdatesAsync"/> walks them.</summary>
+    private async Task<int> DeepestLookupBelowAsync(AppTable sourceTable, int sourceFid, int depth, CancellationToken ct)
+    {
+        if (depth > LookupChain.MaxLength + 1) return 0;
+        var deepest = 0;
+        foreach (var rel in await _relRepo.ListByParentTableAsync(sourceTable.Id, ct))
+        {
+            var childTable = await _tableRepo.GetByIdAsync(rel.ChildTableId, ct);
+            foreach (var lookup in await _fieldRepo.ListByTableAsync(rel.ChildTableId, ct))
+            {
+                if (!SummaryLookupSources.IsLookup(lookup) || lookup.Fid is not int lookupFid) continue;
+                var ls = FormulaTypeMap.ParseLookupSettings(lookup.Settings);
+                if (ls is null || ls.SourceTableId != sourceTable.Id || ls.SourceFid != sourceFid) continue;
+                deepest = Math.Max(deepest, 1 + await DeepestLookupBelowAsync(childTable, lookupFid, depth + 1, ct));
+            }
+        }
+        return deepest;
     }
 
     private void CollectBrokenFormulas(

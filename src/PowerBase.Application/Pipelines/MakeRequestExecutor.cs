@@ -15,6 +15,11 @@ public sealed class MakeRequestExecutor
     public const int MaxBytes = 10 * 1024 * 1024;
     private readonly Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> _send;
     public MakeRequestExecutor(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> send) => _send = send;
+
+    /// <summary>Quickbase HTTP channel, Errors = automatic: a 5xx or 429 response is retried up to 10 times with a back-off
+    /// ("Got a transient error from remote system. Retrying operation (n/10) with a back-off."), then the step fails.</summary>
+    public const int TransientRetries = 10;
+    public Func<int, TimeSpan> RetryDelay { get; set; } = attempt => TimeSpan.FromSeconds(Math.Min(30, Math.Pow(2, attempt)));
     private static InvalidOperationException Invalid(string message) => new(message);
     private static readonly HashSet<string> ForbiddenHeaders = new(StringComparer.OrdinalIgnoreCase) { "Transfer-Encoding", "Content-Encoding", "Content-Length", "Host" };
 
@@ -40,6 +45,14 @@ public sealed class MakeRequestExecutor
             if (Uri.TryCreate(value, UriKind.Absolute, out var absolute) && absolute.Scheme is "http" or "https")
                 return PowerBase.Application.Import.Qbl.QuickbaseApiUrlMap.IsQuickbaseApi(absolute) ? QuickbaseToCompatible(absolute) : absolute;
             return new Uri(new Uri("https://powerbase.internal/"), value.TrimStart('/'));
+        }
+        if (config.IsWebhooks)
+        {
+            // Quickbase's Webhooks channel: one full URL, sent as written (no account, no base URL).
+            var value = resolve(config.Url).Trim();
+            if (!Uri.TryCreate(value, UriKind.Absolute, out var webhookUri) || webhookUri.Scheme is not ("http" or "https") || !string.IsNullOrEmpty(webhookUri.UserInfo))
+                throw Invalid("URL must be an HTTP or HTTPS URL without embedded credentials.");
+            return webhookUri;
         }
         var baseValue = resolve(string.IsNullOrWhiteSpace(config.BaseUrl) ? config.Url : config.BaseUrl);
         if (!Uri.TryCreate(baseValue, UriKind.Absolute, out var baseUri) || baseUri.Scheme is not ("http" or "https") || !string.IsNullOrEmpty(baseUri.UserInfo))
@@ -89,14 +102,36 @@ public sealed class MakeRequestExecutor
         if (string.IsNullOrWhiteSpace(method)) method = "GET";
         if (!new[] { "GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS" }.Contains(method)) throw Invalid("Unsupported HTTP method.");
         using var request = new HttpRequestMessage(new HttpMethod(method), BuildUrl(config, resolve));
-        if (new[] { "POST", "PUT", "PATCH", "DELETE" }.Contains(method))
+        var contentType = string.IsNullOrWhiteSpace(config.ContentType) ? "" : resolve(config.ContentType).Trim();
+        if (contentType.Contains('\r') || contentType.Contains('\n')) throw Invalid("Invalid content type.");
+        if (config.IsWebhooks)
         {
-            var encoding = Encoding.GetEncoding(string.IsNullOrWhiteSpace(config.Encoding) ? "utf-8" : config.Encoding);
+            // Quickbase's Webhooks channel sends the body as written (any method) and the Content type exactly as given — no
+            // charset added; without one, no Content-Type header at all.
+            var text = resolve(config.Body);
+            if (method != "HEAD" && (text.Length > 0 || contentType.Length > 0))
+            {
+                var bytes = Encoding.UTF8.GetBytes(text);
+                if (bytes.Length > MaxBytes) throw Invalid("Request content exceeds 10 MB.");
+                request.Content = new ByteArrayContent(bytes);
+                if (contentType.Length > 0) request.Content.Headers.TryAddWithoutValidation("Content-Type", contentType);
+            }
+        }
+        else if (new[] { "POST", "PUT", "PATCH", "DELETE" }.Contains(method))
+        {
+            var encoding = ResolveEncoding(config.Encoding);
             var bytes = encoding.GetBytes(resolve(config.Body));
             if (bytes.Length > MaxBytes) throw Invalid("Request content exceeds 10 MB.");
             request.Content = new ByteArrayContent(bytes);
-            request.Content.Headers.ContentType = MediaTypeHeaderValue.Parse(string.IsNullOrWhiteSpace(config.ContentType) ? "application/json" : resolve(config.ContentType));
-            request.Content.Headers.ContentType.CharSet = encoding.WebName;
+            if (config.IsPowerBase)
+            {
+                // PowerBase's own API reads JSON unless the step says otherwise.
+                request.Content.Headers.ContentType = MediaTypeHeaderValue.Parse(contentType.Length == 0 ? "application/json" : contentType);
+                request.Content.Headers.ContentType.CharSet = encoding.WebName;
+            }
+            // Quickbase's HTTP channel has no Content type: the body goes without a Content-Type header unless the
+            // connection or the step headers name one (an older imported step may still carry one: it is sent as written).
+            else if (contentType.Length > 0) request.Content.Headers.TryAddWithoutValidation("Content-Type", contentType);
         }
         var connectionNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         void AddHeader(string name, string value)
@@ -107,7 +142,7 @@ public sealed class MakeRequestExecutor
             if (!request.Headers.TryAddWithoutValidation(name, value))
             {
                 request.Content ??= new ByteArrayContent(Array.Empty<byte>());
-                if (name.Equals("Content-Type", StringComparison.OrdinalIgnoreCase)) request.Content.Headers.ContentType = MediaTypeHeaderValue.Parse(value);
+                if (name.Equals("Content-Type", StringComparison.OrdinalIgnoreCase)) { request.Content.Headers.Remove("Content-Type"); request.Content.Headers.TryAddWithoutValidation("Content-Type", value); }
                 else if (!request.Content.Headers.TryAddWithoutValidation(name, value)) throw Invalid("Invalid HTTP header: " + name);
             }
         }
@@ -117,7 +152,7 @@ public sealed class MakeRequestExecutor
             if (string.IsNullOrWhiteSpace(name)) continue;
             AddHeader(name, resolve(header.Value)); connectionNames.Add(name);
         }
-        foreach (var header in config.IsPowerBase ? config.HeadersList : config.StepHeaders.Count > 0 ? config.StepHeaders : config.HeadersList)
+        foreach (var header in config.IsPowerBase || config.IsWebhooks ? config.HeadersList : config.StepHeaders.Count > 0 ? config.StepHeaders : config.HeadersList)
         {
             var names = resolve(header.HeaderName).Replace("\r\n", "\n").Split('\n');
             var values = resolve(header.Value).Replace("\r\n", "\n").Split('\n');
@@ -128,7 +163,8 @@ public sealed class MakeRequestExecutor
                 AddHeader(names[i], values[i]);
             }
         }
-        if (!config.IsPowerBase) await AuthenticateAsync(config, request, resolve, ct);
+        if (config.IsWebhooks) await AuthenticateWebhookAsync(config, request, resolve, ct);
+        else if (!config.IsPowerBase) await AuthenticateAsync(config, request, resolve, ct);
         object? BodyValue(string value)
         {
             try { return JsonSerializer.Deserialize<JsonElement>(value); }
@@ -157,7 +193,31 @@ public sealed class MakeRequestExecutor
         audit?.Invoke(auditData);
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
         timeout.CancelAfter(TimeSpan.FromMinutes(5));
-        using var response = await _send(request, timeout.Token);
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+        var retryTransient = config.RequestMode == "http" && (config.ErrorsOption ?? "automatic") == "automatic";
+        var retries = 0;
+        var pending = retryTransient ? await CloneAsync(request, ct) : null;
+        var response = await _send(request, timeout.Token);
+        while (retryTransient && retries < TransientRetries && ((int)response.StatusCode >= 500 || (int)response.StatusCode == 429))
+        {
+            retries++;
+            response.Dispose();
+            await Task.Delay(RetryDelay(retries), ct);
+            var next = await CloneAsync(pending!, ct);
+            response = await _send(pending!, timeout.Token);
+            pending = next;
+        }
+        // HTTP Digest (Webhooks channel): the server's 401 challenge is answered once, with the same request.
+        if (config.IsWebhooks && config.Authentication == "http-digest" && response.StatusCode == HttpStatusCode.Unauthorized
+            && response.Headers.WwwAuthenticate.FirstOrDefault(h => h.Scheme.Equals("Digest", StringComparison.OrdinalIgnoreCase)) is { } challenge)
+        {
+            var retry = await CloneAsync(request, ct);
+            retry.Headers.Authorization = new("Digest", DigestAuthorization(challenge.Parameter ?? "", method, retry.RequestUri!, resolve(config.Username), resolve(config.Password)));
+            response.Dispose();
+            response = await _send(retry, timeout.Token);
+        }
+        using var responseScope = response;
+        watch.Stop();
         auditData["HTTPStatus"] = (int)response.StatusCode;
         auditData["StatusMessage"] = response.ReasonPhrase ?? "";
         auditData["ResponseHeaders"] = AuditHeaders(response.Headers.Concat(response.Content.Headers));
@@ -174,39 +234,219 @@ public sealed class MakeRequestExecutor
             output.Write(buffer, 0, read);
         }
         var charset = response.Content.Headers.ContentType?.CharSet?.Trim('"');
-        var body = (string.IsNullOrWhiteSpace(charset) ? Encoding.UTF8 : Encoding.GetEncoding(charset)).GetString(output.ToArray());
+        Encoding responseEncoding;
+        try { responseEncoding = string.IsNullOrWhiteSpace(charset) ? Encoding.UTF8 : Encoding.GetEncoding(charset); }
+        catch (ArgumentException) { responseEncoding = Encoding.UTF8; }
+        var body = responseEncoding.GetString(output.ToArray());
         auditData["ResponseBody"] = BodyValue(body);
         auditData["ResponseSize"] = output.Length;
         auditData["ResponseBodyAvailable"] = true;
         audit?.Invoke(auditData);
         var status = (int)response.StatusCode;
-        var exempt = config.ErrorsOption == "none" || config.ErrorsOption == "custom" && (config.ExemptErrorStatuses ?? "").Split(',').Any(x => x.Trim() == status.ToString());
+        // Quickbase's Webhooks channel never fails on the response status (verified: 404 and 500 complete the step with
+        // _metadata.status); the Quickbase channel fails on an error status, the HTTP channel follows its Errors option.
+        var exempt = config.IsWebhooks || config.ErrorsOption == "none" || config.ErrorsOption == "custom" && (config.ExemptErrorStatuses ?? "").Split(',').Any(x => x.Trim() == status.ToString());
         if (status >= 400 && !exempt)
         {
-            if (status < 500 && status != 429) throw new PipelineRequestRejectedException(status);
-            throw new HttpRequestException($"HTTP request failed with status {status}.", null, response.StatusCode);
+            // Quickbase's own wording: Quickbase channel "Quickbase reported an error: <message>; <description>" from the API's
+            // error body; HTTP channel "Remote service reported an error: HTTP status code 404 for URL <url>", and after the
+            // transient retries "Remote service still reports an error after several retries: ...".
+            var reported = config.IsPowerBase ? ReportedError(body) : null;
+            var target = request.RequestUri?.ToString() ?? "";
+            var failure = reported != null ? $"PowerBase reported an error: {reported}"
+                : retries > 0 ? $"Remote service still reports an error after several retries: HTTP status code {status} for URL {target}"
+                : $"Remote service reported an error: HTTP status code {status} for URL {target}";
+            if (status < 500 && status != 429) throw new PipelineRequestRejectedException(status, failure);
+            if (retryTransient) throw new PipelineRemoteServiceException(status, failure);
+            throw new HttpRequestException(failure, null, response.StatusCode);
         }
-        var payloadType = config.ExpectedPayloadType ?? (config.RequestMode == "http" || config.IsPowerBase && response.Content.Headers.ContentType?.MediaType?.Contains("json", StringComparison.OrdinalIgnoreCase) == true ? "JSON" : "TEXT");
+        var responseMedia = response.Content.Headers.ContentType?.MediaType ?? "";
         string result = body;
-        if (!string.IsNullOrEmpty(body) && method != "HEAD" && status != 204)
+        string? json = null;
+        if (config.IsWebhooks || config.IsPowerBase && config.ExpectedPayloadType == null)
+        {
+            // Quickbase's Webhooks and Quickbase channels: the output is the JSON of the response (an XML response, as the
+            // Quickbase XML API returns, becomes the same object Quickbase gives: attributes as "@name", text values as
+            // strings); anything else is its text. No payload validation.
+            json = ResponseJson(body, responseMedia);
+            result = json ?? JsonSerializer.Serialize(body);
+            if (body.Length == 0 || method == "HEAD" || status == 204) result = "null";
+        }
+        else
+        {
+            var payloadType = config.ExpectedPayloadType ?? (config.RequestMode == "http" || config.IsPowerBase && responseMedia.Contains("json", StringComparison.OrdinalIgnoreCase) ? "JSON" : "TEXT");
+            if (!string.IsNullOrEmpty(body) && method != "HEAD" && status != 204)
+            {
+                try
+                {
+                    if (payloadType == "JSON") { using var parsed = JsonDocument.Parse(body); result = parsed.RootElement.GetRawText(); }
+                    else if (payloadType == "YAML") result = JsonSerializer.Serialize(new DeserializerBuilder().Build().Deserialize<object>(body));
+                    else if (payloadType == "XML") System.Xml.Linq.XDocument.Parse(body);
+                }
+                catch (Exception ex) when (ex is JsonException or YamlDotNet.Core.YamlException or System.Xml.XmlException)
+                {
+                    if (config.ValidateResponsePayload != "No") throw new PipelineNonRetryableException("Response does not match the expected payload format.");
+                    result = JsonSerializer.Serialize(body);
+                }
+            }
+            if (payloadType is "TEXT" or "Raw" or "XML") result = JsonSerializer.Serialize(body);
+            if (string.IsNullOrEmpty(result)) result = "null";
+            if (payloadType is "JSON" or "YAML" && result != "null" && !result.StartsWith('"')) json = result;
+        }
+        var reqHeaders = auditData != null && auditData.TryGetValue("Headers", out var hObj) && hObj is Dictionary<string, string> h ? h : new Dictionary<string, string>();
+        return new(result, status, response.ReasonPhrase ?? "", response.Headers.Concat(response.Content.Headers).Where(x => !x.Key.Equals("Set-Cookie", StringComparison.OrdinalIgnoreCase) && !x.Key.Equals("Authorization", StringComparison.OrdinalIgnoreCase)).ToDictionary(x => x.Key, x => string.Join(", ", x.Value), StringComparer.OrdinalIgnoreCase),
+            request.RequestUri?.ToString() ?? "", reqHeaders, urlParams, bodyParams)
+        { Body = body, Elapsed = Math.Round(watch.Elapsed.TotalSeconds, 6), Json = json };
+    }
+
+    /// <summary>"message; description" of an API error body ({message, description} or {error: {message}}); null otherwise.</summary>
+    public static string? ReportedError(string body)
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(body);
+            var root = doc.RootElement;
+            if (root.ValueKind != JsonValueKind.Object) return null;
+            if (root.TryGetProperty("error", out var error) && error.ValueKind == JsonValueKind.Object) root = error;
+            var parts = new[] { "message", "description" }
+                .Select(n => root.TryGetProperty(n, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null)
+                .Where(x => !string.IsNullOrEmpty(x)).ToArray();
+            return parts.Length == 0 ? null : string.Join("; ", parts);
+        }
+        catch (JsonException) { return null; }
+    }
+
+    /// <summary>The JSON a response carries: JSON as is, XML as Quickbase converts it (xmltodict: an element with attributes or
+    /// children is an object, attributes are "@name", repeated elements a list, text "#text" beside attributes, every value a
+    /// string), YAML-free. Null when the body is neither.</summary>
+    public static string? ResponseJson(string body, string? mediaType)
+    {
+        var text = body.TrimStart('\uFEFF', ' ', '\t', '\r', '\n');
+        if (text.Length == 0) return null;
+        if (text[0] is '{' or '[' || (mediaType ?? "").Contains("json", StringComparison.OrdinalIgnoreCase))
+        {
+            try { using var parsed = JsonDocument.Parse(body); return parsed.RootElement.GetRawText(); }
+            catch (JsonException) { }
+        }
+        if (text[0] == '<')
         {
             try
             {
-                if (payloadType == "JSON") { using var parsed = JsonDocument.Parse(body); result = parsed.RootElement.GetRawText(); }
-                else if (payloadType == "YAML") result = JsonSerializer.Serialize(new DeserializerBuilder().Build().Deserialize<object>(body));
-                else if (payloadType == "XML") System.Xml.Linq.XDocument.Parse(body);
+                var document = System.Xml.Linq.XDocument.Parse(body);
+                if (document.Root == null) return null;
+                var root = new JsonObject { [document.Root.Name.LocalName] = XmlNode(document.Root) };
+                return root.ToJsonString();
             }
-            catch (Exception ex) when (ex is JsonException or YamlDotNet.Core.YamlException or System.Xml.XmlException)
-            {
-                if (config.ValidateResponsePayload != "No") throw new PipelineNonRetryableException("Response does not match the expected payload format.");
-                result = JsonSerializer.Serialize(body);
-            }
+            catch (System.Xml.XmlException) { }
         }
-        if (payloadType is "TEXT" or "Raw" or "XML") result = JsonSerializer.Serialize(body);
-        if (string.IsNullOrEmpty(result)) result = "null";
-        var reqHeaders = auditData != null && auditData.TryGetValue("Headers", out var hObj) && hObj is Dictionary<string, string> h ? h : new Dictionary<string, string>();
-        return new(result, status, response.ReasonPhrase ?? "", response.Headers.Concat(response.Content.Headers).Where(x => !x.Key.Equals("Set-Cookie", StringComparison.OrdinalIgnoreCase) && !x.Key.Equals("Authorization", StringComparison.OrdinalIgnoreCase)).ToDictionary(x => x.Key, x => string.Join(", ", x.Value), StringComparer.OrdinalIgnoreCase),
-            request.RequestUri?.ToString() ?? "", reqHeaders, urlParams, bodyParams);
+        return null;
+    }
+
+    private static JsonNode? XmlNode(System.Xml.Linq.XElement element)
+    {
+        var attributes = element.Attributes().Where(a => !a.IsNamespaceDeclaration).ToList();
+        var children = element.Elements().ToList();
+        if (attributes.Count == 0 && children.Count == 0)
+            return element.IsEmpty || element.Value.Length == 0 ? null : JsonValue.Create(element.Value);
+        var node = new JsonObject();
+        foreach (var attribute in attributes) node["@" + attribute.Name.LocalName] = attribute.Value;
+        foreach (var group in children.GroupBy(c => c.Name.LocalName))
+        {
+            var items = group.ToList();
+            if (items.Count == 1) node[group.Key] = XmlNode(items[0]);
+            else node[group.Key] = new JsonArray(items.Select(XmlNode).ToArray());
+        }
+        var ownText = string.Concat(element.Nodes().OfType<System.Xml.Linq.XText>().Select(t => t.Value)).Trim();
+        if (ownText.Length > 0) node["#text"] = ownText;
+        return node;
+    }
+
+    /// <summary>Quickbase's request encodings are Python codec names (utf_8, latin_1, cp1252…).</summary>
+    public static Encoding ResolveEncoding(string? name)
+    {
+        if (string.IsNullOrWhiteSpace(name)) return new UTF8Encoding(false);
+        var key = name.Trim().ToLowerInvariant().Replace('_', '-');
+        key = key switch { "utf8" or "utf-8" or "u8" => "utf-8", "latin-1" or "latin1" or "l1" or "iso8859-1" => "iso-8859-1", "ascii" or "us-ascii" => "us-ascii", _ => key };
+        if (key == "utf-8") return new UTF8Encoding(false);
+        if (Regex.IsMatch(key, @"^cp\d+$"))
+            return TryEncoding("windows-" + key[2..]) ?? TryEncoding("ibm" + key[2..]) ?? TryEncoding(key[2..]) ?? throw Invalid("Unsupported encoding: " + name);
+        return TryEncoding(key) ?? throw Invalid("Unsupported encoding: " + name);
+    }
+    private static Encoding? TryEncoding(string name)
+    {
+        try { return Encoding.GetEncoding(name); } catch (ArgumentException) { return null; }
+    }
+    static MakeRequestExecutor() => Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
+
+    private static async Task<HttpRequestMessage> CloneAsync(HttpRequestMessage source, CancellationToken ct)
+    {
+        var copy = new HttpRequestMessage(source.Method, source.RequestUri);
+        foreach (var header in source.Headers) copy.Headers.TryAddWithoutValidation(header.Key, header.Value);
+        if (source.Content != null)
+        {
+            copy.Content = new ByteArrayContent(await source.Content.ReadAsByteArrayAsync(ct));
+            foreach (var header in source.Content.Headers) copy.Content.Headers.TryAddWithoutValidation(header.Key, header.Value);
+        }
+        return copy;
+    }
+
+    /// <summary>RFC 7616 Digest answer (MD5 / SHA-256, qop=auth or none).</summary>
+    public static string DigestAuthorization(string challenge, string method, Uri uri, string username, string password, string? cnonce = null)
+    {
+        var values = Regex.Matches(challenge, @"(\w+)=(?:""([^""]*)""|([^,\s]*))").ToDictionary(m => m.Groups[1].Value.ToLowerInvariant(), m => m.Groups[2].Success && m.Groups[2].Length > 0 || m.Groups[3].Length == 0 ? m.Groups[2].Value : m.Groups[3].Value);
+        var realm = values.GetValueOrDefault("realm", ""); var nonce = values.GetValueOrDefault("nonce", "");
+        var algorithm = values.GetValueOrDefault("algorithm", "MD5");
+        var qop = values.GetValueOrDefault("qop", "").Split(',').Select(q => q.Trim()).FirstOrDefault(q => q == "auth");
+        string Hash(string value) => Convert.ToHexString(algorithm.StartsWith("SHA-256", StringComparison.OrdinalIgnoreCase)
+            ? SHA256.HashData(Encoding.UTF8.GetBytes(value)) : MD5.HashData(Encoding.UTF8.GetBytes(value))).ToLowerInvariant();
+        cnonce ??= Convert.ToHexString(RandomNumberGenerator.GetBytes(8)).ToLowerInvariant();
+        var path = uri.PathAndQuery;
+        var ha1 = Hash($"{username}:{realm}:{password}");
+        if (algorithm.EndsWith("-sess", StringComparison.OrdinalIgnoreCase)) ha1 = Hash($"{ha1}:{nonce}:{cnonce}");
+        var ha2 = Hash($"{method}:{path}");
+        const string nc = "00000001";
+        var answer = qop == null ? Hash($"{ha1}:{nonce}:{ha2}") : Hash($"{ha1}:{nonce}:{nc}:{cnonce}:{qop}:{ha2}");
+        var header = $"username=\"{username}\", realm=\"{realm}\", nonce=\"{nonce}\", uri=\"{path}\", algorithm={algorithm}, response=\"{answer}\"";
+        if (qop != null) header += $", qop={qop}, nc={nc}, cnonce=\"{cnonce}\"";
+        if (values.TryGetValue("opaque", out var opaque)) header += $", opaque=\"{opaque}\"";
+        return header;
+    }
+
+    /// <summary>Quickbase's Webhooks channel authentication. HTTP Basic sends the username and password even when blank —
+    /// Quickbase sends "None" for a blank one (seen: "None:None"). HTTP Digest answers the server's challenge (see the send).
+    /// OAuth 2.0 Client Credentials fetches a token from the Token URL, the client id / secret in the Username / Password
+    /// fields, placed in the Authorization header, the body or both.</summary>
+    private async Task AuthenticateWebhookAsync(MakeRequestDefinition config, HttpRequestMessage request, Func<string?, string> resolve, CancellationToken ct)
+    {
+        string OrNone(string? value) { var text = resolve(value); return string.IsNullOrEmpty(text) ? "None" : text; }
+        switch (config.Authentication)
+        {
+            case null or "": return;
+            case "http-basic":
+                request.Headers.Authorization = new("Basic", Convert.ToBase64String(Encoding.UTF8.GetBytes(OrNone(config.Username) + ":" + OrNone(config.Password))));
+                return;
+            case "http-digest": return;
+            case "oauth2-client":
+            {
+                var tokenUrl = resolve(config.TokenUrl).Trim();
+                if (!Uri.TryCreate(tokenUrl, UriKind.Absolute, out var tokenUri) || tokenUri.Scheme is not ("http" or "https"))
+                    throw Invalid("Token URL is required for OAuth 2.0 authentication.");
+                var placement = string.IsNullOrWhiteSpace(config.OAuthCredentialsPlacement) ? "both" : config.OAuthCredentialsPlacement.Trim().ToLowerInvariant();
+                var clientId = resolve(config.Username); var secret = resolve(config.Password);
+                using var tokenRequest = new HttpRequestMessage(HttpMethod.Post, tokenUri);
+                var form = new Dictionary<string, string> { ["grant_type"] = "client_credentials" };
+                if (placement is "body" or "both") { form["client_id"] = clientId; form["client_secret"] = secret; }
+                if (placement is "header" or "both") tokenRequest.Headers.Authorization = new("Basic", Convert.ToBase64String(Encoding.UTF8.GetBytes(Uri.EscapeDataString(clientId) + ":" + Uri.EscapeDataString(secret))));
+                tokenRequest.Content = new FormUrlEncodedContent(form);
+                using var tokenResponse = await _send(tokenRequest, ct);
+                if (!tokenResponse.IsSuccessStatusCode) throw Invalid("OAuth token exchange failed.");
+                using var tokenJson = JsonDocument.Parse(await tokenResponse.Content.ReadAsStringAsync(ct));
+                if (!tokenJson.RootElement.TryGetProperty("access_token", out var token) || token.ValueKind != JsonValueKind.String) throw Invalid("OAuth token response has no access_token.");
+                request.Headers.Authorization = new("Bearer", token.GetString());
+                return;
+            }
+            default: throw Invalid("Unsupported authentication: " + config.Authentication);
+        }
     }
     private async Task AuthenticateAsync(MakeRequestDefinition config, HttpRequestMessage request, Func<string?, string> resolve, CancellationToken ct)
     {
@@ -281,4 +521,12 @@ public sealed class MakeRequestExecutor
     }
 }
 public sealed record MakeRequestResult(string OutputJson, int StatusCode, string StatusMessage, Dictionary<string, string> ResponseHeaders, string RequestUrl, Dictionary<string, string> RequestHeaders,
-    Dictionary<string, object?>? RequestUrlParams = null, Dictionary<string, object?>? RequestBodyParams = null);
+    Dictionary<string, object?>? RequestUrlParams = null, Dictionary<string, object?>? RequestBodyParams = null)
+{
+    /// <summary>The response text as received.</summary>
+    public string Body { get; init; } = "";
+    /// <summary>Seconds the request took (Quickbase's "Elapsed").</summary>
+    public double Elapsed { get; init; }
+    /// <summary>The response as JSON (Quickbase's "JSON"), or null when it is not JSON / XML.</summary>
+    public string? Json { get; init; }
+}

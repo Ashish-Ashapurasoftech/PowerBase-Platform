@@ -53,6 +53,8 @@ public class UpdateReferenceFilterCommandHandler
         var parentFields = await _fieldRepo.ListByTableAsync(parent.Id, ct);
         var referenceField = childFields.FirstOrDefault(f => f.Id == rel.ReferenceFieldId)
             ?? throw new NotFoundException("AppField", rel.ReferenceFieldId);
+        if (!ReferenceLinkState.IsLinked(referenceField))
+            throw Invalid("relationshipId", ReferenceLinkState.UnlinkedMessage);
 
         var conditions = new List<ReferenceFilterCondition>();
         for (var i = 0; i < command.Conditions.Count; i++)

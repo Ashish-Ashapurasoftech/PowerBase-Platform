@@ -38,15 +38,16 @@ public sealed class GetFieldTypeChangeTargetsQueryHandler
     }
 
     /// <summary>The dropdown entries in catalog order. Most fields list only the types they may become; a relationship's
-    /// Reference field lists every type the matrix checks, the ones it can't become carrying their reason.</summary>
+    /// reference field (linked or unlinked) lists every type the matrix checks, the ones it can't become carrying their reason.</summary>
     public static List<FieldTypeChangeTargetDto> BuildTargets(
         string sourceTypeCode, FieldConversionConstraints constraints, IEnumerable<FieldType> catalog)
     {
-        var includeBlocked = constraints.Role == RelationshipRole.Reference
-            && !constraints.IsSystemField && constraints.RoleBlockedReason is null;
+        var includeBlocked = constraints.Role is RelationshipRole.Reference or RelationshipRole.UnlinkedReference
+            && !constraints.IsSystemField && constraints.RoleBlockedReason is null && sourceTypeCode != "MultiSelect";
         var checks = FieldTypeConversionMatrix.AllSupportedTypes
             .Select(t => FieldTypeConversionMatrix.Check(sourceTypeCode, t, constraints))
-            .Where(c => c.IsAllowed || includeBlocked)
+            // A reference field lists every type with its reason, but not "Lookup": it can never become one, and the list stays as before.
+            .Where(c => c.IsAllowed || (includeBlocked && c.TargetTypeCode != FieldTypeConversionMatrix.LookupTypeCode))
             .ToDictionary(c => c.TargetTypeCode);
         return catalog
             .Where(t => checks.ContainsKey(t.Code))

@@ -215,6 +215,14 @@ public sealed class MaterializedFieldStateRepository : TenantRepositoryBase, IMa
         WHERE af.MaterializeMode = 2 AND af.IsDeleted = 0
         """;
 
+    // Every field of the tables whose formulas are checked: what a formula compiles against (name, label, type) to list its reads.
+    private const string TableFieldsSql = """
+        SELECT af.Id, af.AppTableId, af.Fid, af.Name, af.Label, ft.Code AS TypeCode, af.Settings
+        FROM meta.AppField af
+        JOIN core.FieldType ft ON ft.Id = af.FieldTypeId
+        WHERE af.AppTableId IN @tableIds AND af.IsDeleted = 0
+        """;
+
     public async Task SwitchOnForUniqueAsync(long fieldId, IDbTransaction? transaction, CancellationToken ct = default)
     {
         SqlConnection? owned = null;
@@ -257,14 +265,25 @@ public sealed class MaterializedFieldStateRepository : TenantRepositoryBase, IMa
 
             var changedKeys = changed.Where(c => c.Fid.HasValue).Select(c => new FieldKey(c.AppTableId, c.Fid!.Value)).ToHashSet();
             var candidates = (await connection.QueryAsync<AppField>(new CommandDefinition(CandidatesSql, transaction: transaction, cancellationToken: ct))).AsList();
-            var stale = AffectedBy(candidates, changedKeys, fieldIds.ToHashSet());
+            var refused = (await connection.QueryAsync<AppField>(new CommandDefinition(RefusedSql, transaction: transaction, cancellationToken: ct))).AsList();
+
+            // A formula is stale only when it really reads the changed field (or a field that becomes stale): its reads come from compiling
+            // it against its table. Seen on UAT: saving one formula of Sessions sent all 159 stored fields of that table back to be rebuilt
+            // (0 values changed) when formulas were taken to read "anything on their table".
+            var formulaTables = candidates.Concat(refused).Where(c => DependencyGraph.InputKeysOf(c) is null).Select(c => c.AppTableId).Distinct().ToList();
+            var tableFields = formulaTables.Count == 0 ? [] : (await connection.QueryAsync<AppField>(new CommandDefinition(
+                TableFieldsSql, new { tableIds = formulaTables }, transaction, cancellationToken: ct))).AsList();
+            var formulaReads = FormulaReadsFrom(tableFields);
+
+            var stale = StaleClosure(candidates, changedKeys, fieldIds.ToHashSet(), formulaReads);
+            var staleKeys = changedKeys.Concat(candidates.Where(c => stale.Contains(c.Id) && c.Fid.HasValue)
+                .Select(c => new FieldKey(c.AppTableId, c.Fid!.Value))).ToHashSet();
 
             // A field the rules refused (Not allowed) may be storable after this change — a formula saved empty and filled in later, an
             // input that stopped being encrypted, a summary whose target formula became storable. It and the refused fields that read the
             // changed one are switched back on to be decided again by the next build (refused again at once if the rules still say no),
             // instead of waiting for the nightly re-check.
-            var refused = (await connection.QueryAsync<AppField>(new CommandDefinition(RefusedSql, transaction: transaction, cancellationToken: ct))).AsList();
-            var reopen = AffectedBy(refused, changedKeys, fieldIds.ToHashSet());
+            var reopen = AffectedBy(refused, staleKeys, fieldIds.ToHashSet(), formulaReads);
             if (stale.Count == 0 && reopen.Count == 0) return;
 
             if (stale.Count > 0)
@@ -292,13 +311,64 @@ public sealed class MaterializedFieldStateRepository : TenantRepositoryBase, IMa
         }
     }
 
-    /// <summary>The switched-on fields that are one of <paramref name="changedIds"/> or read one of <paramref name="changedKeys"/>. A
-    /// formula (reads not listable here) is invalidated by any change on its own table.</summary>
-    internal static IReadOnlyList<long> AffectedBy(IReadOnlyList<AppField> candidates, IReadOnlySet<FieldKey> changedKeys, IReadOnlySet<long> changedIds) =>
+    /// <summary>The candidates that are one of <paramref name="changedIds"/> or read one of <paramref name="changedKeys"/> (one step). A
+    /// formula's reads come from <paramref name="formulaReads"/> (its Fids on its own table); when that is null or cannot tell (does not
+    /// compile, dynamic field reference, app variable) the formula is invalidated by any change on its own table.</summary>
+    internal static IReadOnlyList<long> AffectedBy(IReadOnlyList<AppField> candidates, IReadOnlySet<FieldKey> changedKeys, IReadOnlySet<long> changedIds,
+        Func<AppField, IReadOnlyCollection<long>?>? formulaReads = null) =>
         candidates.Where(c =>
                 changedIds.Contains(c.Id)
                 || (DependencyGraph.InputKeysOf(c) is { } inputs
                     ? inputs.Any(changedKeys.Contains)
-                    : changedKeys.Any(k => k.TableId == c.AppTableId)))
+                    : formulaReads?.Invoke(c) is { } reads
+                        ? reads.Any(fid => changedKeys.Contains(new FieldKey(c.AppTableId, (int)fid)))
+                        : changedKeys.Any(k => k.TableId == c.AppTableId)))
             .Select(c => c.Id).Distinct().ToList();
+
+    /// <summary>
+    /// Every candidate whose stored value can change: <see cref="AffectedBy"/> followed through chains, so a formula reading a formula that
+    /// reads the changed field, or a lookup of a parent formula that does, is caught too (each newly stale field counts as changed).
+    /// </summary>
+    internal static IReadOnlyList<long> StaleClosure(IReadOnlyList<AppField> candidates, IReadOnlySet<FieldKey> changedKeys, IReadOnlySet<long> changedIds,
+        Func<AppField, IReadOnlyCollection<long>?>? formulaReads = null)
+    {
+        var keys = new HashSet<FieldKey>(changedKeys);
+        var stale = new HashSet<long>();
+        var remaining = candidates.ToList();
+        while (true)
+        {
+            var added = AffectedBy(remaining, keys, changedIds, formulaReads).ToHashSet();
+            if (added.Count == 0) return stale.ToList();
+            foreach (var c in remaining.Where(c => added.Contains(c.Id)))
+            {
+                stale.Add(c.Id);
+                if (c.Fid is int fid) keys.Add(new FieldKey(c.AppTableId, fid));
+            }
+            remaining = remaining.Where(c => !added.Contains(c.Id)).ToList();
+        }
+    }
+
+    /// <summary>A formula's reads (Fids of its own table) from compiling it against its table — the same rule the worker's graph uses
+    /// (<see cref="ComputeModel"/>); null when they cannot be told.</summary>
+    internal static Func<AppField, IReadOnlyCollection<long>?> FormulaReadsFrom(IReadOnlyList<AppField> fields)
+    {
+        var byTable = fields.GroupBy(f => f.AppTableId).ToDictionary(g => g.Key, g => (IReadOnlyList<AppField>)g.ToList());
+        var memo = new Dictionary<long, IReadOnlyCollection<long>?>();
+        return f =>
+        {
+            if (memo.TryGetValue(f.Id, out var known)) return known;
+            IReadOnlyCollection<long>? reads = null;
+            try
+            {
+                if (byTable.TryGetValue(f.AppTableId, out var tableFields)
+                    && FormulaAnalysis.Analyze(f, tableFields) is { UsesDynamicFieldReference: false, HasErrors: false, UsesVariables: false } info)
+                    reads = info.Reads;
+            }
+            catch (Exception)
+            {
+                reads = null;   // cannot tell: whole table, as before
+            }
+            return memo[f.Id] = reads;
+        };
+    }
 }

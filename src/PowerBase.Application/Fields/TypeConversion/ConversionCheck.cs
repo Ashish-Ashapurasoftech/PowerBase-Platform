@@ -21,8 +21,18 @@ public enum ConversionKind
     ReferenceToFormula,
     /// <summary>A Reference becomes another regular type that fits its parent's key; the relationship is kept and only the field's type label changes.</summary>
     ReferenceRetype,
+    /// <summary>A Reference becomes a type that doesn't fit its parent's key (or a Report Link / Multi-select): the relationship is kept but the field no longer links.
+    /// Each record keeps its parent's key value, converted by the normal value rules.</summary>
+    ReferenceUnlink,
+    /// <summary>A Reference becomes a formula type that doesn't fit its parent's key: unlinked, with an empty formula.</summary>
+    ReferenceUnlinkToFormula,
+    /// <summary>An unlinked reference field becomes a type that fits the parent's key: each value is matched to a parent again and the field links.</summary>
+    ReferenceRelink,
     /// <summary>Any field becomes a Report Link: it has no column, so stored values are discarded and the link's settings come from the request.</summary>
     ToReportLink,
+    /// <summary>A regular field (stored or formula) becomes a Lookup of the same type through one of its table's linked relationships
+    /// (Quickbase "Lookup - &lt;type&gt;"): its column is dropped and the lookup's settings come from the request.</summary>
+    ToLookup,
 }
 
 /// <summary>How much existing data the conversion can lose — drives the warning shown before Change Type.</summary>
@@ -53,7 +63,9 @@ public sealed record ConversionCheck(
 }
 
 /// <summary>The relationship-field kind a field is (None for every other type).</summary>
-public enum RelationshipRole { None, Lookup, Summary, ReportLink, Reference }
+/// <remarks><c>UnlinkedReference</c> is a field of another type that is still some relationship's reference field (the relationship's
+/// reference was changed to a type that doesn't link).</remarks>
+public enum RelationshipRole { None, Lookup, Summary, ReportLink, Reference, UnlinkedReference }
 
 /// <summary>Facts about the field (not its type) that restrict which targets are allowed.</summary>
 /// <param name="IsSystemField">Record ID#, Date Created, … — never convertible.</param>
@@ -65,6 +77,9 @@ public enum RelationshipRole { None, Lookup, Summary, ReportLink, Reference }
 /// <param name="RoleBlockedReason">When set, the relationship field can't change type, for this reason.</param>
 /// <param name="ValueSourceSettingsJson">A Lookup's root source field's settings (or a Report Link's source field's):
 /// the display options its values are read with (e.g. a Duration's unit), not the relationship field's own settings.</param>
+/// <param name="CanBecomeLookup">The field's table is the child of a linked relationship whose parent has a field of the same type
+/// (LookupTargetSources), so "Lookup" may be offered.</param>
+/// <param name="LookupBlockedReason">Why "Lookup" can't be offered when <paramref name="CanBecomeLookup"/> is false.</param>
 public sealed record FieldConversionConstraints(
     bool IsSystemField = false,
     bool IsRelationshipKey = false,
@@ -73,7 +88,9 @@ public sealed record FieldConversionConstraints(
     string? ValueTypeCode = null,
     string? ReferenceKeyTypeCode = null,
     string? RoleBlockedReason = null,
-    string? ValueSourceSettingsJson = null)
+    string? ValueSourceSettingsJson = null,
+    bool CanBecomeLookup = false,
+    string? LookupBlockedReason = null)
 {
     public static readonly FieldConversionConstraints None = new();
 }

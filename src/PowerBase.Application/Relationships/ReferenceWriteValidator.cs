@@ -240,7 +240,9 @@ public static class ReferenceWriteValidator
     {
         var settings = FormulaTypeMap.ParseLookupSettings(lookup.Settings);
         if (settings?.ReferenceFid is not int refFid || settings.SourceFid is not int sourceFid) return (false, null);
-        var reference = fields.FirstOrDefault(f => f.Fid == refFid && f.TypeCode == "Reference");
+        var reference = fields.FirstOrDefault(f => f.Fid == refFid);
+        // An unlinked reference (its field is now Text, Number, ...) holds plain data, not a parent row Id: the lookup is blank.
+        if (!ReferenceLinkState.IsLinked(reference)) return (true, null);
         var parentTableId = FormulaTypeMap.ParseReferenceSettings(reference?.Settings)?.ParentTableId ?? settings.SourceTableId;
         if (parentTableId is not long tableId) return (false, null);
 

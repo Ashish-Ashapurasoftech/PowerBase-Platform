@@ -1,5 +1,7 @@
+using Microsoft.Extensions.Logging;
 using PowerBase.Application.Common.Interfaces;
 using PowerBase.Application.FieldReferences;
+using PowerBase.Application.Fields.TypeConversion;
 using PowerBase.Application.Relationships.Queries;
 using PowerBase.Domain.Constants;
 using PowerBase.Domain.Exceptions;
@@ -18,6 +20,11 @@ public class UpdateDisplayKeyCommandHandler
     private readonly RelationshipQueriesHandler _queries;
     private readonly IAuditRepository _auditRepo;
     private readonly IFieldReferenceIndexer _refIndexer;
+    private readonly IFieldTypeRepository _fieldTypes;
+    private readonly ISchemaEngineService _schemaEngine;
+    private readonly IFieldColumnConversionService _columns;
+    private readonly IFieldSearchRefresher _searchRefresher;
+    private readonly ILogger<UpdateDisplayKeyCommandHandler>? _logger;
 
     public UpdateDisplayKeyCommandHandler(
         IRelationshipRepository relRepo,
@@ -26,7 +33,12 @@ public class UpdateDisplayKeyCommandHandler
         RelationshipKeyCarryOverService carryOver,
         RelationshipQueriesHandler queries,
         IAuditRepository auditRepo,
-        IFieldReferenceIndexer? refIndexer = null)
+        IFieldTypeRepository fieldTypes,
+        ISchemaEngineService schemaEngine,
+        IFieldColumnConversionService columns,
+        IFieldSearchRefresher searchRefresher,
+        IFieldReferenceIndexer? refIndexer = null,
+        ILogger<UpdateDisplayKeyCommandHandler>? logger = null)
     {
         _refIndexer = refIndexer ?? NullFieldReferenceIndexer.Instance;
         _relRepo = relRepo;
@@ -35,6 +47,11 @@ public class UpdateDisplayKeyCommandHandler
         _carryOver = carryOver;
         _queries = queries;
         _auditRepo = auditRepo;
+        _fieldTypes = fieldTypes;
+        _schemaEngine = schemaEngine;
+        _columns = columns;
+        _searchRefresher = searchRefresher;
+        _logger = logger;
     }
 
     public async Task<RelationshipDto> HandleAsync(UpdateDisplayKeyCommand command, CancellationToken ct = default)
@@ -80,7 +97,10 @@ public class UpdateDisplayKeyCommandHandler
             ?? parentFields.FirstOrDefault(f => f.IsSystem && f.Fid == 3)
             ?? parentFields.FirstOrDefault(f => f.Fid == 3);
 
-        var carryOverResult = await _carryOver.ApplyAsync(rel, parent, child, oldKeyField, newKeyField, ct);
+        // An unlinked reference reads nothing from the parent: a lookup through it would be blank forever (the blanker below handles it).
+        var carryOverResult = ReferenceLinkState.IsUnlinked(await _fieldRepo.ListByTableAsync(child.Id, ct), rel.ReferenceFid)
+            ? default
+            : await _carryOver.ApplyAsync(rel, parent, child, oldKeyField, newKeyField, ct);
 
         // A new-field Reference is shown as the type of the key it now shows (see ReferenceResultTypeRefresher).
         await ReferenceResultTypeRefresher.RefreshForParentAsync(parent, _relRepo, _fieldRepo, ct);
@@ -93,6 +113,21 @@ public class UpdateDisplayKeyCommandHandler
         await _auditRepo.LogActivityAsync(
             AuditActions.SchemaChanged, AuditEntityTypes.AppField, rel.Id.ToString(),
             auditMessage, appId: child.AppId, ct: ct, tableId: child.Id);
+
+        // Quickbase: this relationship's unlinked reference (its type was changed away from Reference) ends up blank when the key it
+        // matches on changes. Linked references hold row ids and are untouched. Last, after the audit above, and best effort per
+        // field (the key change is saved and a retry would be a no-op): a failure is logged and audited (second entry), not thrown.
+        if (keyAfter?.Id != oldKeyField?.Id)
+        {
+            var blank = await UnlinkedReferenceBlanker.BlankForParentAsync(
+                parent, [rel], _tableRepo, _fieldRepo, _fieldTypes, _schemaEngine, _columns, _searchRefresher, ct);
+            foreach (var failure in blank.Failed)
+                _logger?.LogError(failure.Error, "Could not blank unlinked reference field {Field} after the display key of relationship {Relationship} changed.", failure.FieldLabel, rel.Id);
+            if (blank.AuditText() is { } blankText)
+                await _auditRepo.LogActivityAsync(
+                    AuditActions.SchemaChanged, AuditEntityTypes.AppField, rel.Id.ToString(),
+                    $"{blankText} (display key changed for relationship {child.Name} → {parent.Name})", appId: child.AppId, ct: ct, tableId: child.Id);
+        }
 
         return await _queries.GetAsync(rel.PublicId, ct);
     }

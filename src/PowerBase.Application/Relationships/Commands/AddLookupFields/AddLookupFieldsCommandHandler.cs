@@ -45,6 +45,8 @@ public class AddLookupFieldsCommandHandler
         var parent = await _tableRepo.GetByIdAsync(rel.ParentTableId, ct);
         var child = await _tableRepo.GetByIdAsync(rel.ChildTableId, ct);
         var parentFields = await _fieldRepo.ListByTableAsync(parent.Id, ct);
+        if (!ReferenceLinkState.IsLinked(await _fieldRepo.ListByTableAsync(child.Id, ct), rel.ReferenceFid))
+            throw new ValidationException(new Dictionary<string, string[]> { ["relationshipId"] = [ReferenceLinkState.UnlinkedMessage] });
 
         var addedFids = new List<int>();
         AppField? firstCreated = null;

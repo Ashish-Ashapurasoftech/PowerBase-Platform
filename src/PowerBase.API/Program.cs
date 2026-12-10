@@ -278,6 +278,14 @@ builder.Services.AddHttpClient("PipelineMakeRequest").ConfigurePrimaryHttpMessag
     ConnectTimeout = TimeSpan.FromSeconds(10),
     AutomaticDecompression = System.Net.DecompressionMethods.GZip | System.Net.DecompressionMethods.Deflate
 });
+// Make Request with "Disable SSL Certificate Validation" = Yes (a service with a self-signed certificate, as in Quickbase).
+builder.Services.AddHttpClient("PipelineMakeRequestInsecure").ConfigurePrimaryHttpMessageHandler(() => new SocketsHttpHandler
+{
+    AllowAutoRedirect = false,
+    ConnectTimeout = TimeSpan.FromSeconds(10),
+    AutomaticDecompression = System.Net.DecompressionMethods.GZip | System.Net.DecompressionMethods.Deflate,
+    SslOptions = new System.Net.Security.SslClientAuthenticationOptions { RemoteCertificateValidationCallback = (_, _, _, _) => true }
+});
 builder.Services.AddSingleton<PowerBase.Application.Pipelines.IPipelineApiRequestDispatcher, PowerBase.API.Pipelines.PowerBaseApiRequestDispatcher>();
 builder.Services.AddDataProtection();
 builder.Services.AddScoped<PowerBase.API.Pipelines.RequestConnectionService>();
@@ -349,10 +357,16 @@ builder.Services.AddScoped<IPasswordService, PasswordService>();
 builder.Services.AddScoped<ISchemaEngineService, SchemaEngineService>();
 // Field Type Conversion ("Change Type") module — PowerBase.Application/Fields/TypeConversion
 builder.Services.AddScoped<PowerBase.Application.Fields.TypeConversion.IFieldColumnConversionService, FieldColumnConversionService>();
+builder.Services.AddScoped<PowerBase.Application.Fields.TypeConversion.IFieldSearchRefresher>(sp => new PowerBase.Application.Fields.TypeConversion.FieldSearchRefresher(
+    sp.GetRequiredService<IAppFieldRepository>(), sp.GetRequiredService<IRecordRepository>(), sp.GetRequiredService<IAzureSearchService>(),
+    sp.GetRequiredService<IMessagePublisher>(), sp.GetRequiredService<IQueryContext>(),
+    sp.GetService<Microsoft.Extensions.Logging.ILogger<PowerBase.Application.Fields.TypeConversion.FieldSearchRefresher>>(), sp.GetService<ISearchFieldJobs>()));
 builder.Services.AddScoped<PowerBase.Application.Fields.TypeConversion.FieldTypeChangeAnalyzer>();
 builder.Services.AddScoped<PowerBase.Application.Fields.TypeConversion.FieldTypeChangePlanner>();
 builder.Services.AddScoped<PowerBase.Application.Fields.TypeConversion.GetFieldTypeChangeTargetsQueryHandler>();
 builder.Services.AddScoped<PowerBase.Application.Fields.TypeConversion.PreviewFieldTypeChangeQueryHandler>();
+builder.Services.AddScoped<PowerBase.Application.Fields.TypeConversion.GetLookupTargetOptionsQueryHandler>();
+builder.Services.AddScoped<PowerBase.Application.Fields.TypeConversion.ReferenceLinkConverter>();
 builder.Services.AddScoped<PowerBase.Application.Fields.TypeConversion.ChangeFieldTypeCommandHandler>();
 var storageProvider = builder.Configuration["Storage:Provider"] ?? "Local";
 var azureBlobConnStr = builder.Configuration["Storage:AzureBlob:ConnectionString"] ?? builder.Configuration["AzureBlob:ConnectionString"];
@@ -599,6 +613,7 @@ builder.Services.AddScoped<IFormRepository, FormRepository>();
 builder.Services.AddScoped<IFormRuleRepository, FormRuleRepository>();
 builder.Services.AddScoped<IRelationshipRepository, RelationshipRepository>();
 builder.Services.AddScoped<IAdminRepository, AdminRepository>();
+builder.Services.AddScoped<PowerBase.Application.Compute.IComputeStatusReader, PowerBase.Infrastructure.Compute.ComputeStatusReader>();
 builder.Services.AddScoped<IPageRepository, PageRepository>();
 builder.Services.AddScoped<IPipelineRepository, PipelineRepository>();
 builder.Services.AddScoped<IPipelineStepIdempotencyRepository, PipelineStepIdempotencyRepository>();
@@ -989,6 +1004,7 @@ app.UseStaticFiles(new StaticFileOptions
 
 // Quickbase REST (/v1/*): 415 for non-JSON bodies, 404 "Path not found" for unknown paths / methods. Other paths untouched.
 app.UseMiddleware<PowerBase.API.QuickbaseApi.Common.QbRestShellMiddleware>();
+app.UseMiddleware<PowerBase.API.QuickbaseApi.Common.QbNoTimeoutMiddleware>();
 app.UseMiddleware<QueryContextMiddleware>();
 app.UseMiddleware<PowerBase.API.Middleware.CacheVersionScopeMiddleware>();
 // Quickbase XML API (/db/*): copies a usertoken/ticket request parameter into the Authorization header. Other paths untouched.

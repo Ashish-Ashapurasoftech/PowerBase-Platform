@@ -163,8 +163,11 @@ public static class EncryptedRowFilter
         AppField lookup, PowerBase.Domain.FieldSettings.LookupSettings settings, AppField source,
         IReadOnlyList<IReadOnlyDictionary<string, object?>> sourceRows)
     {
+        // A lookup through an unlinked reference (its field was turned into Text, Number, ...) is blank: that column is plain data, not
+        // a source row Id. A reference missing from <paramref name="fields"/> (a partial list) is taken as linked.
+        var unlinked = fields.FirstOrDefault(f => f.Fid == settings.ReferenceFid) is { } referenceField && !ReferenceLinkState.IsLinked(referenceField);
         var sourceById = new Dictionary<string, IReadOnlyDictionary<string, object?>>();
-        foreach (var r in sourceRows)
+        foreach (var r in unlinked ? [] : sourceRows)
             if (r.TryGetValue("Id", out var sid) && EncryptedSummaryAggregator.NormalizeKey(sid) is { } sk) sourceById[sk] = r;
 
         var sourceCol = Column(source);

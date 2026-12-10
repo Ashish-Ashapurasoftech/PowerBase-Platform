@@ -55,7 +55,8 @@ public class GetParentRecordQueryHandler
         var childFields = await _fieldRepo.ListByTableAsync(child.Id, ct);
         var access = await _enforcer.GetTableAccessAsync(child, childFields, ct);
         var reference = access.VisibleFields.FirstOrDefault(f => f.Id == rel.ReferenceFieldId);
-        if (reference is null) return null;
+        // An unlinked relationship (its reference field is now Text, Number, ...) holds plain data, not a parent row Id.
+        if (!ReferenceLinkState.IsLinked(reference)) return null;
 
         // The Reference column always stores the parent row Id, whatever key it displays.
         var row = await _recordRepo.GetByPublicIdAsync(child, [reference], childRecordPublicId, ct: ct);

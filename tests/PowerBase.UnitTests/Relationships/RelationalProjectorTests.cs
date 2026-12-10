@@ -1586,4 +1586,90 @@ public class RelationalProjectorTests
 
         result[0][10].Should().Be("Acme Corp");
     }
+
+    // ── An unlinked reference (turned into Text, still holding "8" — and a parent row 8 exists) links nothing ─────────────────
+
+    [Fact]
+    public async Task Lookup_WhenReferenceIsUnlinked_IsBlank()
+    {
+        var childFields = new List<AppField>
+        {
+            Field(10, "Product", "Text"),   // was the Reference; now plain text
+            Field(11, "Product - Name", "Lookup", "{\"relationshipId\":1,\"referenceFid\":10,\"sourceTableId\":99,\"sourceFid\":5,\"sourceTypeCode\":\"Text\"}"),
+        };
+        _tableRepo.GetByIdAsync(99, Arg.Any<CancellationToken>()).Returns(new AppTable { Id = 99, Name = "Product" });
+        _fieldRepo.ListByTableAsync(99, Arg.Any<CancellationToken>()).Returns(new List<AppField> { Field(5, "Name", "Text") });
+        ParentRowsFor(99, RowsById((8L, new Dictionary<string, object?> { ["Id"] = 8L, [PhysicalNaming.ColumnName(5)] = "Widget" })));
+        var childRows = Rows(new Dictionary<string, object?> { ["Id"] = 1L, [PhysicalNaming.ColumnName(10)] = "8" });
+
+        var result = await NewProjector().ProjectAsync(new AppTable { Id = 7 }, childFields, childRows);
+
+        result[0][11].Should().BeNull();
+        await _recordRepo.DidNotReceiveWithAnyArgs().GetRowsByIdsAsync(default!, default!, default!, default);
+    }
+
+    [Theory]
+    [InlineData("Count", null, 0)]
+    [InlineData("Exists", null, false)]
+    [InlineData("Sum", 30, null)]
+    [InlineData("CombinedText", 30, null)]
+    public async Task Summary_WhenReferenceIsUnlinked_ShowsWhatNoChildrenShow(string function, int? targetFid, object? expected)
+    {
+        _appRepo.GetByIdAsync(3, Arg.Any<CancellationToken>()).Returns(new App { Id = 3 });
+        _tableRepo.GetByIdAsync(77, Arg.Any<CancellationToken>()).Returns(new AppTable { Id = 77, AppId = 3 });
+        _fieldRepo.ListByTableAsync(77, Arg.Any<CancellationToken>()).Returns(new List<AppField>
+        {
+            Field(10, "Item", "Text"),   // was the Reference; the children hold "8" in it
+            Field(30, "Qty", "Number"),
+        });
+        _recordRepo.AggregateByReferenceAsync(Arg.Any<AppTable>(), 10, function, targetFid,
+                Arg.Any<IReadOnlyCollection<object>>(), Arg.Any<Application.Reports.FilterGroup?>(), Arg.Any<string?>(), Arg.Any<IReadOnlyDictionary<long, AppField>?>(), Arg.Any<ParentFieldScope?>(), Arg.Any<CancellationToken>())
+            .Returns(new Dictionary<object, object?> { [8L] = 3 });
+        ChildRowsByReference(77, Rows(new Dictionary<string, object?> { ["Id"] = 1L, ["f_10"] = "8", ["f_30"] = "5" }));
+        var settings = $"{{\"childTableId\":77,\"referenceFid\":10,\"function\":\"{function}\"" + (targetFid is null ? "" : $",\"targetFid\":{targetFid}") + "}";
+
+        var result = await NewProjector().ProjectAsync(new AppTable { Id = 5, AppId = 3 },
+            new List<AppField> { Field(20, "S", "Summary", settings) }, Rows(new Dictionary<string, object?> { ["Id"] = 8L }));
+
+        result[0][20].Should().Be(expected);
+        await _recordRepo.DidNotReceiveWithAnyArgs().AggregateByReferenceAsync(default!, default, default!, default, default!, default, default, default, default);
+        await _recordRepo.DidNotReceiveWithAnyArgs().ListValuesByReferenceAsync(default!, default, default, default, default!, default, default, default, default, default, default);
+        await _recordRepo.DidNotReceiveWithAnyArgs().ListRowsByReferenceAsync(default!, default!, default, default!, default, default, default, default);
+    }
+
+    [Fact]
+    public async Task SummaryOverAnEncryptedLookup_WhenTheLookupsReferenceIsUnlinked_IsBlank()
+    {
+        // The summary's own reference (fid 10) is fine; the lookup it reads goes through fid 11, which is Text holding "8" now.
+        _appRepo.GetByIdAsync(3, Arg.Any<CancellationToken>()).Returns(new App { Id = 3, IsEncrypted = true });
+        var lookup = Field(32, "Project Name", "Lookup", "{\"sourceTableId\":99,\"referenceFid\":11,\"sourceFid\":6}");
+        _tableRepo.GetByIdAsync(77, Arg.Any<CancellationToken>()).Returns(new AppTable { Id = 77, AppId = 3 });
+        _tableRepo.GetByIdAsync(99, Arg.Any<CancellationToken>()).Returns(new AppTable { Id = 99, AppId = 3 });
+        _fieldRepo.ListByTableAsync(77, Arg.Any<CancellationToken>()).Returns(new List<AppField> { Field(10, "Item", "Reference"), Field(11, "Project", "Text"), lookup });
+        _fieldRepo.ListByTableAsync(99, Arg.Any<CancellationToken>()).Returns(new List<AppField> { Field(6, "Name", "Text") });
+        ChildRowsByReference(77, Rows(new Dictionary<string, object?> { ["Id"] = 1L, ["f_10"] = "1", ["f_11"] = "8" }));
+        ParentRowsFor(99, RowsById((8L, new Dictionary<string, object?> { ["Id"] = 8L, ["f_6"] = "Alpha" })));
+
+        var result = await ProjectOneSummary("{\"childTableId\":77,\"referenceFid\":10,\"function\":\"CombinedText\",\"targetFid\":32}", appId: 3);
+
+        result[0][20].Should().BeNull();
+        await _recordRepo.DidNotReceive().GetRowsByIdsAsync(Arg.Is<AppTable>(t => t.Id == 99), Arg.Any<IReadOnlyList<AppField>>(), Arg.Any<IReadOnlyCollection<long>>(), Arg.Any<CancellationToken>());
+    }
+
+    [Theory]
+    [InlineData("Reference", "Widget")]   // hidden from the viewer's role but still a link: the lookup shows
+    [InlineData("Text", null)]            // hidden and unlinked: blank
+    public async Task Lookup_WhenTheReferenceFieldIsNotAmongTheProjectedFields_ChecksTheTablesOwnField(string referenceType, string? expected)
+    {
+        var lookup = Field(11, "Product - Name", "Lookup", "{\"relationshipId\":1,\"referenceFid\":10,\"sourceTableId\":99,\"sourceFid\":5,\"sourceTypeCode\":\"Text\"}");
+        _fieldRepo.ListByTableAsync(7, Arg.Any<CancellationToken>()).Returns(new List<AppField> { Field(10, "Product", referenceType), lookup });
+        _tableRepo.GetByIdAsync(99, Arg.Any<CancellationToken>()).Returns(new AppTable { Id = 99, Name = "Product" });
+        _fieldRepo.ListByTableAsync(99, Arg.Any<CancellationToken>()).Returns(new List<AppField> { Field(5, "Name", "Text") });
+        ParentRowsFor(99, RowsById((8L, new Dictionary<string, object?> { ["Id"] = 8L, [PhysicalNaming.ColumnName(5)] = "Widget" })));
+        var childRows = Rows(new Dictionary<string, object?> { ["Id"] = 1L, [PhysicalNaming.ColumnName(10)] = "8" });
+
+        var result = await NewProjector().ProjectAsync(new AppTable { Id = 7 }, [lookup], childRows);
+
+        result[0][11].Should().Be(expected);
+    }
 }

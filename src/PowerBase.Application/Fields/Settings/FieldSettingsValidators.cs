@@ -175,6 +175,13 @@ public sealed class RelationshipDisplaySettingsValidator : FieldSettingsValidato
         if (s.ColumnWidth is < 20 or > 2000)
             AddError(errors, "Settings.Display.ColumnWidth", "Column width must be between 20 and 2000.");
 
+        if (s.OpenTarget is not null && !UrlOpenTargets.All.Contains(s.OpenTarget))
+            AddError(errors, "Settings.Display.OpenTarget",
+                $"OpenTarget must be one of: {string.Join(", ", UrlOpenTargets.All)}.");
+
+        if (s.LinkText is { Length: > 500 })
+            AddError(errors, "Settings.Display.LinkText", "Link text must be 500 characters or fewer.");
+
         return errors;
     }
 }

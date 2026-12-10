@@ -47,6 +47,7 @@ public class UpdateReferenceFormulaCommandHandler
     private readonly IAppUserRepository? _appUserRepo;
     private readonly RelationshipFieldFactory? _fieldFactory;
     private readonly IAppRepository? _appRepo;
+    private readonly ReferenceLinkConverter? _linkConverter;
 
     public UpdateReferenceFormulaCommandHandler(
         IRelationshipRepository relRepo,
@@ -64,8 +65,10 @@ public class UpdateReferenceFormulaCommandHandler
         IUserRepository? userRepo = null,
         IAppUserRepository? appUserRepo = null,
         RelationshipFieldFactory? fieldFactory = null,
-        IAppRepository? appRepo = null)
+        IAppRepository? appRepo = null,
+        ReferenceLinkConverter? linkConverter = null)
     {
+        _linkConverter = linkConverter;
         _fieldFactory = fieldFactory;
         _appRepo = appRepo;
         _relRepo = relRepo;
@@ -88,12 +91,33 @@ public class UpdateReferenceFormulaCommandHandler
     {
         var table = await _tableRepo.GetByPublicIdAsync(command.TablePublicId, ct);
         var field = await _fieldRepo.GetByPublicIdAsync(command.FieldPublicId, ct);
-        if (field is null || field.IsDeleted || field.AppTableId != table.Id || field.TypeCode != "Reference")
+        if (field is null || field.IsDeleted || field.AppTableId != table.Id)
             throw new NotFoundException("Reference field", command.FieldPublicId);
 
-        var settings = FormulaTypeMap.ParseReferenceSettings(field.Settings)
-            ?? throw Invalid("fieldId", "This reference field has no relationship.");
-        var rel = settings.RelationshipId is long relId ? await _relRepo.GetByIdAsync(relId, ct) : null;
+        // A relationship's reference field that Change Type made a formula that doesn't fit the key (unlinked): saving a formula of a
+        // type that fits makes it a calculated Reference again. Any other field that isn't a Reference has no parent to work out.
+        Relationship? unlinkedRel = null;
+        if (field.TypeCode != "Reference")
+        {
+            if (FieldTypeConversionMatrix.IsFormula(field.TypeCode))
+                unlinkedRel = (await _relRepo.ListByChildTableAsync(table.Id, ct)).FirstOrDefault(r => !r.IsDeleted && r.ReferenceFieldId == field.Id);
+            if (unlinkedRel is null) throw new NotFoundException("Reference field", command.FieldPublicId);
+        }
+
+        // An unlinked field gets back the Reference settings it kept (dropdown filter, its "(original)" field, …).
+        var settings = unlinkedRel is not null
+            ? UnlinkedReferenceSettings.Read(field.Settings) ?? new ReferenceSettings()
+            : FormulaTypeMap.ParseReferenceSettings(field.Settings) ?? throw Invalid("fieldId", "This reference field has no relationship.");
+        if (unlinkedRel is not null)
+        {
+            settings.RelationshipId = unlinkedRel.Id;
+            settings.ParentTableId = unlinkedRel.ParentTableId;
+            settings.FormulaExpression = null;
+            settings.FormulaResultType = null;
+            settings.SourceLookupFid = null;
+            settings.ResultTypeCode = null;   // shown as the formula's type (set below)
+        }
+        var rel = unlinkedRel ?? (settings.RelationshipId is long relId ? await _relRepo.GetByIdAsync(relId, ct) : null);
         if (rel is null || settings.ParentTableId is null)
             throw Invalid("fieldId", "This reference field has no relationship.");
         // Made from a Lookup: its parent comes from that Lookup's value, so it can't take a formula as well.
@@ -147,6 +171,7 @@ public class UpdateReferenceFormulaCommandHandler
 
         settings.FormulaExpression = stored;
         settings.FormulaResultType = expected.ToString();
+        settings.ResultTypeCode ??= expected.ToString();   // an unlinked field linking again is shown as the formula's type
 
         // Every record's parent, worked out before anything is saved: a formula that fails here leaves the field as it was.
         var rows = await _recordRepo.ListAllRowsDecryptedAsync(table, childFields, ct);
@@ -156,6 +181,19 @@ public class UpdateReferenceFormulaCommandHandler
         var parentIdByRow = await CalculatedReferenceResolver.ResolveRowsAsync(
             table, childFields, settings, rows, _tableRepo, _fieldRepo, _recordRepo, _relRepo, _engine, ct,
             _userRepo is null ? null : new ReferenceFilterUsers(_userRepo, _appUserRepo, TimeZone: appZone), keyTexts);
+
+        // An unlinked formula field becomes a Reference first (TypeCode, BIGINT column, empty formula — what Change Type to this
+        // formula type would make, so a failure past this point leaves a valid state); the formula is then saved as for any Reference.
+        // Everything that can refuse (the formula, its type, every record's parent) was checked above, before anything is written.
+        if (unlinkedRel is not null)
+        {
+            var converter = _linkConverter
+                ?? throw new InvalidOperationException("A reference link converter is required to link an unlinked reference field again.");
+            var linked = await converter.ToEmptyFormulaAsync(table, field, unlinkedRel, "Formula_" + expected, ct);
+            field.TypeCode = "Reference";
+            field.FieldTypeId = linked.Metadata.FieldTypeId;
+            field.Settings = linked.Metadata.Settings;
+        }
 
         // The hidden "(original)" field keeps the formula's value while no parent has it (shown in the grid; the re-link job
         // links the record once such a parent is added). A Reference converted earlier may already have one.

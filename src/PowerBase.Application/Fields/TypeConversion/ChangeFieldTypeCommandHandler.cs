@@ -14,7 +14,8 @@ namespace PowerBase.Application.Fields.TypeConversion;
 public sealed record ReportLinkTargetDto(Guid TargetTablePublicId, int TargetFid, int? SourceFid);
 
 public sealed record ChangeFieldTypeCommand(
-    Guid TablePublicId, Guid FieldPublicId, string TargetTypeCode, string? CommitMessage, ReportLinkTargetDto? ReportLinkTarget = null);
+    Guid TablePublicId, Guid FieldPublicId, string TargetTypeCode, string? CommitMessage, ReportLinkTargetDto? ReportLinkTarget = null,
+    LookupTargetDto? LookupTarget = null);
 
 /// <summary>
 /// Changes a field's type (docs/field-type-conversion.md). Order matters:
@@ -44,6 +45,9 @@ public sealed class ChangeFieldTypeCommandHandler
     private readonly IAppTableRepository? _tableRepo;
     private readonly FieldVersionService? _versionService;
     private readonly ITenantUnitOfWork? _uow;
+    private readonly ReferenceLinkConverter? _linkConverter;
+    private readonly IFieldSearchRefresher _searchRefresher;
+    private readonly PowerBase.Application.Relationships.Commands.UpdateReferenceFormula.UpdateReferenceFormulaCommandHandler? _referenceFormula;
 
     public ChangeFieldTypeCommandHandler(
         FieldTypeChangePlanner planner, FieldTypeChangeAnalyzer analyzer, IFieldColumnConversionService columns,
@@ -51,8 +55,13 @@ public sealed class ChangeFieldTypeCommandHandler
         IAzureSearchService searchService, IMessagePublisher messagePublisher, IQueryContext queryContext,
         IAuditRepository auditRepo, IFieldReferenceIndexer? refIndexer = null, IRelationshipRepository? relRepo = null,
         ILogger<ChangeFieldTypeCommandHandler>? logger = null, ISearchFieldJobs? fieldJobs = null,
-        IAppTableRepository? tableRepo = null, FieldVersionService? versionService = null, ITenantUnitOfWork? uow = null)
+        IAppTableRepository? tableRepo = null, FieldVersionService? versionService = null, ITenantUnitOfWork? uow = null,
+        ReferenceLinkConverter? linkConverter = null,
+        PowerBase.Application.Relationships.Commands.UpdateReferenceFormula.UpdateReferenceFormulaCommandHandler? referenceFormula = null)
     {
+        _linkConverter = linkConverter;
+        _searchRefresher = new FieldSearchRefresher(fieldRepo, recordRepo, searchService, messagePublisher, queryContext, logger, fieldJobs);
+        _referenceFormula = referenceFormula;
         _versionService = versionService;
         _uow = uow;
         _tableRepo = tableRepo;
@@ -84,12 +93,6 @@ public sealed class ChangeFieldTypeCommandHandler
 
         var field = plan.Field;
         var kind = plan.Check.Kind!.Value;
-        // Reference → formula is set up on the field's page (it keeps the relationship); Change Type doesn't run it.
-        if (kind == ConversionKind.ReferenceToFormula)
-            throw new ValidationException(new Dictionary<string, string[]>
-            {
-                ["targetTypeCode"] = ["Write the formula on the field page. The type changes when the formula is saved."],
-            });
         // Reference → a regular type that fits the parent's key: settings only, no column or data change.
         if (kind == ConversionKind.ReferenceRetype)
         {
@@ -99,16 +102,43 @@ public sealed class ChangeFieldTypeCommandHandler
                 .ApplyAsync(plan, command.CommitMessage, ct);
         }
         var targetType = plan.TargetType!;
+        // A relationship's reference field linking or unlinking (spec §8): ReferenceLinkConverter moves the data.
+        var isLinkChange = IsLinkChange(kind);
+        Relationship? linkRelationship = null;
+        if (isLinkChange)
+        {
+            linkRelationship = await RelationshipOfAsync(plan, ct);
+            if (kind == ConversionKind.ReferenceToFormula && SameCalculatedType(field, plan.TargetTypeCode))
+                throw new ValidationException(new Dictionary<string, string[]> { ["targetTypeCode"] = ["The field already has this type."] });
+            // A calculated Reference becoming another formula type that fits the key keeps its formula (as Formula → Formula does): it is
+            // saved with the new result type and every record's parent worked out again, exactly as saving the formula on the field page.
+            if (kind == ConversionKind.ReferenceToFormula && FormulaOf(field) is { } expression)
+                return await RetypeCalculatedReferenceAsync(plan, expression, command.CommitMessage, ct);
+        }
         // Report Link: the link's table and field come with the request; checked before anything is read or written.
-        var reportLinkSettings = kind == ConversionKind.ToReportLink ? await BuildReportLinkSettingsAsync(plan, command.ReportLinkTarget, ct) : null;
-        var impact = await _analyzer.AnalyzeAsync(plan.App, plan.Table, field, plan.TableFields, plan.TargetTypeCode,
-            reportLinkSettings ?? FieldTypeChangeSettings.Build(field, plan.TargetTypeCode, kind), ct);
+        var reportLinkSettings = kind == ConversionKind.ToReportLink
+                                 || (kind == ConversionKind.ReferenceUnlink && plan.TargetTypeCode == FieldTypeConversionMatrix.ReportLinkTypeCode)
+            ? await BuildReportLinkSettingsAsync(plan, command.ReportLinkTarget, ct)
+            : null;
+        // Lookup: the relationship and parent field come with the request, checked here before anything is read or written.
+        (string SettingsJson, Relationship Relationship, AppTable Parent, AppField Source)? lookupBuilt = kind == ConversionKind.ToLookup
+            ? await LookupBuilder().BuildAsync(plan.Table, field, command.LookupTarget, ct)
+            : null;
+        var lookupSettings = lookupBuilt?.SettingsJson;
+        reportLinkSettings ??= lookupSettings;
+        // A Reference changed to a formula that fits the key stays a Reference (like a retype), so there is no new type for dependents to
+        // follow. An unlinked field becoming one really changes type, so it is checked like any Change Type.
+        var impact = SkipsAnalyzer(kind, field)
+            ? new FieldTypeChangeImpact()
+            : await _analyzer.AnalyzeAsync(plan.App, plan.Table, field, plan.TableFields, plan.TargetTypeCode,
+                reportLinkSettings ?? FieldTypeChangeSettings.Build(field, plan.TargetTypeCode, kind), ct);
         if (impact.Blockers.Count > 0)
             throw new ConflictException(string.Join(" ", impact.Blockers));
 
-        // 2. Dry run: Unique and SingleSelect choices are settled before any data moves.
+        // 2. Dry run: Unique and SingleSelect choices are settled before any data moves. A link change settles its own (its values
+        // are the parents' keys, not what the column holds now).
         var warnings = new List<string>();
-        var dryRun = field.IsUnique || plan.TargetTypeCode is "SingleSelect" or "MultiSelect"
+        var dryRun = !isLinkChange && (field.IsUnique || plan.TargetTypeCode is "SingleSelect" or "MultiSelect")
             ? await FieldTypeChangeDryRun.RunAsync(plan, _columns, sampleSize: 0, ct)
             : null;
 
@@ -120,9 +150,11 @@ public sealed class ChangeFieldTypeCommandHandler
         // it can't hold a unique index here.
         var capabilities = FieldGeneralSettingsCapability.Resolve(plan.TargetTypeCode, null);
         // A Report Link has no column either.
-        var targetIsFormula = FieldTypeConversionMatrix.IsFormula(plan.TargetTypeCode) || kind == ConversionKind.ToReportLink;
-        var keepUnique = field.IsUnique && !targetIsFormula && capabilities?.Unique != false && (dryRun?.DuplicateValues ?? 0) == 0;
-        var keepRequired = field.IsRequired && capabilities?.Required != false && kind != ConversionKind.ToReportLink;
+        var targetIsFormula = FieldTypeConversionMatrix.IsFormula(plan.TargetTypeCode) || kind is ConversionKind.ToReportLink or ConversionKind.ToLookup;
+        // A link change turns Unique off (parents and keys repeat), and keeps Required where the new type allows it (the converter decides).
+        var keepUnique = !isLinkChange && field.IsUnique && !targetIsFormula && capabilities?.Unique != false && (dryRun?.DuplicateValues ?? 0) == 0;
+        var keepRequired = field.IsRequired && capabilities?.Required != false && kind is not (ConversionKind.ToReportLink or ConversionKind.ToLookup)
+                           && !(isLinkChange && (targetIsFormula || plan.TargetTypeCode == FieldTypeConversionMatrix.ReportLinkTypeCode));
         if (field.IsUnique && !keepUnique)
             warnings.Add("\"Must be unique\" was turned off: the converted values repeat or the new type can't be unique.");
         if (field.IsRequired && !keepRequired)
@@ -134,7 +166,7 @@ public sealed class ChangeFieldTypeCommandHandler
             targetType.Id,
             targetType.SqlDataType,
             reportLinkSettings ?? FieldTypeChangeSettings.Build(field, plan.TargetTypeCode, kind, dryRun?.Choices?.Choices),
-            capabilities?.Default == false ? null : FieldTypeChangeSettings.BuildDefaultValue(field, plan.TargetTypeCode, plan.ConversionContext),
+            capabilities?.Default == false || kind == ConversionKind.ToLookup ? null : FieldTypeChangeSettings.BuildDefaultValue(field, plan.TargetTypeCode, plan.ConversionContext),
             keepUnique,
             keepRequired,
             plan.TargetTypeCode);
@@ -148,7 +180,19 @@ public sealed class ChangeFieldTypeCommandHandler
         // 3. Data + field type, all-or-nothing. A Lookup / Summary / Report Link is frozen like a formula: every live
         // record's current value is stored in the new column (the relationship settings were dropped above).
         var freezesValues = kind is ConversionKind.FormulaToScalar or ConversionKind.ComputedToScalar;
-        var result = kind switch
+        // An unlinked reference field that stays unlinked keeps the Reference settings it holds for linking again.
+        if (!isLinkChange && plan.Constraints.Role == RelationshipRole.UnlinkedReference)
+            metadata = metadata with { Settings = PowerBase.Application.Relationships.UnlinkedReferenceSettings.CarryOver(field.Settings, metadata.Settings) };
+
+        ColumnConversionResult result;
+        if (isLinkChange)
+        {
+            // The converter writes the column and the field's new type together; its metadata is what the field now is.
+            var linked = await ApplyLinkChangeAsync(plan, kind, linkRelationship!, reportLinkSettings, ct);
+            metadata = linked.Metadata;
+            result = linked.Columns;
+        }
+        else result = kind switch
         {
             ConversionKind.ScalarToScalar or ConversionKind.NumericFamily =>
                 await _columns.ConvertAsync(plan.Table, field, metadata, plan.Convert, ct),
@@ -157,10 +201,17 @@ public sealed class ChangeFieldTypeCommandHandler
                     (plan.EvaluatedValues ?? new Dictionary<long, object?>()).ToDictionary(p => p.Key, p => plan.Convert(p.Value).Value), ct),
             ConversionKind.ScalarToFormula =>
                 await _columns.DropAsync(plan.Table, field, metadata, ct),
-            // A stored column is dropped; a formula, Lookup or Summary has none, so only its metadata changes.
-            ConversionKind.ToReportLink when plan.Constraints.Role == RelationshipRole.None && !FieldTypeConversionMatrix.IsFormula(field.TypeCode) =>
+            // A stored column is dropped (an unlinked reference field's too: it holds plain data); a formula, Lookup or Summary has none, so
+            // only its metadata changes. Leaving the column of an unlinked field would make every way back fail ("already exists").
+            ConversionKind.ToReportLink when plan.Constraints.Role is RelationshipRole.None or RelationshipRole.UnlinkedReference
+                                             && !PhysicalNaming.IsComputedTypeCode(field.TypeCode) =>
                 await _columns.DropAsync(plan.Table, field, metadata, ct),
             ConversionKind.ToReportLink =>
+                await ApplyMetadataOnlyAsync(field, metadata, ct),
+            // A stored field's column is dropped (the lookup reads the parent's value); a formula has none, so only its metadata changes.
+            ConversionKind.ToLookup when !PhysicalNaming.IsComputedTypeCode(field.TypeCode) =>
+                await _columns.DropAsync(plan.Table, field, metadata, ct),
+            ConversionKind.ToLookup =>
                 await ApplyMetadataOnlyAsync(field, metadata, ct),
             ConversionKind.FormulaToFormula or ConversionKind.ComputedToFormula =>
                 await ApplyMetadataOnlyAsync(field, metadata, ct),
@@ -180,7 +231,10 @@ public sealed class ChangeFieldTypeCommandHandler
         // A formula that was a reference proxy can't stay one once it is a stored field, and a lookup that changes type
         // leaves its relationship: the role moves to the relationship's next lookup (or is cleared).
         // A Report Link can't be a proxy either (only a Lookup or a formula can).
-        if ((kind is ConversionKind.FormulaToScalar or ConversionKind.ToReportLink || plan.Constraints.Role == RelationshipRole.Lookup) && _relRepo is not null)
+        // A formula becoming a lookup can't stay another relationship's proxy either (ReferenceProxyRules: a proxy is a lookup of its own
+        // relationship or a formula); the role moves to that relationship's next lookup.
+        if ((kind is ConversionKind.FormulaToScalar or ConversionKind.ToReportLink or ConversionKind.ToLookup
+             || plan.Constraints.Role == RelationshipRole.Lookup) && _relRepo is not null)
             await PowerBase.Application.Relationships.ReferenceProxyRules.ReassignIfRemovedAsync(
                 plan.Table.Id, [field.Id], _relRepo, _fieldRepo, ct);
 
@@ -216,13 +270,16 @@ public sealed class ChangeFieldTypeCommandHandler
             }
         }
 
+        // A field that links again (or stays a Reference with an empty formula) is stored as a Reference.
         if ((field.IsSearchable || field.IsFilterable) && field.Fid is int fid)
-            await RefreshSearchIndexAsync(plan.Table, fid, plan.TargetTypeCode, oldSlot, ct);
+            await _searchRefresher.RefreshAsync(plan.Table, fid, metadata.TargetTypeCode ?? plan.TargetTypeCode, oldSlot, ct);
 
         var label = string.IsNullOrWhiteSpace(field.Label) ? field.Name : field.Label!;
         await _auditRepo.LogActivityAsync(
             AuditActions.SchemaChanged, AuditEntityTypes.AppField, field.PublicId.ToString(),
-            $"Field type changed: {label} from {field.TypeCode} to {plan.TargetTypeCode} in TableName : {plan.Table.Name}",
+            $"Field type changed: {label} from {field.TypeCode} to {plan.TargetTypeCode}"
+            + (lookupBuilt is { } lb ? $" ({LookupTargetBuilder.Display(lb.Source)} from {lb.Parent.Name})" : "")
+            + $" in TableName : {plan.Table.Name}",
             appId: plan.Table.AppId,
             oldValues: System.Text.Json.JsonSerializer.Serialize(new { typeCode = field.TypeCode, settings = field.Settings, field.DefaultValue, field.IsUnique }),
             newValues: System.Text.Json.JsonSerializer.Serialize(new
@@ -233,9 +290,18 @@ public sealed class ChangeFieldTypeCommandHandler
             ct: ct, tableId: plan.Table.Id);
 
         await _refIndexer.ReindexFieldAsync(field.PublicId, ct);
+        if (linkRelationship is not null) await _refIndexer.ReindexRelationshipAsync(linkRelationship.PublicId, ct);
+        if (kind == ConversionKind.ToLookup && command.LookupTarget is { } lookupTarget)
+            await _refIndexer.ReindexRelationshipAsync(lookupTarget.RelationshipPublicId, ct);
 
         return new ChangeFieldTypeResultDto(field.TypeCode, plan.TargetTypeCode, result.RowsScanned, result.ValuesKept, valuesBlanked, warnings);
     }
+
+    /// <summary>Change Type → Lookup needs the relationship and table repositories (always registered in the API).</summary>
+    private LookupTargetBuilder LookupBuilder() => new(
+        _relRepo ?? throw new InvalidOperationException("A relationship repository is required to change a field to a lookup."),
+        _tableRepo ?? throw new InvalidOperationException("A table repository is required to change a field to a lookup."),
+        _fieldRepo);
 
     /// <summary>The Report Link settings from the request, checked by the same validator the field page uses.</summary>
     private async Task<string> BuildReportLinkSettingsAsync(FieldTypeChangePlan plan, ReportLinkTargetDto? target, CancellationToken ct)
@@ -269,73 +335,72 @@ public sealed class ChangeFieldTypeCommandHandler
         return json;
     }
 
+    /// <summary>The kinds that move a relationship's reference field between linked and unlinked (<see cref="ReferenceLinkConverter"/>).</summary>
+    internal static bool IsLinkChange(ConversionKind kind) =>
+        kind is ConversionKind.ReferenceUnlink or ConversionKind.ReferenceUnlinkToFormula or ConversionKind.ReferenceRelink
+            or ConversionKind.ReferenceToFormula;
+
+    /// <summary>The relationship whose reference field this is: found by the field's id (kept while the field is unlinked), else its Fid.</summary>
+    private async Task<Relationship> RelationshipOfAsync(FieldTypeChangePlan plan, CancellationToken ct)
+    {
+        var rels = _relRepo ?? throw new InvalidOperationException("A relationship repository is required to change a relationship's reference field.");
+        var children = (await rels.ListByChildTableAsync(plan.Table.Id, ct)).Where(r => !r.IsDeleted).ToList();
+        return children.FirstOrDefault(r => r.ReferenceFieldId == plan.Field.Id)
+               ?? children.FirstOrDefault(r => plan.Field.Fid is int fid && r.ReferenceFid == fid)
+               ?? throw new ValidationException(new Dictionary<string, string[]> { ["targetTypeCode"] = ["This reference field has no relationship."] });
+    }
+
+    /// <summary>The analyzer is skipped where the field keeps TypeCode Reference: a retype, and a Reference changed to a formula that fits the key.</summary>
+    internal static bool SkipsAnalyzer(ConversionKind kind, AppField field) =>
+        kind == ConversionKind.ReferenceRetype || (kind == ConversionKind.ReferenceToFormula && field.TypeCode == "Reference");
+
+    /// <summary>A calculated Reference's (non-blank) formula, or null.</summary>
+    private static string? FormulaOf(AppField field) =>
+        field.TypeCode == "Reference"
+        && PowerBase.Application.Formulas.FormulaTypeMap.ParseReferenceSettings(field.Settings)?.FormulaExpression is { } expression
+        && !string.IsNullOrWhiteSpace(expression)
+            ? expression
+            : null;
+
+    private async Task<ChangeFieldTypeResultDto> RetypeCalculatedReferenceAsync(
+        FieldTypeChangePlan plan, string expression, string commitMessage, CancellationToken ct)
+    {
+        var referenceFormula = _referenceFormula
+            ?? throw new InvalidOperationException("The reference formula handler is required to change a calculated reference's formula type.");
+        var result = await referenceFormula.HandleAsync(new PowerBase.Application.Relationships.Commands.UpdateReferenceFormula.UpdateReferenceFormulaCommand(
+            plan.Table.PublicId, plan.Field.PublicId, expression, commitMessage, plan.TargetTypeCode), ct);
+        return new ChangeFieldTypeResultDto(plan.Field.TypeCode, plan.TargetTypeCode, 0, result.RecordsChanged, 0, []);
+    }
+
+    /// <summary>A calculated Reference whose formula already returns this type: choosing it again would only empty the formula.</summary>
+    private static bool SameCalculatedType(AppField field, string targetTypeCode) =>
+        field.TypeCode == "Reference"
+        && PowerBase.Application.Formulas.FormulaTypeMap.ParseReferenceSettings(field.Settings) is { } settings
+        && !string.IsNullOrWhiteSpace(settings.FormulaExpression)
+        && string.Equals("Formula_" + settings.FormulaResultType, targetTypeCode, StringComparison.Ordinal);
+
+    private Task<ReferenceLinkResult> ApplyLinkChangeAsync(
+        FieldTypeChangePlan plan, ConversionKind kind, Relationship rel, string? reportLinkSettings, CancellationToken ct)
+    {
+        var converter = _linkConverter
+            ?? throw new InvalidOperationException("A reference link converter is required to change a relationship's reference field.");
+        return kind switch
+        {
+            ConversionKind.ReferenceUnlink =>
+                converter.UnlinkAsync(plan.Table, plan.Field, rel, plan.TargetTypeCode, ct, reportLinkSettings, plan.ConversionContext),
+            ConversionKind.ReferenceUnlinkToFormula =>
+                converter.UnlinkToFormulaAsync(plan.Table, plan.Field, rel, plan.TargetTypeCode, ct),
+            ConversionKind.ReferenceRelink =>
+                converter.RelinkAsync(plan.Table, plan.Field, rel, plan.TargetTypeCode, ct, plan.EvaluatedValues, plan.ConversionContext),
+            ConversionKind.ReferenceToFormula =>
+                converter.ToEmptyFormulaAsync(plan.Table, plan.Field, rel, plan.TargetTypeCode, ct),
+            _ => throw new InvalidOperationException($"{kind} is not a reference link change."),
+        };
+    }
+
     private async Task<ColumnConversionResult> ApplyMetadataOnlyAsync(AppField field, FieldTypeMetadata metadata, CancellationToken ct)
     {
         await _columns.ApplyMetadataAsync(field, metadata, ct);
         return new ColumnConversionResult(0, 0, 0, []);
-    }
-
-    /// <summary>How long the request waits for the search queue to take the job before answering; the send carries on after that.</summary>
-    internal static readonly TimeSpan SearchQueueWait = TimeSpan.FromSeconds(3);
-
-    /// <summary>Stored values changed, so their indexed copies are stale — same refresh UpdateFieldCommandHandler does after a Percent
-    /// rescale, through the same slots and documents the indexer writes. A field that became a formula (no stored value) or a time of
-    /// day (not indexed) is cleared instead, and a field that moved to another column has its old column emptied. Never throws: the
-    /// type change itself succeeded.
-    /// The change is already committed, so the request does not wait on Azure: the job is recorded in the database (meta.SearchFieldJob),
-    /// then queued for the indexer worker, which writes every page. If the queue can't be reached the send carries on in the background and
-    /// the search relay re-sends the recorded job, so the index still catches up. Where jobs can't be recorded, the shared
-    /// <see cref="FieldSlotSync.SyncAsync"/> runs as before.</summary>
-    private async Task RefreshSearchIndexAsync(AppTable table, int fid, string targetTypeCode, SlotRef? oldSlot, CancellationToken ct)
-    {
-        var notIndexed = PhysicalNaming.IsComputedTypeCode(targetTypeCode) || !SearchSlotResolver.IsIndexableType(targetTypeCode);
-        Action<Exception, string> logError = (ex, message) => _logger?.LogError(ex, "{Message}", message);
-        var tenantId = _queryContext.TenantId;
-
-        long? jobId = null;
-        try
-        {
-            var plan = await FieldSlotSync.PlanAsync(_fieldRepo, table.Id, fid, notIndexed, ct, oldSlot);
-            if (!plan.HasTarget) return; // the index does not hold this field: nothing to write or empty
-
-            var message = FieldSlotSync.Message(tenantId, table.AppId, table.Id, fid, notIndexed, oldSlot, afterId: 0);
-            jobId = await FieldSlotSync.RecordJobAsync(_fieldJobs, message, logError);
-            if (jobId is null)
-            {
-                await FieldSlotSync.SyncAsync(_fieldRepo, _recordRepo, _searchService, _messagePublisher, tenantId, table.AppId, table.Id, fid,
-                    isNullify: notIndexed, clearSlot: oldSlot, logError, ct, _fieldJobs);
-                return;
-            }
-
-            // Only singletons (publisher, search service, logger) are used past this point, so the work may outlive the request.
-            var queued = FieldSlotSync.PublishAsync(_messagePublisher,
-                FieldSlotSync.Message(tenantId, table.AppId, table.Id, fid, notIndexed, oldSlot, afterId: 0, jobId), logError, CancellationToken.None);
-
-            // A field that became indexable can push the table past what the shared index takes (as in FieldSlotSync.SyncAsync).
-            var fields = await _fieldRepo.ListByTableAsync(table.Id, ct);
-            var moveTable = SearchSlotResolver.ShouldBeWide(fields) ? StartWideMigrationAsync(tenantId, table, logError) : Task.CompletedTask;
-
-            await Task.WhenAny(Task.WhenAll(queued, moveTable), Task.Delay(SearchQueueWait, CancellationToken.None));
-        }
-        catch (Exception ex)
-        {
-            if (ex is not OperationCanceledException)
-                logError(ex, jobId is null
-                    ? $"Search index update for field {fid} of table {table.Id} could not be started. Run the search reindex for this table to repair it."
-                    : $"Search index update for field {fid} of table {table.Id} is recorded; the search relay sends it.");
-        }
-    }
-
-    private async Task StartWideMigrationAsync(long tenantId, AppTable table, Action<Exception, string> logError)
-    {
-        try
-        {
-            if (await _searchService.CanUseWideIndexAsync(table.Id, CancellationToken.None))
-                await _messagePublisher.PublishAsync(SearchWideMigration.Message(tenantId, table.AppId, table.Id, 1, afterId: 0), CancellationToken.None);
-        }
-        catch (Exception ex)
-        {
-            logError(ex, $"Could not check whether table {table.Id} has to move to its own search index; the indexer checks again.");
-        }
     }
 }

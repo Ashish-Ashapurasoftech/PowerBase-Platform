@@ -97,6 +97,9 @@ public interface IPipelineRepository
     Task InsertBulkEventRecordsAsync(List<PipelineBulkEventRecord> records, IDbTransaction? transaction = null, CancellationToken ct = default);
     Task<IReadOnlyList<PipelineBulkEventRecord>> GetBulkEventRecordsPreviewAsync(Guid bulkEventId, int limit, CancellationToken ct = default);
     Task<IReadOnlyList<PipelineBulkEventRecord>> GetPendingBulkEventRecordsPageAsync(Guid bulkEventId, int page, int pageSize, CancellationToken ct = default);
+    /// <summary>Every record of a bulk event after <paramref name="afterOrdinal"/>, in order, whatever its Processed status: for a
+    /// loop over the trigger records that runs more than once in a run (inside another loop, or a second loop over them).</summary>
+    Task<IReadOnlyList<PipelineBulkEventRecord>> GetBulkEventRecordsAfterOrdinalAsync(Guid bulkEventId, int afterOrdinal, int pageSize, CancellationToken ct = default);
     Task MarkBulkEventRecordsProcessedAsync(List<long> ids, byte processedStatus, IDbTransaction? transaction = null, CancellationToken ct = default);
     Task DeleteExpiredBulkEventRecordsAsync(DateTime createdBefore, CancellationToken ct = default);
     Task<PipelineSearchWorkset> GetOrCreateSearchWorksetAsync(Guid worksetId, Guid runMessageId, string stepRefId, long snapshotMaxRecordId, CancellationToken ct = default);

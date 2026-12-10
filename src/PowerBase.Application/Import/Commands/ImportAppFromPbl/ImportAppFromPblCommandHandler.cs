@@ -965,6 +965,7 @@ public class ImportAppFromPblCommandHandler
             await _settingsApplier.ApplyReferenceDefaultValuesAsync(document, createResult.PublicId, skipped, ct);
             await _settingsApplier.ApplyRelationshipFieldFlagsAsync(document, createResult.PublicId, skipped, ct);
             await _settingsApplier.ApplyParentLinksAsync(document, createResult.PublicId, skipped, ct);
+            await _settingsApplier.ApplyLookupUrlDisplaysAsync(document, createResult.PublicId, skipped, ct);
             ImportRuntime.Variables = await LoadVariableSchemaAsync(createResult.PublicId, ct); // the value set inside ApplyDocumentAsync does not reach this method
             await _settingsApplier.ApplyCustomDataRulesAsync(document, createResult.PublicId, skipped, ct);
             await StoreQuickbaseIdsAsync(document, parsed.AppRef, createResult.PublicId, quickbaseIds, onlyWhereEmpty: false, skipped, ct);

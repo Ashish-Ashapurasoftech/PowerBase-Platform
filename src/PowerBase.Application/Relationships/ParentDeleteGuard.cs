@@ -14,6 +14,7 @@ public static class ParentDeleteGuard
         IReadOnlyList<Relationship> parentRelationships,
         IReadOnlyCollection<long> parentIds,
         IAppTableRepository tableRepo,
+        IAppFieldRepository fieldRepo,
         IRecordRepository recordRepo,
         CancellationToken ct)
     {
@@ -25,6 +26,11 @@ public static class ParentDeleteGuard
 
         foreach (var rel in parentRelationships)
         {
+            // An unlinked relationship (its reference field was converted to Text, Number, ...) holds plain data, not
+            // parent row Ids: nothing references the parent through it.
+            var childFields = await fieldRepo.ListByTableAsync(rel.ChildTableId, ct);
+            if (!ReferenceLinkState.IsLinked(childFields, rel.ReferenceFid)) continue;
+
             var childTable = await tableRepo.GetByIdAsync(rel.ChildTableId, ct);
             var counts = await recordRepo.AggregateByReferenceAsync(
                 childTable, rel.ReferenceFid, SummaryFunctions.Count, targetFid: null, parentKeyValues, filterTree: null, ct: ct);

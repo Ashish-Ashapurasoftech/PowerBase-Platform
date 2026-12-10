@@ -3,6 +3,7 @@ using FluentAssertions;
 using NSubstitute;
 using PowerBase.Application.Common.Interfaces;
 using PowerBase.Application.Fields.Commands.SetKey;
+using PowerBase.Application.Fields.TypeConversion;
 using PowerBase.Application.Relationships;
 using PowerBase.Domain.Entities;
 using PowerBase.Domain.Exceptions;
@@ -24,6 +25,8 @@ public class SetKeyCommandHandlerTests
     private readonly IQueryContext _queryContext = Substitute.For<IQueryContext>();
     private readonly IFieldNameResolver _nameResolver = Substitute.For<IFieldNameResolver>();
     private readonly IAuditRepository _auditRepo = Substitute.For<IAuditRepository>();
+    private readonly IFieldColumnConversionService _columns = Substitute.For<IFieldColumnConversionService>();
+    private readonly IFieldSearchRefresher _searchRefresher = Substitute.For<IFieldSearchRefresher>();
 
     public SetKeyCommandHandlerTests()
     {
@@ -42,7 +45,7 @@ public class SetKeyCommandHandlerTests
     {
         var fieldFactory = new RelationshipFieldFactory(_fieldRepo, _fieldTypeRepo, _schemaEngine, _formRepo, _queryContext, _nameResolver);
         var carryOver = new RelationshipKeyCarryOverService(_fieldRepo, _relRepo, fieldFactory);
-        return new(_tableRepo, _fieldRepo, _recordRepo, _schemaEngine, _relRepo, carryOver, _auditRepo);
+        return new(_tableRepo, _fieldRepo, _recordRepo, _schemaEngine, _relRepo, carryOver, _auditRepo, _fieldTypeRepo, _columns, _searchRefresher);
     }
 
     private static AppField Candidate(int fid = 11) =>
@@ -197,5 +200,120 @@ public class SetKeyCommandHandlerTests
         await Sut().HandleAsync(new SetKeyCommand(table.PublicId, null));
 
         await _fieldRepo.Received(1).DeleteAsync(staleLookup.PublicId, Arg.Any<long>(), Arg.Any<CancellationToken>());
+    }
+
+    [Fact]
+    public async Task SetKey_BlanksUnlinkedChildReference_KeepsLinkedParents()
+    {
+        var code = Candidate();
+        var table = Setup(currentKeyFieldId: null, fields: [code, RecordId]);
+        _recordRepo.HasDuplicatesAsync(table, code, Arg.Any<CancellationToken>()).Returns(false);
+        _recordRepo.HasNullsAsync(table, code, Arg.Any<CancellationToken>()).Returns(false);
+        _fieldTypeRepo.GetByCodeAsync("Text", Arg.Any<CancellationToken>()).Returns(new FieldType { Id = 7, Code = "Text", SqlDataType = "NVARCHAR(MAX)" });
+
+        var unlinked = new AppField { Id = 41, Fid = 8, PublicId = Guid.NewGuid(), Name = "C_dept", Label = "Dept", TypeCode = "Text", Settings = "{\"a\":1}", IsRequired = true };
+        var linked = new AppField { Id = 42, Fid = 9, PublicId = Guid.NewGuid(), Name = "C_dept2", Label = "Dept 2", TypeCode = "Reference" };
+        var ownKey = new AppField { Id = 43, Fid = 10, PublicId = Guid.NewGuid(), Name = "C_dept3", Label = "Dept 3", TypeCode = "Text" };
+        var relUnlinked = new Relationship { Id = 1, PublicId = Guid.NewGuid(), ParentTableId = table.Id, ChildTableId = ChildTableId, ReferenceFieldId = 41, ReferenceFid = 8 };
+        var relLinked = new Relationship { Id = 2, PublicId = Guid.NewGuid(), ParentTableId = table.Id, ChildTableId = ChildTableId, ReferenceFieldId = 42, ReferenceFid = 9 };
+        var relOwnKey = new Relationship { Id = 3, PublicId = Guid.NewGuid(), ParentTableId = table.Id, ChildTableId = ChildTableId, ReferenceFieldId = 43, ReferenceFid = 10, DisplayKeyFieldId = code.Id };
+        _relRepo.ListByParentTableAsync(table.Id, Arg.Any<CancellationToken>()).Returns(new List<Relationship> { relUnlinked, relLinked, relOwnKey });
+        _tableRepo.GetByIdAsync(ChildTableId, Arg.Any<CancellationToken>()).Returns(new AppTable { Id = ChildTableId, PublicId = Guid.NewGuid(), Name = "Employee" });
+        _fieldRepo.ListByTableAsync(ChildTableId, Arg.Any<CancellationToken>()).Returns(new List<AppField> { unlinked, linked, ownKey });
+        Func<object?, ConvertedValue>? convert = null;
+        _columns.ConvertAsync(Arg.Any<AppTable>(), unlinked, Arg.Any<FieldTypeMetadata>(), Arg.Do<Func<object?, ConvertedValue>>(c => convert = c), Arg.Any<CancellationToken>())
+            .Returns(new ColumnConversionResult(2, 0, 1, []));
+
+        await Sut().HandleAsync(new SetKeyCommand(table.PublicId, code.Fid));
+
+        // Only the unlinked reference of the relationship that follows the table key is rewritten, as the same type with every value blank.
+        await _columns.Received(1).ConvertAsync(Arg.Any<AppTable>(), Arg.Any<AppField>(), Arg.Any<FieldTypeMetadata>(),
+            Arg.Any<Func<object?, ConvertedValue>>(), Arg.Any<CancellationToken>());
+        await _columns.Received(1).ConvertAsync(Arg.Is<AppTable>(t => t.Id == ChildTableId), unlinked,
+            Arg.Is<FieldTypeMetadata>(m => m.FieldTypeId == 7 && m.SqlDataType == "NVARCHAR(MAX)" && m.TargetTypeCode == "Text" && m.Settings == unlinked.Settings && m.IsRequired),
+            Arg.Any<Func<object?, ConvertedValue>>(), Arg.Any<CancellationToken>());
+        convert.Should().NotBeNull();
+        convert!("abc").Value.Should().BeNull();
+        convert("abc").Lost.Should().BeTrue();
+        convert(null).Lost.Should().BeFalse();
+    }
+
+    [Fact]
+    public async Task SetKey_RebuildsUniqueIndexOnBlankedUnlinkedReference()
+    {
+        var code = Candidate();
+        var table = Setup(currentKeyFieldId: null, fields: [code, RecordId]);
+        _recordRepo.HasDuplicatesAsync(table, code, Arg.Any<CancellationToken>()).Returns(false);
+        _recordRepo.HasNullsAsync(table, code, Arg.Any<CancellationToken>()).Returns(false);
+        _fieldTypeRepo.GetByCodeAsync("Text", Arg.Any<CancellationToken>()).Returns(new FieldType { Id = 7, Code = "Text", SqlDataType = "NVARCHAR(MAX)" });
+        var unlinked = new AppField { Id = 41, Fid = 8, PublicId = Guid.NewGuid(), Name = "C_dept", Label = "Dept", TypeCode = "Text", IsUnique = true };
+        AddRelationship(table, displayKeyFieldId: null, unlinked);
+        _columns.ConvertAsync(default!, default!, default!, default!, default).ReturnsForAnyArgs(new ColumnConversionResult(2, 0, 1, ["UX_f_8"]));
+
+        await Sut().HandleAsync(new SetKeyCommand(table.PublicId, code.Fid));
+
+        await _schemaEngine.Received(1).SetUniqueAsync(Arg.Any<AppTable>(), unlinked, true, Arg.Any<CancellationToken>());
+    }
+
+    [Fact]
+    public async Task SetKey_DoesNotCarryOverALookupThroughAnUnlinkedReference()
+    {
+        // A lookup through an unlinked reference would be blank forever: the carry-over skips unlinked relationships.
+        var code = Candidate();
+        var table = Setup(currentKeyFieldId: null, fields: [code, RecordId]);
+        _recordRepo.HasDuplicatesAsync(table, code, Arg.Any<CancellationToken>()).Returns(false);
+        _recordRepo.HasNullsAsync(table, code, Arg.Any<CancellationToken>()).Returns(false);
+        _fieldTypeRepo.GetByCodeAsync("Text", Arg.Any<CancellationToken>()).Returns(new FieldType { Id = 7, Code = "Text", SqlDataType = "NVARCHAR(MAX)" });
+        var unlinked = new AppField { Id = 41, Fid = 8, PublicId = Guid.NewGuid(), Name = "C_dept", Label = "Dept", TypeCode = "Text" };
+        AddRelationship(table, displayKeyFieldId: null, unlinked);
+        _columns.ConvertAsync(default!, default!, default!, default!, default).ReturnsForAnyArgs(new ColumnConversionResult(0, 0, 0, []));
+
+        await Sut().HandleAsync(new SetKeyCommand(table.PublicId, code.Fid));
+
+        await _fieldRepo.DidNotReceiveWithAnyArgs().CreateAsync(default!, default);
+    }
+
+    [Fact]
+    public async Task SetKey_ResetToSameEffectiveKey_BlanksNothing()
+    {
+        // No explicit key and reset to Record ID#: the key didn't change, so nothing is blanked.
+        var table = Setup(currentKeyFieldId: null, fields: [RecordId]);
+        var unlinked = new AppField { Id = 41, Fid = 8, PublicId = Guid.NewGuid(), Name = "C_dept", Label = "Dept", TypeCode = "Text" };
+        AddRelationship(table, displayKeyFieldId: null, unlinked);
+
+        try { await Sut().HandleAsync(new SetKeyCommand(table.PublicId, null)); } catch (ValidationException) { }
+
+        await _columns.DidNotReceiveWithAnyArgs().ConvertAsync(default!, default!, default!, default!, default);
+    }
+
+    [Fact]
+    public async Task SetKey_BlankingFailure_DoesNotFailTheKeyChange_AndIsAudited()
+    {
+        var code = Candidate();
+        var table = Setup(currentKeyFieldId: null, fields: [code, RecordId]);
+        _recordRepo.HasDuplicatesAsync(table, code, Arg.Any<CancellationToken>()).Returns(false);
+        _recordRepo.HasNullsAsync(table, code, Arg.Any<CancellationToken>()).Returns(false);
+        _fieldTypeRepo.GetByCodeAsync("Text", Arg.Any<CancellationToken>()).Returns(new FieldType { Id = 7, Code = "Text", SqlDataType = "NVARCHAR(MAX)" });
+        var bad = new AppField { Id = 41, Fid = 8, PublicId = Guid.NewGuid(), Name = "C_a", Label = "Bad", TypeCode = "Text" };
+        var good = new AppField { Id = 42, Fid = 9, PublicId = Guid.NewGuid(), Name = "C_b", Label = "Good", TypeCode = "Text" };
+        var relBad = new Relationship { Id = 1, PublicId = Guid.NewGuid(), ParentTableId = table.Id, ChildTableId = ChildTableId, ReferenceFieldId = 41, ReferenceFid = 8 };
+        var relGood = new Relationship { Id = 2, PublicId = Guid.NewGuid(), ParentTableId = table.Id, ChildTableId = ChildTableId, ReferenceFieldId = 42, ReferenceFid = 9 };
+        _relRepo.ListByParentTableAsync(table.Id, Arg.Any<CancellationToken>()).Returns(new List<Relationship> { relBad, relGood });
+        _tableRepo.GetByIdAsync(ChildTableId, Arg.Any<CancellationToken>()).Returns(new AppTable { Id = ChildTableId, PublicId = Guid.NewGuid(), Name = "Employee" });
+        _fieldRepo.ListByTableAsync(ChildTableId, Arg.Any<CancellationToken>()).Returns(new List<AppField> { bad, good });
+        _columns.ConvertAsync(Arg.Any<AppTable>(), bad, Arg.Any<FieldTypeMetadata>(), Arg.Any<Func<object?, ConvertedValue>>(), Arg.Any<CancellationToken>())
+            .Returns<Task<ColumnConversionResult>>(_ => throw new InvalidOperationException("boom"));
+        _columns.ConvertAsync(Arg.Any<AppTable>(), good, Arg.Any<FieldTypeMetadata>(), Arg.Any<Func<object?, ConvertedValue>>(), Arg.Any<CancellationToken>())
+            .Returns(new ColumnConversionResult(1, 0, 1, []));
+
+        var act = () => Sut().HandleAsync(new SetKeyCommand(table.PublicId, code.Fid));
+
+        await act.Should().NotThrowAsync();
+        await _columns.Received(1).ConvertAsync(Arg.Any<AppTable>(), good, Arg.Any<FieldTypeMetadata>(), Arg.Any<Func<object?, ConvertedValue>>(), Arg.Any<CancellationToken>());
+        // The key-change audit entry is written before blanking; a second entry names what was blanked and what could not be.
+        await _auditRepo.Received(1).LogActivityAsync(Arg.Any<string>(), Arg.Any<string>(), Arg.Any<string>(),
+            Arg.Is<string?>(m => m!.StartsWith("Key field for")), Arg.Any<long?>(), Arg.Any<string?>(), Arg.Any<string?>(), Arg.Any<CancellationToken>(), Arg.Any<long?>(), Arg.Any<long?>());
+        await _auditRepo.Received(1).LogActivityAsync(Arg.Any<string>(), Arg.Any<string>(), Arg.Any<string>(),
+            Arg.Is<string?>(m => m!.Contains("Blanked unlinked reference fields: Good") && m.Contains("Could not blank: Bad")), Arg.Any<long?>(), Arg.Any<string?>(), Arg.Any<string?>(), Arg.Any<CancellationToken>(), Arg.Any<long?>(), Arg.Any<long?>());
     }
 }

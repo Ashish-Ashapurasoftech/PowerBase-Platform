@@ -38,7 +38,13 @@ public static class CalculatedReferenceResolver
     /// <summary>True for a calculated Reference's settings: its parent is worked out from a formula
     /// (<see cref="ReferenceSettings.FormulaExpression"/>) or from a child Lookup's value (<see cref="ReferenceSettings.SourceLookupFid"/>).</summary>
     public static bool IsCalculated(ReferenceSettings? settings) =>
-        settings is not null && (!string.IsNullOrWhiteSpace(settings.FormulaExpression) || settings.SourceLookupFid is not null);
+        settings is not null && (!string.IsNullOrWhiteSpace(settings.FormulaExpression) || settings.SourceLookupFid is not null || HasEmptyFormula(settings));
+
+    /// <summary>A formula with an empty box: Change Type to a formula type that fits the key leaves <see cref="ReferenceSettings.FormulaExpression"/>
+    /// "" (empty, not null) with its <see cref="ReferenceSettings.FormulaResultType"/> (Quickbase live test 2). It is calculated — no parent can be
+    /// picked — and every record's parent is blank until a formula is saved on the field page.</summary>
+    public static bool HasEmptyFormula(ReferenceSettings? settings) =>
+        settings is { FormulaExpression.Length: 0 } && !string.IsNullOrWhiteSpace(settings.FormulaResultType);
 
     /// <summary>True when <paramref name="field"/> is a calculated Reference (see <see cref="IsCalculated(ReferenceSettings?)"/>).</summary>
     public static bool IsCalculatedField(AppField? field) =>
@@ -109,6 +115,12 @@ public static class CalculatedReferenceResolver
                 var lookupValue = await LookupValueAsync(lookup, fields, values, tableRepo, fieldRepo, recordRepo, null, ct);
                 if (!lookupValue.Known) continue;
                 keyText = KeyText(lookupValue.Value);
+            }
+            else if (string.IsNullOrWhiteSpace(settings.FormulaExpression))
+            {
+                // An empty formula (Change Type to a formula type starts one): no parent until a formula is saved on the field page.
+                result[fid] = null;
+                continue;
             }
             else
             {
@@ -297,6 +309,13 @@ public static class CalculatedReferenceResolver
         var lookupRefField = lookupRefFid is int lrf ? fields.FirstOrDefault(f => f.Fid == lrf) : null;
         var lookupValues = new Dictionary<string, (bool Known, object? Value)>();
         CompiledFormula? compiled = null;
+        if (lookup is null && string.IsNullOrWhiteSpace(settings.FormulaExpression))
+        {
+            // An empty formula (Change Type to a formula type starts one): every record has no parent until a formula is saved.
+            foreach (var row in rows)
+                if (row.TryGetValue("Id", out var emptyId) && emptyId is not null) parentIdByRow[Convert.ToInt64(emptyId)] = null;
+            return parentIdByRow;
+        }
         if (lookup is null)
         {
             var expected = FormulaTypeMap.ParseExpected(settings.FormulaResultType) ?? FormulaType.Text;
@@ -342,10 +361,7 @@ public static class CalculatedReferenceResolver
             if (KeyFieldResolver.ConvertToColumnType(key, keyText) is { } typed) typedKeyByRow[rowId] = typed;
         }
 
-        var parentIdByKey = new Dictionary<object, long>(KeyValueComparer.Instance);
-        foreach (var batch in typedKeyByRow.Values.Distinct().Chunk(1000))
-            foreach (var (typedKey, parentId) in await recordRepo.GetIdsByColumnValuesAsync(parent, KeyFieldResolver.ColumnName(key), batch, ct))
-                parentIdByKey.TryAdd(typedKey, parentId);
+        var parentIdByKey = await ParentIdsByKeyAsync(parent, key, typedKeyByRow.Values, recordRepo, ct);
 
         foreach (var (rowId, typedKey) in typedKeyByRow)
             if (parentIdByKey.TryGetValue(typedKey, out var found)) parentIdByRow[rowId] = found;
@@ -462,8 +478,21 @@ public static class CalculatedReferenceResolver
         return await recordRepo.SetTextColumnAsync(table, original, values, ct);
     }
 
+    /// <summary>The parent Record ID for each typed key value (<see cref="KeyFieldResolver.ConvertToColumnType"/>), read in batches of
+    /// 1000 distinct keys. Keys are compared as the database's key match does (<see cref="KeyValueComparer"/>: text ignoring case);
+    /// when two parents share a key the first one found is used. A key no parent has is left out.</summary>
+    internal static async Task<Dictionary<object, long>> ParentIdsByKeyAsync(
+        AppTable parent, AppField? key, IEnumerable<object> typedKeys, IRecordRepository recordRepo, CancellationToken ct)
+    {
+        var parentIdByKey = new Dictionary<object, long>(KeyValueComparer.Instance);
+        foreach (var batch in typedKeys.Distinct().Chunk(1000))
+            foreach (var (typedKey, parentId) in await recordRepo.GetIdsByColumnValuesAsync(parent, KeyFieldResolver.ColumnName(key), batch, ct))
+                parentIdByKey.TryAdd(typedKey, parentId);
+        return parentIdByKey;
+    }
+
     /// <summary>The formula's result as the culture-independent key text used to look a parent up.</summary>
-    private static string? KeyText(object? raw) => raw switch
+    internal static string? KeyText(object? raw) => raw switch
     {
         null => null,
         DateTime d => d.TimeOfDay == TimeSpan.Zero ? d.ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture) : d.ToString("yyyy-MM-ddTHH:mm:ss", System.Globalization.CultureInfo.InvariantCulture),

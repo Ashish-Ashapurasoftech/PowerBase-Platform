@@ -74,6 +74,9 @@ public class DeleteRelationshipCommandHandler
         var parentFields = await _fieldRepo.ListByTableAsync(parent.Id, ct);
 
         var refField = childFields.FirstOrDefault(f => f.Id == rel.ReferenceFieldId);
+        // An unlinked relationship (its reference field was turned into Text, Number, ...): the field is the user's plain data now, so it is
+        // kept exactly as it is — not read as links, restored or reverted — and only the relationship's own lookups and summaries go.
+        var referenceIsLinked = ReferenceLinkState.IsLinked(refField);
 
         await EnsurePipelinesDoNotUseAsync(rel, null, ct);
 
@@ -86,13 +89,18 @@ public class DeleteRelationshipCommandHandler
                 $"The lookup field '{usedLookup.Label ?? usedLookup.Name}' is the reference field of another relationship. Delete that relationship first.");
 
         // Restrict: deleting the reference field would orphan child links.
-        if (!command.Force && refField is not null && await _recordRepo.HasAnyDataAsync(child, refField, ct))
+        if (!command.Force && refField is not null && referenceIsLinked && await _recordRepo.HasAnyDataAsync(child, refField, ct))
             throw new ConflictException(
                 $"This relationship is in use — some {child.Name} records reference a {parent.Name}. " +
                 "Clear those references first, or force-delete the relationship.");
 
+        // The kept field's reserved `unlinkedReference` settings point at this relationship's ids: stale once it is gone, so they go
+        // (everything else in its settings stays).
+        if (refField is { IsDeleted: false } && !referenceIsLinked && UnlinkedReferenceSettings.RawOf(refField.Settings) is not null)
+            await _fieldRepo.UpdateSettingsAsync(refField.Id, UnlinkedReferenceSettings.Strip(refField.Settings), ct);
+
         // Soft-delete the participating fields.
-        if (refField is not null)
+        if (refField is not null && referenceIsLinked)
         {
             if (FormulaTypeMap.ParseReferenceSettings(refField.Settings)?.SourceLookupFid is int sourceLookupFid)
             {

@@ -46,7 +46,8 @@ public class GetControllingFillQueryHandler
         var childFields = await _fieldRepo.ListByTableAsync(rel.ChildTableId, ct);
         var referenceField = childFields.FirstOrDefault(f => f.Id == rel.ReferenceFieldId);
         var settings = FormulaTypeMap.ParseReferenceSettings(referenceField?.Settings);
-        if (referenceField is null || settings?.ShowAllWhenBlank != true || !ReferenceFilterResolver.HasFilter(settings))
+        // An unlinked relationship (its reference field is now Text, Number, ...) fills nothing: no parent can be picked through it.
+        if (referenceField is null || !ReferenceLinkState.IsLinked(referenceField) || settings?.ShowAllWhenBlank != true || !ReferenceFilterResolver.HasFilter(settings))
             return none;
 
         var parent = await _tableRepo.GetByIdAsync(rel.ParentTableId, ct);

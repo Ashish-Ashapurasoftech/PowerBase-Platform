@@ -2196,6 +2196,19 @@ public class PipelineRepository : TenantRepositoryBase, IPipelineRepository
         return results.AsList();
     }
 
+    public async Task<IReadOnlyList<PipelineBulkEventRecord>> GetBulkEventRecordsAfterOrdinalAsync(Guid bulkEventId, int afterOrdinal, int pageSize, CancellationToken ct = default)
+    {
+        await using var connection = await ConnectionFactory.CreateAsync(ct);
+        const string sql = """
+            SELECT TOP (@pageSize) Id, BulkEventId, Ordinal, RecordPublicId, EventType, BeforeValuesJson, AfterValuesJson, ChangedFieldsJson, Processed, CreatedOn
+            FROM meta.PipelineBulkEventRecord
+            WHERE BulkEventId = @bulkEventId AND SearchWorksetId IS NULL AND Ordinal > @afterOrdinal
+            ORDER BY Ordinal ASC
+            """;
+        var results = await connection.QueryAsync<PipelineBulkEventRecord>(new CommandDefinition(sql, new { bulkEventId, afterOrdinal, pageSize }, cancellationToken: ct));
+        return results.AsList();
+    }
+
     public async Task MarkBulkEventRecordsProcessedAsync(List<long> ids, byte processedStatus, IDbTransaction? transaction = null, CancellationToken ct = default)
     {
         if (ids == null || !ids.Any()) return;

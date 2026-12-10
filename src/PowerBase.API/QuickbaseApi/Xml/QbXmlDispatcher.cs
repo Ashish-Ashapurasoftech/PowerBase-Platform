@@ -17,6 +17,8 @@ public sealed class QbXmlDispatcher
         "API_UPLOADFILE" => Get<QbXmlRecordActions>().UploadFileAsync(req, ct),
         "API_GETUSERINFO" => Get<QbXmlUserActions>().GetUserInfoAsync(req, ct),
         "API_GETUSERROLE" => Get<QbXmlUserActions>().GetUserRoleAsync(req, ct),
+        "API_GETROLEINFO" => Get<QbXmlUserActions>().GetRoleInfoAsync(req, ct),
+        "API_GETAPPDTMINFO" => Get<QbXmlUserActions>().GetAppDtmInfoAsync(req, ct),
         "API_USERROLES" => Get<QbXmlUserActions>().UserRolesAsync(req, ct),
         "API_ADDUSERTOROLE" => Get<QbXmlUserActions>().AddUserToRoleAsync(req, ct),
         "API_PROVISIONUSER" => Get<QbXmlUserActions>().ProvisionUserAsync(req, ct),

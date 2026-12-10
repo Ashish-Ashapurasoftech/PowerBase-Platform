@@ -152,6 +152,8 @@ public class GetParentOptionsQueryHandler
         // Dependent dropdown: narrow the parent records by the reference field's filter conditions
         // against the form's current values (see ReferenceSettings.FilterConditions).
         var referenceField = childFields.FirstOrDefault(f => f.Id == rel.ReferenceFieldId);
+        // An unlinked relationship (its reference field is now Text, Number, ...) has nothing to pick: no parent can be linked.
+        if (referenceField is not null && !ReferenceLinkState.IsLinked(referenceField)) return new GetParentOptionsResult(headers, []);
         var filters = await ReferenceFilterResolver.BuildAsync(
             FormulaTypeMap.ParseReferenceSettings(referenceField?.Settings), childFields, parentFields,
             filterValues ?? new Dictionary<int, string?>(), _tableRepo, _fieldRepo, ct, _queryContext.UserId, _relRepo, _recordRepo,

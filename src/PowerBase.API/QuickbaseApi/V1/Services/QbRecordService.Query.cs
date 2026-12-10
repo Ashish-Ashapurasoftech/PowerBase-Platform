@@ -104,7 +104,16 @@ public sealed partial class QbRecordService
         sqlReadable.UnionWith(Application.Formulas.SqlFormulaFields.Fids(sqlFormulas));
         var sqlFields = sqlReadable.Count == 0 ? fields
             : Application.Formulas.SqlFormulaFields.Substitute(Application.Compute.MaterializedReadFields.Substitute(fields, ready), sqlFormulas);
-        bool Computed(long fid) => byFid.TryGetValue(fid, out var f) && PhysicalNaming.IsComputedTypeCode(f.TypeCode) && !sqlReadable.Contains(fid);
+        // A Lookup of a plain parent column the caller may fully see is filtered / sorted in SQL through its reference, as the app's
+        // own reports do (RunReportQueryHandler.SqlReadableLookupFidsAsync) — 2026-12-08: sorting 1.14M rows on a Lookup read them all.
+        IReadOnlySet<long> sqlLookups = new HashSet<long>();
+        if (_services?.GetService(typeof(Application.Reports.Queries.RunReport.RunReportQueryHandler)) is Application.Reports.Queries.RunReport.RunReportQueryHandler reportHandler)
+            sqlLookups = await reportHandler.SqlReadableLookupFidsAsync(table, fields, appEncrypted,
+                FilterFids(filterTree).Concat(sort.Select(s => s.FieldId)).Where(f => !sqlReadable.Contains(f)), ct) ?? sqlLookups;
+        bool Computed(long fid) => byFid.TryGetValue(fid, out var f) && PhysicalNaming.IsComputedTypeCode(f.TypeCode) && !sqlReadable.Contains(fid)
+            && !sqlLookups.Contains(fid);
+        // Rows judged in memory (the in-memory pass) still need a SQL Lookup's value worked out: its SQL form is only in the SQL path.
+        bool NeedsMemoryValue(long fid) => Computed(fid) || sqlLookups.Contains(fid);
         bool Encrypted(long fid) => byFid.TryGetValue(fid, out var f) && EncryptedRowFilter.IsEncrypted(f, appEncrypted);
         var filterFids = FilterFids(filterTree).ToList();
         // A phone condition compares digits only (Quickbase), which SQL cannot do on the stored text: judged in memory.
@@ -115,10 +124,15 @@ public sealed partial class QbRecordService
         // Quickbase orders a choice field by its choice list and a blank number just above 0. SQL cannot, so such a sort is done
         // in memory — for tables up to QB_ORDER_MAX_ROWS rows (bigger ones keep the plain SQL order).
         // Counted only when a sort field really needs Quickbase order (choice / blank-number / checkbox), and counted once.
+        // The SQL path only needs each match's Id / PublicId (values are read per returned record below), so its COUNT and
+        // page queries carry just the filter and sort fields: every other column — above all a SQL formula expression —
+        // would otherwise be computed for every row before sorting (2026-12-08: Date Modified sort on 1.14M rows timed out).
+        var scanFids = filterFids.Concat(sort.Select(s => s.FieldId)).ToHashSet();
+        var scanFields = ScanFields(sqlFields, scanFids);
         int? counted = null;
         if (!inMemory && sort.Any(s => byFid.TryGetValue(s.FieldId, out var sf) && QbOrderKind(sf) != 0))
         {
-            counted = await _records.CountAsync(table, sqlFields, filterTree, access.RestrictToCreatedBy, ct);
+            counted = await _records.CountAsync(table, scanFields, filterTree, access.RestrictToCreatedBy, ct, sqlLookupFids: sqlLookups.Count > 0 ? sqlLookups : null);
             if (counted <= QB_ORDER_MAX_ROWS) inMemory = true;
         }
 
@@ -126,14 +140,14 @@ public sealed partial class QbRecordService
         List<(long Rid, Guid PublicId)> page;
         if (!inMemory)
         {
-            total = counted ?? await _records.CountAsync(table, sqlFields, filterTree, access.RestrictToCreatedBy, ct);
+            total = counted ?? await _records.CountAsync(table, scanFields, filterTree, access.RestrictToCreatedBy, ct, sqlLookupFids: sqlLookups.Count > 0 ? sqlLookups : null);
             page = new();
             var sqlPage = skip / QUERY_PAGE_SIZE + 1;
             var offset = skip % QUERY_PAGE_SIZE;
             while (page.Count < take && (sqlPage - 1) * QUERY_PAGE_SIZE < total)
             {
-                var rows = await _records.ListAsync(table, sqlFields, sqlPage, QUERY_PAGE_SIZE, filterTree, sort.Count > 0 ? sort : null,
-                    access.RestrictToCreatedBy, ct);
+                var rows = await _records.ListAsync(table, scanFields, sqlPage, QUERY_PAGE_SIZE, filterTree, sort.Count > 0 ? sort : null,
+                    access.RestrictToCreatedBy, ct, sqlLookupFids: sqlLookups.Count > 0 ? sqlLookups : null);
                 page.AddRange(rows.Skip(offset).Select(RowKey).Take(take - page.Count));
                 offset = 0;
                 if (rows.Count < QUERY_PAGE_SIZE) break;
@@ -144,11 +158,11 @@ public sealed partial class QbRecordService
         {
             // Every row is read (in pages, decrypted) and judged in memory, as deleteRecords does for encrypted conditions; only
             // the matching rows' ids and sort values are kept.
-            var readFids = filterFids.Concat(sort.Select(s => s.FieldId)).Where(Computed).Distinct().ToList();
+            var readFids = filterFids.Concat(sort.Select(s => s.FieldId)).Where(NeedsMemoryValue).Distinct().ToList();
             var kept = new List<(IReadOnlyDictionary<string, object?> Row, Dictionary<long, object?> Values)>();
             // The conditions SQL can judge itself (top-level AND, no encrypted / computed / phone field) narrow the rows read
             // here, so e.g. {3.EX.'1140320'} reads one row instead of the whole table. The full tree is still judged below.
-            var sqlPrefilter = SqlSafePrefilter(filterTree, fid => Computed(fid) || Encrypted(fid) || phoneFids.Contains(fid));
+            var sqlPrefilter = SqlSafePrefilter(filterTree, fid => NeedsMemoryValue(fid) || Encrypted(fid) || phoneFids.Contains(fid));
             // 2026-12-08: rows come in Id batches and their computed values are worked out per batch, for only the fields the filter and
             // sort use (and what those formulas read) — not one full record read per row, which projected every Lookup / Summary of
             // the table for each row. When a formula's reads cannot be listed, every field is projected, as before.
@@ -167,7 +181,7 @@ public sealed partial class QbRecordService
                     {
                         var stored = EncryptedRowFilter.ValuesByFid(row, sqlFields);
                         foreach (var fid in phoneFids)
-                            if (!Computed(fid)) values[fid] = stored.GetValueOrDefault(fid) is { } pv && QbWhereParser.PhoneDigits(pv.ToString()) is { Length: > 0 } d ? d : null;
+                            if (!NeedsMemoryValue(fid)) values[fid] = stored.GetValueOrDefault(fid) is { } pv && QbWhereParser.PhoneDigits(pv.ToString()) is { Length: > 0 } d ? d : null;
                             else if (values.GetValueOrDefault(fid) is { } cv) values[fid] = QbWhereParser.PhoneDigits(cv.ToString());
                     }
                     computed.Add(values);
@@ -230,6 +244,10 @@ public sealed partial class QbRecordService
             },
         };
     }
+
+    /// <summary>The fields a SQL count / id-page query reads: only those its filter or sort names (built-ins are columns).</summary>
+    public static IReadOnlyList<AppField> ScanFields(IReadOnlyList<AppField> sqlFields, IReadOnlySet<long> fids) =>
+        sqlFields.Where(f => f.Fid is { } fid && fids.Contains(fid)).ToList();
 
     private static (long Rid, Guid PublicId) RowKey(IReadOnlyDictionary<string, object?> row) =>
         (Convert.ToInt64(row["Id"], CultureInfo.InvariantCulture), row["PublicId"] is Guid g ? g : Guid.Parse(row["PublicId"]!.ToString()!));

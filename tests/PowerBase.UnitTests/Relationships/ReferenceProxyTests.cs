@@ -275,4 +275,18 @@ public class ReferenceProxyTests
 
         await _relRepo.Received(1).UpdateProxyFieldAsync(RelId, DeptCode.Id, Arg.Any<CancellationToken>());
     }
+
+    [Theory]
+    [InlineData("Reference", true)]
+    [InlineData("Text", false)]
+    public async Task Get_ReportsTheReferenceFieldsRealTypeAndWhetherTheRelationshipIsLinked(string referenceType, bool linked)
+    {
+        SetRelationship(Rel(null));
+        SetChildFields(Field(Reference.Id, ReferenceFid, "Related Department", referenceType), DeptName);   // as Text it holds "8"
+
+        var dto = await new RelationshipQueriesHandler(_appRepo, _tableRepo, _fieldRepo, _relRepo).GetAsync(RelPublicId);
+
+        dto.IsLinked.Should().Be(linked);
+        dto.Fields.Should().ContainSingle(f => f.Role == "reference").Which.TypeCode.Should().Be(referenceType);
+    }
 }
