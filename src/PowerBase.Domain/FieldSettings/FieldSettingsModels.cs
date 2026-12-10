@@ -601,6 +601,17 @@ public sealed class RelationshipDisplaySettings
     // Checkbox
     public bool? ShowYesNo { get; set; }
     public bool? ShowTotalsRow { get; set; }
+
+    // URL (a lookup of a URL / Formula - URL field). As in Quickbase, a URL lookup has its own link options, empty by default
+    // (it then shows the full address as a plain link): it never takes its source field's link text or button.
+    public string? LinkText { get; set; }
+    /// <summary>Quickbase's "Don't show 'http://' when showing the URL".</summary>
+    public bool? HideProtocol { get; set; }
+    public bool? DisplayAsButton { get; set; }
+    /// <summary>"Embed as iframe in forms".</summary>
+    public bool? EmbedAsIframe { get; set; }
+    /// <summary>One of <see cref="UrlOpenTargets"/>.</summary>
+    public string? OpenTarget { get; set; }
 }
 
 /// <summary>

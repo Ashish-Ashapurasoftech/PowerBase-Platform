@@ -10,6 +10,7 @@ using PowerBase.Application.Import.FormulaTranslation;
 using PowerBase.Application.Import.Pbl;
 using PowerBase.Application.Relationships.Commands.UpdateReferenceFilter;
 using PowerBase.Domain.Entities;
+using PowerBase.Domain.FieldSettings;
 using PowerBase.Domain.Exceptions;
 using PowerBase.Domain.ValueObjects;
 
@@ -252,6 +253,74 @@ public class PblSettingsApplier
             foreach (var l in rel.Lookups.Where(l => l.DisplayAsLinkToParent))
                 await SetAsync(rel.ChildTableRef, l.SourceId, l.Label, l.Name);
         }
+    }
+
+    // ---- a URL lookup's own link options ----
+
+    /// <summary>Saves the link options Quickbase set on URL lookups (link text, "Don't show 'http://'", button, iframe, open target) on their
+    /// display settings, as the field page does (<see cref="Fields.Settings.RelationshipDisplaySettingsPolicy"/>). The relationship handlers
+    /// do not take them, so they are set after the lookups exist, like "display as link to the parent record" above.</summary>
+    public virtual async Task ApplyLookupUrlDisplaysAsync(PblDocument document, Guid appPublicId, List<ImportSkippedItem> skipped, CancellationToken ct)
+    {
+        var rels = document.Relationships ?? [];
+        if (!rels.Any(r => r.Lookups.Any(l => l.UrlDisplay is not null))) return;
+
+        var appId = await _appRepo.GetIdByPublicIdAsync(appPublicId, ct);
+        var tables = (await _tableRepo.ListByAppAsync(appId, ct)).ToDictionary(t => t.Name, StringComparer.OrdinalIgnoreCase);
+        var tableNameByRef = (document.Tables ?? []).ToDictionary(t => t.LogicalRef, t => t.Name, StringComparer.Ordinal);
+        var fieldCache = new Dictionary<long, IReadOnlyList<AppField>>();
+
+        foreach (var rel in rels)
+        {
+            if (!tableNameByRef.TryGetValue(rel.ChildTableRef, out var tableName) || !tables.TryGetValue(tableName, out var table)) continue;
+            foreach (var l in rel.Lookups.Where(l => l.UrlDisplay is not null))
+            {
+                try
+                {
+                    if (!fieldCache.TryGetValue(table.Id, out var fields))
+                        fieldCache[table.Id] = fields = await _fieldRepo.ListByTableAsync(table.Id, ct);
+                    var field = fields.FirstOrDefault(f => l.SourceId.HasValue && f.Fid == l.SourceId)
+                        ?? fields.FirstOrDefault(f => string.Equals(f.Label ?? f.Name, l.Label ?? l.Name, StringComparison.OrdinalIgnoreCase));
+                    if (field is null || field.TypeCode != "Lookup") continue; // a stand-in or missing field: nothing to set
+                    await _fieldRepo.UpdateSettingsAsync(field.Id, WithUrlDisplay(field.Settings, l.UrlDisplay!), ct);
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    skipped.Add(new ImportSkippedItem { LogicalRef = rel.ChildTableRef, Name = l.Label ?? l.Name, Reason = $"The lookup's link options were not applied: {ex.Message}" });
+                }
+            }
+        }
+    }
+
+    /// <summary><paramref name="settingsJson"/> (a Lookup's settings) with <paramref name="url"/>'s link options set on its display settings;
+    /// the relationship wiring and every other display option stay as they are.</summary>
+    public static string WithUrlDisplay(string? settingsJson, RelationshipDisplaySettings url)
+    {
+        RelationshipDisplaySettings display = new();
+        try
+        {
+            if (!string.IsNullOrWhiteSpace(settingsJson) && System.Text.Json.Nodes.JsonNode.Parse(settingsJson) is System.Text.Json.Nodes.JsonObject o)
+            {
+                var key = o.Select(p => p.Key).FirstOrDefault(k => string.Equals(k, "display", StringComparison.OrdinalIgnoreCase));
+                if (key is not null && o[key] is { } node)
+                    display = node.Deserialize<RelationshipDisplaySettings>(new System.Text.Json.JsonSerializerOptions { PropertyNameCaseInsensitive = true }) ?? new();
+            }
+        }
+        catch (System.Text.Json.JsonException) { }
+        display.LinkText = url.LinkText ?? display.LinkText;
+        display.HideProtocol = url.HideProtocol ?? display.HideProtocol;
+        display.DisplayAsButton = url.DisplayAsButton ?? display.DisplayAsButton;
+        display.EmbedAsIframe = url.EmbedAsIframe ?? display.EmbedAsIframe;
+        display.OpenTarget = url.OpenTarget ?? display.OpenTarget;
+        var request = new System.Text.Json.Nodes.JsonObject
+        {
+            ["display"] = System.Text.Json.JsonSerializer.SerializeToNode(display, new System.Text.Json.JsonSerializerOptions
+            {
+                PropertyNamingPolicy = System.Text.Json.JsonNamingPolicy.CamelCase,
+                DefaultIgnoreCondition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull,
+            }),
+        };
+        return Fields.Settings.RelationshipDisplaySettingsPolicy.Merge("Lookup", settingsJson, request.ToJsonString()) ?? settingsJson ?? "{}";
     }
 
     // ---- dependent dropdowns ----

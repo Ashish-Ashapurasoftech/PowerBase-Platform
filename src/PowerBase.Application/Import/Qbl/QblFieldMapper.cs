@@ -318,6 +318,31 @@ public static class QblFieldMapper
 
     private static string? Str(QblResourceNode node, string name) => node.Properties.TryGetValue(name, out var v) ? v?.ToString() : null;
 
+    /// <summary>A lookup's own URL link options (Quickbase gives a URL lookup its own link text, "Don't show 'http://'" = Abbreviate, button,
+    /// iframe and open target — checked live 10 Dec 2026); null when the lookup set none, so a lookup of any other type is untouched.</summary>
+    public static PowerBase.Domain.FieldSettings.RelationshipDisplaySettings? LookupUrlDisplay(QblResourceNode node)
+    {
+        var linkText = Str(node, "LinkText");
+        var display = new PowerBase.Domain.FieldSettings.RelationshipDisplaySettings
+        {
+            LinkText = string.IsNullOrWhiteSpace(linkText) ? null : linkText.Trim(),
+            HideProtocol = Bool(node, "Abbreviate") == true ? true : null,
+            DisplayAsButton = Bool(node, "DisplayAsButton") == true ? true : null,
+            EmbedAsIframe = Bool(node, "EmbedAsIframe") == true ? true : null,
+            OpenTarget = Str(node, "Target") switch
+            {
+                "SamePage" => "SamePage",
+                "NewWindow" => "NewWindow",
+                "Popup" => "Popup",
+                _ => null,
+            },
+        };
+        return display.LinkText is null && display.HideProtocol is null && display.DisplayAsButton is null
+               && display.EmbedAsIframe is null && display.OpenTarget is null
+            ? null
+            : display;
+    }
+
     private static string? Str(IReadOnlyDictionary<string, object?>? d, string name) =>
         d is not null && d.TryGetValue(name, out var v) ? v?.ToString() : null;
 

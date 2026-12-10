@@ -139,6 +139,10 @@ public sealed class PblLookupField
 
     /// <summary>"Searchable" / "allowed in reports" when the source turned them off.</summary>
     public PblFieldFlags? Flags { get; set; }
+
+    /// <summary>A URL lookup's own link options in Quickbase (link text, "Don't show 'http://'", button, iframe, open target); null when it
+    /// set none. Saved on the lookup's display settings after it is created.</summary>
+    public PowerBase.Domain.FieldSettings.RelationshipDisplaySettings? UrlDisplay { get; set; }
 }
 
 /// <summary>Field switches a relationship field carries from the source when they are not at PowerBase's defaults. A null member = leave the default.</summary>
