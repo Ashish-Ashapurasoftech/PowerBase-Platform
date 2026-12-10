@@ -113,6 +113,9 @@ public partial class PipelineEngine
             s.Type == "trigger" && s.Subtype == "new-bulk-event");
         steps.TryGetValue(config.LoopOverStepId!, out var source);
         var workset = TryGetChunkedSearchHandle(source, out var worksetId, out var searchTotal);
+        // The loop that checks the bulk records off, or one that reads them all again (see IsPrimaryBulkEventLoop).
+        var replayBulk = bulk && !IsPrimaryBulkEventLoop(step, allSteps);
+        var bulkAfterOrdinal = 0;
         if (bulk && messageId == Guid.Empty)
             throw new InvalidOperationException("BulkEventId (MessageId) is missing from the execution context.");
 
@@ -124,7 +127,7 @@ public partial class PipelineEngine
 
         loopRun.InputContext = SerializeAndSanitizeAudit(new {
             LoopOverStepId = config.LoopOverStepId, TotalCount = total, ItemCount = total,
-            BatchSize = _options.LoopBatchSize, IsBulkEvent = bulk, ChunkedSearch = workset
+            BatchSize = _options.LoopBatchSize, IsBulkEvent = bulk, ChunkedSearch = workset, ReadsAllRecords = replayBulk
         });
         var hadPrevious = steps.TryGetValue(step.RefId, out var previous);
         var bulkCreate = await GetLoopBulkCreateStepAsync(step, config, allSteps, ct);
@@ -143,14 +146,18 @@ public partial class PipelineEngine
                 var pageStarted = Stopwatch.GetTimestamp();
                 if (bulk || workset)
                 {
-                    var rows = bulk
+                    var rows = replayBulk
+                        ? await _pipelineRepo.GetBulkEventRecordsAfterOrdinalAsync(messageId, bulkAfterOrdinal, _options.LoopBatchSize, ct)
+                        : bulk
                         ? await _pipelineRepo.GetPendingBulkEventRecordsPageAsync(messageId, 1, _options.LoopBatchSize, ct)
                         : await _pipelineRepo.GetPendingSearchWorksetPageAsync(worksetId, _options.LoopBatchSize, ct, worksetCursor);
+                    if (replayBulk && rows.Count > 0) bulkAfterOrdinal = rows[^1].Ordinal;
                     items = rows.Select(r => new LoopItem(
                         bulk ? BuildBulkEventRecord(r) :
                             JsonSerializer.Deserialize<Dictionary<string, object?>>(r.AfterValuesJson ?? "{}") ?? new(),
                         r.Ordinal - 1,
-                        bulk ? $"{path}/loop_index_{r.Ordinal}" : $"{path}/search_workset_{r.Ordinal}", r.Id)).ToList();
+                        bulk ? $"{path}/loop_index_{r.Ordinal}" : $"{path}/search_workset_{r.Ordinal}",
+                        replayBulk ? null : r.Id)).ToList();
                 }
                 else
                 {

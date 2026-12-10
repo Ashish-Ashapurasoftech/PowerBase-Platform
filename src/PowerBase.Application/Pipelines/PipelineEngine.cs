@@ -124,6 +124,58 @@ public partial class PipelineEngine : IPipelineEngine
         return merged;
     }
 
+    /// <summary>Whether this Loop over the bulk trigger's records is the one that checks them off (meta.PipelineBulkEventRecord.Processed).
+    /// Only one loop can: the first loop over them, in the step tree's order, that is not inside another loop. It runs at most once
+    /// per run, so an interrupted run resumes it from the first record left. Every other loop over the same records — one inside
+    /// another loop (it runs again for each outer item) or a second loop over them — reads them all, in order, each time it runs:
+    /// the check marks would leave it nothing after the first pass. A retried run replays it from the start, and the
+    /// step receipts keep the actions it already completed from running twice.</summary>
+    internal static bool IsPrimaryBulkEventLoop(PipelineStep loop, IReadOnlyList<PipelineStep> allSteps)
+    {
+        var source = LoopOverStepRef(loop);
+        if (source == null) return false;
+        var byId = allSteps.GroupBy(s => s.Id).ToDictionary(g => g.Key, g => g.First());
+        bool InsideLoop(PipelineStep step)
+        {
+            var seen = new HashSet<long>();
+            for (var parentId = step.ParentStepId; parentId.HasValue && seen.Add(parentId.Value) && byId.TryGetValue(parentId.Value, out var parent);
+                 parentId = parent.ParentStepId)
+                if (parent.Subtype is "loop" or "for-each") return true;
+            return false;
+        }
+        var children = allSteps.ToLookup(s => s.ParentStepId);
+        PipelineStep? First(long? parentId)
+        {
+            // A container's branches in the order the editor shows them; a top-level step carries no branch (or "children").
+            static int BranchRank(string? branch) => branch?.ToLowerInvariant() switch
+            {
+                null or "" or "children" => 0, "elsechildren" => 1, "successchildren" => 2, "errorchildren" => 3, _ => 4
+            };
+            foreach (var step in children[parentId].OrderBy(s => BranchRank(s.ParentBranch)).ThenBy(s => s.DisplayOrder).ThenBy(s => s.Id))
+            {
+                if (step.Subtype is "loop" or "for-each" && string.Equals(LoopOverStepRef(step), source, StringComparison.Ordinal) && !InsideLoop(step))
+                    return step;
+                if (step.Subtype is not ("loop" or "for-each") && First(step.Id) is { } inner) return inner;
+            }
+            return null;
+        }
+        return First(null)?.Id == loop.Id;
+    }
+
+    private static string? LoopOverStepRef(PipelineStep step)
+    {
+        if (step.Subtype is not ("loop" or "for-each") || string.IsNullOrWhiteSpace(step.ConfigJson)) return null;
+        try
+        {
+            using var doc = JsonDocument.Parse(step.ConfigJson);
+            foreach (var property in doc.RootElement.EnumerateObject())
+                if (property.NameEquals("loopOverStepId") || string.Equals(property.Name, "loopOverStepId", StringComparison.OrdinalIgnoreCase))
+                    return property.Value.ValueKind == JsonValueKind.String ? property.Value.GetString() : null;
+        }
+        catch (JsonException) { }
+        return null;
+    }
+
     internal static Dictionary<string, object?> BuildBulkEventRecord(PipelineBulkEventRecord record)
     {
         var valuesJson = string.Equals(record.EventType, "Deleted", StringComparison.OrdinalIgnoreCase)
@@ -3097,10 +3149,14 @@ public partial class PipelineEngine : IPipelineEngine
                     totalCount = Convert.ToInt32(countVal);
                 }
 
+                // The loop that checks the records off, or one that reads them all again (see IsPrimaryBulkEventLoop).
+                var replayBulk = !IsPrimaryBulkEventLoop(step, allSteps);
+                var bulkAfterOrdinal = 0;
                 stepRun.InputContext = SerializeAndSanitizeAudit(new {
                     LoopOverStepId = config.LoopOverStepId,
                     IsBulkEvent = true,
-                    TotalCount = totalCount
+                    TotalCount = totalCount,
+                    ReadsAllRecords = replayBulk
                 });
 
                 _logger.LogInformation("Loop step {StepId} starting bulk event iteration. MessageId: {MessageId}, Total: {TotalCount}.", step.Id, messageGuid, totalCount);
@@ -3111,8 +3167,11 @@ public partial class PipelineEngine : IPipelineEngine
 
                 while (true)
                 {
-                    var pageRecords = await _pipelineRepo.GetPendingBulkEventRecordsPageAsync(messageGuid, 1, pageSize, ct);
+                    var pageRecords = replayBulk
+                        ? await _pipelineRepo.GetBulkEventRecordsAfterOrdinalAsync(messageGuid, bulkAfterOrdinal, pageSize, ct)
+                        : await _pipelineRepo.GetPendingBulkEventRecordsPageAsync(messageGuid, 1, pageSize, ct);
                     if (pageRecords.Count == 0) break;
+                    if (replayBulk) bulkAfterOrdinal = pageRecords[^1].Ordinal;
 
                     foreach (var r in pageRecords)
                     {
@@ -3136,7 +3195,7 @@ public partial class PipelineEngine : IPipelineEngine
                         catch (Exception ex)
                         {
                             var carryOn = !IsControlFlowOrInfrastructureException(ex);
-                            try
+                            if (!replayBulk) try
                             {
                                 // A record whose own actions failed is marked failed-and-skipped (3) so it is not retried and the
                                 // records after it are still processed; an interruption (stop / pause / cancellation / deadlock)
@@ -3156,7 +3215,7 @@ public partial class PipelineEngine : IPipelineEngine
                         if (interrupted) continue;
 
                         // Mark item Processed = 1 (Success) in database using source tenant repository / fresh connection
-                        await _pipelineRepo.MarkBulkEventRecordsProcessedAsync(new List<long> { r.Id }, 1, transaction: null, ct);
+                        if (!replayBulk) await _pipelineRepo.MarkBulkEventRecordsProcessedAsync(new List<long> { r.Id }, 1, transaction: null, ct);
                         processedCount++;
                     }
                 }
