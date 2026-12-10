@@ -4,6 +4,7 @@ using PowerBase.Application.Common.Models;
 using PowerBase.Application.Relationships;
 using PowerBase.Domain.Constants;
 using PowerBase.Domain.Entities;
+using PowerBase.Domain.Enums;
 using PowerBase.Domain.Exceptions;
 using PowerBase.Formula;
 
@@ -150,9 +151,14 @@ public class BulkCreateRecordsCommandHandler
 
             await _tableRepo.IncrementRecordCountByAsync(table.Id, rows.Count, _uow.Transaction, ct);
 
+            // One Grid Edit save is one change to Quickbase (live, Test app, 2026-12-10: two new rows saved together ran
+            // "On New Bulk Event" once with both records). So the save is one batch: a bulk trigger runs once for all of it and a
+            // record-count limit judges the whole save; "On New Event" still gets one event per record.
             if (await _triggerInterceptor.HasActiveSubscriptionsAsync(table, ct))
-                await _triggerInterceptor.InterceptAddedManyAsync(table, fields,
-                    rows.Select((values, row) => (publicIds[row], (IReadOnlyDictionary<long, object?>)values)).ToList(), ct);
+                await _triggerInterceptor.InterceptBulkAsync(table, fields,
+                    rows.Select((values, row) => new PipelineRecordChange(publicIds[row], new Dictionary<long, object?>(),
+                        (IReadOnlyDictionary<long, object?>)values, new List<long>(), PipelineRecordEventType.Added)).ToList(),
+                    Guid.NewGuid(), Guid.NewGuid(), _queryContext.UserId, ct);
 
             await _uow.CommitAsync(ct);
         }

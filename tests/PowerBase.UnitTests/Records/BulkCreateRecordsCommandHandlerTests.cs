@@ -1,3 +1,4 @@
+using PowerBase.Domain.Enums;
 using System.Data;
 using FluentAssertions;
 using NSubstitute;
@@ -245,16 +246,30 @@ public class BulkCreateRecordsCommandHandlerTests
     }
 
     [Fact]
-    public async Task Handle_TableHasPipelineListeners_RaisesRecordAddedForEveryRow()
+    public async Task Handle_TableHasPipelineListeners_RaisesTheWholeSaveAsOneBatchOfAddedRecords()
     {
+        // Quickbase (live, Test app, 2026-12-10): two rows saved together in Grid Edit ran "On New Bulk Event" once, with both.
         _triggerInterceptor.HasActiveSubscriptionsAsync(_table, Arg.Any<CancellationToken>()).Returns(true);
 
         await CreateSut().HandleAsync(Command(new() { [6L] = "Widget" }, new() { [6L] = "Bolt" }));
 
-        await _triggerInterceptor.Received(1).InterceptAddedManyAsync(_table, Arg.Any<IReadOnlyList<AppField>>(),
-            Arg.Is<IReadOnlyList<(Guid RecordPublicId, IReadOnlyDictionary<long, object?> Values)>>(records =>
-                records.Count == 2 && Equals(records[0].Values[3L], 100L) && Equals(records[1].Values[3L], 101L)),
-            Arg.Any<CancellationToken>());
+        await _triggerInterceptor.Received(1).InterceptBulkAsync(_table, Arg.Any<IReadOnlyList<AppField>>(),
+            Arg.Is<IReadOnlyList<PipelineRecordChange>>(changes =>
+                changes.Count == 2 && changes.All(c => c.EventType == PipelineRecordEventType.Added)
+                && Equals(changes[0].AfterValues[3L], 100L) && Equals(changes[1].AfterValues[3L], 101L)
+                && changes[0].RecordPublicId != changes[1].RecordPublicId),
+            Arg.Is<Guid>(g => g != Guid.Empty), Arg.Is<Guid>(g => g != Guid.Empty), Arg.Any<long?>(), Arg.Any<CancellationToken>());
+        await _triggerInterceptor.DidNotReceiveWithAnyArgs().InterceptAddedManyAsync(default!, default!, default!, default);
+    }
+
+    [Fact]
+    public async Task Handle_NoPipelineListeners_RaisesNoEvents()
+    {
+        _triggerInterceptor.HasActiveSubscriptionsAsync(_table, Arg.Any<CancellationToken>()).Returns(false);
+
+        await CreateSut().HandleAsync(Command(new() { [6L] = "Widget" }, new() { [6L] = "Bolt" }));
+
+        await _triggerInterceptor.DidNotReceiveWithAnyArgs().InterceptBulkAsync(default!, default!, default!, default, default, default, default);
     }
 
     [Fact]

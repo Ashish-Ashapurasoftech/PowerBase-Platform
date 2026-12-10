@@ -99,6 +99,48 @@ public class PipelineBulkEventTests
         ids.Should().HaveCount(count);
     }
 
+    [Theory]
+    [InlineData("Added", null, "Add", "")]
+    [InlineData("Modified", "{\"fid_6\":\"old\",\"fid_7\":5}", "Replace", "old")]
+    [InlineData("Deleted", "{\"fid_6\":\"gone\"}", "Delete", "")]   // Quickbase: a deleted record has no previous record
+    public void InALoopOverABulkTrigger_RecordMetadataIsTheCurrentRecords(string eventType, string? before, string action, string previous)
+    {
+        // Quickbase: {{a.$prev.text}} / {{metadata.a.record.action}} inside the loop over a bulk trigger read the current record
+        // (live, Test app, 2026-12-10: an added record's previous text is empty, not an error); the batch's own record Metadata is null.
+        var build = typeof(PipelineEngine).GetMethod("BuildBulkEventRecord", System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic)!;
+        var evaluate = typeof(PipelineEngine).GetMethod("EvaluateTokens", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+        var record = new PipelineBulkEventRecord { RecordPublicId = Guid.NewGuid(), EventType = eventType, BeforeValuesJson = before,
+            AfterValuesJson = eventType == "Deleted" ? null : "{\"fid_6\":\"new\",\"fid_7\":6}" };
+        var item = (Dictionary<string, object?>)build.Invoke(null, new object[] { record })!;
+        var batch = PipelineEngine.BulkTriggerMetadata(new Dictionary<string, object?>
+        {
+            ["context"] = new Dictionary<string, object?> { ["app_name"] = "Test" },
+            ["record"] = new Dictionary<string, object?> { ["action"] = "Add" },
+            ["struct"] = new Dictionary<string, object?> { ["fid_6"] = new Dictionary<string, object?> { ["qb_field_id"] = 6 } }
+        }, 1);
+        var payload = JsonSerializer.Serialize(new Dictionary<string, object?>
+        {
+            ["steps"] = new Dictionary<string, object?>
+            {
+                ["ref_a"] = new Dictionary<string, object?> { ["count"] = 1, ["records"] = new[] { item }, ["_metadata"] = batch },
+                ["ref_1"] = new Dictionary<string, object?> { ["index"] = 1, ["item"] = item }
+            }
+        });
+        var steps = new List<PipelineStep>
+        {
+            new() { Id = 223073, RefId = "ref_a", Type = "trigger", Subtype = "new-bulk-event", ConfigJson = "{}" },
+            new() { Id = 223075, RefId = "ref_1", Type = "loop", Subtype = "for-each", ConfigJson = "{\"loopOverStepId\":\"ref_a\"}" }
+        };
+        string Eval(string input, string? path) => (string)evaluate.Invoke(_engine, new object?[] { input, payload, path, steps })!;
+
+        Eval("{{steps.ref_a._metadata.record.action}}|[{{steps.ref_a._metadata.record.previous.fid_6}}]|{{steps.ref_a._metadata.context.app_name}}",
+            "root/ref_1/loop_index_1/ref_b").Should().Be($"{action}|[{previous}]|Test");
+        // Outside the loop: the batch's Metadata, whose record action is empty.
+        // Quickbase writes an empty value for the batch's record action (live, Test app, 2026-12-10: "BEVT len=2 size=2 action=").
+        Eval("BEVT size={{steps.ref_a._metadata.batch.size}} action={{steps.ref_a._metadata.record.action}}|[{{steps.ref_a._metadata.record.previous.fid_6}}]", "root/ref_c")
+            .Should().Be("BEVT size=1 action=|[]");
+    }
+
     [Fact]
     public void Validator_NewBulkEvent_RequiresAtLeastOneEvent()
     {

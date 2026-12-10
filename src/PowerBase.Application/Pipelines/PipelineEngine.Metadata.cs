@@ -112,6 +112,21 @@ public partial class PipelineEngine
 
 public partial class PipelineEngine
 {
+    /// <summary>On New Bulk Event's Metadata as Quickbase writes it: {{metadata.a.context.*}} as for a record trigger,
+    /// {{metadata.a.record}} = None and {{metadata.a.batch.size}} = the number of records in the batch.</summary>
+    public static Dictionary<string, object?> BulkTriggerMetadata(Dictionary<string, object?> recordTriggerMetadata, int size)
+    {
+        var metadata = new Dictionary<string, object?>(recordTriggerMetadata);
+        // A batch has no single record: Quickbase writes its {{metadata.a.record.action}} empty (live, Test app, 2026-12-10:
+        // "BEVT len=2 size=2 action="), so the action is null and every previous value reads empty — not a failed step.
+        var previous = recordTriggerMetadata.TryGetValue("struct", out var schema) && schema is Dictionary<string, object?> fields
+            ? fields.Keys.ToDictionary(key => key, _ => (object?)null, StringComparer.Ordinal)
+            : new Dictionary<string, object?>();
+        metadata["record"] = new Dictionary<string, object?> { ["action"] = null, ["previous"] = previous };
+        metadata["batch"] = new Dictionary<string, object?> { ["size"] = size };
+        return metadata;
+    }
+
     /// <summary>Search Records' Metadata. loop.index is filled per item while a loop runs over the search.</summary>
     public static Dictionary<string, object?> SearchMetadata(int size) => new()
     {

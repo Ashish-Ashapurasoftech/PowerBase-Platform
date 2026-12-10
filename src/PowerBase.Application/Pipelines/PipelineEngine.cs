@@ -23,6 +23,8 @@ using System.Text;
 using Microsoft.Extensions.Options;
 using PowerBase.Application.Common.Configurations;
 using PowerBase.Application.Formulas;
+using PowerBase.Application.Common.Formatting;
+using PowerBase.Domain.ValueObjects;
 using PowerBase.Application.Reports;
 using PowerBase.Application.Reports.Queries.RunReport.OData;
 using Scriban;
@@ -188,6 +190,20 @@ public partial class PipelineEngine : IPipelineEngine
         result["id"] = record.RecordPublicId.ToString();
         result["RecordPublicId"] = record.RecordPublicId.ToString();
         result["event_type"] = record.EventType;
+        // Quickbase: in a loop over a bulk trigger, {{a.$prev.field}} / {{metadata.a.record.…}} are the current record's own
+        // action and previous values (the batch's own "record" Metadata is null). An added record has no previous value.
+        // Quickbase fills the previous record only for a replaced record ("available only if action is Replace"): a deleted
+        // record's {{a.$prev.text}} is empty (live, Test app, 2026-12-10), though its values before the delete are kept.
+        var before = string.IsNullOrWhiteSpace(record.BeforeValuesJson) || QuickbaseRecordAction(record.EventType) != "Replace"
+            ? new Dictionary<string, object?>()
+            : JsonSerializer.Deserialize<Dictionary<string, object?>>(record.BeforeValuesJson) ?? new();
+        var previous = new Dictionary<string, object?>();
+        foreach (var key in result.Keys.Where(k => k.StartsWith("fid_", StringComparison.OrdinalIgnoreCase)).Concat(before.Keys))
+            previous[key] = before.TryGetValue(key, out var value) ? value : null;
+        result["_metadata"] = new Dictionary<string, object?>
+        {
+            ["record"] = new Dictionary<string, object?> { ["action"] = QuickbaseRecordAction(record.EventType), ["previous"] = previous }
+        };
         return result;
     }
 
@@ -830,6 +846,10 @@ public partial class PipelineEngine : IPipelineEngine
                                 bulkTriggerObj["MessageId"] = messageGuid.Value.ToString();
                                 bulkTriggerObj["Status"] = "Fired";
                                 bulkTriggerObj["TriggerType"] = "On New Bulk Event";
+                                // Quickbase's bulk trigger Metadata (live run, Test app, 2026-12-10): the same Context as a record
+                                // trigger, Record = null (a batch has no single action) and Batch → size = records in the batch.
+                                if (await BuildRecordTriggerMetadataAsync(triggerData, ct) is { } bulkMetadata)
+                                    bulkTriggerObj["_metadata"] = BulkTriggerMetadata(bulkMetadata, count);
                                 if (triggerData.TryGetValue("TriggerStepRefId", out var refIdObj2) && refIdObj2 != null)
                                 {
                                     bulkTriggerObj["TriggerStepRefId"] = refIdObj2.ToString()!;
@@ -5067,7 +5087,8 @@ public partial class PipelineEngine : IPipelineEngine
 
     /// <summary>A User / MultiUser field (Record Owner, Last Modified By, a picked user) is stored and carried through steps as a user id.
     /// Mapped into a text-like field, that id would read as "40021"; this swaps each such token for the person's name, as the record
-    /// table shows it. Mapped into a User field the id is kept, since that is what the field stores.</summary>
+    /// table shows it. Mapped into a User field the id is kept, since that is what the field stores. Into a text field a number, a
+    /// checkbox and a date also read as text (see <see cref="QuickbaseText"/>).</summary>
     private async Task<string?> RenderUserTokensForTextAsync(
         string? input, AppField destination, string payloadJson, string? executionPath, List<PipelineStep>? allSteps,
         IAppFieldRepository fieldRepo, IAppTableRepository tableRepo, CancellationToken ct)
@@ -5087,7 +5108,28 @@ public partial class PipelineEngine : IPipelineEngine
                 catch (Exception) { continue; } // an unresolvable source is reported by the normal token evaluation
                 _tokenSourceFieldCache[token] = source;
             }
-            if (source?.TypeCode is not ("User" or "MultiUser" or "Formula_User" or "Formula_ListUser")) continue;
+            if (source is null) continue;
+            if (source.TypeCode is not ("User" or "MultiUser" or "Formula_User" or "Formula_ListUser"))
+            {
+                // A number, checkbox or date read into a text field reads as Quickbase writes it there: a number as a float ("7.0"), a
+                // checkbox as "True" / "False"; a date in the app's own date format (App settings › Formatting, user decision 2026-12-10).
+                if (IsTextDestination(destination) && PlainTokenRegex.IsMatch(token)
+                    && FormulaFilterSorter.EffectiveTypeCode(source) is { } sourceType && QuickbaseTextKind(sourceType) is { } kind)
+                {
+                    var value = EvaluateTokens(token, payloadJson, executionPath, allSteps);
+                    // The previous record exists only for a replaced record: an added / deleted record's previous checkbox is
+                    // empty in Quickbase ({{a.$prev.flag}} = "", live, Test app, 2026-12-10), not "False".
+                    if (kind == "Boolean" && PreviousRecordTokenRegex.IsMatch(token)
+                        && EvaluateTokens(PreviousRecordTokenRegex.Replace(token, ".action"), payloadJson, executionPath, allSteps) != "Replace")
+                    {
+                        input = input.Replace(token, string.Empty);
+                        continue;
+                    }
+                    var app = kind is "Date" or "DateTime" ? await DestinationAppAsync(destination, tableRepo, ct) : null;
+                    input = input.Replace(token, QuickbaseText(kind, value, app));
+                }
+                continue;
+            }
 
             var raw = EvaluateTokens(token, payloadJson, executionPath, allSteps);
             if (string.IsNullOrWhiteSpace(raw)) { input = input.Replace(token, string.Empty); continue; }
@@ -5099,6 +5141,78 @@ public partial class PipelineEngine : IPipelineEngine
             input = input.Replace(token, string.Join(", ", ids.Select(id => names.TryGetValue(id, out var n) ? n : id.ToString())));
         }
         return input;
+    }
+
+    private static readonly Regex PreviousRecordTokenRegex = new(@"(?<=\._metadata\.record)\.previous\.[A-Za-z0-9_\.\[\]]+", RegexOptions.Compiled);
+
+    private static readonly Regex PlainTokenRegex = new(@"^\{\{\s*[A-Za-z0-9_\.\[\]]+\s*\}\}$", RegexOptions.Compiled);
+
+    private static bool IsTextDestination(AppField destination) => destination.TypeCode is "Text" or "TextMultiLine" or "RichText";
+
+    /// <summary>How a value of this field type is written into text: "Number", "Boolean", "Date", "DateTime", "Time", "Duration"; null = as it is.</summary>
+    internal static string? QuickbaseTextKind(string typeCode) => typeCode switch
+    {
+        "Number" or "Currency" or "Percent" or "Rating" or "Formula_Number" => "Number",
+        "Boolean" or "Formula_Bool" => "Boolean",
+        "Date" or "Formula_Date" => "Date",
+        "DateTime" or "Formula_DateTime" => "DateTime",
+        "Time" => "Time",
+        "Duration" or "Formula_Duration" => "Duration",
+        _ => null
+    };
+
+    /// <summary>A value as Quickbase writes it into text (a number as a float: 7 → "7.0", 6.25 → "6.25"; a checkbox "True" / "False",
+    /// unset = "False", a time of day "10:30 AM", a duration in milliseconds); a date / date-time in the app's date format, a date-time at the
+    /// app zone's wall clock. Empty stays empty.</summary>
+    internal static string QuickbaseText(string kind, string? value, App? app)
+    {
+        var text = value?.Trim() ?? string.Empty;
+        switch (kind)
+        {
+            case "Boolean":
+                return text.Equals("true", StringComparison.OrdinalIgnoreCase) || text == "1" || text.Equals("yes", StringComparison.OrdinalIgnoreCase) ? "True" : "False";
+            case "Number":
+                if (!decimal.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out var number)) return text;
+                var plain = number.ToString("0.############################", CultureInfo.InvariantCulture);
+                return plain.Contains('.') ? plain : plain + ".0";
+            case "Time":
+                // Quickbase writes a time of day as "10:30 AM" (live run, Test app, 2026-12-10).
+                return TimeSpan.TryParse(text, CultureInfo.InvariantCulture, out var time)
+                    ? DateTime.MinValue.Add(time).ToString("h:mm tt", CultureInfo.InvariantCulture) : text;
+            case "Duration":
+                // Quickbase writes a duration as whole milliseconds (1.5 days → "129600000", live run, Test app, 2026-12-10); a
+                // PowerBase duration is stored in minutes.
+                return decimal.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out var minutes)
+                    ? Math.Round(minutes * 60000m, MidpointRounding.AwayFromZero).ToString("0", CultureInfo.InvariantCulture) : text;
+            case "Date":
+            case "DateTime":
+                if (text.Length == 0) return text;
+                var formatting = DisplayValueFormatter.ParseAppFormatting(app?.Formatting);
+                var zone = AppTimeZone.ResolveOrUtc(app?.TimeZoneId);
+                return DisplayValueFormatter.Format(text, kind, null, formatting, zone: zone) ?? text;
+            default:
+                return text;
+        }
+    }
+
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<long, App?> _destinationAppCache = new();
+
+    /// <summary>The app of the table a value is written to: its date format and time zone (cached per run).</summary>
+    private async Task<App?> DestinationAppAsync(AppField destination, IAppTableRepository tableRepo, CancellationToken ct)
+    {
+        if (_destinationAppCache.TryGetValue(destination.AppTableId, out var cached)) return cached;
+        App? app = null;
+        try
+        {
+            if (CurrentStepServices.GetService<IAppRepository>() is { } apps)
+                app = await apps.GetByIdAsync((await tableRepo.GetByIdAsync(destination.AppTableId, ct)).AppId, ct);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger.LogWarning(ex, "Could not read the app formatting of table {TableId}; dates are written in the default format.", destination.AppTableId);
+        }
+        _destinationAppCache[destination.AppTableId] = app;
+        return app;
     }
 
     private async Task<(string Category, AppField? Field)> ResolveTokenSourceFieldAsync(
@@ -5542,6 +5656,9 @@ public partial class PipelineEngine : IPipelineEngine
                                     // Quickbase's {{metadata.x.loop.index}} is the position of the current item in the loop over x.
                                     var targetRef = $@"(?:\bsteps\.)?(?:{Regex.Escape(targetStep.RefId)}|{Regex.Escape(targetStep.Id.ToString())})";
                                     input = Regex.Replace(input, targetRef + @"\._metadata\.loop\.index\b", $"steps.{loopStep.RefId}.index", RegexOptions.IgnoreCase);
+                                    // A bulk trigger's record Metadata (action, previous values) is the current record's inside its loop.
+                                    if (targetStep.Subtype == "new-bulk-event")
+                                        input = Regex.Replace(input, targetRef + @"\._metadata\.record\b", $"steps.{loopStep.RefId}.item._metadata.record", RegexOptions.IgnoreCase);
                                     var targetPattern = targetRef + @"(?=\.(?!(?:records|count|_metadata)\b)[a-zA-Z0-9_]+)";
                                     input = Regex.Replace(input, targetPattern, $"steps.{loopStep.RefId}.item", RegexOptions.IgnoreCase);
                                 }

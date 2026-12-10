@@ -3076,6 +3076,30 @@ public class PipelineEngineTests
     }
 
     [Fact]
+    public void BulkTriggerMetadata_HasTheRecordTriggerContext_AnEmptyRecord_AndTheBatchSize()
+    {
+        // Quickbase's bulk trigger Metadata (live run, Test app, 2026-12-10): context as a record trigger's, record action empty, batch.size = n.
+        var recordTrigger = new Dictionary<string, object?>
+        {
+            ["context"] = new Dictionary<string, object?> { ["app_name"] = "Test", ["table_name"] = "PB Parity All Types" },
+            ["record"] = new Dictionary<string, object?> { ["action"] = "Add", ["previous"] = new Dictionary<string, object?>() },
+            ["struct"] = new Dictionary<string, object?> { ["fid_6"] = new Dictionary<string, object?> { ["qb_field_id"] = 6 } }
+        };
+
+        var bulk = PipelineEngine.BulkTriggerMetadata(recordTrigger, 2);
+
+        bulk["context"].Should().BeSameAs(recordTrigger["context"]);
+        bulk["struct"].Should().BeSameAs(recordTrigger["struct"]);
+        var record = (Dictionary<string, object?>)bulk["record"]!;
+        record["action"].Should().BeNull();
+        ((Dictionary<string, object?>)record["previous"]!).Should().ContainKey("fid_6").WhoseValue.Should().BeNull();
+        ((Dictionary<string, object?>)bulk["batch"]!)["size"].Should().Be(2);
+        // The record trigger's own Metadata is left as it was.
+        recordTrigger["record"].Should().NotBeNull();
+        recordTrigger.ContainsKey("batch").Should().BeFalse();
+    }
+
+    [Fact]
     public void EvaluateTokens_LegacyMakeRequestFieldPath_UsesActualResponseProperty()
     {
         var request = new PipelineStep { RefId = "ref_request", Type = "action", Subtype = "make-request" };
