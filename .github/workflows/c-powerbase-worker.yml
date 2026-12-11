@@ -2,8 +2,12 @@
 # the registry cpowerbaseacr, and rolls the Container App c-powerbase-compute onto it.
 # Secrets live in the GitHub environment "c-powerbase-uat" (see DEPLOY_Stored_Computed_Columns_Checklist.md):
 #   C_ACR_USERNAME / C_ACR_PASSWORD  registry admin user (push the image)
-#   C_AZURE_CREDENTIALS              optional: a service principal allowed to update the Container App. Without it the
-#                                    image is pushed and the job prints the one command that switches the app to it.
+# Variables (not secrets) in the same environment switch on the automatic roll. They name the Entra app registration
+# "c-powerbase-github-deploy", which has Contributor on C-PowerBase-RG and a federated credential for this environment
+# (OIDC, no client secret is stored anywhere):
+#   AZURE_CLIENT_ID / AZURE_TENANT_ID / AZURE_SUBSCRIPTION_ID
+# Without them the image is pushed and the job prints the one command that switches the app to it.
+# The roll changes the image only: the scale settings (min 1, max 10, rules sb / cpu-busy / mem-busy) stay as they are.
 name: C - Build and deploy ComputeWorker to c-powerbase-compute
 on:
   push:
@@ -15,6 +19,7 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+  id-token: write
 concurrency:
   group: c-powerbase-worker
   cancel-in-progress: false
@@ -28,7 +33,9 @@ jobs:
     environment: c-powerbase-uat
     runs-on: ubuntu-latest
     env:
-      HAS_AZURE: ${{ secrets.C_AZURE_CREDENTIALS != '' }}
+      AZURE_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+      AZURE_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+      AZURE_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
     steps:
     - uses: actions/checkout@v4
     - name: Log in to the registry
@@ -46,28 +53,34 @@ jobs:
         tags: |
           ${{ env.REGISTRY }}/${{ env.IMAGE }}:${{ github.sha }}
           ${{ env.REGISTRY }}/${{ env.IMAGE }}:latest
-    - name: Azure login (only when C_AZURE_CREDENTIALS is set)
+    - name: Azure login (OIDC, only when the three AZURE_* variables are set)
       id: azlogin
-      if: ${{ env.HAS_AZURE == 'true' }}
+      if: ${{ env.AZURE_CLIENT_ID != '' && env.AZURE_TENANT_ID != '' && env.AZURE_SUBSCRIPTION_ID != '' }}
       uses: azure/login@v2
       with:
-        creds: ${{ secrets.C_AZURE_CREDENTIALS }}
-    - name: Roll the Container App onto the new image
+        client-id: ${{ env.AZURE_CLIENT_ID }}
+        tenant-id: ${{ env.AZURE_TENANT_ID }}
+        subscription-id: ${{ env.AZURE_SUBSCRIPTION_ID }}
+    - name: Roll the Container App onto the new image (image only)
+      id: roll
       if: ${{ steps.azlogin.outcome == 'success' }}
       run: |
-        az containerapp update -g "$RESOURCE_GROUP" -n "$CONTAINER_APP" \
-          --image "$REGISTRY/$IMAGE:${{ github.sha }}" --min-replicas 1 --max-replicas 10 \
-          --scale-rule-name compute-queue --scale-rule-type azure-servicebus \
-          --scale-rule-metadata queueName=compute-queue namespace=c-powerbase-sb-wus2 messageCount=200 \
-          --scale-rule-auth connection=sb \
-          --query properties.latestRevisionName -o tsv
-    - name: Manual step (no Azure credentials in GitHub)
+        az extension add --name containerapp --upgrade --yes
+        REVISION=$(az containerapp update -g "$RESOURCE_GROUP" -n "$CONTAINER_APP" \
+          --image "$REGISTRY/$IMAGE:${{ github.sha }}" \
+          --query properties.latestRevisionName -o tsv)
+        echo "Rolled to revision $REVISION"
+        {
+          echo "### Rolled \`$CONTAINER_APP\` onto \`$REGISTRY/$IMAGE:${{ github.sha }}\`"
+          echo "New revision: \`$REVISION\`"
+        } >> "$GITHUB_STEP_SUMMARY"
+    - name: Manual step (no Azure login variables in GitHub)
       if: ${{ steps.azlogin.outcome != 'success' }}
       run: |
         {
           echo "### Image pushed: \`$REGISTRY/$IMAGE:${{ github.sha }}\`"
-          echo "No C_AZURE_CREDENTIALS secret, so the Container App was not switched. Run this once in Azure Cloud Shell:"
+          echo "The AZURE_CLIENT_ID / AZURE_TENANT_ID / AZURE_SUBSCRIPTION_ID variables are not set (or the login failed), so the Container App was not switched. Run this once in Azure Cloud Shell:"
           echo '```bash'
-          echo "az containerapp update -g $RESOURCE_GROUP -n $CONTAINER_APP --image $REGISTRY/$IMAGE:${{ github.sha }} --min-replicas 1 --max-replicas 10 --scale-rule-name compute-queue --scale-rule-type azure-servicebus --scale-rule-metadata queueName=compute-queue namespace=c-powerbase-sb-wus2 messageCount=200 --scale-rule-auth connection=sb"
+          echo "az containerapp update -g $RESOURCE_GROUP -n $CONTAINER_APP --image $REGISTRY/$IMAGE:${{ github.sha }}"
           echo '```'
         } >> "$GITHUB_STEP_SUMMARY"
