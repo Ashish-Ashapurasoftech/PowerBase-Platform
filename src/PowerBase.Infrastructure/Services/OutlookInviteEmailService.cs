@@ -69,18 +69,18 @@ public class OutlookInviteEmailService : IEmailService
             return;
         }
 
-        var subject = $"You've been invited to {tenantName} on PowerBase";
+        var subject = $"You've been invited to {tenantName} on Dynaly";
         var body = $"""
             Hi,
 
-            {inviterName} has invited you to join "{tenantName}" on PowerBase.
+            {inviterName} has invited you to join "{tenantName}" on Dynaly.
 
             To accept this invitation and set up your account, click the link below:
             {setupLink}
 
             This link expires in 7 days.
 
-            — The PowerBase Team
+            — The Dynaly Team
             """;
 
         await SendViaOutlookAsync(toEmail, subject, body, isHtml: false, ct);
@@ -97,16 +97,16 @@ public class OutlookInviteEmailService : IEmailService
         var frontendBaseUrl = _config["Frontend:BaseUrl"] ?? "https://ambitious-pond-0ab96f20f.7.azurestaticapps.net";
         var loginLink = $"{frontendBaseUrl.TrimEnd('/')}/auth/login";
 
-        var subject = $"You've been invited to {tenantName} on PowerBase";
+        var subject = $"You've been invited to {tenantName} on Dynaly";
         var body = $"""
             Hi,
 
-            {inviterName} has invited you to join the workspace "{tenantName}" on PowerBase.
+            {inviterName} has invited you to join the workspace "{tenantName}" on Dynaly.
 
-            To access this workspace, log in to your PowerBase account here:
+            To access this workspace, log in to your Dynaly account here:
             {loginLink}
 
-            — The PowerBase Team
+            — The Dynaly Team
             """;
 
         await SendViaOutlookAsync(toEmail, subject, body, isHtml: false, ct);
@@ -120,19 +120,19 @@ public class OutlookInviteEmailService : IEmailService
             return;
         }
 
-        var subject = "Reset your PowerBase password";
+        var subject = "Reset your Dynaly password";
         var body = $"""
             <html>
             <body style="font-family: Arial, sans-serif; line-height: 1.6; color: #333; max-width: 600px; margin: 0 auto; padding: 20px;">
                 <h2 style="color: #2c3e50;">Password Reset Request</h2>
                 <p>Hello,</p>
-                <p>We received a request to reset your password for your PowerBase account. If you didn't make this request, you can safely ignore this email.</p>
+                <p>We received a request to reset your password for your Dynaly account. If you didn't make this request, you can safely ignore this email.</p>
                 <p>To reset your password, click the button below:</p>
                 <div style="margin: 30px 0;">
                     <a href="{resetLink}" style="background-color: #d97706; color: white; padding: 12px 24px; text-decoration: none; border-radius: 6px; font-weight: bold; display: inline-block;">Reset Password</a>
                 </div>
                 <p>For security, this link will expire in 30 minutes.</p>
-                <p>Best regards,<br>The PowerBase Team</p>
+                <p>Best regards,<br>The Dynaly Team</p>
             </body>
             </html>
             """;

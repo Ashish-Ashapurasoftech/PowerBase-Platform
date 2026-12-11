@@ -194,7 +194,7 @@ public class SavePipelineStepsCommandValidatorTests
 
         var result = await _validator.ValidateAsync(command);
 
-        result.Errors.Should().NotContain(e => e.ErrorMessage.Contains("A PowerFlow must begin with"));
+        result.Errors.Should().NotContain(e => e.ErrorMessage.Contains("A DynaFlow must begin with"));
     }
 
     [Fact]
@@ -213,7 +213,7 @@ public class SavePipelineStepsCommandValidatorTests
 
         var result = await _validator.ValidateAsync(command);
 
-        result.Errors.Should().NotContain(e => e.ErrorMessage.Contains("A PowerFlow must begin with"));
+        result.Errors.Should().NotContain(e => e.ErrorMessage.Contains("A DynaFlow must begin with"));
     }
 
     [Fact]
@@ -231,7 +231,7 @@ public class SavePipelineStepsCommandValidatorTests
 
         // Assert
         result.IsValid.Should().BeFalse();
-        result.Errors.Should().Contain(e => e.ErrorMessage.Contains("A PowerFlow must begin with"));
+        result.Errors.Should().Contain(e => e.ErrorMessage.Contains("A DynaFlow must begin with"));
     }
 
     private static SavePipelineStepDto FirstStep(string type, string subtype, object? config = null) => new()
@@ -251,7 +251,7 @@ public class SavePipelineStepsCommandValidatorTests
     {
         var result = await _validator.ValidateAsync(new SavePipelineStepsCommand(Guid.NewGuid(), new List<SavePipelineStepDto> { FirstStep(type, subtype) }, Array.Empty<byte>()));
 
-        result.Errors.Should().NotContain(e => e.ErrorMessage.Contains("A PowerFlow must begin with"));
+        result.Errors.Should().NotContain(e => e.ErrorMessage.Contains("A DynaFlow must begin with"));
     }
 
     [Theory]
@@ -263,7 +263,7 @@ public class SavePipelineStepsCommandValidatorTests
         var table = Guid.NewGuid().ToString();
         var result = await _validator.ValidateAsync(new SavePipelineStepsCommand(Guid.NewGuid(),
             new List<SavePipelineStepDto> { FirstStep(type, subtype, new { tableId = table, targetRecordId = "{{steps.ref_0.RecordPublicId}}" }) }, Array.Empty<byte>()));
-        result.Errors.Should().NotContain(e => e.ErrorMessage.Contains("A PowerFlow must begin with"));
+        result.Errors.Should().NotContain(e => e.ErrorMessage.Contains("A DynaFlow must begin with"));
     }
 
     [Fact]

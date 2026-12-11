@@ -142,7 +142,7 @@ public class SavePipelineStepsCommandHandler
             {
                 throw new ValidationException(new Dictionary<string, string[]>
                 {
-                    { "Steps", new[] { "Creating new canvas schedule triggers is deprecated. Please configure schedule settings using the PowerFlow details panel." } }
+                    { "Steps", new[] { "Creating new canvas schedule triggers is deprecated. Please configure schedule settings using the DynaFlow details panel." } }
                 });
             }
         }
@@ -166,7 +166,7 @@ public class SavePipelineStepsCommandHandler
             {
                 throw new ValidationException(new Dictionary<string, string[]>
                 {
-                    { "Steps", new[] { "Cannot save incomplete steps to an Active PowerFlow." } }
+                    { "Steps", new[] { "Cannot save incomplete steps to an Active DynaFlow." } }
                 });
             }
         }

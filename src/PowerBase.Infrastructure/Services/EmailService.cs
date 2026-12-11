@@ -19,15 +19,15 @@ public partial class EmailService : IEmailService
 
     public async Task SendInvitationEmailAsync(string toEmail, string tenantName, string inviterName, CancellationToken ct = default)
     {
-        var subject = $"You've been invited to {tenantName} on PowerBase";
+        var subject = $"You've been invited to {tenantName} on Dynaly";
         var body = $"""
             Hi,
 
-            {inviterName} has invited you to join the workspace "{tenantName}" on PowerBase.
+            {inviterName} has invited you to join the workspace "{tenantName}" on Dynaly.
 
-            Log in at your PowerBase account to access this workspace.
+            Log in at your Dynaly account to access this workspace.
 
-            — The PowerBase Team
+            — The Dynaly Team
             """;
 
         var smtpHost = _config["Email:SmtpHost"];
@@ -41,7 +41,7 @@ public partial class EmailService : IEmailService
 
         var smtpPort = int.TryParse(_config["Email:SmtpPort"], out var p) ? p : 587;
         var fromAddress = _config["Email:FromAddress"] ?? "noreply@powerbase.io";
-        var fromName = _config["Email:FromName"] ?? "PowerBase";
+        var fromName = _config["Email:FromName"] ?? "Dynaly";
         var username = _config["Email:Username"];
         var password = _config["Email:Password"];
 
@@ -67,18 +67,18 @@ public partial class EmailService : IEmailService
 
     public async Task SendInviteSetupEmailAsync(string toEmail, string tenantName, string inviterName, string setupLink, CancellationToken ct = default)
     {
-        var subject = $"You've been invited to {tenantName} on PowerBase";
+        var subject = $"You've been invited to {tenantName} on Dynaly";
         var body = $"""
             Hi,
 
-            {inviterName} has invited you to join "{tenantName}" on PowerBase.
+            {inviterName} has invited you to join "{tenantName}" on Dynaly.
 
             To accept this invitation and set up your account, click the link below:
             {setupLink}
 
             This link expires in 7 days.
 
-            — The PowerBase Team
+            — The Dynaly Team
             """;
 
         var smtpHost = _config["Email:SmtpHost"];
@@ -92,7 +92,7 @@ public partial class EmailService : IEmailService
 
         var smtpPort = int.TryParse(_config["Email:SmtpPort"], out var p) ? p : 587;
         var fromAddress = _config["Email:FromAddress"] ?? "noreply@powerbase.io";
-        var fromName = _config["Email:FromName"] ?? "PowerBase";
+        var fromName = _config["Email:FromName"] ?? "Dynaly";
         var username = _config["Email:Username"];
         var password = _config["Email:Password"];
 
@@ -118,19 +118,19 @@ public partial class EmailService : IEmailService
 
     public async Task SendPasswordResetEmailAsync(string toEmail, string resetLink, CancellationToken ct = default)
     {
-        var subject = "Reset your PowerBase password";
+        var subject = "Reset your Dynaly password";
         var body = $"""
             <html>
             <body style="font-family: Arial, sans-serif; line-height: 1.6; color: #333; max-width: 600px; margin: 0 auto; padding: 20px;">
                 <h2 style="color: #2c3e50;">Password Reset Request</h2>
                 <p>Hello,</p>
-                <p>We received a request to reset your password for your PowerBase account. If you didn't make this request, you can safely ignore this email.</p>
+                <p>We received a request to reset your password for your Dynaly account. If you didn't make this request, you can safely ignore this email.</p>
                 <p>To reset your password, click the button below:</p>
                 <div style="margin: 30px 0;">
                     <a href="{resetLink}" style="background-color: #d97706; color: white; padding: 12px 24px; text-decoration: none; border-radius: 6px; font-weight: bold; display: inline-block;">Reset Password</a>
                 </div>
                 <p>For security, this link will expire in 30 minutes.</p>
-                <p>Best regards,<br>The PowerBase Team</p>
+                <p>Best regards,<br>The Dynaly Team</p>
             </body>
             </html>
             """;
@@ -146,7 +146,7 @@ public partial class EmailService : IEmailService
 
         var smtpPort = int.TryParse(_config["Email:SmtpPort"], out var p) ? p : 587;
         var fromAddress = _config["Email:FromAddress"] ?? "noreply@powerbase.io";
-        var fromName = _config["Email:FromName"] ?? "PowerBase";
+        var fromName = _config["Email:FromName"] ?? "Dynaly";
         var username = _config["Email:Username"];
         var password = _config["Email:Password"];
 
@@ -181,7 +181,7 @@ public partial class EmailService : IEmailService
 
         var smtpPort = int.TryParse(_config["Email:SmtpPort"], out var p) ? p : 587;
         var fromAddress = _config["Email:FromAddress"] ?? "noreply@powerbase.io";
-        var fromName = _config["Email:FromName"] ?? "PowerBase";
+        var fromName = _config["Email:FromName"] ?? "Dynaly";
         var username = _config["Email:Username"];
         var password = _config["Email:Password"];
 
@@ -214,7 +214,7 @@ public partial class EmailService : IEmailService
 
         var smtpPort = int.TryParse(_config["Email:SmtpPort"], out var p) ? p : 587;
         var finalFromAddress = fromAddress ?? _config["Email:FromAddress"] ?? "noreply@powerbase.io";
-        var fromName = _config["Email:FromName"] ?? "PowerBase";
+        var fromName = _config["Email:FromName"] ?? "Dynaly";
         var username = _config["Email:Username"];
         var password = _config["Email:Password"];
 

@@ -205,7 +205,7 @@ public class SavePipelineStepsCommandHandlerTests
         // Assert
         var exception = await act.Should().ThrowAsync<PowerBase.Domain.Exceptions.ValidationException>();
         exception.Which.Errors.Should().ContainKey("Steps");
-        exception.Which.Errors["Steps"].Should().Contain("Cannot save incomplete steps to an Active PowerFlow.");
+        exception.Which.Errors["Steps"].Should().Contain("Cannot save incomplete steps to an Active DynaFlow.");
     }
 
     [Fact]

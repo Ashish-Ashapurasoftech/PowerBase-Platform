@@ -46,7 +46,7 @@ public class GetPipelineRunStepsQueryHandler
     {
         var run = await _pipelineRepo.GetRunByPublicIdAsync(query.RunPublicId, ct);
         if (run == null)
-            throw new NotFoundException("PowerFlowRun", query.RunPublicId);
+            throw new NotFoundException("PowerFlowRun", query.RunPublicId, "DynaFlow run");
 
         var steps = await _pipelineRepo.GetStepsByPipelineIdAsync(run.PipelineId, ct);
         var stepsMap = steps.ToDictionary(s => s.Id);

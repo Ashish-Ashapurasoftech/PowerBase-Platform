@@ -55,17 +55,17 @@ public static class ImportIssueClassifier
         var text = $"{code} {message}";
 
         if (Contains(text, "FORMULA") && (Contains(text, "UNTRANSLATABLE") || Contains(text, "EMPTY") || Contains(text, "MANUAL REVIEW") || Contains(text, "MANUALREVIEW")))
-            return "Open the field's formula in PowerBase and write or review the expression by hand.";
+            return "Open the field's formula in Dynaly and write or review the expression by hand.";
 
         if (Contains(text, "UNRESOLVED") || Contains(text, "UNAVAILABLE") || Contains(text, "MISSING") ||
             Contains(text, "UNKNOWN") || Contains(text, "DELETED") || Contains(text, "NOT CREATED") || Contains(text, "NOT RESOLVED"))
-            return "Check that the referenced field, table or relationship still exists in the source and is spelled the same, then re-import; or add/fix it manually in PowerBase.";
+            return "Check that the referenced field, table or relationship still exists in the source and is spelled the same, then re-import; or add/fix it manually in Dynaly.";
 
         if (Contains(text, "DUPLICATE"))
-            return "Rename the duplicate (in the source file, or in PowerBase after import) so each name is unique.";
+            return "Rename the duplicate (in the source file, or in Dynaly after import) so each name is unique.";
 
         if (Contains(text, "UNSUPPORTED"))
-            return "This Quickbase feature isn't supported by this import yet; recreate the equivalent behavior manually in PowerBase if you need it.";
+            return "This Quickbase feature isn't supported by this import yet; recreate the equivalent behavior manually in Dynaly if you need it.";
 
         if (Contains(text, "NOT APPLIED") || Contains(text, "NOT CARRIED") || Contains(text, "NOT MAPPED") || Contains(text, "LEFT AT THE DEFAULT"))
             return null; // cosmetic — no action needed

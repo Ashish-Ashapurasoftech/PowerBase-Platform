@@ -218,7 +218,7 @@ public class CopyPipelineCommandHandler
                 AuditActions.Created,
                 AuditEntityTypes.Pipeline,
                 newPublicId.ToString(),
-                $"PowerFlow workflow copied: {newName} (from {source.Name})",
+                $"DynaFlow copied: {newName} (from {source.Name})",
                 appId: source.AppId,
                 ct: ct);
 

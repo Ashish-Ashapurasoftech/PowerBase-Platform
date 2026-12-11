@@ -114,7 +114,7 @@ public class PblPermissionsApplier
 
             if (role.RestrictAccessToNewTables)
                 skipped.Add(new ImportSkippedItem { LogicalRef = role.LogicalRef, Name = role.Name,
-                    Reason = "'Restrict access to new tables' has no PowerBase setting; tables created later follow PowerBase's own defaults for this role." });
+                    Reason = "'Restrict access to new tables' has no Dynaly setting; tables created later follow Dynaly's own defaults for this role." });
 
             var filterInputs = new List<RecordFilterInput>();
             var failedTables = new List<(AppTable Table, string Reason)>();

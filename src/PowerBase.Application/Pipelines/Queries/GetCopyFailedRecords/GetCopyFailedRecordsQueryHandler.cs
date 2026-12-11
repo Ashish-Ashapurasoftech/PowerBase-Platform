@@ -26,9 +26,9 @@ public class GetCopyFailedRecordsQueryHandler
     private async Task<Location?> LocateAsync(Guid runPublicId, long stepRunId, CancellationToken ct)
     {
         var run = await _pipelineRepo.GetRunByPublicIdAsync(runPublicId, ct)
-            ?? throw new NotFoundException("PowerFlowRun", runPublicId);
+            ?? throw new NotFoundException("PowerFlowRun", runPublicId, "DynaFlow run");
         var stepRun = (await _pipelineRepo.GetStepRunsByRunIdAsync(run.Id, ct)).FirstOrDefault(s => s.Id == stepRunId)
-            ?? throw new NotFoundException("PowerFlowStepRun", stepRunId.ToString());
+            ?? throw new NotFoundException("PowerFlowStepRun", stepRunId.ToString(), "DynaFlow step run");
         if (run.MessageId is not { } messageId || string.IsNullOrEmpty(stepRun.ExecutionPath)) return null;
 
         var stepPublicId = stepRun.StepPublicIdSnapshot;

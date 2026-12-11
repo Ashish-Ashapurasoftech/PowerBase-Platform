@@ -38,7 +38,7 @@ public class DeletePipelinesCommandHandler
         {
             throw new ValidationException(new Dictionary<string, string[]>
             {
-                ["pipelinePublicIds"] = new[] { "At least one PowerFlow ID is required." }
+                ["pipelinePublicIds"] = new[] { "At least one DynaFlow ID is required." }
             });
         }
 
@@ -46,7 +46,7 @@ public class DeletePipelinesCommandHandler
         {
             throw new ValidationException(new Dictionary<string, string[]>
             {
-                ["pipelinePublicIds"] = new[] { "Guid.Empty is not a valid PowerFlow ID." }
+                ["pipelinePublicIds"] = new[] { "Guid.Empty is not a valid DynaFlow ID." }
             });
         }
 
@@ -70,7 +70,7 @@ public class DeletePipelinesCommandHandler
         try
         {
             var pipelineIds = pipelines.Select(p => p.Id).ToList();
-            await _queueRepo.CancelPendingJobsForPipelinesAsync(_queryContext.TenantId, pipelineIds, "PowerFlow deleted", ct);
+            await _queueRepo.CancelPendingJobsForPipelinesAsync(_queryContext.TenantId, pipelineIds, "DynaFlow deleted", ct);
         }
         catch (System.Exception ex)
         {
@@ -99,7 +99,7 @@ public class DeletePipelinesCommandHandler
                 AuditActions.Deleted,
                 AuditEntityTypes.Pipeline,
                 pipeline.PublicId.ToString(),
-                $"PowerFlow workflow deleted: {pipeline.Name}",
+                $"DynaFlow deleted: {pipeline.Name}",
                 appId: pipeline.AppId,
                 ct: ct);
         }

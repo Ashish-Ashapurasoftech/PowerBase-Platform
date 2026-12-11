@@ -64,7 +64,7 @@ public class PblDeferredResolver
             var (_, chainLength) = await LookupChain.ResolveAsync(source, _fieldRepo, ct);
             if (chainLength + 1 > LookupChain.MaxLength)
             {
-                skipped.Add(Skip(item.Lookup.LogicalRef, item.Lookup.Name, $"Lookup of '{item.Lookup.SourceFieldName}' would chain through more than {LookupChain.MaxLength} lookups, which PowerBase does not allow."));
+                skipped.Add(Skip(item.Lookup.LogicalRef, item.Lookup.Name, $"Lookup of '{item.Lookup.SourceFieldName}' would chain through more than {LookupChain.MaxLength} lookups, which Dynaly does not allow."));
                 continue;
             }
 

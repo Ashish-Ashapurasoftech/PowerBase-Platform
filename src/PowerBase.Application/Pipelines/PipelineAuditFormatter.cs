@@ -389,7 +389,7 @@ public class PipelineAuditFormatter : IPipelineAuditFormatter
 
         // Set baseline Header
         header["Type"] = step.Subtype ?? step.Type;
-        header["Channel"] = "powerbase";
+        header["Channel"] = "dynaly";
         header["PipelineName"] = _pipelineName;
         header["StepName"] = !string.IsNullOrWhiteSpace(step.Label) ? step.Label : step.RefId;
         header["ReferenceId"] = step.RefId;
@@ -439,10 +439,10 @@ public class PipelineAuditFormatter : IPipelineAuditFormatter
                 var callNotFound = outputDict.TryGetValue("_metadata", out var callMetadata)
                     && JsonSerializer.Serialize(callMetadata).Contains("\"call_status\":\"Not Found\"", StringComparison.Ordinal);
                 logMessage = status == "Success" && callNotFound
-                    ? "No active PowerFlow matched the Call Definition."
+                    ? "No active DynaFlow matched the Call Definition."
                     : status == "Success"
-                    ? subtype == "pipeline-called" ? "PowerFlow called; arguments received." : "PowerFlow call queued."
-                    : $"Callable PowerFlow step {status.ToLowerInvariant()}.";
+                    ? subtype == "pipeline-called" ? "DynaFlow called; arguments received." : "DynaFlow call queued."
+                    : $"Callable DynaFlow step {status.ToLowerInvariant()}.";
             }
             else if (type == "trigger" && subtype == "new-bulk-event")
             {
@@ -737,7 +737,7 @@ public class PipelineAuditFormatter : IPipelineAuditFormatter
                 technicalDetails["RecordPublicId"] = recordGuidStr;
                 technicalDetails["RecordId"] = triggerRid;
 
-                logMessage = $@"Record ""{recordDisplayName}"" was {eventTypeStr?.ToLowerInvariant() ?? "added"} to {tableName} and triggered this PowerFlow.";
+                logMessage = $@"Record ""{recordDisplayName}"" was {eventTypeStr?.ToLowerInvariant() ?? "added"} to {tableName} and triggered this DynaFlow.";
             }
             else if (subtype == "search-records")
             {
@@ -1074,7 +1074,7 @@ public class PipelineAuditFormatter : IPipelineAuditFormatter
             }
             else if (subtype == "stop")
             {
-                var reason = inputDict.TryGetValue("Reason", out var rObj) ? rObj?.ToString() : "Execution halted by PowerFlow stop action.";
+                var reason = inputDict.TryGetValue("Reason", out var rObj) ? rObj?.ToString() : "Execution halted by DynaFlow stop action.";
                 friendlyInput["Reason"] = reason;
                 friendlyOutput["Status"] = "Stopped";
                 friendlyOutput["Reason"] = reason;
@@ -1148,7 +1148,7 @@ public class PipelineAuditFormatter : IPipelineAuditFormatter
                     (httpStatus == null ? " without an HTTP response." : $" with HTTP {httpStatus}.");
                 // A failed request shows the step's own error, worded like Quickbase ("Remote service reported an error: ...").
                 if (status == "Failed" && outputDict.GetValueOrDefault("ErrorMessage")?.ToString() is { Length: > 0 } requestError
-                    && (requestError.StartsWith("Remote service", StringComparison.Ordinal) || requestError.StartsWith("PowerBase reported", StringComparison.Ordinal)))
+                    && (requestError.StartsWith("Remote service", StringComparison.Ordinal) || requestError.StartsWith("Dynaly reported", StringComparison.Ordinal) || requestError.StartsWith("PowerBase reported", StringComparison.Ordinal)))
                     logMessage = requestError;
             }
 

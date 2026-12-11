@@ -20,15 +20,15 @@ public static class PipelinePreviewIssues
 
     private static readonly Dictionary<string, string> WhatToDo = new(StringComparer.Ordinal)
     {
-        ["PIPELINE_REFERENCE_CLEARED"] = "Open the step and enter this value again with a PowerFlows field or formula (the Quickbase value is shown above).",
-        ["PIPELINE_FIELD_NOT_FOUND"] = "Add the missing field to the PowerBase table (or import the app again), then choose it in the step.",
-        ["PIPELINE_COMPUTED_FIELD_WRITE"] = "The field is calculated in PowerBase. Nothing to do if its formula gives the value; otherwise write to a regular field.",
-        ["PIPELINE_EMAIL_PLATFORM_SMTP"] = "Connect the Microsoft Outlook account in the Send an Email step; until then the email is sent by the PowerBase mail server.",
-        ["PIPELINE_QUICKBASE_URL_REVIEW"] = "Replace the Quickbase address with the PowerBase page or API address in the step.",
-        ["PIPELINE_REQUEST_NEEDS_REVIEW"] = "Open the Make Request step and replace Quickbase ids (saved import, report number) and credentials with PowerBase ones.",
+        ["PIPELINE_REFERENCE_CLEARED"] = "Open the step and enter this value again with a DynaFlows field or formula (the Quickbase value is shown above).",
+        ["PIPELINE_FIELD_NOT_FOUND"] = "Add the missing field to the Dynaly table (or import the app again), then choose it in the step.",
+        ["PIPELINE_COMPUTED_FIELD_WRITE"] = "The field is calculated in Dynaly. Nothing to do if its formula gives the value; otherwise write to a regular field.",
+        ["PIPELINE_EMAIL_PLATFORM_SMTP"] = "Connect the Microsoft Outlook account in the Send an Email step; until then the email is sent by the Dynaly mail server.",
+        ["PIPELINE_QUICKBASE_URL_REVIEW"] = "Replace the Quickbase address with the Dynaly page or API address in the step.",
+        ["PIPELINE_REQUEST_NEEDS_REVIEW"] = "Open the Make Request step and replace Quickbase ids (saved import, report number) and credentials with Dynaly ones.",
         ["PIPELINE_INPUT_MISSING"] = "Fill in the empty value in the step.",
         ["PIPELINE_INPUT_INVALID"] = "Correct the value in the step.",
-        ["PIPELINE_SETTING_NOT_IMPORTED"] = "PowerFlows has no such setting; check the step still does what is needed (for a query, add it as the step's filter).",
+        ["PIPELINE_SETTING_NOT_IMPORTED"] = "DynaFlows has no such setting; check the step still does what is needed (for a query, add it as the step's filter).",
         ["PIPELINE_STEP_INCOMPLETE"] = "Complete the step as described above.",
         ["PIPELINE_HTTP_CONNECTION_MISSING"] = "Choose or connect an HTTP account in the Make Request step.",
         ["PIPELINE_TRIGGER_FIELDS_MISSING"] = "Choose the fields the trigger watches.",
@@ -42,13 +42,13 @@ public static class PipelinePreviewIssues
     public static bool IsInformation(string? code) => code is not null && InformationOnlyCodes.Contains(code);
 
     public static string Action(string? code) =>
-        code is null ? "Review this item." : IsInformation(code) ? "No action needed." : WhatToDo.TryGetValue(code, out var a) ? a : "Check this step before turning the PowerFlow on.";
+        code is null ? "Review this item." : IsInformation(code) ? "No action needed." : WhatToDo.TryGetValue(code, out var a) ? a : "Check this step before turning the DynaFlow on.";
 
     /// <summary>The action for a PowerFlow that is not imported, from its reason.</summary>
     public static string NotImportedAction(string description) =>
         description.Contains("Not found among the imported apps", StringComparison.Ordinal) || description.Contains("Quickbase table id", StringComparison.Ordinal)
             ? "Import the Quickbase application that holds this id first, then import this file again."
-            : "PowerFlows has no equivalent for a step of this pipeline; build it in PowerFlows by hand.";
+            : "DynaFlows has no equivalent for a step of this pipeline; build it in DynaFlows by hand.";
 
     /// <summary>The status line of one imported PowerFlow, from its notes (null when it has none).</summary>
     public static ImportIssue? Status(string applicationName, string pipelineName, IReadOnlyCollection<ImportIssue> issues, int sourceSteps, int skippedSteps)
@@ -61,14 +61,14 @@ public static class PipelinePreviewIssues
         {
             Severity = partial ? ImportIssueSeverity.Warning : ImportIssueSeverity.Information,
             ApplicationName = applicationName,
-            TableName = $"PowerFlow: {pipelineName}",
+            TableName = $"DynaFlow: {pipelineName}",
             FieldName = StatusField,
             ElementType = "Pipeline",
             Code = partial ? "PIPELINE_PARTIAL_IMPORT" : "PIPELINE_IMPORTED_AS_IN_QUICKBASE",
             Description = partial
-                ? $"Partial import: the PowerFlow is imported (off), but {toChange} item(s) below must be changed before it is turned on.{skipped}"
+                ? $"Partial import: the DynaFlow is imported (off), but {toChange} item(s) below must be changed before it is turned on.{skipped}"
                 : "Imported as in Quickbase: the notes below need no change.",
-            RecommendedAction = partial ? "Make the changes listed below, then turn the PowerFlow on." : "No action needed.",
+            RecommendedAction = partial ? "Make the changes listed below, then turn the DynaFlow on." : "No action needed.",
         };
     }
 

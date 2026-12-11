@@ -68,18 +68,18 @@ public class DeleteTableCommandHandler
                             .ToList();
                         return labels.Count > 0 ? $"'{stepLabel}' (fields: {string.Join(", ", labels)})" : $"'{stepLabel}'";
                     });
-                    return $"PowerFlow '{g.Key}' (Step: {string.Join(", ", stepLines)})";
+                    return $"DynaFlow '{g.Key}' (Step: {string.Join(", ", stepLines)})";
                 });
             throw new ValidationException(new Dictionary<string, string[]>
             {
-                { "Table", new[] { $"Cannot delete table '{table.Name}' because it is used in PowerFlows. {string.Join("; ", details)}" } }
+                { "Table", new[] { $"Cannot delete table '{table.Name}' because it is used in DynaFlows. {string.Join("; ", details)}" } }
             });
         }
 
         if (await _pipelineRepo.GetCrossAccountTriggerCountAsync(table.PublicId, null, ct) > 0)
             throw new ValidationException(new Dictionary<string, string[]>
             {
-                { "Table", new[] { $"Cannot delete table '{table.Name}' because a PowerFlow in another account is triggered by it." } }
+                { "Table", new[] { $"Cannot delete table '{table.Name}' because a DynaFlow in another account is triggered by it." } }
             });
 
         // Fetch and force-delete all relationships involving this table to clean up orphaned fields

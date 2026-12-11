@@ -41,7 +41,7 @@ public class CreatePipelineCommandHandler
         var appId = await _appRepo.GetIdByPublicIdAsync(command.AppPublicId, ct);
 
         if (await _pipelineRepo.NameExistsForUserAsync(_queryContext.UserId, command.Name, ct))
-            throw new DuplicateException("PowerFlow", "name", command.Name);
+            throw new DuplicateException("PowerFlow", $"DynaFlow with name '{command.Name}' already exists.");
 
         var pipeline = new Pipeline
         {
@@ -59,7 +59,7 @@ public class CreatePipelineCommandHandler
             AuditActions.Created,
             AuditEntityTypes.Pipeline,
             publicId.ToString(),
-            $"PowerFlow workflow added: {command.Name}",
+            $"DynaFlow added: {command.Name}",
             appId: appId,
             ct: ct);
 

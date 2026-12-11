@@ -76,7 +76,7 @@ public class AdminInviteUserCommandHandler
         await _adminRepo.AssignUserToTenantAsync(command.TenantId, user!.Id, roleId, command.InvitedByUserId, tenantUserIsActive, ct);
 
         var inviter = await _userRepo.GetByIdAsync(command.InvitedByUserId, ct);
-        var tenantName = await _tenantRepo.GetTenantNameByIdAsync(command.TenantId, ct) ?? "PowerBase";
+        var tenantName = await _tenantRepo.GetTenantNameByIdAsync(command.TenantId, ct) ?? "Dynaly";
 
         if (isNewUser || isPendingUser)
         {

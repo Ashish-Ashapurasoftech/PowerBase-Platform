@@ -127,7 +127,7 @@ public class ImportCompletionNotifierTests
     {
         await Notifier().NotifyAsync(Run(), Snapshot(baseUrl: null));
 
-        _sent[0].Body.Should().NotContain("href").And.Contain("Open the run in PowerBase");
+        _sent[0].Body.Should().NotContain("href").And.Contain("Open the run in Dynaly");
     }
 
     [Theory]

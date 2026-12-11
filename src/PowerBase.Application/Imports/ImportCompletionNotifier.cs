@@ -97,7 +97,7 @@ public sealed class ImportCompletionNotifier(
         if (link is not null)
             html.Append("<p><a href=\"").Append(WebUtility.HtmlEncode(link)).Append("\">Open the run</a> to see the rows that were not imported and download the details.</p>");
         else
-            html.Append("<p>Open the run in PowerBase to see the rows that were not imported.</p>");
+            html.Append("<p>Open the run in Dynaly to see the rows that were not imported.</p>");
         html.Append("<p style=\"color:#666;font-size:12px\">Row values are not included in this email.</p>");
         return ($"Import \"{clean}\" {headline}", html.ToString());
     }
