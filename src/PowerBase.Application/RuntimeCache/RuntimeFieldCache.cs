@@ -79,6 +79,66 @@ public sealed class RuntimeCacheOptions
 
     /// <summary>The longest the API follows a job it handed over.</summary>
     public int JobFollowMinutes { get; set; } = 90;
+
+    /// <summary>Automatic cleanup of the cache (cache plan, phase 2). Off until <see cref="RuntimeCacheCleanupOptions.Enabled"/>; then it only
+    /// logs what it would remove until <see cref="RuntimeCacheCleanupOptions.DryRun"/> is switched off.</summary>
+    public RuntimeCacheCleanupOptions Cleanup { get; set; } = new();
+}
+
+/// <summary>
+/// Rules that keep the runtime field cache from growing without limit (RuntimeCache:Cleanup). Every rule removes only cached VALUES (and the
+/// bookkeeping of fields nobody reads); a removed field is simply rebuilt by the next report that needs it, and until then the report reads
+/// live data, so no rule changes what a report returns. Setting a number to 0 switches that rule off.
+/// </summary>
+public sealed class RuntimeCacheCleanupOptions
+{
+    /// <summary>Master switch. Off by default: a deployment without the section behaves as before.</summary>
+    public bool Enabled { get; set; }
+
+    /// <summary>While true (the default) the sweep only counts and logs what it would remove. Switch off after reading a few log lines.</summary>
+    public bool DryRun { get; set; } = true;
+
+    /// <summary>Minutes between two sweeps of one tenant (the loops that call it tick every 10 minutes).</summary>
+    public int EveryMinutes { get; set; } = 30;
+
+    /// <summary>A field that is Queued or Failed (reports do not read it) for this long loses its values; its state stays so it rebuilds on demand.</summary>
+    public int StaleRowsHours { get; set; } = 24;
+
+    /// <summary>A shared field (cache key 0) that no report has read for this many days loses its values and its state.</summary>
+    public int UnusedDays { get; set; } = 14;
+
+    /// <summary>A user's own copy (cache key = user id) that no report has read for this many hours is removed, even while the user stays logged in.</summary>
+    public int UserIdleHours { get; set; } = 72;
+
+    /// <summary>Remove the cache of fields whose field, table or app was deleted.</summary>
+    public bool Orphans { get; set; } = true;
+
+    /// <summary>Budget of one tenant's cache table in GiB (0 = no budget). Over it, the least recently read fields go first (not-Ready ones before Ready ones).</summary>
+    public double MaxGiB { get; set; }
+
+    /// <summary>Rows per delete statement. Below the 5,000 locks per index where SQL Server escalates to a table lock that would block reports.</summary>
+    public int BatchSize { get; set; } = 4000;
+
+    /// <summary>Milliseconds between two delete statements.</summary>
+    public int PauseMs { get; set; } = 50;
+}
+
+/// <summary>The numbers one sweep of the cleanup runs with (<see cref="RuntimeCacheCleanupOptions"/>, copied so a test can set them directly).</summary>
+public sealed record RuntimeCacheSweepSettings(bool DryRun, int StaleRowsHours, int UnusedDays, int UserIdleHours, bool Orphans, double MaxGiB, int BatchSize, int PauseMs)
+{
+    public static RuntimeCacheSweepSettings From(RuntimeCacheCleanupOptions o) =>
+        new(o.DryRun, o.StaleRowsHours, o.UnusedDays, o.UserIdleHours, o.Orphans, o.MaxGiB, Math.Clamp(o.BatchSize, 100, 4900), Math.Max(0, o.PauseMs));
+}
+
+/// <summary>What one rule of a sweep removed (or, in a dry run, would remove): fields and value rows.</summary>
+public sealed record RuntimeCacheSweepRule(string Rule, int Fields, long Rows);
+
+/// <summary>The outcome of one sweep of one tenant. <see cref="UsedGiB"/> / <see cref="TotalRows"/> are read before the sweep.</summary>
+public sealed record RuntimeCacheSweepResult(bool DryRun, IReadOnlyList<RuntimeCacheSweepRule> Rules, double UsedGiB, long TotalRows, bool OverBudget)
+{
+    public long RowsRemoved => Rules.Sum(r => r.Rows);
+    public int FieldsTouched => Rules.Sum(r => r.Fields);
+    public static RuntimeCacheSweepResult Nothing(bool dryRun) => new(dryRun, [], 0, 0, false);
 }
 
 public enum RuntimeCacheStatus : byte { Queued = 0, Building = 1, Ready = 2, Failed = 3 }
@@ -191,6 +251,12 @@ public interface IRuntimeFieldCacheStore
 
     /// <summary>Removes everything cached for one user (values, states, read tables). The shared cache (CacheKey 0) is kept.</summary>
     Task DeleteUserAsync(long userId, CancellationToken ct = default);
+
+    // ── Phase 2: automatic cleanup ────────────────────────────────────────────────────────────────────────
+
+    /// <summary>One sweep of the tenant's cache by the cleanup rules (orphans, stale, unused, idle users, budget). With
+    /// <see cref="RuntimeCacheSweepSettings.DryRun"/> nothing is changed. A field that starts building meanwhile is left alone.</summary>
+    Task<RuntimeCacheSweepResult> SweepAsync(RuntimeCacheSweepSettings settings, CancellationToken ct = default);
 }
 
 /// <summary>A waiting record change. <see cref="RecordId"/> null = the whole table changed.</summary>

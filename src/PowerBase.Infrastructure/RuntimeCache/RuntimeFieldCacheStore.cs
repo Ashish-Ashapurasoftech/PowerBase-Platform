@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Data;
 using Dapper;
 using Microsoft.Data.SqlClient;
@@ -99,6 +100,7 @@ public sealed class RuntimeFieldCacheStore : TenantRepositoryBase, IRuntimeField
             // An answer built from these cached values depends on the tables they were worked out from, not on the cache's own
             // bookkeeping tables (see SqlReadTracker): tell the report result cache (ResultCache:Scope = Table).
             NoteReadTables(result.SelectMany(r => reads.GetValueOrDefault((r.Key, r.Value)) ?? []));
+            await TouchReadAsync(connection, tableId, result, ct);
         }
         catch (SqlException ex) when (ex.Number == InvalidObjectName) { }   // migration 105 not applied: nothing cached
         catch (Exception ex) when (ex is not OperationCanceledException)
@@ -623,6 +625,217 @@ public sealed class RuntimeFieldCacheStore : TenantRepositoryBase, IRuntimeField
         catch (SqlException ex) when (ex.Number == InvalidObjectName)
         {
             return new RuntimeJobState(RuntimeJobStatus.None, null);
+        }
+    }
+
+    // ── Phase 2: automatic cleanup ───────────────────────────────────────────────────────────────────────
+
+    private static readonly TimeSpan TouchEvery = TimeSpan.FromMinutes(55);
+    private static readonly ConcurrentDictionary<(long Tenant, long CacheKey, long TableId, int Fid), DateTime> Touched = new();
+    private static readonly ConcurrentDictionary<long, DateTime> TouchOffUntil = new();   // per tenant: its database may not have migration 117 yet
+
+    /// <summary>Notes that reports read these cached fields (LastReadOn, tenant migration 117), at most once an hour per field and process,
+    /// so the cleanup can tell a field nobody reads from one that is used. Never fails a report: without the column it stays quiet for 10 minutes.</summary>
+    private async Task TouchReadAsync(SqlConnection connection, long tableId, IReadOnlyDictionary<int, long> read, CancellationToken ct)
+    {
+        var now = DateTime.UtcNow;
+        var tenant = QueryContext.TenantId;
+        if (read.Count == 0 || (TouchOffUntil.TryGetValue(tenant, out var off) && now < off)) return;
+        var due = read.Where(r => !Touched.TryGetValue((tenant, r.Value, tableId, r.Key), out var at) || now - at > TouchEvery).ToList();
+        if (due.Count == 0) return;
+        try
+        {
+            foreach (var group in due.GroupBy(d => d.Value))
+                await connection.ExecuteAsync(new CommandDefinition("""
+                    UPDATE rt.RuntimeFieldCacheState SET LastReadOn = SYSUTCDATETIME()
+                    WHERE CacheKey = @cacheKey AND TableId = @tableId AND Fid IN @fids
+                      AND (LastReadOn IS NULL OR LastReadOn < DATEADD(MINUTE, -50, SYSUTCDATETIME()))
+                    """, new { cacheKey = group.Key, tableId, fids = group.Select(g => g.Key).ToArray() }, cancellationToken: ct));
+            foreach (var d in due) Touched[(tenant, d.Value, tableId, d.Key)] = now;
+        }
+        catch (SqlException ex) when (ex.Number is 207 or InvalidObjectName) { TouchOffUntil[tenant] = now.AddMinutes(10); }   // migration 117 not applied yet
+        catch (Exception ex) when (ex is not OperationCanceledException) { _logger?.LogDebug(ex, "Runtime cache: could not note the read of table {TableId}.", tableId); }
+    }
+
+    private sealed record FieldKey(long CacheKey, long TableId, int Fid);
+
+    /// <summary>A SQL Server application lock held by the sweeping connection (released on dispose, or when the connection dies).</summary>
+    private sealed class SweepLock : IAsyncDisposable
+    {
+        private const string Resource = "rt.RuntimeCacheCleanup";
+        private readonly SqlConnection _connection;
+        private SweepLock(SqlConnection connection) => _connection = connection;
+
+        public static async Task<SweepLock?> TryAcquireAsync(SqlConnection connection, CancellationToken ct)
+        {
+            var result = await connection.ExecuteScalarAsync<int>(new CommandDefinition(
+                "DECLARE @r int; EXEC @r = sp_getapplock @Resource = @resource, @LockMode = N'Exclusive', @LockOwner = N'Session', @LockTimeout = 0; SELECT @r;",
+                new { resource = Resource }, cancellationToken: ct));
+            return result >= 0 ? new SweepLock(connection) : null;
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            try { await _connection.ExecuteAsync("EXEC sp_releaseapplock @Resource = @resource, @LockOwner = N'Session';", new { resource = Resource }); }
+            catch { /* the lock goes with the connection anyway */ }
+        }
+    }
+
+    // A field's state row is the "live" marker: reports read only Ready ones, a build claims its row. The state is therefore deleted FIRST,
+    // and the values and bookkeeping go only while no state row exists again (a build that started meanwhile keeps what it writes).
+    private const string OrphanPredicate = """
+        (NOT EXISTS (SELECT 1 FROM meta.AppTable t JOIN meta.App a ON a.Id = t.AppId WHERE t.Id = s.TableId AND t.IsDeleted = 0 AND a.IsDeleted = 0)
+         OR NOT EXISTS (SELECT 1 FROM meta.AppField f WHERE f.Id = s.FieldId AND f.IsDeleted = 0))
+        """;
+
+    public async Task<RuntimeCacheSweepResult> SweepAsync(RuntimeCacheSweepSettings settings, CancellationToken ct = default)
+    {
+        await using var connection = await OpenConnectionAsync(ct);
+        var shape = await connection.ExecuteScalarAsync<int>(new CommandDefinition("""
+            SELECT CASE WHEN OBJECT_ID('rt.RuntimeFieldCacheState') IS NULL OR OBJECT_ID('rt.RuntimeFieldValue') IS NULL THEN 0
+                        WHEN COL_LENGTH('rt.RuntimeFieldCacheState', 'LastReadOn') IS NULL THEN 1 ELSE 2 END
+            """, cancellationToken: ct));
+        if (shape == 0) return RuntimeCacheSweepResult.Nothing(settings.DryRun);
+        // One sweep per tenant database at a time, whichever replica or API instance it runs in (the others skip this round).
+        await using var sweepLock = await SweepLock.TryAcquireAsync(connection, ct);
+        if (sweepLock is null) return RuntimeCacheSweepResult.Nothing(settings.DryRun);
+        var hasLastRead = shape == 2;
+        var hasMeta = await connection.ExecuteScalarAsync<int>(new CommandDefinition(
+            "SELECT CASE WHEN OBJECT_ID('meta.AppTable') IS NOT NULL AND OBJECT_ID('meta.App') IS NOT NULL AND OBJECT_ID('meta.AppField') IS NOT NULL THEN 1 ELSE 0 END",
+            cancellationToken: ct)) == 1;
+
+        var size = await connection.QuerySingleAsync<(long Rows, double Gib)>(new CommandDefinition("""
+            SELECT ISNULL(SUM(CASE WHEN index_id IN (0, 1) THEN row_count ELSE 0 END), 0) AS Rows,
+                   CAST(ISNULL(SUM(used_page_count), 0) * 8.0 / 1048576 AS float) AS Gib
+            FROM sys.dm_db_partition_stats WHERE object_id = OBJECT_ID('rt.RuntimeFieldValue')
+            """, cancellationToken: ct));
+
+        // Without LastReadOn the age of a field is not known (BuiltOn would call a heavily read field old): the rules that need it stay off.
+        var lastUse = hasLastRead ? "COALESCE(s.LastReadOn, s.BuiltOn, s.ModifiedOn)" : "COALESCE(s.BuiltOn, s.ModifiedOn)";
+        var building = (byte)RuntimeCacheStatus.Building;
+        var parameters = new DynamicParameters(new
+        {
+            building, queued = (byte)RuntimeCacheStatus.Queued, failed = (byte)RuntimeCacheStatus.Failed,
+            staleHours = Math.Max(1, settings.StaleRowsHours), unusedDays = Math.Max(1, settings.UnusedDays), idleHours = Math.Max(1, settings.UserIdleHours)
+        });
+
+        var handled = new HashSet<FieldKey>();
+        var rules = new List<RuntimeCacheSweepRule>();
+
+        if (settings.Orphans && hasMeta)
+            rules.Add(await RetireRuleAsync(connection, "orphans",
+                $"SELECT s.CacheKey, s.TableId, s.Fid FROM rt.RuntimeFieldCacheState s WHERE s.Status <> @building AND {OrphanPredicate}",
+                OrphanPredicate, parameters, handled, settings, ct));
+
+        if (settings.StaleRowsHours > 0)
+            rules.Add(await EmptyStaleRuleAsync(connection, parameters, handled, settings, ct));
+
+        if (hasLastRead && settings.UnusedDays > 0)
+            rules.Add(await RetireRuleAsync(connection, "unused",
+                $"SELECT s.CacheKey, s.TableId, s.Fid FROM rt.RuntimeFieldCacheState s WHERE s.Status <> @building AND s.CacheKey = 0 AND {lastUse} < DATEADD(DAY, -@unusedDays, SYSUTCDATETIME())",
+                $"s.CacheKey = 0 AND {lastUse} < DATEADD(DAY, -@unusedDays, SYSUTCDATETIME())", parameters, handled, settings, ct));
+
+        if (hasLastRead && settings.UserIdleHours > 0)
+            rules.Add(await RetireRuleAsync(connection, "idle-users",
+                $"SELECT s.CacheKey, s.TableId, s.Fid FROM rt.RuntimeFieldCacheState s WHERE s.Status <> @building AND s.CacheKey > 0 AND {lastUse} < DATEADD(HOUR, -@idleHours, SYSUTCDATETIME())",
+                $"s.CacheKey > 0 AND {lastUse} < DATEADD(HOUR, -@idleHours, SYSUTCDATETIME())", parameters, handled, settings, ct));
+
+        var overBudget = false;
+        if (settings.MaxGiB > 0 && size.Gib > settings.MaxGiB)
+        {
+            var avgBytes = size.Rows > 0 ? size.Gib * 1073741824.0 / size.Rows : 0;
+            var needBytes = (size.Gib - settings.MaxGiB) * 1073741824.0 - rules.Sum(r => r.Rows) * avgBytes;   // what the rules above already free
+            rules.Add(needBytes > 0 && avgBytes > 0
+                ? await RetireRuleAsync(connection, "budget",
+                    $"SELECT s.CacheKey, s.TableId, s.Fid FROM rt.RuntimeFieldCacheState s WHERE s.Status <> @building AND EXISTS (SELECT 1 FROM rt.RuntimeFieldValue v WHERE v.CacheKey = s.CacheKey AND v.TableId = s.TableId AND v.Fid = s.Fid) ORDER BY CASE WHEN s.Status IN (@queued, @failed) THEN 0 ELSE 1 END, {lastUse}",
+                    "1 = 1", parameters, handled, settings, ct, stopAfterBytes: needBytes, avgBytes: avgBytes)
+                : new RuntimeCacheSweepRule("budget", 0, 0));
+            overBudget = size.Gib * 1073741824.0 - rules.Sum(r => r.Rows) * avgBytes > settings.MaxGiB * 1073741824.0;
+        }
+        return new RuntimeCacheSweepResult(settings.DryRun, rules, size.Gib, size.Rows, overBudget);
+    }
+
+    /// <summary>Rule "stale": a Queued or Failed field loses its values after a while but keeps its state (it rebuilds on demand).</summary>
+    private async Task<RuntimeCacheSweepRule> EmptyStaleRuleAsync(SqlConnection connection, DynamicParameters parameters, HashSet<FieldKey> handled,
+        RuntimeCacheSweepSettings settings, CancellationToken ct)
+    {
+        const string stillStale = "s.Status IN (@queued, @failed) AND s.ModifiedOn < DATEADD(HOUR, -@staleHours, SYSUTCDATETIME())";
+        var candidates = (await connection.QueryAsync<FieldKey>(new CommandDefinition($"""
+            SELECT s.CacheKey, s.TableId, s.Fid FROM rt.RuntimeFieldCacheState s
+            WHERE {stillStale}
+              AND EXISTS (SELECT 1 FROM rt.RuntimeFieldValue v WHERE v.CacheKey = s.CacheKey AND v.TableId = s.TableId AND v.Fid = s.Fid)
+            """, parameters, commandTimeout: CommandTimeoutSeconds, cancellationToken: ct))).ToList();
+        int fields = 0; long rows = 0;
+        foreach (var key in candidates)
+        {
+            if (!handled.Add(key)) continue;
+            var keyed = Keyed(parameters, key);
+            if (settings.DryRun) { rows += await CountValuesAsync(connection, keyed, ct); fields++; continue; }
+            var removed = await DeleteValuesAsync(connection, keyed,
+                $"EXISTS (SELECT 1 FROM rt.RuntimeFieldCacheState s WHERE s.CacheKey = @k AND s.TableId = @t AND s.Fid = @f AND {stillStale})", settings, ct);
+            if (removed > 0)
+                await connection.ExecuteAsync(new CommandDefinition(
+                    "UPDATE s SET Done = 0 FROM rt.RuntimeFieldCacheState s WHERE s.CacheKey = @k AND s.TableId = @t AND s.Fid = @f AND s.Status IN (@queued, @failed)",
+                    keyed, cancellationToken: ct));
+            rows += removed; fields++;
+        }
+        return new RuntimeCacheSweepRule("stale", fields, rows);
+    }
+
+    /// <summary>A rule that retires whole fields (state, values, read tables and build ranges): orphans, unused, idle users and the budget.
+    /// The state row goes first (guarded: not Building and the rule's condition still holds), so reports stop reading it at once.</summary>
+    private async Task<RuntimeCacheSweepRule> RetireRuleAsync(SqlConnection connection, string rule, string candidateSql, string statePredicate,
+        DynamicParameters parameters, HashSet<FieldKey> handled, RuntimeCacheSweepSettings settings, CancellationToken ct,
+        double stopAfterBytes = 0, double avgBytes = 0)
+    {
+        var candidates = (await connection.QueryAsync<FieldKey>(new CommandDefinition(candidateSql, parameters, commandTimeout: CommandTimeoutSeconds, cancellationToken: ct))).ToList();
+        int fields = 0; long rows = 0;
+        foreach (var key in candidates)
+        {
+            if (stopAfterBytes > 0 && rows * avgBytes >= stopAfterBytes) break;
+            if (!handled.Add(key)) continue;
+            var keyed = Keyed(parameters, key);
+            if (settings.DryRun) { rows += await CountValuesAsync(connection, keyed, ct); fields++; continue; }
+
+            var gone = await connection.ExecuteAsync(new CommandDefinition($"""
+                DELETE s FROM rt.RuntimeFieldCacheState s
+                WHERE s.CacheKey = @k AND s.TableId = @t AND s.Fid = @f AND s.Status <> @building AND ({statePredicate})
+                """, keyed, cancellationToken: ct));
+            if (gone == 0) { handled.Remove(key); continue; }   // started building, or no longer matches: leave it alone
+            const string noLiveState = "NOT EXISTS (SELECT 1 FROM rt.RuntimeFieldCacheState x WHERE x.CacheKey = @k AND x.TableId = @t AND x.Fid = @f)";
+            rows += await DeleteValuesAsync(connection, keyed, noLiveState, settings, ct);
+            await connection.ExecuteAsync(new CommandDefinition($"""
+                DELETE r FROM rt.RuntimeFieldCacheRead r WHERE r.CacheKey = @k AND r.TableId = @t AND r.Fid = @f AND {noLiveState};
+                DELETE b FROM rt.RuntimeFieldBuildRange b WHERE b.CacheKey = @k AND b.TableId = @t AND b.Fid = @f AND {noLiveState};
+                """, keyed, commandTimeout: CommandTimeoutSeconds, cancellationToken: ct));
+            fields++;
+        }
+        return new RuntimeCacheSweepRule(rule, fields, rows);
+    }
+
+    private static DynamicParameters Keyed(DynamicParameters shared, FieldKey key)
+    {
+        var p = new DynamicParameters();
+        p.AddDynamicParams(shared);
+        p.Add("k", key.CacheKey); p.Add("t", key.TableId); p.Add("f", key.Fid);
+        return p;
+    }
+
+    private static async Task<long> CountValuesAsync(SqlConnection connection, DynamicParameters keyed, CancellationToken ct) =>
+        await connection.ExecuteScalarAsync<long>(new CommandDefinition(
+            "SELECT COUNT_BIG(*) FROM rt.RuntimeFieldValue WHERE CacheKey = @k AND TableId = @t AND Fid = @f", keyed, commandTimeout: CommandTimeoutSeconds, cancellationToken: ct));
+
+    /// <summary>Deletes a field's values in small batches while <paramref name="guard"/> holds (re-checked by every statement).</summary>
+    private static async Task<long> DeleteValuesAsync(SqlConnection connection, DynamicParameters keyed, string guard, RuntimeCacheSweepSettings settings, CancellationToken ct)
+    {
+        var sql = $"DELETE TOP ({settings.BatchSize}) v FROM rt.RuntimeFieldValue v WHERE v.CacheKey = @k AND v.TableId = @t AND v.Fid = @f AND {guard}";
+        long total = 0;
+        while (true)
+        {
+            var n = await connection.ExecuteAsync(new CommandDefinition(sql, keyed, commandTimeout: CommandTimeoutSeconds, cancellationToken: ct));
+            if (n <= 0) return total;
+            total += n;
+            if (settings.PauseMs > 0) await Task.Delay(settings.PauseMs, ct);
         }
     }
 }

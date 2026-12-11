@@ -251,6 +251,8 @@ public sealed class RuntimeCacheWorker(RuntimeCacheQueue queue, IServiceProvider
                     var store = sp.GetRequiredService<IRuntimeFieldCacheStore>();
                     var candidates = sweepUsers ? await store.UserKeysAsync(stoppingToken) : logouts.GetValueOrDefault(tenantId) ?? [];
                     await RuntimeCacheCleanup.RemoveUsersWithoutSessionsAsync(tenantId, candidates, sp.GetRequiredService<IAuditRepository>(), store, stoppingToken);
+                    // Phase 2: the cleanup rules run in the ComputeWorker when it builds the cache, here otherwise; off until RuntimeCache:Cleanup:Enabled.
+                    if (sweepUsers && !options.Value.BuildsInCompute) await sp.GetRequiredService<RuntimeCacheJanitor>().RunAsync(tenantId, stoppingToken);
                 }
                 catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { return; }
                 catch (Exception ex)

@@ -542,6 +542,7 @@ builder.Services.Configure<PowerBase.Application.RuntimeCache.RuntimeCacheOption
 builder.Services.AddScoped<PowerBase.Application.RuntimeCache.IRuntimeFieldCacheStore, PowerBase.Infrastructure.RuntimeCache.RuntimeFieldCacheStore>();
 builder.Services.AddSingleton<PowerBase.Application.RuntimeCache.RuntimeBuildLimiter>();   // one per process: bounds the builder's memory across jobs
 builder.Services.AddScoped<PowerBase.Application.RuntimeCache.RuntimeCacheBuilder>();
+builder.Services.AddScoped<PowerBase.Application.RuntimeCache.RuntimeCacheJanitor>();
 builder.Services.AddSingleton<PowerBase.API.Workers.RuntimeCacheQueue>();
 builder.Services.AddSingleton<PowerBase.Application.RuntimeCache.IRuntimeCacheQueue>(sp => sp.GetRequiredService<PowerBase.API.Workers.RuntimeCacheQueue>());
 builder.Services.AddScoped<ISearchFieldJobs, SearchFieldJobRepository>();

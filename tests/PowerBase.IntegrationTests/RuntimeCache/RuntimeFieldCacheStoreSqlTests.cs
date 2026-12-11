@@ -38,6 +38,38 @@ public sealed class RuntimeCacheSqlFixture : IAsyncLifetime
     /// It also has data.t_80 (Id, f_1) for reading the cache through the report's stand-in subquery.</summary>
     public async Task<string> NewDatabaseAsync(bool filteredIndexes)
     {
+        var connectionString = await CreateEmptyDatabaseAsync();
+        await using var conn = new SqlConnection(connectionString);
+        await conn.OpenAsync();
+        await conn.ExecuteAsync("EXEC('CREATE SCHEMA data');");
+        await conn.ExecuteAsync("CREATE TABLE data.t_80 (Id BIGINT NOT NULL PRIMARY KEY, IsDeleted BIT NOT NULL DEFAULT 0, f_1 NVARCHAR(50) NULL);");
+        await RunScriptAsync(conn, "105_create_runtime_field_cache.sql");
+        if (filteredIndexes) await RunScriptAsync(conn, "116_runtime_field_cache_filtered_indexes.sql");
+        return connectionString;
+    }
+
+    /// <summary>A new database with every cache table (migrations 105-108), a minimal meta.App / AppTable / AppField (what the orphan rule
+    /// looks at) and, with <paramref name="lastReadColumn"/>, migration 117 (rt.RuntimeFieldCacheState.LastReadOn).</summary>
+    public async Task<string> NewCleanupDatabaseAsync(bool lastReadColumn)
+    {
+        var connectionString = await CreateEmptyDatabaseAsync();
+        await using var conn = new SqlConnection(connectionString);
+        await conn.OpenAsync();
+        await conn.ExecuteAsync("EXEC('CREATE SCHEMA data'); EXEC('CREATE SCHEMA meta');");
+        await conn.ExecuteAsync("CREATE TABLE data.t_80 (Id BIGINT NOT NULL PRIMARY KEY, IsDeleted BIT NOT NULL DEFAULT 0, f_1 NVARCHAR(50) NULL);");
+        await conn.ExecuteAsync("""
+            CREATE TABLE meta.App (Id BIGINT NOT NULL PRIMARY KEY, IsDeleted BIT NOT NULL DEFAULT 0);
+            CREATE TABLE meta.AppTable (Id BIGINT NOT NULL PRIMARY KEY, AppId BIGINT NOT NULL, IsDeleted BIT NOT NULL DEFAULT 0);
+            CREATE TABLE meta.AppField (Id BIGINT NOT NULL PRIMARY KEY, IsDeleted BIT NOT NULL DEFAULT 0);
+            """);
+        foreach (var file in new[] { "105_create_runtime_field_cache.sql", "106_runtime_field_cache_outbox.sql", "107_runtime_field_build_ranges.sql", "108_runtime_cache_jobs.sql" })
+            await RunScriptAsync(conn, file);
+        if (lastReadColumn) await RunScriptAsync(conn, "117_runtime_field_cache_last_read.sql");
+        return connectionString;
+    }
+
+    private async Task<string> CreateEmptyDatabaseAsync()
+    {
         if (_server.Length == 0)
         {
             if (string.IsNullOrWhiteSpace(_external))
@@ -56,15 +88,7 @@ public sealed class RuntimeCacheSqlFixture : IAsyncLifetime
             await master.ExecuteAsync($"CREATE DATABASE [{database}]");
         }
         _databases.Add(database);
-        var connectionString = new SqlConnectionStringBuilder(_server) { InitialCatalog = database }.ToString();
-
-        await using var conn = new SqlConnection(connectionString);
-        await conn.OpenAsync();
-        await conn.ExecuteAsync("EXEC('CREATE SCHEMA data');");
-        await conn.ExecuteAsync("CREATE TABLE data.t_80 (Id BIGINT NOT NULL PRIMARY KEY, IsDeleted BIT NOT NULL DEFAULT 0, f_1 NVARCHAR(50) NULL);");
-        await RunScriptAsync(conn, "105_create_runtime_field_cache.sql");
-        if (filteredIndexes) await RunScriptAsync(conn, "116_runtime_field_cache_filtered_indexes.sql");
-        return connectionString;
+        return new SqlConnectionStringBuilder(_server) { InitialCatalog = database }.ToString();
     }
 
     public static async Task RunScriptAsync(SqlConnection conn, string file)

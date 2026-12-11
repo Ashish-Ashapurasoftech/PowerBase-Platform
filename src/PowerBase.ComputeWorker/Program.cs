@@ -87,6 +87,7 @@ builder.Services.AddScoped<IAuditRepository, PowerBase.Infrastructure.Repositori
 builder.Services.AddScoped<PowerBase.Application.RuntimeCache.IRuntimeFieldCacheStore, PowerBase.Infrastructure.RuntimeCache.RuntimeFieldCacheStore>();
 builder.Services.AddSingleton<PowerBase.Application.RuntimeCache.RuntimeBuildLimiter>();
 builder.Services.AddScoped<PowerBase.Application.RuntimeCache.RuntimeCacheBuilder>();
+builder.Services.AddScoped<PowerBase.Application.RuntimeCache.RuntimeCacheJanitor>();
 builder.Services.AddScoped<PowerBase.Application.RuntimeCache.RuntimeCacheJobExecutor>();
 builder.Services.AddHostedService<RuntimeCacheComputeWorker>();
 

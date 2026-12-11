@@ -239,6 +239,8 @@ public sealed class RuntimeCacheComputeWorker(IServiceProvider services, Compute
                         var store = sp.GetRequiredService<IRuntimeFieldCacheStore>();
                         var candidates = await store.UserKeysAsync(stoppingToken);
                         await RuntimeCacheCleanup.RemoveUsersWithoutSessionsAsync(tenantId, candidates, sp.GetRequiredService<IAuditRepository>(), store, stoppingToken);
+                        // Phase 2: the cleanup rules (orphans, stale, unused, idle users, budget); off until RuntimeCache:Cleanup:Enabled.
+                        await sp.GetRequiredService<RuntimeCacheJanitor>().RunAsync(tenantId, stoppingToken);
                     }
                     catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { return; }
                     catch (Exception ex) { Failed("cleanup", tenantId, ex); }
