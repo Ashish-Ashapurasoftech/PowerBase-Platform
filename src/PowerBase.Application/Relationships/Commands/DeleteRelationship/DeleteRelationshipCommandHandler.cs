@@ -272,9 +272,20 @@ public class DeleteRelationshipCommandHandler
             var formulaType = await _fieldTypeRepo.GetByCodeAsync(originalTypeCode, ct);
             if (formulaType is null) return (RestoreOutcome.Failed, $"field type '{originalTypeCode}' not found");
             // A Formula has no stored values: the formula itself is the data, so putting it back loses nothing.
-            await _schemaEngine.DropColumnIfExistsAsync(child, refField, ct);
-            await _fieldRepo.UpdatePhysicalColumnNameAsync(refField.Id, null!, ct);
+            // The type goes back FIRST and the column is dropped after: a Formula never reads a column, so a failure at any point
+            // leaves at worst a spare column. Dropping first left a Reference field without its column when the type update then
+            // failed or the request was cancelled — a ghost field that breaks every read of the table (UAT, 10 Dec 2026).
             await _fieldRepo.UpdateFieldTypeAsync(refField.Id, formulaType.Id, settings?.OriginalSettings, refField.IsRequired, ct);
+            try
+            {
+                await _fieldRepo.UpdatePhysicalColumnNameAsync(refField.Id, null!, CancellationToken.None);
+                await _schemaEngine.DropColumnIfExistsAsync(child, refField, CancellationToken.None);
+            }
+            catch (Exception ex)
+            {
+                // The field is the Formula it was; the leftover column is unused (a later Formula → Reference reuses it).
+                Console.WriteLine($"[DeleteRelationship] '{refField.Name}' (fid {refField.Fid}) is a Formula again, but its old column was not dropped: {ex.Message}");
+            }
             if (originalField is not null) await _fieldRepo.DeleteAsync(originalField.PublicId, child.Id, ct);
             return (RestoreOutcome.Restored, null);
         }

@@ -60,6 +60,7 @@ public class CreateRelationshipReferenceResultTypeTests
 
     public CreateRelationshipReferenceResultTypeTests()
     {
+        PowerBase.UnitTests.Common.AtomicFieldCreateStub.Install(_schemaEngine, _fieldRepo);
         var fieldFactory = new RelationshipFieldFactory(_fieldRepo, _fieldTypeRepo, _schemaEngine, _formRepo, _queryContext, _nameResolver);
         _handler = new CreateRelationshipCommandHandler(_tableRepo, _fieldRepo, _fieldTypeRepo, _relRepo, fieldFactory, _auditRepo, _appRepo,
             _schemaEngine, _recordRepo, Substitute.For<IFormulaProjector>(), Substitute.For<IRelationalProjector>());

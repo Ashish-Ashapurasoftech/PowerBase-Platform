@@ -1,8 +1,14 @@
+using System.Diagnostics;
 using Dapper;
 using Microsoft.Data.SqlClient;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Options;
+using PowerBase.Application.Common.Configurations;
 using PowerBase.Application.Common.Interfaces;
 using PowerBase.Domain.Constants;
 using PowerBase.Domain.Entities;
+using PowerBase.Domain.Exceptions;
 using PowerBase.Infrastructure.Persistence;
 
 namespace PowerBase.Infrastructure.Services;
@@ -10,18 +16,29 @@ namespace PowerBase.Infrastructure.Services;
 public class SchemaEngineService : ISchemaEngineService
 {
     private readonly ITenantConnectionFactory _connectionFactory;
+    private readonly SchemaDdlOptions _ddl;
+    private readonly ILogger<SchemaEngineService> _logger;
+    private readonly DdlRunner _runner;
 
     private const string GetFieldTypeSqlDataTypeSql = "SELECT SqlDataType FROM core.FieldType WHERE Id = @id";
 
-    public SchemaEngineService(ITenantConnectionFactory connectionFactory)
+    public SchemaEngineService(
+        ITenantConnectionFactory connectionFactory, IOptions<SchemaDdlOptions>? ddlOptions = null, ILogger<SchemaEngineService>? logger = null)
     {
         _connectionFactory = connectionFactory;
+        _ddl = ddlOptions?.Value ?? new SchemaDdlOptions();
+        _logger = logger ?? NullLogger<SchemaEngineService>.Instance;
+        _runner = new DdlRunner(connectionFactory, _ddl, _logger);
     }
 
     public async Task CreateTableAsync(AppTable table, CancellationToken ct = default)
     {
         var physicalName = PhysicalNaming.FullTableName(table.Id);
+        // One transaction with XACT_ABORT: a lock time-out (1222) does not end a batch on its own, so without it a retry could find the
+        // table created but its indexes missing.
         var sql = $"""
+            SET XACT_ABORT ON;
+            BEGIN TRAN;
             IF NOT EXISTS (SELECT 1 FROM sys.tables t
                           JOIN sys.schemas s ON s.schema_id = t.schema_id
                           WHERE s.name = 'data' AND t.name = '{PhysicalNaming.TableName(table.Id)}')
@@ -53,48 +70,99 @@ public class SchemaEngineService : ISchemaEngineService
                     ON {physicalName}(CreatedOn)
                     WHERE IsDeleted = 0;
             END
+            COMMIT;
             """;
 
-        await RetryOnTimeoutAsync(async () =>
+        await RunDdlAsync(table.Id, "CreateTable", null, async () =>
         {
-            await using var connection = await _connectionFactory.CreateAsync(ct);
-            await connection.OpenAsync(ct);
-            await connection.ExecuteAsync(new CommandDefinition(sql, cancellationToken: ct));
+            await using var lease = await OpenDdlConnectionAsync(table.Id, ct);
+            await lease.Connection.ExecuteAsync(new CommandDefinition(sql, commandTimeout: _ddl.MetadataCommandTimeoutSeconds, cancellationToken: ct));
         }, ct);
     }
 
-    /// <summary>Every statement the schema engine issues is guarded by IF NOT EXISTS, so running it again after a SQL timeout
-    /// or a deadlock is safe. Two more attempts, with a short pause, instead of failing a 74-table import on one slow command.</summary>
-    private static async Task RetryOnTimeoutAsync(Func<Task> action, CancellationToken ct)
-    {
-        for (var attempt = 1; ; attempt++)
-        {
-            try
-            {
-                await action();
-                return;
-            }
-            catch (Microsoft.Data.SqlClient.SqlException ex) when (attempt < 3 && (ex.Number is -2 or 1205))
-            {
-                await Task.Delay(TimeSpan.FromSeconds(2 * attempt), ct);
-            }
-        }
-    }
-
-    public Task AddColumnAsync(AppTable table, AppField field, CancellationToken ct = default) =>
-        RetryOnTimeoutAsync(() => AddColumnCoreAsync(table, field, ct), ct);
-
-    private async Task AddColumnCoreAsync(AppTable table, AppField field, CancellationToken ct)
+    public Task AddColumnAsync(AppTable table, AppField field, CancellationToken ct = default)
     {
         // Computed fields (Formula) are evaluated at read time and have no physical column.
         if (PhysicalNaming.IsComputedTypeCode(field.TypeCode))
-            return;
+            return Task.CompletedTask;
+        return RunDdlAsync(table.Id, "AddColumn", field.Fid, async () =>
+        {
+            await using var lease = await OpenDdlConnectionAsync(table.Id, ct);
+            await AddColumnCoreAsync(table, field, lease.Connection, null, buildReferenceIndex: true, ct);
+        }, ct);
+    }
 
-        await using var connection = await _connectionFactory.CreateAsync(ct);
-        await connection.OpenAsync(ct);
+    public async Task CreateFieldWithColumnAsync(
+        AppTable table, AppField field, Func<System.Data.IDbTransaction, Task> writeMetadata, CancellationToken ct = default)
+    {
+        if (PhysicalNaming.IsComputedTypeCode(field.TypeCode))
+            throw new InvalidOperationException($"A {field.TypeCode} field has no column; create it without the schema engine.");
+
+        await RunDdlAsync(table.Id, "CreateFieldWithColumn", field.Fid, async () =>
+        {
+            await using var connection = await _connectionFactory.CreateAsync(ct);
+            await connection.OpenAsync(ct);
+            // XACT_ABORT: a command timeout (the client walks away) rolls the transaction back on the server too, instead of leaving it
+            // open on a pooled session with the metadata row and the table's locks held.
+            await connection.ExecuteAsync(new CommandDefinition(
+                $"SET XACT_ABORT ON; SET LOCK_TIMEOUT {Math.Max(0, _ddl.LockTimeoutMs)};", cancellationToken: ct));
+            try
+            {
+                await using var transaction = await connection.BeginTransactionAsync(ct);
+                await connection.ExecuteAsync(new CommandDefinition(AcquireDdlLockSql("Transaction"),
+                    new { lockName = DdlLockName(table.Id) }, transaction, cancellationToken: ct));
+                await writeMetadata(transaction);
+                await AddColumnCoreAsync(table, field, connection, (SqlTransaction)transaction, buildReferenceIndex: false, ct);
+                await transaction.CommitAsync(ct);
+            }
+            finally
+            {
+                await ResetSessionAsync(connection);
+            }
+        }, ct);
+
+        if (field.TypeCode == "Reference")
+            await EnsureReferenceIndexAfterCreateAsync(table, field);
+    }
+
+    /// <summary>The index is for speed only: the field and its column are committed, so a failure here is logged, not thrown (the next
+    /// AddColumnAsync / SetUnique on the field, or the consistency check, finds it missing).</summary>
+    private async Task EnsureReferenceIndexAfterCreateAsync(AppTable table, AppField field)
+    {
+        try
+        {
+            await RunDdlAsync(table.Id, "ReferenceIndex", field.Fid, async () =>
+            {
+                await using var lease = await OpenDdlConnectionAsync(table.Id, CancellationToken.None);
+                await EnsureReferenceIndexAsync(lease.Connection, PhysicalNaming.FullTableName(table.Id), PhysicalNaming.TableName(table.Id),
+                    PhysicalNaming.ColumnName(field.Fid!.Value), CancellationToken.None);
+            }, CancellationToken.None);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Reference index for table {TableId} fid {Fid} was not built after the field was created", table.Id, field.Fid);
+        }
+    }
+
+    private static async Task ResetSessionAsync(SqlConnection connection)
+    {
+        try
+        {
+            if (connection.State == System.Data.ConnectionState.Open)
+                await connection.ExecuteAsync(new CommandDefinition("SET XACT_ABORT OFF; SET LOCK_TIMEOUT -1;", commandTimeout: 5));
+        }
+        catch (Exception)
+        {
+            // A broken session is not returned to the pool in a usable state anyway.
+        }
+    }
+
+    private async Task AddColumnCoreAsync(
+        AppTable table, AppField field, SqlConnection connection, SqlTransaction? transaction, bool buildReferenceIndex, CancellationToken ct)
+    {
 
         var sqlDataType = await connection.ExecuteScalarAsync<string>(
-            new CommandDefinition(GetFieldTypeSqlDataTypeSql, new { id = field.FieldTypeId }, cancellationToken: ct))
+            new CommandDefinition(GetFieldTypeSqlDataTypeSql, new { id = field.FieldTypeId }, transaction, cancellationToken: ct))
             ?? throw new InvalidOperationException($"Unknown or inactive field type id: {field.FieldTypeId}");
 
         var builder = new Microsoft.Data.SqlClient.SqlConnectionStringBuilder(connection.ConnectionString);
@@ -103,7 +171,7 @@ public class SchemaEngineService : ISchemaEngineService
         // Check if the parent App has encryption enabled — if so, ALL columns store ciphertext
         const string appEncryptedSql = "SELECT IsEncrypted FROM meta.App WHERE Id = @appId AND IsDeleted = 0";
         var appIsEncrypted = await connection.ExecuteScalarAsync<bool>(
-            new CommandDefinition(appEncryptedSql, new { appId = table.AppId }, cancellationToken: ct));
+            new CommandDefinition(appEncryptedSql, new { appId = table.AppId }, transaction, cancellationToken: ct));
 
         var shouldEncryptColumn = !PhysicalNaming.IsEncryptionExemptTypeCode(field.TypeCode)
             && (appIsEncrypted || field.IsEncrypted);
@@ -145,12 +213,14 @@ public class SchemaEngineService : ISchemaEngineService
             END
             """;
 
-        await connection.ExecuteAsync(new CommandDefinition(sql, cancellationToken: ct));
+        await connection.ExecuteAsync(new CommandDefinition(sql, transaction: transaction, commandTimeout: _ddl.MetadataCommandTimeoutSeconds, cancellationToken: ct));
 
         // A Reference column is what every Summary ("child rows where f_X IN parents"), Lookup parent-delete guard and
         // child listing filters on. Without an index each of those scans the whole child table — minutes at millions of rows.
         // Reference is encryption-exempt (plain BIGINT), so it is always indexable.
-        if (field.TypeCode == "Reference")
+        // Inside a create transaction the index is built after COMMIT instead (EnsureReferenceIndexAsync), so the metadata row and the
+        // column are never held for the length of an index build.
+        if (field.TypeCode == "Reference" && buildReferenceIndex)
             await EnsureReferenceIndexAsync(connection, physicalTable, tableName, physicalColumn, ct);
 
         // Range fields get a second column for the end/max value
@@ -169,7 +239,7 @@ public class SchemaEngineService : ISchemaEngineService
                     ALTER TABLE {physicalTable} ADD {endColumn} {sqlDataType}{collationClause}{encryptionClause} NULL;
                 END
                 """;
-            await connection.ExecuteAsync(new CommandDefinition(endSql, cancellationToken: ct));
+            await connection.ExecuteAsync(new CommandDefinition(endSql, transaction: transaction, commandTimeout: _ddl.MetadataCommandTimeoutSeconds, cancellationToken: ct));
         }
     }
 
@@ -187,13 +257,16 @@ public class SchemaEngineService : ISchemaEngineService
             """, commandTimeout: 600, cancellationToken: ct));
     }
 
-    public async Task SetUniqueAsync(AppTable table, AppField field, bool enable, CancellationToken ct = default)
+    public Task SetUniqueAsync(AppTable table, AppField field, bool enable, CancellationToken ct = default) =>
+        RunDdlAsync(table.Id, "SetUnique", field.Fid, () => SetUniqueCoreAsync(table, field, enable, ct), ct, rewritesData: true);
+
+    private async Task SetUniqueCoreAsync(AppTable table, AppField field, bool enable, CancellationToken ct)
     {
         var physicalTable = PhysicalNaming.FullTableName(table.Id);
         var physicalColumn = PhysicalNaming.ColumnName(field.Fid!.Value);
         var indexName = $"UX_{PhysicalNaming.TableName(table.Id)}_{physicalColumn}";
-        await using var connection = await _connectionFactory.CreateAsync(ct);
-        await connection.OpenAsync(ct);
+        await using var lease = await OpenDdlConnectionAsync(table.Id, ct);
+        var connection = lease.Connection;
 
         // Text, Email, SingleSelect, etc. use NVARCHAR(MAX) in tenant databases. SQL Server
         // cannot use a MAX column as an index key, so index a fixed-size digest instead.
@@ -201,7 +274,7 @@ public class SchemaEngineService : ISchemaEngineService
         var maxLength = await connection.ExecuteScalarAsync<short?>(new CommandDefinition($"""
             SELECT c.max_length FROM sys.columns c
             WHERE c.object_id = OBJECT_ID('{physicalTable}') AND c.name = '{physicalColumn}'
-            """, cancellationToken: ct));
+            """, commandTimeout: _ddl.DataCommandTimeoutSeconds, cancellationToken: ct));
         if (maxLength is null)
             throw new InvalidOperationException($"Physical column {physicalTable}.{physicalColumn} does not exist.");
 
@@ -220,7 +293,7 @@ public class SchemaEngineService : ISchemaEngineService
                                 THEN HASHBYTES('SHA2_256', 0x00 + CONVERT(VARBINARY(8), Id))
                                 ELSE HASHBYTES('SHA2_256', 0x01 + CONVERT(VARBINARY(MAX), {physicalColumn}))
                             END) PERSISTED;
-                    """, cancellationToken: ct));
+                    """, commandTimeout: _ddl.DataCommandTimeoutSeconds, cancellationToken: ct));
             }
 
             var keyColumn = usesDigest ? digestColumn : physicalColumn;
@@ -229,17 +302,20 @@ public class SchemaEngineService : ISchemaEngineService
                 IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE object_id = OBJECT_ID('{physicalTable}') AND name = '{indexName}')
                     CREATE UNIQUE NONCLUSTERED INDEX {indexName}
                         ON {physicalTable}({keyColumn}){filter};
-                """, cancellationToken: ct));
+                """, commandTimeout: _ddl.DataCommandTimeoutSeconds, cancellationToken: ct));
         }
         else
         {
-            await connection.ExecuteAsync(new CommandDefinition($"DROP INDEX IF EXISTS {indexName} ON {physicalTable};", cancellationToken: ct));
+            await connection.ExecuteAsync(new CommandDefinition($"DROP INDEX IF EXISTS {indexName} ON {physicalTable};", commandTimeout: _ddl.DataCommandTimeoutSeconds, cancellationToken: ct));
             if (usesDigest)
-                await connection.ExecuteAsync(new CommandDefinition($"ALTER TABLE {physicalTable} DROP COLUMN IF EXISTS {digestColumn};", cancellationToken: ct));
+                await connection.ExecuteAsync(new CommandDefinition($"ALTER TABLE {physicalTable} DROP COLUMN IF EXISTS {digestColumn};", commandTimeout: _ddl.DataCommandTimeoutSeconds, cancellationToken: ct));
         }
     }
 
-    public async Task WidenIntColumnToDecimalIfNeededAsync(AppTable table, AppField field, CancellationToken ct = default)
+    public Task WidenIntColumnToDecimalIfNeededAsync(AppTable table, AppField field, CancellationToken ct = default) =>
+        RunDdlAsync(table.Id, "WidenIntColumnToDecimalIfNeeded", field.Fid, () => WidenIntColumnToDecimalIfNeededCoreAsync(table, field, ct), ct, rewritesData: true);
+
+    private async Task WidenIntColumnToDecimalIfNeededCoreAsync(AppTable table, AppField field, CancellationToken ct)
     {
         var physicalTable = PhysicalNaming.FullTableName(table.Id);
         var tableName = PhysicalNaming.TableName(table.Id);
@@ -263,27 +339,30 @@ public class SchemaEngineService : ISchemaEngineService
             END
             """;
 
-        await using var connection = await _connectionFactory.CreateAsync(ct);
-        await connection.OpenAsync(ct);
-        await connection.ExecuteAsync(new CommandDefinition(sql, cancellationToken: ct));
+        await using var lease = await OpenDdlConnectionAsync(table.Id, ct);
+        var connection = lease.Connection;
+        await connection.ExecuteAsync(new CommandDefinition(sql, commandTimeout: _ddl.DataCommandTimeoutSeconds, cancellationToken: ct));
     }
 
-    public async Task SetColumnEncryptionAsync(AppTable table, AppField field, bool isEncrypted, CancellationToken ct = default)
+    public Task SetColumnEncryptionAsync(AppTable table, AppField field, bool isEncrypted, CancellationToken ct = default) =>
+        RunDdlAsync(table.Id, "SetColumnEncryption", field.Fid, () => SetColumnEncryptionCoreAsync(table, field, isEncrypted, ct), ct, rewritesData: true);
+
+    private async Task SetColumnEncryptionCoreAsync(AppTable table, AppField field, bool isEncrypted, CancellationToken ct)
     {
         if (PhysicalNaming.IsComputedTypeCode(field.TypeCode) || PhysicalNaming.IsEncryptionExemptTypeCode(field.TypeCode))
             return;
 
-        await using var connection = await _connectionFactory.CreateAsync(ct);
-        await connection.OpenAsync(ct);
+        await using var lease = await OpenDdlConnectionAsync(table.Id, ct);
+        var connection = lease.Connection;
 
         // In an encrypted App every column was created as ciphertext storage regardless of the field flag.
         var appIsEncrypted = await connection.ExecuteScalarAsync<bool>(new CommandDefinition(
-            "SELECT IsEncrypted FROM meta.App WHERE Id = @appId AND IsDeleted = 0", new { appId = table.AppId }, cancellationToken: ct));
+            "SELECT IsEncrypted FROM meta.App WHERE Id = @appId AND IsDeleted = 0", new { appId = table.AppId }, commandTimeout: _ddl.DataCommandTimeoutSeconds, cancellationToken: ct));
         if (appIsEncrypted)
             return;
 
         var sqlDataType = await connection.ExecuteScalarAsync<string>(
-            new CommandDefinition(GetFieldTypeSqlDataTypeSql, new { id = field.FieldTypeId }, cancellationToken: ct))
+            new CommandDefinition(GetFieldTypeSqlDataTypeSql, new { id = field.FieldTypeId }, commandTimeout: _ddl.DataCommandTimeoutSeconds, cancellationToken: ct))
             ?? throw new InvalidOperationException($"Unknown or inactive field type id: {field.FieldTypeId}");
 
         // Same column shape AddColumnAsync gives a field created with this encryption setting.
@@ -330,20 +409,25 @@ public class SchemaEngineService : ISchemaEngineService
         }
 
         await using var tx = await connection.BeginTransactionAsync(ct);
-        await connection.ExecuteAsync(new CommandDefinition(sql.ToString(), transaction: tx, cancellationToken: ct));
+        await connection.ExecuteAsync(new CommandDefinition(sql.ToString(), transaction: tx, commandTimeout: _ddl.DataCommandTimeoutSeconds, cancellationToken: ct));
         await tx.CommitAsync(ct);
     }
 
-    public async Task ConvertColumnToReferenceAsync(
+    public Task ConvertColumnToReferenceAsync(
         AppTable table, AppField field, IReadOnlyDictionary<long, long> parentIdByRowId, CancellationToken ct = default,
+        PreservedOriginal? preserveUnmatched = null) =>
+        RunDdlAsync(table.Id, "ConvertColumnToReference", field.Fid, () => ConvertColumnToReferenceCoreAsync(table, field, parentIdByRowId, ct, preserveUnmatched), ct, rewritesData: true);
+
+    private async Task ConvertColumnToReferenceCoreAsync(
+        AppTable table, AppField field, IReadOnlyDictionary<long, long> parentIdByRowId, CancellationToken ct,
         PreservedOriginal? preserveUnmatched = null)
     {
         var physicalTable = PhysicalNaming.FullTableName(table.Id);
         var physicalColumn = PhysicalNaming.GetPhysicalColumnName(field);
         var json = System.Text.Json.JsonSerializer.Serialize(parentIdByRowId.Select(p => new { id = p.Key, v = p.Value }));
 
-        await using var connection = await _connectionFactory.CreateAsync(ct);
-        await connection.OpenAsync(ct);
+        await using var lease = await OpenDdlConnectionAsync(table.Id, ct);
+        var connection = lease.Connection;
         await using var tx = await connection.BeginTransactionAsync(ct);
         try
         {
@@ -357,7 +441,7 @@ public class SchemaEngineService : ISchemaEngineService
                         UPDATE t SET {originalColumn} = m.v
                         FROM {physicalTable} t
                         JOIN OPENJSON(@plainJson) WITH (id BIGINT '$.id', v NVARCHAR(MAX) '$.v') m ON t.Id = m.id;
-                        """, new { plainJson }, tx, cancellationToken: ct));
+                        """, new { plainJson }, tx, commandTimeout: _ddl.DataCommandTimeoutSeconds, cancellationToken: ct));
                 }
                 else if (preserveUnmatched.PlainTextByRowId is null)
                 {
@@ -365,7 +449,7 @@ public class SchemaEngineService : ISchemaEngineService
                         UPDATE {physicalTable} SET {originalColumn} = CONVERT(NVARCHAR(MAX), {physicalColumn})
                         WHERE {physicalColumn} IS NOT NULL
                           AND Id NOT IN (SELECT id FROM OPENJSON(@json) WITH (id BIGINT '$.id'));
-                        """, new { json }, tx, cancellationToken: ct));
+                        """, new { json }, tx, commandTimeout: _ddl.DataCommandTimeoutSeconds, cancellationToken: ct));
                 }
             }
 
@@ -378,12 +462,14 @@ public class SchemaEngineService : ISchemaEngineService
 
                 UPDATE {physicalTable} SET {physicalColumn} = NULL
                 WHERE Id NOT IN (SELECT id FROM OPENJSON(@json) WITH (id BIGINT '$.id'));
-                """, new { json }, tx, cancellationToken: ct));
+                """, new { json }, tx, commandTimeout: _ddl.DataCommandTimeoutSeconds, cancellationToken: ct));
             await connection.ExecuteAsync(new CommandDefinition(
-                $"ALTER TABLE {physicalTable} ALTER COLUMN {physicalColumn} BIGINT NULL;", transaction: tx, cancellationToken: ct));
+                $"ALTER TABLE {physicalTable} ALTER COLUMN {physicalColumn} BIGINT NULL;", transaction: tx, commandTimeout: _ddl.DataCommandTimeoutSeconds, cancellationToken: ct));
             await tx.CommitAsync(ct);
         }
-        catch (SqlException)
+        // A lock wait, timeout or deadlock is not "can't be converted": it goes up to the DDL runner, which rolls back (here) and
+        // tries the whole conversion again within the budget, then answers "the table is busy".
+        catch (SqlException ex) when (!DdlRetry.IsRetryable(ex.Number))
         {
             await tx.RollbackAsync(ct);
             throw new Domain.Exceptions.ValidationException(new Dictionary<string, string[]>
@@ -406,14 +492,16 @@ public class SchemaEngineService : ISchemaEngineService
         }
     }
 
-    public async Task<bool> RestoreColumnFromReferenceAsync(
-        AppTable table, AppField restoredField, IReadOnlyDictionary<long, string> textByRowId, CancellationToken ct = default)
+    public Task<bool> RestoreColumnFromReferenceAsync(AppTable table, AppField restoredField, IReadOnlyDictionary<long, string> textByRowId, CancellationToken ct = default) =>
+        RunDdlAsync(table.Id, "RestoreColumnFromReference", restoredField.Fid, () => RestoreColumnFromReferenceCoreAsync(table, restoredField, textByRowId, ct), ct, rewritesData: true);
+
+    private async Task<bool> RestoreColumnFromReferenceCoreAsync(AppTable table, AppField restoredField, IReadOnlyDictionary<long, string> textByRowId, CancellationToken ct)
     {
-        await using var connection = await _connectionFactory.CreateAsync(ct);
-        await connection.OpenAsync(ct);
+        await using var lease = await OpenDdlConnectionAsync(table.Id, ct);
+        var connection = lease.Connection;
 
         var sqlDataType = await connection.ExecuteScalarAsync<string>(
-            new CommandDefinition(GetFieldTypeSqlDataTypeSql, new { id = restoredField.FieldTypeId }, cancellationToken: ct))
+            new CommandDefinition(GetFieldTypeSqlDataTypeSql, new { id = restoredField.FieldTypeId }, commandTimeout: _ddl.DataCommandTimeoutSeconds, cancellationToken: ct))
             ?? throw new InvalidOperationException($"Unknown or inactive field type id: {restoredField.FieldTypeId}");
 
         // Same rule AddColumnAsync uses: in an encrypted app (or for an encrypted field) the column holds ciphertext.
@@ -421,7 +509,7 @@ public class SchemaEngineService : ISchemaEngineService
         // given — in the local-AES layout (VARCHAR(MAX) base64). The SQL-enclave layout (column-level encryption) can't
         // take a bulk UPDATE like this one, so that case is left alone.
         var appIsEncrypted = await connection.ExecuteScalarAsync<bool>(new CommandDefinition(
-            "SELECT IsEncrypted FROM meta.App WHERE Id = @appId AND IsDeleted = 0", new { appId = table.AppId }, cancellationToken: ct));
+            "SELECT IsEncrypted FROM meta.App WHERE Id = @appId AND IsDeleted = 0", new { appId = table.AppId }, commandTimeout: _ddl.DataCommandTimeoutSeconds, cancellationToken: ct));
         if (!PhysicalNaming.IsEncryptionExemptTypeCode(restoredField.TypeCode) && (appIsEncrypted || restoredField.IsEncrypted))
         {
             var builder = new Microsoft.Data.SqlClient.SqlConnectionStringBuilder(connection.ConnectionString);
@@ -445,22 +533,23 @@ public class SchemaEngineService : ISchemaEngineService
                 DROP INDEX IF EXISTS IX_{tableName}_{physicalColumn} ON {physicalTable};
                 DROP INDEX IF EXISTS UX_{tableName}_{physicalColumn} ON {physicalTable};
                 ALTER TABLE {physicalTable} DROP COLUMN IF EXISTS {physicalColumn}_unique_hash;
-                """, transaction: tx, cancellationToken: ct));
+                """, transaction: tx, commandTimeout: _ddl.DataCommandTimeoutSeconds, cancellationToken: ct));
             await connection.ExecuteAsync(new CommandDefinition(
-                $"EXEC sp_rename '{physicalTable}.{physicalColumn}', '{oldColumn}', 'COLUMN';", transaction: tx, cancellationToken: ct));
+                $"EXEC sp_rename '{physicalTable}.{physicalColumn}', '{oldColumn}', 'COLUMN';", transaction: tx, commandTimeout: _ddl.DataCommandTimeoutSeconds, cancellationToken: ct));
             await connection.ExecuteAsync(new CommandDefinition(
-                $"ALTER TABLE {physicalTable} ADD {physicalColumn} {sqlDataType} NULL;", transaction: tx, cancellationToken: ct));
+                $"ALTER TABLE {physicalTable} ADD {physicalColumn} {sqlDataType} NULL;", transaction: tx, commandTimeout: _ddl.DataCommandTimeoutSeconds, cancellationToken: ct));
             await connection.ExecuteAsync(new CommandDefinition($"""
                 UPDATE t SET {physicalColumn} = TRY_CONVERT({sqlDataType}, m.v)
                 FROM {physicalTable} t
                 JOIN OPENJSON(@json) WITH (id BIGINT '$.id', v NVARCHAR(MAX) '$.v') m ON t.Id = m.id;
-                """, new { json }, tx, cancellationToken: ct));
+                """, new { json }, tx, commandTimeout: _ddl.DataCommandTimeoutSeconds, cancellationToken: ct));
             await connection.ExecuteAsync(new CommandDefinition(
-                $"ALTER TABLE {physicalTable} DROP COLUMN {oldColumn};", transaction: tx, cancellationToken: ct));
+                $"ALTER TABLE {physicalTable} DROP COLUMN {oldColumn};", transaction: tx, commandTimeout: _ddl.DataCommandTimeoutSeconds, cancellationToken: ct));
             await tx.CommitAsync(ct);
             return true;
         }
-        catch (SqlException ex)
+        // As in ConvertColumnToReference: a lock wait, timeout or deadlock goes up to the DDL runner to be tried again.
+        catch (SqlException ex) when (!DdlRetry.IsRetryable(ex.Number))
         {
             await tx.RollbackAsync(ct);
             Console.WriteLine($"[RestoreColumnFromReference] {physicalTable}.{physicalColumn} not restored: {ex.Message}");
@@ -468,21 +557,28 @@ public class SchemaEngineService : ISchemaEngineService
         }
     }
 
-    public async Task DropColumnIfExistsAsync(AppTable table, AppField field, CancellationToken ct = default)
+    public Task DropColumnIfExistsAsync(AppTable table, AppField field, CancellationToken ct = default) =>
+        RunDdlAsync(table.Id, "DropColumnIfExists", field.Fid, () => DropColumnIfExistsCoreAsync(table, field, ct), ct);
+
+    private async Task DropColumnIfExistsCoreAsync(AppTable table, AppField field, CancellationToken ct)
     {
         var physicalTable = PhysicalNaming.FullTableName(table.Id);
         var tableName = PhysicalNaming.TableName(table.Id);
         var physicalColumn = PhysicalNaming.GetPhysicalColumnName(field);
 
-        await using var connection = await _connectionFactory.CreateAsync(ct);
-        await connection.OpenAsync(ct);
+        await using var lease = await OpenDdlConnectionAsync(table.Id, ct);
+        var connection = lease.Connection;
+        // All or nothing (see CreateTableAsync): a lock time-out part-way would otherwise leave the column without its indexes.
         await connection.ExecuteAsync(new CommandDefinition($"""
+            SET XACT_ABORT ON;
+            BEGIN TRAN;
             DROP INDEX IF EXISTS IX_{tableName}_{physicalColumn} ON {physicalTable};
             DROP INDEX IF EXISTS UX_{tableName}_{physicalColumn} ON {physicalTable};
             ALTER TABLE {physicalTable} DROP COLUMN IF EXISTS {physicalColumn}_unique_hash;
             IF COL_LENGTH('{physicalTable}', '{physicalColumn}') IS NOT NULL
                 ALTER TABLE {physicalTable} DROP COLUMN {physicalColumn};
-            """, cancellationToken: ct));
+            COMMIT;
+            """, commandTimeout: _ddl.MetadataCommandTimeoutSeconds, cancellationToken: ct));
     }
 
     /// <summary>Leaves room under SQL Server's 1,024 columns per table for the fields users still add.</summary>
@@ -705,7 +801,10 @@ public class SchemaEngineService : ISchemaEngineService
             .Where(f => f.HasValue).Select(f => f!.Value).ToHashSet();
     }
 
-    public async Task ScaleNumericColumnForPercentAsync(AppTable table, AppField field, bool toPercent, CancellationToken ct = default)
+    public Task ScaleNumericColumnForPercentAsync(AppTable table, AppField field, bool toPercent, CancellationToken ct = default) =>
+        RunDdlAsync(table.Id, "ScaleNumericColumnForPercent", field.Fid, () => ScaleNumericColumnForPercentCoreAsync(table, field, toPercent, ct), ct, rewritesData: true);
+
+    private async Task ScaleNumericColumnForPercentCoreAsync(AppTable table, AppField field, bool toPercent, CancellationToken ct)
     {
         var physicalTable = PhysicalNaming.FullTableName(table.Id);
         var physicalColumn = PhysicalNaming.GetPhysicalColumnName(field);
@@ -713,8 +812,17 @@ public class SchemaEngineService : ISchemaEngineService
 
         var sql = $"UPDATE {physicalTable} SET {physicalColumn} = {physicalColumn} {op} WHERE {physicalColumn} IS NOT NULL;";
 
-        await using var connection = await _connectionFactory.CreateAsync(ct);
-        await connection.OpenAsync(ct);
-        await connection.ExecuteAsync(new CommandDefinition(sql, cancellationToken: ct));
+        await using var lease = await OpenDdlConnectionAsync(table.Id, ct);
+        var connection = lease.Connection;
+        await connection.ExecuteAsync(new CommandDefinition(sql, commandTimeout: _ddl.DataCommandTimeoutSeconds, cancellationToken: ct));
     }
+
+    // ── DDL runner (see DdlRunner) ───────────────────────────────────────────────────────────────────────────────────
+    private static string DdlLockName(long tableId) => DdlRunner.DdlLockName(tableId);
+    private Task RunDdlAsync(long tableId, string operation, int? fid, Func<Task> work, CancellationToken ct, bool rewritesData = false) =>
+        _runner.RunDdlAsync(tableId, operation, fid, work, ct, rewritesData);
+    private Task<T> RunDdlAsync<T>(long tableId, string operation, int? fid, Func<Task<T>> work, CancellationToken ct, bool rewritesData = false) =>
+        _runner.RunDdlAsync(tableId, operation, fid, work, ct, rewritesData);
+    private Task<DdlRunner.DdlLease> OpenDdlConnectionAsync(long tableId, CancellationToken ct) => _runner.OpenDdlConnectionAsync(tableId, ct);
+    private string AcquireDdlLockSql(string owner) => _runner.AcquireDdlLockSql(owner);
 }

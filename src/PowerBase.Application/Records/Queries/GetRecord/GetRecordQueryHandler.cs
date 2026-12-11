@@ -16,6 +16,7 @@ public class GetRecordQueryHandler
     private readonly IFormulaProjector _formulaProjector;
     private readonly IRelationalProjector _relationalProjector;
     private readonly PowerBase.Formula.FormulaEngine? _formulaEngine;
+    private readonly Microsoft.Extensions.Logging.ILogger _logger;
 
     public GetRecordQueryHandler(
         IAppTableRepository tableRepo,
@@ -25,9 +26,11 @@ public class GetRecordQueryHandler
         IUserRepository userRepo,
         IFormulaProjector formulaProjector,
         IRelationalProjector relationalProjector,
-        PowerBase.Formula.FormulaEngine? formulaEngine = null)
+        PowerBase.Formula.FormulaEngine? formulaEngine = null,
+        Microsoft.Extensions.Logging.ILogger<GetRecordQueryHandler>? logger = null)
     {
         _formulaEngine = formulaEngine;
+        _logger = (Microsoft.Extensions.Logging.ILogger?)logger ?? Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance;
         _tableRepo = tableRepo;
         _fieldRepo = fieldRepo;
         _recordRepo = recordRepo;
@@ -90,8 +93,11 @@ public class GetRecordQueryHandler
                 throw new NotFoundException("Record", query.RecordPublicId);
         }
 
-        var visibleFields = access.VisibleFields;
-        var row = await _recordRepo.GetByPublicIdAsync(table, visibleFields, query.RecordPublicId, ct: ct);
+        // A field whose column is missing (a ghost field) is left out of this read instead of failing it (see GhostFieldGuard).
+        var (row, visibleFields) = await PowerBase.Application.Records.GhostFieldGuard.ReadAsync(
+            access.VisibleFields,
+            readFields => _recordRepo.GetByPublicIdAsync(table, readFields, query.RecordPublicId, ct: ct),
+            _logger, table.Id);
         // A single record fetched here backs the Add/Edit Record form's own picker for User/
         // MultiUser fields — that picker is keyed by userPublicId Guid (see
         // AppUserPickerResponse), not a display name, so this needs the Guid resolution

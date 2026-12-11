@@ -12,6 +12,16 @@ public interface ISchemaEngineService
 {
     Task CreateTableAsync(AppTable table, CancellationToken ct = default);
     Task AddColumnAsync(AppTable table, AppField field, CancellationToken ct = default);
+
+    /// <summary>
+    /// Creates a stored field and its column as one unit: one transaction that holds the table's DDL lock runs
+    /// <paramref name="writeMetadata"/> (which reads the next Fid and inserts the <c>meta.AppField</c> row through the transaction it is
+    /// given, filling in <paramref name="field"/>), then adds the column in the same transaction, then commits. Either both exist or
+    /// neither does. A lock wait or timeout rolls everything back and the whole unit is tried again within the DDL budget, so
+    /// <paramref name="writeMetadata"/> must be safe to run more than once. A Reference column's index is built after the commit.
+    /// Not for computed types (they have no column).
+    /// </summary>
+    Task CreateFieldWithColumnAsync(AppTable table, AppField field, Func<System.Data.IDbTransaction, Task> writeMetadata, CancellationToken ct = default);
     Task SetUniqueAsync(AppTable table, AppField field, bool enable, CancellationToken ct = default);
 
     /// <summary>
