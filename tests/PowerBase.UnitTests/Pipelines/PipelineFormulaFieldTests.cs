@@ -136,11 +136,13 @@ public class PipelineFormulaFieldTests
         public IFormulaProjector Projector { get; } = Substitute.For<IFormulaProjector>();
         public List<PipelineOutboxItem> Outbox { get; } = new();
         public PipelineTriggerInterceptor Interceptor { get; }
+        public ITenantUnitOfWork Uow { get; } = Substitute.For<ITenantUnitOfWork>();
+        public IDbTransaction Transaction { get; } = Substitute.For<IDbTransaction>();
 
         public InterceptorHarness(string op, string operand, bool onDeleted = false, bool withFilter = true)
         {
-            var uow = Substitute.For<ITenantUnitOfWork>();
-            uow.Transaction.Returns(Substitute.For<IDbTransaction>());
+            var uow = Uow;
+            uow.Transaction.Returns(Transaction);
             var queryCtx = Substitute.For<IQueryContext>();
             PipelineRepo.ListAllActiveAsync(Arg.Any<CancellationToken>()).Returns(new List<Pipeline> { new() { Id = 101, IsActive = true } });
             PipelineRepo.GetStepsByPipelineIdAsync(101, Arg.Any<CancellationToken>()).Returns(new List<PipelineStep>
@@ -364,6 +366,24 @@ public class PipelineFormulaFieldTests
 
         Assert.Single(h.Outbox);
         Assert.False(h.Payload().GetProperty("NewValues").TryGetProperty($"fid_{FormulaFid}", out JsonElement _));
+    }
+
+    /// <summary>A deadlock rolls the write's transaction back (its Connection is gone): the trigger events must not be written through
+    /// it — that failed as a NullReferenceException in the run history — so the original error is raised and the step retried.</summary>
+    [Fact]
+    public async Task Event_FormulaProjectionFailsAndTheTransactionIsGone_TheErrorIsRaised()
+    {
+        var fields = Fields("Formula_Text");
+        var h = new InterceptorHarness("is", "x"); // a filter on the formula needs its value at event time
+        h.RecordRepo.GetRecordIdsByPublicIdsAsync(Arg.Any<AppTable>(), Arg.Any<IReadOnlyCollection<Guid>>(), Arg.Any<IDbTransaction>(), Arg.Any<CancellationToken>())
+            .ThrowsAsync(new InvalidOperationException("deadlock victim"));
+        h.Transaction.Connection.Returns((IDbConnection?)null);
+
+        var act = () => h.Interceptor.InterceptAsync(Table, fields, Guid.NewGuid(), new Dictionary<long, object?> { [NameFid] = "row" }, "record-added");
+
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(act);
+        Assert.Equal("deadlock victim", error.Message);
+        Assert.Empty(h.Outbox);
     }
 
     [Fact]

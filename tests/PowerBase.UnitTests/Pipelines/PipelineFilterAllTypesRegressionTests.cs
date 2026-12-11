@@ -210,6 +210,8 @@ public class PipelineFilterAllTypesRegressionTests
         Assert.NotEmpty(conditions);
         Assert.All(conditions, c => Assert.Equal(fid, c.FieldId));
         var expected = (string)mapOperator.Invoke(null, new object?[] { op })!;
+        // Rules SQL cannot evaluate (matches regex, more / less than n units ago) are matched in memory, as Quickbase's search does.
+        if (PipelineQuickbaseTriggerFilter.IsSearchMemoryOperator(op)) expected = PipelineQuickbaseTriggerFilter.SearchMemoryOperatorPrefix + PipelineQuickbaseTriggerFilter.Op(op);
         // A Date / Numeric Range is compared as a whole range, on its start and end columns (PipelineFilterRangeTimeFileTests covers
         // what each operator means); it used to compare its start column alone, as text against a range value.
         if (PowerBase.Domain.Constants.PhysicalNaming.IsRangeTypeCode(field.TypeCode) && expected is "eq" or "ne" or "gt" or "gte" or "lt" or "lte" or "isEmpty" or "isNotEmpty")

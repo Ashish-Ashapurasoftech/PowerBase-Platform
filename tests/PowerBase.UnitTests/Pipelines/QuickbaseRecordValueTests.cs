@@ -88,4 +88,61 @@ public class QuickbaseRecordValueTests
 
         Assert.Null(QuickbaseRecordValue.AsQuickbaseUnique(error, [Field("Text", "Name", 6)]));
     }
+
+    [Theory]
+    [InlineData("0", null)]
+    [InlineData("3", null)]
+    [InlineData("5", null)]
+    [InlineData("3.5", null)]
+    [InlineData("6", null)]
+    [InlineData("8", "{\"max\":10}")]
+    public void Read_Rating_AcceptsOnlyAStarChoice(string value, string? settings)
+    {
+        var field = Field("Rating", "Stars", 14);
+        field.Settings = settings;
+        var n = decimal.Parse(value, System.Globalization.CultureInfo.InvariantCulture);
+        var valid = n == decimal.Truncate(n) && n >= 0 && n <= (settings == null ? 5 : 10);
+
+        if (valid)
+        {
+            Assert.Equal(n, QuickbaseRecordValue.Read(value, field, "Stars").Value);
+            return;
+        }
+        var error = Assert.Throws<PipelineMappingException>(() => QuickbaseRecordValue.Read(value, field, "Stars"));
+        Assert.StartsWith("Quickbase reported an error: Invalid input; You must provide a valid choice for the field named \"Stars\" with field id 14.; Error Code: 2; Transaction ID: ", error.Message);
+    }
+
+    [Theory]
+    [InlineData("90", 90)]
+    [InlineData("1.5", 1)]
+    [InlineData("3600000", 3600000)]
+    public void Read_Duration_IsWholeMilliseconds_StoredInMinutes(string value, long ms)
+    {
+        var (handled, result) = QuickbaseRecordValue.Read(value, Field("Duration", "Dur", 18), "Dur");
+
+        Assert.True(handled);
+        Assert.Equal(ms / 60000m, result);
+    }
+
+    [Theory]
+    [InlineData("1:30")]
+    [InlineData("2 hours")]
+    public void Read_Duration_NotANumber_FailsAsQuickbase(string value)
+    {
+        var error = Assert.Throws<PipelineMappingException>(() => QuickbaseRecordValue.Read(value, Field("Duration", "Dur", 18), "Dur"));
+
+        Assert.Equal("Validation error: in field **dur**: field 'dur' could not be coerced; must be of integer type", error.Message);
+    }
+
+    [Theory]
+    [InlineData("90")]
+    [InlineData("1.5")]
+    [InlineData("0.25")]
+    public void Duration_CopiedFromADurationField_LandsUnchanged(string storedMinutes)
+    {
+        var asText = PipelineEngine.QuickbaseText("Duration", storedMinutes, null);
+        var (_, result) = QuickbaseRecordValue.Read(asText, Field("Duration", "Dur", 18), "Dur");
+
+        Assert.Equal(decimal.Parse(storedMinutes, System.Globalization.CultureInfo.InvariantCulture), result);
+    }
 }

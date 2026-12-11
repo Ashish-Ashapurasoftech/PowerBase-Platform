@@ -43,8 +43,10 @@ public class PipelineCreateRecordFieldTypesTests
         new object?[] { "currency", "Currency", 1234567.89m, 1234567.89m },
         new object?[] { "percent", "Percent", 0.25m, 0.25m },
         new object?[] { "rating", "Rating", 4, 4m },
-        new object?[] { "duration", "Duration", 90, 90m },
-        new object?[] { "duration (encrypted text)", "Duration", "90", 90m },
+        // The source here is a plain value (its field is not known), read as Quickbase reads a number in a duration: milliseconds.
+        // A duration FIELD copied across goes through as milliseconds and lands unchanged (see QuickbaseRecordValueTests).
+        new object?[] { "duration", "Duration", 90, 90m / 60000m },
+        new object?[] { "duration (encrypted text)", "Duration", "90", 90m / 60000m },
         new object?[] { "date", "Date", new DateTime(2026, 10, 15), new DateTime(2026, 10, 15) },
         new object?[] { "date (encrypted text)", "Date", "2026-10-15T00:00:00.0000000", new DateTime(2026, 10, 15) },
         new object?[] { "date and time", "DateTime", new DateTime(2026, 10, 15, 7, 13, 5), new DateTime(2026, 10, 15, 7, 13, 5) },
@@ -124,6 +126,29 @@ public class PipelineCreateRecordFieldTypesTests
         Assert.Equal(20m, range["end"]);
     }
 
+    /// <summary>A checkbox mapped from typed text, as Quickbase reads it (live probes, Test app, 2026-12-10).</summary>
+    [Theory]
+    [InlineData("1", true)]
+    [InlineData("0", false)]
+    [InlineData("yes", true)]
+    [InlineData("no", false)]
+    public async Task CreateRecord_ReadsATypedCheckboxValue(string typed, bool expected)
+    {
+        var written = await WriteThroughCreateRecordAsync("Boolean", null, typed);
+        Assert.Equal(expected, written[6]);
+    }
+
+    /// <summary>A date that cannot be month first is read day first, as Quickbase does (live probe, Test app, 2026-12-10).</summary>
+    [Theory]
+    [InlineData("25/12/2026", 2026, 12, 25)]
+    [InlineData("12/25/2026", 2026, 12, 25)]
+    [InlineData("05/12/2026", 2026, 5, 12)]
+    public async Task CreateRecord_ReadsADayFirstDate_OnlyWhenItCannotBeMonthFirst(string typed, int y, int m, int d)
+    {
+        var written = await WriteThroughCreateRecordAsync("Date", null, typed);
+        Assert.Equal(new DateTime(y, m, d), ((DateTime)written[6]!).Date);
+    }
+
     private static void AssertSame(string name, string typeCode, object? expected, object? actual)
     {
         switch (expected)
@@ -168,7 +193,7 @@ public class PipelineCreateRecordFieldTypesTests
         return (Part(element, "start"), Part(element, "end"));
     }
 
-    private static async Task<IReadOnlyDictionary<long, object?>> WriteThroughCreateRecordAsync(string typeCode, object? source)
+    private static async Task<IReadOnlyDictionary<long, object?>> WriteThroughCreateRecordAsync(string typeCode, object? source, string mappingValue = "{{steps.s.fid_6}}")
     {
         var tableId = Guid.NewGuid();
         IReadOnlyDictionary<long, object?>? written = null;
@@ -223,7 +248,7 @@ public class PipelineCreateRecordFieldTypesTests
         var create = new PipelineStep
         {
             Id = 3, PipelineId = 1, PublicId = Guid.NewGuid(), RefId = "c", Type = "action", Subtype = "create-record",
-            ConfigJson = JsonSerializer.Serialize(new { TableId = tableId, FieldMappings = new[] { new { Field = "fid_6", Value = "{{steps.s.fid_6}}" } } })
+            ConfigJson = JsonSerializer.Serialize(new { TableId = tableId, FieldMappings = new[] { new { Field = "fid_6", Value = mappingValue } } })
         };
         var steps = new Dictionary<string, object> { ["s"] = new Dictionary<string, object?> { ["fid_6"] = source } };
         var context = new Dictionary<string, object> { ["steps"] = steps, ["_MessageId"] = Guid.NewGuid(), ["_CreatedBy"] = 7L };

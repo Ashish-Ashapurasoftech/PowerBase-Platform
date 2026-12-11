@@ -37,6 +37,17 @@ public enum PipelineFilterMode
 public static class PipelineQuickbaseTriggerFilter
 {
     public const string RelativeSpanPrefix = "@relative-span|";
+
+    /// <summary>A Search Records condition SQL cannot evaluate (matches regex, more / less than n units ago …): its operator carries this
+    /// prefix and it is matched in memory, the way Quickbase's search matches it ("Search Filter Check", Test app, 2026-12-11).</summary>
+    public const string SearchMemoryOperatorPrefix = "qb-memory:";
+
+    /// <summary>Whether a Search Records rule is matched in memory (see <see cref="SearchMemoryOperatorPrefix"/>).</summary>
+    public static bool IsSearchMemoryOperator(string? op)
+    {
+        var o = Op(op);
+        return IsRegexOperator(o, out _) || IsRelativeSpanOperator(o);
+    }
     private static readonly TimeSpan RegexTimeout = TimeSpan.FromSeconds(1);
 
     /// <summary>The clock "now" is read from (tests set it).</summary>

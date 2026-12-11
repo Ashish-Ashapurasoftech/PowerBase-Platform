@@ -87,6 +87,17 @@ public static class PipelineComputedFilter
         if (field != null && PhysicalNaming.IsRangeTypeCode(field.TypeCode) && c.SubField is "start" or "end")
             return MatchesRangeEnd(c, ReadRangeEnd(p, field, c.SubField));
         var val = ReadValue(p, c.FieldId, field);
+        // A rule SQL cannot evaluate (matches regex, more / less than n units ago), matched as Quickbase's search matches it.
+        if (field != null && c.Operator?.StartsWith(PipelineQuickbaseTriggerFilter.SearchMemoryOperatorPrefix, StringComparison.Ordinal) == true)
+        {
+            var rule = new TriggerFilterRule
+            {
+                Field = $"fid_{c.FieldId}",
+                Operator = c.Operator[PipelineQuickbaseTriggerFilter.SearchMemoryOperatorPrefix.Length..],
+                Value = c.Value
+            };
+            return PipelineQuickbaseTriggerFilter.Evaluate(rule, field, _ => ToText(val) ?? string.Empty, PipelineFilterMode.QuickbaseTrigger) ?? false;
+        }
         // One part of an Address ("Address: City"): the property of the stored address JSON.
         if (!string.IsNullOrWhiteSpace(c.SubField) && field?.TypeCode == "Address")
             val = PipelineAddressFieldFilter.ReadPart(val, c.SubField);

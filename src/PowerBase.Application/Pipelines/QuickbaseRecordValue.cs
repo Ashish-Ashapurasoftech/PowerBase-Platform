@@ -35,10 +35,43 @@ public static class QuickbaseRecordValue
         var text = value.Trim();
         if (CheckboxTypes.Contains(type))
             return (true, text.ToLowerInvariant() is "y" || (PipelineChoiceValues.TryParseCheckbox(text, out var on) && on));
+        if (string.Equals(type, "Duration", StringComparison.OrdinalIgnoreCase))
+        {
+            // Quickbase reads a duration as whole milliseconds: "90" is 90 msecs, "1.5" is 1 msec; "1:30" or "2 hours" fail the step
+            // (live Create Record probes, Test app, 2026-12-10). A PowerBase duration is stored in minutes.
+            if (decimal.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out var ms))
+                return (true, decimal.Truncate(ms) / 60000m);
+            var key = Key(label);
+            var coerce = $"Validation error: in field **{key}**: field '{key}' could not be coerced; must be of integer type";
+            throw new PipelineMappingException(coerce, new FormatException(coerce));
+        }
         if (decimal.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out var number))
+        {
+            // A rating is one of its star choices, 0 to the field's maximum: Quickbase refuses 3.5 or 6 on a 5-star
+            // field (live Create Record run, Test app, 2026-12-10).
+            if (string.Equals(type, "Rating", StringComparison.OrdinalIgnoreCase) && (number != decimal.Truncate(number) || number < 0 || number > RatingMax(field)))
+            {
+                var fidText = field.Fid is int fid ? $" with field id {fid}" : "";
+                var invalid = $"Quickbase reported an error: Invalid input; You must provide a valid choice for the field named \"{label}\"{fidText}.; Error Code: 2; Transaction ID: {Guid.NewGuid()}";
+                throw new PipelineMappingException(invalid, new FormatException(invalid));
+            }
             return (true, number);
+        }
         var message = $"Validation error: in field **{Key(label)}**: not a valid number";
         throw new PipelineMappingException(message, new FormatException(message));
+    }
+
+    /// <summary>A Rating field's star count (its "max" setting, 1–20), else 5 — as the record grid reads it.</summary>
+    internal static int RatingMax(AppField field)
+    {
+        if (string.IsNullOrWhiteSpace(field.Settings)) return 5;
+        try
+        {
+            using var doc = System.Text.Json.JsonDocument.Parse(field.Settings);
+            return doc.RootElement.ValueKind == System.Text.Json.JsonValueKind.Object
+                && doc.RootElement.TryGetProperty("max", out var max) && max.TryGetInt32(out var n) && n is >= 1 and <= 20 ? n : 5;
+        }
+        catch (System.Text.Json.JsonException) { return 5; }
     }
 
     private static readonly Regex UniqueMessage = new("^'(?<label>.+)' must be unique \u2014 this value is already in use[.]$");

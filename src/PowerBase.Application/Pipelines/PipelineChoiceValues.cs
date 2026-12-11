@@ -89,6 +89,19 @@ public static class PipelineChoiceValues
     /// The text a Multi-select column stores for a mapped value: a JSON array of its items, or null when it holds none.
     /// A value that already is a JSON array (another multi-select field's value) is kept exactly as it was.
     /// </summary>
+    /// <summary>A stored multi-choice value (a JSON array) as Quickbase text: the choices joined by ";". Other text is returned as it is.</summary>
+    public static string ToQuickbaseText(string? stored)
+    {
+        var text = stored?.Trim() ?? string.Empty;
+        if (!IsJsonArray(text)) return text;
+        try
+        {
+            var items = JsonSerializer.Deserialize<List<JsonElement>>(text) ?? [];
+            return string.Join(";", items.Select(i => i.ValueKind == JsonValueKind.String ? i.GetString() : i.ToString()));
+        }
+        catch (JsonException) { return text; }
+    }
+
     public static string? ToStoredMultiSelect(string? value, string? settings = null)
     {
         if (string.IsNullOrWhiteSpace(value)) return null;

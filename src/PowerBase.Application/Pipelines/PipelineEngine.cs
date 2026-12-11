@@ -2209,6 +2209,8 @@ public partial class PipelineEngine : IPipelineEngine
             if (userDetailFilters != null) inMemoryFilterFids.UnionWith(userDetailFilters.InMemoryFids);
             // Text in order ("greater than 5" on a Text field): SQL Server's collation does not order text as Quickbase does.
             inMemoryFilterFids.UnionWith(PipelineQuickbaseTextOrder.OrderedTextFids(fields, filterTree));
+            // A rule SQL cannot evaluate (matches regex, more / less than n units ago): matched in memory.
+            inMemoryFilterFids.UnionWith(SearchMemoryFids(filterTree));
             var canStreamFilter = inMemoryFilterFids.Count == 0 ||
                 !FormulaFilterSorter.TreeContainsFormulaField(filterTree, inMemoryFilterFids);
 
@@ -2558,6 +2560,7 @@ public partial class PipelineEngine : IPipelineEngine
             var values = new Dictionary<long, object?>();
             var resolvedMappings = new Dictionary<string, object?>();
             var addressParts = new PipelineAddressMappings();
+            var asMapped = new Dictionary<string, string>();
             if (config.FieldMappings != null)
             {
                 foreach (var mapping in config.FieldMappings)
@@ -2576,10 +2579,12 @@ public partial class PipelineEngine : IPipelineEngine
                         var parsedVal = ParseRecordMappingValueInZone(resolvedValStr, field, mapping.Value, mapping.FormatString, appZone);
                         values[field.Fid.Value] = parsedVal;
                         resolvedMappings[mapping.Field] = parsedVal;
+                        if (QuickbaseMappedText.For(field, resolvedValStr) is { } mappedText) asMapped[$"fid_{field.Fid.Value}"] = mappedText;
                     }
                 }
             }
             addressParts.ApplyTo(values);
+            var mappedFids = values.Keys.ToHashSet(); // what the step sets, before defaults and system values
 
             LoopBatchProfile.Phase("mappings", ref phaseMark);
             stepRun.InputContext = SerializeAndSanitizeAudit(new {
@@ -2657,6 +2662,7 @@ public partial class PipelineEngine : IPipelineEngine
                 }
                 LoopBatchProfile.Phase("read-back+computed", ref phaseMark);
                 var output = BuildCreatedRecordOutput(recordPublicId, recordId, fields, values, persistedRecord);
+                output[QuickbaseMappedText.OutputKey] = asMapped;
                 // Publish the same complete snapshot exposed by this step, including persisted
                 // defaults and explicit nulls. Submitted mappings alone omit valid fields and
                 // make a downstream callable reference fail depending on the created record.
@@ -2665,6 +2671,7 @@ public partial class PipelineEngine : IPipelineEngine
                 LoopBatchProfile.Phase("build-output", ref phaseMark);
                 await triggerInterceptor.InterceptAsync(table, fields, recordPublicId, triggerValues, "record-added", ct);
                 LoopBatchProfile.Phase("triggers", ref phaseMark);
+                BlankFieldsNotMapped(output, fields, mappedFids);
                 var outputJson = JsonSerializer.Serialize(output);
 
                 await idempotencyRepo.InsertAsync(new PipelineStepIdempotencyLog
@@ -2741,6 +2748,7 @@ public partial class PipelineEngine : IPipelineEngine
             var values = new Dictionary<long, object?>();
             var resolvedMappings = new Dictionary<string, object?>();
             var addressParts = new PipelineAddressMappings();
+            var asMapped = new Dictionary<string, string>();
             if (config.FieldMappings != null)
             {
                 foreach (var mapping in config.FieldMappings)
@@ -2765,6 +2773,7 @@ public partial class PipelineEngine : IPipelineEngine
                         var parsedVal = ParseRecordMappingValueInZone(resolvedValStr, field, mapping.Value, mapping.FormatString, appZone);
                         values[field.Fid.Value] = parsedVal;
                         resolvedMappings[mapping.Field] = parsedVal;
+                        if (QuickbaseMappedText.For(field, resolvedValStr) is { } mappedText) asMapped[$"fid_{field.Fid.Value}"] = mappedText;
                     }
                 }
             }
@@ -2824,6 +2833,8 @@ public partial class PipelineEngine : IPipelineEngine
                                 output[$"fid_{computedValue.Key}"] = computedValue.Value;
                     }
                 }
+                // As Create Record: a field reads as the value the step was given (see QuickbaseMappedText).
+                output[QuickbaseMappedText.OutputKey] = asMapped;
                 var outputJson = JsonSerializer.Serialize(output);
 
                 await idempotencyRepo.InsertAsync(new PipelineStepIdempotencyLog
@@ -3606,6 +3617,9 @@ public partial class PipelineEngine : IPipelineEngine
                     {
                         var resolvedValStr = mapping.Value != null ? EvaluateTokens(await RenderUserTokensForTextAsync(mapping.Value, field, payloadJson, executionPath, allSteps, fieldRepo, tableRepo, ct), payloadJson, executionPath, allSteps) : null;
                         var parsedVal = mapping.Value != null ? ParseBulkUpsertValueInZone(resolvedValStr, field.TypeCode, field.Settings, appZone) : null;
+                        // A mapped duration is whole milliseconds, as in Create / Update Record (QuickbaseRecordValue); stored in minutes.
+                        if (parsedVal is decimal ms && string.Equals(field.TypeCode, "Duration", StringComparison.OrdinalIgnoreCase))
+                            parsedVal = decimal.Truncate(ms) / 60000m;
                         rowValues[field.Fid.Value] = parsedVal;
                         resolvedMappings[mapping.Field] = parsedVal;
                     }
@@ -4465,21 +4479,14 @@ public partial class PipelineEngine : IPipelineEngine
                     response.Content.Headers.ContentDisposition?.FileName;
             }
             using var contentStreamLease = contentStream;
-            if (!isStoredFileSource)
-            {
-                resolvedFileName = UploadFileStepContract.PreferSourceFileName(
-                    resolvedFileName, sourceUri, responseFileName);
-            }
-            resolvedFileName = UploadFileStepContract.EnsureFileExtension(
-                resolvedFileName,
-                sourceUri,
-                responseFileName,
-                contentType,
-                contentStream);
+            // Quickbase names the file exactly as the step's Name says: "Custom Name.txt", and "noext" stays without an extension;
+            // the source's own name is not used (live run, Test app, 2026-12-11).
             var uniqueKey = $"{messageGuid}_{step.PublicId}_{Convert.ToHexString(executionPathHash)}";
             var storedFile = await fileStorageService.SaveAsync(contentStream, resolvedFileName, contentType, ct, uniqueKey);
             var fileJson = UploadFileStepContract.SerializeAttachmentValue(storedFile);
             var uploadOutput = UploadedFileExports(storedFile.Name, storedFile.Path, storedFile.Size, allSteps);
+            // Quickbase's Upload a File step returns no file size ({{u.file_size}} = "", live run, Test app, 2026-12-11).
+            uploadOutput["file_size"] = null;
             uploadOutput["Name"] = storedFile.Name;
             uploadOutput["Path"] = storedFile.Path;
             uploadOutput["Size"] = storedFile.Size;
@@ -4603,6 +4610,18 @@ public partial class PipelineEngine : IPipelineEngine
         if (!record.TryGetValue(PhysicalNaming.EndColumnName(field.Fid.Value), out var end)) return value;
         if (value is null && end is null) return null;
         return new Dictionary<string, object?> { ["start"] = value, ["end"] = end };
+    }
+
+    /// <summary>Quickbase's Create Record step returns the fields it was given and the record id: a field the step did not set reads empty
+    /// ({{b.flag}} = "", {{b.day}} = "", Date Created / Record Owner = "", live run, Test app, 2026-12-11), not its default or stored value.
+    /// Computed fields (formula, lookup, summary) keep their values. The "record added" event still carries the whole record.</summary>
+    internal static void BlankFieldsNotMapped(Dictionary<string, object?> output, IReadOnlyList<AppField> fields, IReadOnlySet<long> mappedFids)
+    {
+        foreach (var field in fields)
+        {
+            if (field.Fid is not { } fid || fid == 3 || mappedFids.Contains(fid) || PhysicalNaming.IsComputedTypeCode(field.TypeCode)) continue;
+            if (output.ContainsKey($"fid_{fid}")) output[$"fid_{fid}"] = null;
+        }
     }
 
     public static Dictionary<string, object?> BuildCreatedRecordOutput(
@@ -5113,8 +5132,11 @@ public partial class PipelineEngine : IPipelineEngine
             {
                 // A number, checkbox or date read into a text field reads as Quickbase writes it there: a number as a float ("7.0"), a
                 // checkbox as "True" / "False"; a date in the app's own date format (App settings › Formatting, user decision 2026-12-10).
-                if (IsTextDestination(destination) && PlainTokenRegex.IsMatch(token)
-                    && FormulaFilterSorter.EffectiveTypeCode(source) is { } sourceType && QuickbaseTextKind(sourceType) is { } kind)
+                // A duration copied into a Duration field goes through as Quickbase carries it, whole milliseconds (the field reads a
+                // mapped number as milliseconds, see QuickbaseRecordValue).
+                if (PlainTokenRegex.IsMatch(token)
+                    && FormulaFilterSorter.EffectiveTypeCode(source) is { } sourceType && QuickbaseTextKind(sourceType) is { } kind
+                    && (IsTextDestination(destination) || (kind == "Duration" && IsDurationDestination(destination))))
                 {
                     var value = EvaluateTokens(token, payloadJson, executionPath, allSteps);
                     // The previous record exists only for a replaced record: an added / deleted record's previous checkbox is
@@ -5123,6 +5145,18 @@ public partial class PipelineEngine : IPipelineEngine
                         && EvaluateTokens(PreviousRecordTokenRegex.Replace(token, ".action"), payloadJson, executionPath, allSteps) != "Replace")
                     {
                         input = input.Replace(token, string.Empty);
+                        continue;
+                    }
+                    // A field a Create / Update Record step did not set reads empty, a checkbox too (not "False" as a trigger's unset checkbox).
+                    if (string.IsNullOrEmpty(value) && QuickbaseMappedText.IsRecordActionOutput(token, payloadJson))
+                    {
+                        input = input.Replace(token, string.Empty);
+                        continue;
+                    }
+                    // A Create Record output reads as the value the step was given (see QuickbaseMappedText).
+                    if (kind is "Number" or "Time" or "Duration" or "MultiSelect" && QuickbaseMappedText.Lookup(token, payloadJson) is { } given)
+                    {
+                        input = input.Replace(token, given);
                         continue;
                     }
                     var app = kind is "Date" or "DateTime" ? await DestinationAppAsync(destination, tableRepo, ct) : null;
@@ -5149,6 +5183,8 @@ public partial class PipelineEngine : IPipelineEngine
 
     private static bool IsTextDestination(AppField destination) => destination.TypeCode is "Text" or "TextMultiLine" or "RichText";
 
+    private static bool IsDurationDestination(AppField destination) => string.Equals(destination.TypeCode, "Duration", StringComparison.OrdinalIgnoreCase);
+
     /// <summary>How a value of this field type is written into text: "Number", "Boolean", "Date", "DateTime", "Time", "Duration"; null = as it is.</summary>
     internal static string? QuickbaseTextKind(string typeCode) => typeCode switch
     {
@@ -5158,6 +5194,7 @@ public partial class PipelineEngine : IPipelineEngine
         "DateTime" or "Formula_DateTime" => "DateTime",
         "Time" => "Time",
         "Duration" or "Formula_Duration" => "Duration",
+        "MultiSelect" => "MultiSelect",
         _ => null
     };
 
@@ -5169,6 +5206,10 @@ public partial class PipelineEngine : IPipelineEngine
         var text = value?.Trim() ?? string.Empty;
         switch (kind)
         {
+            case "MultiSelect":
+                // A record's multi-choice value is Quickbase text with ";" between the choices ({{a.multi_choice}} = "Red;Blue",
+                // {{a.multi_choice[0]}} = "R", live run, Test app, 2026-12-11); PowerBase stores a JSON array.
+                return PipelineChoiceValues.ToQuickbaseText(text);
             case "Boolean":
                 return text.Equals("true", StringComparison.OrdinalIgnoreCase) || text == "1" || text.Equals("yes", StringComparison.OrdinalIgnoreCase) ? "True" : "False";
             case "Number":
@@ -6502,6 +6543,10 @@ public partial class PipelineEngine : IPipelineEngine
             // which the fixed MM/dd patterns above reject). Tried last so the configured format always wins.
             if (DateTime.TryParse(valueStr.Trim(), CultureInfo.InvariantCulture, WallClockStyles, out dtVal))
                 return DateValue(dtVal, valueStr, normalizedCode, zone);
+            // Quickbase reads a date whose first part cannot be a month as day first: "25/12/2026" is 25 December 2026
+            // (live Create Record run, Test app, 2026-12-10); "tomorrow" stays an invalid date.
+            if (DateTime.TryParseExact(valueStr.Trim(), DayFirstFormats, CultureInfo.InvariantCulture, WallClockStyles, out dtVal))
+                return DateValue(dtVal, valueStr, normalizedCode, zone);
             throw new FormatException($"Validation error: cannot convert value to {typeCode} for field '{fieldName}'.");
         }
         if (normalizedCode is "TIME" or "TIME_OF_DAY")
@@ -6519,6 +6564,13 @@ public partial class PipelineEngine : IPipelineEngine
 
         return valueStr; // Default to string
     }
+
+    /// <summary>Day-first dates, tried only after every month-first reading failed (so "05/12/2026" stays 12 May).</summary>
+    private static readonly string[] DayFirstFormats =
+    [
+        "d/M/yyyy", "d-M-yyyy", "d.M.yyyy", "d/M/yy", "d-M-yy",
+        "d/M/yyyy H:mm", "d/M/yyyy h:mm tt", "d-M-yyyy H:mm", "d-M-yyyy h:mm tt", "d/M/yyyy H:mm:ss", "d-M-yyyy H:mm:ss"
+    ];
 
     private object? ParseBulkUpsertValueType(string? valueStr, string? typeCode, string? settings = null)
         => ParseBulkUpsertValueInZone(valueStr, typeCode, settings, null);
@@ -6938,6 +6990,18 @@ public partial class PipelineEngine : IPipelineEngine
         return string.Equals(val1.ToString()?.Trim(), val2.ToString()?.Trim(), StringComparison.OrdinalIgnoreCase);
     }
 
+    /// <summary>The fields of the conditions in a search tree that are matched in memory (see PipelineQuickbaseTriggerFilter.SearchMemoryOperatorPrefix).</summary>
+    internal static IEnumerable<long> SearchMemoryFids(FilterGroup? tree)
+    {
+        if (tree?.Nodes == null) yield break;
+        foreach (var node in tree.Nodes)
+        {
+            if (node.Condition?.Operator?.StartsWith(PipelineQuickbaseTriggerFilter.SearchMemoryOperatorPrefix, StringComparison.Ordinal) == true)
+                yield return node.Condition.FieldId;
+            foreach (var fid in SearchMemoryFids(node.Group)) yield return fid;
+        }
+    }
+
     private static string MapUiOperatorToDbOperator(string? op)
     {
         if (string.IsNullOrWhiteSpace(op)) return "eq";
@@ -7092,8 +7156,9 @@ public partial class PipelineEngine : IPipelineEngine
             Nodes = new List<FilterNode>()
         };
 
-        foreach (var rule in group.Rules)
+        foreach (var listedRule in group.Rules)
         {
+            var rule = listedRule;
             if (rule == null || PipelineFilterEvaluator.IsRuleCompletelyBlank(rule)) continue;
 
             if (rule.Type == "nested")
@@ -7129,6 +7194,20 @@ public partial class PipelineEngine : IPipelineEngine
             else
             {
                 if (string.IsNullOrWhiteSpace(rule.Field)) continue;
+
+                // Quickbase's Search conditions the editor stores under their own names: "is today" (in a timezone) is "is" today,
+                // "has value" / "has no value" are "is not empty" / "is empty".
+                var quickbaseOp = PipelineQuickbaseTriggerFilter.Op(rule.Operator);
+                if (quickbaseOp is "is-today" or "has-value" or "has-no-value")
+                {
+                    rule = new TriggerFilterRule
+                    {
+                        Field = rule.Field, Type = rule.Type, FormatString = rule.FormatString,
+                        Operator = quickbaseOp switch { "is-today" => "is", "has-value" => "is-not-empty", _ => "is-empty" },
+                        Value = quickbaseOp == "is-today" ? $"@relative-date|today|0|{(string.IsNullOrWhiteSpace(rule.TimeZone) ? "UTC" : rule.TimeZone)}" : rule.Value,
+                        TimeZone = rule.TimeZone
+                    };
+                }
 
                 if (_userDetailFilterRules.Value is { } userDetailRules && userDetailRules.TryGetValue(rule, out var userDetailNode))
                 {
@@ -7174,6 +7253,19 @@ public partial class PipelineEngine : IPipelineEngine
                         edges.Add(new FilterNode { Condition = new FilterCondition { FieldId = field.Fid.Value, Operator = "isEmpty" } });
                     if (edges.Count > 0)
                         dbGroup.Nodes.Add(new FilterNode { Group = new FilterGroup { Logic = notBetween ? "or" : "and", Nodes = edges } });
+                    continue;
+                }
+
+                // "matches regex", "more / less than n units ago": SQL cannot evaluate them, so they are matched in memory (Quickbase's
+                // semantics). Left out of the SQL tree they used to match every record.
+                if (field.Fid.HasValue && subField is null && PipelineQuickbaseTriggerFilter.IsSearchMemoryOperator(rule.Operator))
+                {
+                    dbGroup.Nodes.Add(new FilterNode { Condition = new FilterCondition
+                    {
+                        FieldId = field.Fid.Value,
+                        Operator = PipelineQuickbaseTriggerFilter.SearchMemoryOperatorPrefix + PipelineQuickbaseTriggerFilter.Op(rule.Operator),
+                        Value = EvaluateTokens(rule.Value, payloadJson, executionPath, allSteps)
+                    } });
                     continue;
                 }
 

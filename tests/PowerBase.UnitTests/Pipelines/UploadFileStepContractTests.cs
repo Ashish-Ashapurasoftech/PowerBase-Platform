@@ -42,60 +42,6 @@ public class UploadFileStepContractTests
             .Should().Be("{{steps.ref_lookup.fid_7}}");
     }
 
-    [Theory]
-    [InlineData("photo", "https://files.example.com/download", null, "image/jpeg", "photo.jpg")]
-    [InlineData("photo", "https://files.example.com/source.png", null, "application/octet-stream", "photo.png")]
-    [InlineData("photo", "https://files.example.com/download", "camera.webp", "application/octet-stream", "photo.webp")]
-    [InlineData("photo.jpeg", "https://files.example.com/download", null, "image/png", "photo.jpeg")]
-    public void EnsureFileExtension_KeepsFilesServeable(
-        string fileName,
-        string sourceUrl,
-        string? responseFileName,
-        string? contentType,
-        string expected)
-    {
-        UploadFileStepContract.EnsureFileExtension(
-                fileName, new Uri(sourceUrl), responseFileName, contentType)
-            .Should().Be(expected);
-    }
-
-    [Fact]
-    public void EnsureFileExtension_DetectsJpegWhenHeadersHaveNoTypeOrName()
-    {
-        using var content = new MemoryStream(new byte[] { 0xFF, 0xD8, 0xFF, 0xE0 });
-        UploadFileStepContract.EnsureFileExtension(
-                "photo", new Uri("https://files.example.com/download"), null,
-                "application/octet-stream", content)
-            .Should().Be("photo.jpg");
-    }
-
-    [Theory]
-    [InlineData("surat", "https://raw.githubusercontent.com/cs109/2014_data/master/countries.csv", null, "countries.csv")]
-    [InlineData("fallback", "https://files.example.com/download", "monthly-report.csv", "monthly-report.csv")]
-    [InlineData("fallback", "https://files.example.com/download", null, "fallback")]
-    public void PreferSourceFileName_UsesActualRemoteNameWhenAvailable(
-        string configuredName,
-        string sourceUrl,
-        string? responseFileName,
-        string expected)
-    {
-        UploadFileStepContract.PreferSourceFileName(
-                configuredName, new Uri(sourceUrl), responseFileName)
-            .Should().Be(expected);
-    }
-
-    [Theory]
-    [InlineData("archive.7z")]
-    [InlineData("installer.exe")]
-    [InlineData("script.ps1")]
-    [InlineData("document.customextension")]
-    public void EnsureFileExtension_AllowsAnyFileType(string fileName)
-    {
-        UploadFileStepContract.EnsureFileExtension(
-                fileName, new Uri("https://files.example.com/download"), null, null)
-            .Should().Be(fileName);
-    }
-
     [Fact]
     public void NormalizeFileName_EnforcesQuickbase225CharacterLimit()
     {

@@ -890,6 +890,18 @@ public static class PipelineFilterEvaluator
             return false;
         }
 
+        // A Search Records rule SQL cannot evaluate: matched as Quickbase's search matches it.
+        if (condition.Operator?.StartsWith(PipelineQuickbaseTriggerFilter.SearchMemoryOperatorPrefix, StringComparison.Ordinal) == true)
+        {
+            var rule = new TriggerFilterRule
+            {
+                Field = $"fid_{condition.FieldId}",
+                Operator = condition.Operator[PipelineQuickbaseTriggerFilter.SearchMemoryOperatorPrefix.Length..],
+                Value = condition.Value
+            };
+            return PipelineQuickbaseTriggerFilter.Evaluate(rule, field, f => ReadFieldValue(f, valuesSource), PipelineFilterMode.QuickbaseTrigger) ?? false;
+        }
+
         var leftVal = ReadFieldValue(field, valuesSource);
         // A Rich Text is compared by the text it shows, not the editor's HTML.
         if (IsRichTextField(field)) leftVal = RichTextPlain(leftVal);
@@ -1350,6 +1362,8 @@ public static class PipelineFilterEvaluator
 
         var typeCategory = GetTypeCategory(field);
         var normalizedOp = rule.Operator.ToLowerInvariant().Trim();
+        // Quickbase Search names: "has value" / "has no value" are "is not empty" / "is empty"; "is today" is a day rule.
+        normalizedOp = normalizedOp switch { "has-value" => "is-not-empty", "has-no-value" => "is-empty", "is-today" when typeCategory == "DATE" => "is", _ => normalizedOp };
 
         if (AllowedOperatorsByTypeCategory.TryGetValue(typeCategory, out var allowedOps))
         {

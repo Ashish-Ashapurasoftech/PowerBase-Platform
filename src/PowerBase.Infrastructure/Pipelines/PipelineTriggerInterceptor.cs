@@ -306,7 +306,10 @@ public class PipelineTriggerInterceptor : IPipelineTriggerInterceptor
             }
             return result;
         }
-        catch (Exception ex)
+        // A deadlock (SQL error 1205) rolls the write's transaction back: going on would insert the trigger events through a
+        // transaction that no longer exists, which surfaced as "Object reference not set to an instance of an object" in the run
+        // history (59 PowerFlows creating records in one table at once, 2026-12-10). Let it fail as itself, so the step is retried.
+        catch (Exception ex) when (!IsTransactionLost(ex))
         {
             _logger.LogWarning(ex, "Could not project formula fields into the bulk pipeline events; continuing without them.");
             return changes;
@@ -995,6 +998,11 @@ public class PipelineTriggerInterceptor : IPipelineTriggerInterceptor
             throw; // Do not commit the record mutation without its trigger events.
         }
     }
+
+    private bool IsTransactionLost(Exception ex) =>
+        _uow.Transaction?.Connection is null
+        || ex is Microsoft.Data.SqlClient.SqlException { Number: 1205 }
+        || ex.InnerException is Microsoft.Data.SqlClient.SqlException { Number: 1205 };
 
     private static Dictionary<string, object?> MapValues(IReadOnlyDictionary<long, object?> values, IReadOnlyList<AppField> fields)
     {

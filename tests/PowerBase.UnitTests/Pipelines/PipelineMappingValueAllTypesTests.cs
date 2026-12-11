@@ -40,7 +40,8 @@ public class PipelineMappingValueAllTypesTests
         new object?[] { "Currency", "1000", null, 1000m, 1000m },
         new object?[] { "Percent", "0.25", null, 0.25m, 0.25m },
         new object?[] { "Rating", "4", null, 4m, 4m },
-        new object?[] { "Duration", "90", null, 90m, 90m },
+        // A typed / plain duration is whole milliseconds, as in Quickbase (90 msecs; stored in minutes). The bulk row step converts in its caller.
+        new object?[] { "Duration", "90", null, 90m / 60000m, 90m },
         new object?[] { "Boolean", "Yes", null, true, true },
         new object?[] { "Boolean", "No", null, false, false },
         new object?[] { "Boolean", "true", null, true, true },

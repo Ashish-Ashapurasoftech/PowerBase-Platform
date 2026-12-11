@@ -31,7 +31,7 @@ public partial class PipelineEngine
         public bool Disabled;
     }
 
-    private sealed record BulkCreateRecord(int Position, Dictionary<long, object?> Values, Dictionary<string, object?> Mappings, DateTime StartedOn);
+    private sealed record BulkCreateRecord(int Position, Dictionary<long, object?> Values, Dictionary<string, object?> Mappings, DateTime StartedOn, Dictionary<string, string>? AsMapped = null, IReadOnlySet<long>? MappedFids = null);
 
     /// <summary>Batches that could not be written in bulk this many times in a row (every one of them has a record a rule rejects, say)
     /// are not tried in bulk again for the rest of the loop: each try is wasted work before the record-by-record write.</summary>
@@ -181,6 +181,7 @@ public partial class PipelineEngine
                 var values = new Dictionary<long, object?>();
                 var mappings = new Dictionary<string, object?>();
                 var addressParts = new PipelineAddressMappings();
+                var asMapped = new Dictionary<string, string>();
                 foreach (var mapping in config.FieldMappings ?? new List<FieldMapping>())
                 {
                     if (string.IsNullOrWhiteSpace(mapping.Field)) continue;
@@ -194,14 +195,16 @@ public partial class PipelineEngine
                     var parsed = ParseRecordMappingValueInZone(resolved, field, mapping.Value, mapping.FormatString, appZone);
                     values[field.Fid.Value] = parsed;
                     mappings[mapping.Field] = parsed;
+                    if (QuickbaseMappedText.For(field, resolved) is { } mappedText) asMapped[$"fid_{field.Fid.Value}"] = mappedText;
                 }
                 addressParts.ApplyTo(values);
+                var mappedFids = values.Keys.ToHashSet();
                 await PipelineReferenceTargets.EnsureAvailableAsync(fields, values, _tableRepo, ct);
                 foreach (var (fid, value) in await PowerBase.Application.Relationships.ReferenceWriteValidator.ValidateAsync(
                     fields, values, _tableRepo, _fieldRepo, _recordRepo, _relRepo, ct))
                     values[fid] = value;
                 await PipelineCreateRecordRules.ApplyDefaultsAsync(table, fields, values, StepActingUserId, CurrentStepServices, ct);
-                records.Add(new BulkCreateRecord(i, values, mappings, startedOn));
+                records.Add(new BulkCreateRecord(i, values, mappings, startedOn, asMapped, mappedFids));
             }
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
@@ -317,9 +320,11 @@ public partial class PipelineEngine
                 for (var n = 0; n < records.Count; n++)
                 {
                     var output = BuildCreatedRecordOutput(created[n], (long)records[n].Values[3]!, fields, records[n].Values, rows[n]);
+                    output[QuickbaseMappedText.OutputKey] = records[n].AsMapped ?? new Dictionary<string, string>();
                     // The same complete snapshot the single-record step publishes for "record added".
                     added.Add((created[n], fields.Where(f => f.Fid.HasValue).ToDictionary(f => (long)f.Fid!.Value, f => output[$"fid_{f.Fid!.Value}"])));
                     var position = records[n].Position;
+                    if (records[n].MappedFids is { } mappedFids) BlankFieldsNotMapped(output, fields, mappedFids);
                     outputs[position] = JsonSerializer.Serialize(output);
                     receiptLogs.Add(new PipelineStepIdempotencyLog
                     {
