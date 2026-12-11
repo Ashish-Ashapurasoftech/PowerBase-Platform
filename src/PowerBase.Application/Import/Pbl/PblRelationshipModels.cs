@@ -48,6 +48,19 @@ public sealed class PblRelationship
     /// <summary>The source Reference field's default value (the parent key a new record starts linked to). Applied to the field once it exists.</summary>
     public string? ReferenceFieldDefaultValue { get; set; }
 
+    /// <summary>Set when the source Reference field's value is a formula (Quickbase's formula reference): the parent is worked out by this
+    /// formula (source syntax) instead of picked. Applied once the field exists, as a calculated Reference. Null = a normal Reference.</summary>
+    public string? ReferenceFormula { get; set; }
+
+    /// <summary>The source formula's result type (Text, Number, User …); null when the source did not say.</summary>
+    public string? ReferenceFormulaResultType { get; set; }
+
+    /// <summary>Set when Quickbase uses a Lookup field as this relationship's reference (a <c>QB::Field::Reference</c> with its own
+    /// <c>Reference: Lookup</c>): the name of that Lookup, a lookup of another relationship on the same child table. The relationship
+    /// is created on it, so PowerBase adds a hidden calculated Reference (<see cref="ReferenceFieldName"/>) that works the parent out
+    /// from the Lookup's value, and the Lookup keeps the source field's name and number. Null = a normal Reference.</summary>
+    public string? ReferenceLookupName { get; set; }
+
     /// <summary>Quickbase "display as link to the parent record" on the Reference field: its value opens the parent record.</summary>
     public bool ReferenceDisplayAsLinkToParent { get; set; }
 

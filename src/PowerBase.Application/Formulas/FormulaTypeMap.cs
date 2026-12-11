@@ -89,11 +89,14 @@ internal static class FormulaTypeMap
     }
 
     /// <summary>Count/Sum/Avg/DistinctCount present as Number; Min/Max as the aggregated field's
-    /// type; CombinedText as Text.</summary>
+    /// type; CombinedText as Text. The summary's saved ResultTypeCode wins when it has one: "Min of a summary of dates" is a
+    /// date, though its TargetTypeCode only says "Summary".</summary>
     private static FormulaType? SummaryResultType(string? settingsJson)
     {
         var s = ParseSummarySettings(settingsJson);
         if (s is null) return FormulaType.Number;
+        if (!string.IsNullOrWhiteSpace(s.ResultTypeCode) && FieldType(s.ResultTypeCode!, null) is { } shown)
+            return shown;
         return SummaryFunctions.Normalize(s.Function) switch
         {
             "Exists" => FormulaType.Bool,

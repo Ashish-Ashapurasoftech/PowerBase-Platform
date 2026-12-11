@@ -193,6 +193,9 @@ public class CreateReportCommandHandler
                 GaugeGoalType = string.IsNullOrWhiteSpace(command.Chart.GaugeGoalType) ? "Fixed" : command.Chart.GaugeGoalType,
                 GaugeGoalFieldId = command.Chart.GaugeGoalFieldId,
                 GaugeGoalFunction = command.Chart.GaugeGoalFunction,
+                GaugeLowColor = command.Chart.GaugeLowColor,
+                GaugeMediumColor = command.Chart.GaugeMediumColor,
+                GaugeHighColor = command.Chart.GaugeHighColor,
             },
         };
 

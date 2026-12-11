@@ -87,6 +87,18 @@ public class ImportCompletionChartTests
                     Properties:
                       Data:
                         Source: CountOfRecords
+                      GaugeLimits:
+                        StartAt: 0
+                        Goal: 0
+                      Colors:
+                        Low:
+                          Color: '#005EF5'
+                          Threshold: 0
+                        Medium:
+                          Color: '#005ef5'
+                          Threshold: 99
+                        High:
+                          Color: '#005ef5'
                       Name: Count Gauge
                   $Chart_GaugeHours:
                     Type: QB::Chart::Gauge
@@ -158,12 +170,152 @@ public class ImportCompletionChartTests
     }
 
     [Fact]
-    public void Gauge_ThatCountsRecords_IsReportedBecausePowerBaseMeasuresAField()
+    public void Gauge_ThatCountsRecords_IsConvertedAsACountGaugeWithItsBands()
     {
         var reports = Reports(out var issues);
+        var gauge = reports.Single(r => r.Name == "Count Gauge");
 
-        reports.Should().NotContain(r => r.Name == "Count Gauge");
-        issues.Should().Contain(i => i.Code == "QBL_UNSUPPORTED_GAUGE_COUNT");
+        gauge.Chart!.ChartType.Should().Be("Gauge");
+        gauge.Chart.GaugeFunction.Should().Be("Count");
+        gauge.Chart.GaugeFieldName.Should().BeNull();
+        gauge.Aggregations.Should().BeEmpty();
+        gauge.Chart.GoalValue.Should().BeNull(); // Quickbase's Goal 0 = no goal
+        gauge.Chart.GaugeStartAt.Should().BeNull();
+        gauge.Chart.GaugeLowMaxPercent.Should().Be(0);
+        gauge.Chart.GaugeMediumMaxPercent.Should().Be(99);
+        gauge.Chart.GaugeLowColor.Should().Be("#005ef5");
+        gauge.Chart.GaugeMediumColor.Should().Be("#005ef5");
+        gauge.Chart.GaugeHighColor.Should().Be("#005ef5");
+        issues.Should().NotContain(i => i.ElementRef != null && i.ElementRef.Contains("Chart_GaugeCount"));
+    }
+
+    private const string LineBarApp = """
+        Version: '0.12'
+        Resources:
+          $App_Test:
+            Type: QB::Application
+            Properties:
+              Name: Test App
+            Tables:
+              $Table_Sessions:
+                Type: QB::Table
+                Properties:
+                  Name: Sessions
+                Fields:
+                  $Field_Date_Created:
+                    Type: QB::Field::DateTime
+                    Id: 1
+                    Properties:
+                      Label: Date Created
+                  $Field_Record_ID:
+                    Type: QB::Field::Numeric
+                    Id: 3
+                    Properties:
+                      Label: Record ID#
+                  $Field_Start_Date:
+                    Type: QB::Field::Date
+                    Id: 6
+                    Properties:
+                      Label: Start Date
+                  $Field_Hours:
+                    Type: QB::Field::Number
+                    Id: 7
+                    Properties:
+                      Label: Hours
+                Charts:
+                  $Chart_Past_90_Days:
+                    Type: QB::Chart::LineBar
+                    Id: 246
+                    Properties:
+                      DataDetails:
+                        CategoryAxis:
+                          Source: !Ref
+                            Field: $Field_Start_Date
+                          GroupBy: Week
+                        DataAxisLine:
+                          Data:
+                            - Source: CountOfRecords
+                              LegendColor: '#FC4242'
+                        DataAxisBar:
+                          Data:
+                            - Source: CountOfRecords
+                              LegendColor: '#FC4242'
+                        Sorting:
+                          SortBy: Category
+                          Direction: Ascending
+                        DataLabels: Value
+                      Name: Past 90 Days
+                  $Chart_Hours:
+                    Type: QB::Chart::LineBar
+                    Id: 247
+                    Properties:
+                      DataDetails:
+                        CategoryAxis:
+                          Source: !Ref
+                            Field: $Field_Start_Date
+                          GroupBy: Month
+                        DataAxisLine:
+                          Data:
+                            - Source: !Ref
+                                Field: $Field_Hours
+                              SummarizeBy: Average
+                        DataAxisBar:
+                          Data:
+                            - Source: !Ref
+                                Field: $Field_Hours
+                              SummarizeBy: Total
+                            - Source: !Ref
+                                Field: $Field_Hours
+                              SummarizeBy: Average
+                        Sorting:
+                          SortBy: Value
+                          Direction: Descending
+                        DataLabels: None
+                      Name: Hours Combo
+        """;
+
+    [Fact]
+    public void LineBar_CountingRecordsOnBothAxes_BecomesAComboOfTwoCounts()
+    {
+        var result = QblToPblConverter.Convert(QblSerializer.Deserialize(LineBarApp));
+        var chart = result.Document.Tables[0].Reports.Single(r => r.Name == "Past 90 Days");
+
+        chart.ReportType.Should().Be("Chart");
+        chart.Chart!.ChartType.Should().Be("LineBarCombo");
+        chart.Chart.Category!.FieldName.Should().Be("Start Date");
+        chart.Chart.Category.GroupMode.Should().Be("Week");
+        chart.Chart.SortBy.Should().Be("Labels");
+        chart.Chart.SortDirection.Should().Be("Asc");
+        chart.Chart.DataLabelsVisible.Should().BeTrue();
+        // The record count is one column in PowerBase: the line counts Record ID#, the bar counts Date Created — both equal the record count.
+        chart.Aggregations.Select(a => (a.FieldName, a.Function, a.SecondaryAxis))
+            .Should().Equal(("Record ID#", "Count", false), ("Date Created", "Count", true));
+        result.Issues.Should().NotContain(i => i.Code == "QBL_UNSUPPORTED_REPORT_TYPE");
+    }
+
+    [Fact]
+    public void LineBar_FieldValues_AreLinesAndBars_AndAValueOnBothAxesIsKeptOnceAsALine()
+    {
+        var result = QblToPblConverter.Convert(QblSerializer.Deserialize(LineBarApp));
+        var chart = result.Document.Tables[0].Reports.Single(r => r.Name == "Hours Combo");
+
+        chart.Chart!.Category!.GroupMode.Should().Be("Month");
+        chart.Chart.SortBy.Should().Be("Values");
+        chart.Chart.SortDirection.Should().Be("Desc");
+        chart.Chart.DataLabelsVisible.Should().BeFalse();
+        chart.Aggregations.Select(a => (a.FieldName, a.Function, a.SecondaryAxis))
+            .Should().Equal(("Hours", "Avg", false), ("Hours", "Sum", true));
+        result.Issues.Should().Contain(i => i.Code == "QBL_CHART_VALUE_REPEATED" && i.Message.Contains("Hours Combo"));
+    }
+
+    [Fact]
+    public void Gauge_WithoutColours_KeepsPowerBaseDefaults()
+    {
+        var gauge = Reports(out _).Single(r => r.Name == "Hours Gauge");
+
+        gauge.Chart!.GaugeLowMaxPercent.Should().BeNull();
+        gauge.Chart.GaugeMediumMaxPercent.Should().BeNull();
+        gauge.Chart.GaugeLowColor.Should().BeNull();
     }
     private const string ChartsKeyApp = """
         Version: '0.12'

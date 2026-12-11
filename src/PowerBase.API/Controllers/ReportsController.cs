@@ -997,7 +997,10 @@ public class ReportsController : ControllerBase
             req.GaugeGoalType,
             req.GaugeGoalFieldId,
             req.GaugeGoalFunction,
-            req.GaugeFunction);
+            req.GaugeFunction,
+            req.GaugeLowColor,
+            req.GaugeMediumColor,
+            req.GaugeHighColor);
     }
 
     private static ChartConfigDto? MapChartConfigDto(ChartConfig? chart)
@@ -1033,6 +1036,9 @@ public class ReportsController : ControllerBase
             GaugeGoalType = chart.GaugeGoalType,
             GaugeGoalFieldId = chart.GaugeGoalFieldId,
             GaugeGoalFunction = chart.GaugeGoalFunction,
+            GaugeLowColor = chart.GaugeLowColor,
+            GaugeMediumColor = chart.GaugeMediumColor,
+            GaugeHighColor = chart.GaugeHighColor,
         };
     }
 }

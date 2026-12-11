@@ -1,3 +1,4 @@
+using System.Text.Json;
 using FluentAssertions;
 using PowerBase.Application.Common.Formatting;
 using PowerBase.Application.Import.Pbl;
@@ -37,6 +38,25 @@ public class QblMappingTests
     }
 
     // ---------------- field mapper ----------------
+
+    [Fact]
+    public void FieldMapper_CurrencyFormula_IsANumericFormulaShownAsCurrency()
+    {
+        // CFTSS Sessions › Amount (555): PowerBase has no currency formula type, so it is "Formula - Numeric - Currency".
+        var m = QblFieldMapper.Map(Node("QB::Field::Currency::Formula", ("CurrencySymbol", "$"), ("CurrencySymbolPosition", "Between"), ("DecimalPlaces", 2)), "Formula_Number");
+
+        using var json = JsonDocument.Parse(m.SettingsJson!);
+        json.RootElement.GetProperty("displayAs").GetString().Should().Be("Currency");
+        json.RootElement.GetProperty("symbol").GetString().Should().Be("$");
+        json.RootElement.GetProperty("position").GetString().Should().Be("betweenSignAndNumber");
+        json.RootElement.GetProperty("decimals").GetInt32().Should().Be(2);
+    }
+
+    [Theory]
+    [InlineData("QB::Field::Numeric::Formula")]
+    [InlineData("QB::Field::Percent::Formula")]
+    public void FieldMapper_OtherNumericFormulas_AreNotShownAsCurrency(string type) =>
+        (QblFieldMapper.Map(Node(type, ("DecimalPlaces", 2)), "Formula_Number").SettingsJson ?? "").Should().NotContain("displayAs");
 
     [Fact]
     public void FieldMapper_Text_MapsMaxLengthRequiredAndHelp()
@@ -276,17 +296,68 @@ public class QblMappingTests
     }
 
     [Fact]
-    public void Role_DisableAccess_ForcesEveryTablePermissionToNone()
+    public void Role_DisableAccess_KeepsTablePermissionsAsInQuickbase()
     {
         var role = Convert(RoleYaml(ViewAlways, ViewAlways, "DisableAccess: true")).Document.Roles[0];
         role.DisableAccess.Should().BeTrue();
-        role.TablePermissions.Should().OnlyContain(p => p.ViewScope == "None" && p.ModifyScope == "None");
+        var perm = role.TablePermissions.Should().ContainSingle().Subject;
+        perm.ViewScope.Should().Be("AllRecords");
+        perm.ModifyScope.Should().Be("AllRecords");
+        perm.CanAdd.Should().BeTrue();
     }
 
     [Fact]
-    public void PermissionCodes_DisableAccess_IsEmpty()
+    public void PermissionCodes_DisableAccess_KeepsTheRolePermissions()
     {
-        PblPermissionsApplier.PermissionCodesFor(new PblRole { DisableAccess = true, ManageUsers = true, EditApp = true }).Should().BeEmpty();
+        PblPermissionsApplier.PermissionCodesFor(new PblRole { DisableAccess = true, ManageUsers = true })
+            .Should().BeEquivalentTo(PblPermissionsApplier.PermissionCodesFor(new PblRole { ManageUsers = true }));
+    }
+
+    [Fact]
+    public void Role_LeftOutOfATablesPermissionList_GetsNoAccessThere()
+    {
+        const string yaml = """
+            Version: '0.12'
+            Resources:
+              $App_Test:
+                Type: QB::Application
+                Properties:
+                  Name: Test App
+                Roles:
+                  $Role_Rep:
+                    Type: QB::Application::Role
+                    Properties:
+                      Name: Rep
+                  $Role_Spc:
+                    Type: QB::Application::Role
+                    Properties:
+                      Name: SPC
+                Tables:
+                  $Table_Imports:
+                    Type: QB::Table
+                    Properties:
+                      Name: Data Imports
+                      RolePermissions:
+                        $Role_Rep:
+                          CanAddRecords: true
+                          CanViewRecords:
+                            When: Always
+                          CanModifyRecords:
+                            When: Always
+                    Fields:
+                      $Field_Name:
+                        Type: QB::Field::Text
+                        Id: 8
+                        Properties:
+                          Label: Name
+            """;
+        var roles = Convert(yaml).Document.Roles;
+        var spc = roles.Single(r => r.Name == "SPC").TablePermissions.Should().ContainSingle().Subject;
+        spc.ViewScope.Should().Be("None");
+        spc.ModifyScope.Should().Be("None");
+        spc.CanAdd.Should().BeFalse();
+        spc.CanDelete.Should().BeFalse();
+        roles.Single(r => r.Name == "Rep").TablePermissions.Should().ContainSingle().Which.ViewScope.Should().Be("AllRecords");
     }
 
     [Fact]

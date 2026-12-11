@@ -358,12 +358,17 @@ public class ChartConfig
     // ── Gauge ──
     /// <summary>The field the gauge measures. The wizard also uses this as GroupByFieldId under the hood (Gauge has no category axis).</summary>
     public long? GaugeFieldId { get; set; }
-    /// <summary>How GaugeFieldId is summarized: Sum, Avg, Max, or Min. Null/blank defaults to Sum.</summary>
+    /// <summary>How GaugeFieldId is summarized: Sum, Avg, Max, or Min. Null/blank defaults to Sum. "Count" counts the records the
+    /// report's filter matches (Quickbase's "Count of records" gauge) and needs no GaugeFieldId.</summary>
     public string? GaugeFunction { get; set; }
     /// <summary>Upper bound (%) of the "Low" color band.</summary>
     public decimal GaugeLowMaxPercent { get; set; } = 30;
     /// <summary>Upper bound (%) of the "Medium" color band; above this is "High".</summary>
     public decimal GaugeMediumMaxPercent { get; set; } = 70;
+    /// <summary>Colour (#rrggbb) of the Low / Medium / High band. Null = the default red / amber / green.</summary>
+    public string? GaugeLowColor { get; set; }
+    public string? GaugeMediumColor { get; set; }
+    public string? GaugeHighColor { get; set; }
     /// <summary>"Fixed" (default — GoalValue is a literal number) or "DataValue" (the goal is a
     /// live aggregate — GaugeGoalFieldId summarized by GaugeGoalFunction — resolved at query time).</summary>
     public string GaugeGoalType { get; set; } = "Fixed";

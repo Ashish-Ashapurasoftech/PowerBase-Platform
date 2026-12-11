@@ -189,11 +189,11 @@ public class QblRelationshipFlagsAndChartsTests
     }
 
     [Fact]
-    public void Convert_LineBarChart_IsReportedNotSilentlyDropped()
+    public void Convert_LineBarChartWithNoValues_IsReportedNotSilentlyDropped()
     {
         var result = Convert(App);
 
-        result.Issues.Should().Contain(i => i.Code == "QBL_UNSUPPORTED_REPORT_TYPE" && i.Message.Contains("Combo"));
+        result.Issues.Should().Contain(i => i.Code == "QBL_CHART_WITHOUT_VALUES" && i.Message.Contains("Combo"));
     }
 
     [Fact]

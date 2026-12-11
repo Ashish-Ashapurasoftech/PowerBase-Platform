@@ -63,13 +63,11 @@ public class PblPermissionsApplier
         PermissionCodes.PagesCreate, PermissionCodes.PagesRead, PermissionCodes.PagesUpdate, PermissionCodes.PagesDelete, PermissionCodes.PagesPublish,
     ];
 
-    /// <summary>The permission codes for an imported role: none at all when access is disabled, otherwise the base reads plus the
-    /// bundles the source role's switches ask for.</summary>
+    /// <summary>The permission codes for an imported role: the base reads plus the bundles the source role's switches ask for. A role
+    /// with access disabled keeps them too — the role itself is marked disabled, which keeps its users out while the permissions
+    /// stay saved for when an admin turns access back on (the same as Quickbase).</summary>
     public static IReadOnlyList<string> PermissionCodesFor(PblRole role)
     {
-        if (role.DisableAccess)
-            return [];
-
         var codes = new List<string>(BaseCodes);
         if (role.ManageUsers) codes.AddRange(ManageUsersCodes);
         if (role.EditApp) codes.AddRange(EditAppCodes);
@@ -95,21 +93,48 @@ public class PblPermissionsApplier
 
             await ApplyUiAsync(role, created, tableNameByRef, tableByName, skipped, ct);
 
-            if (created.IsSystem)
+            // Built-in roles: Administrator is the importing user's own role and is left exactly as it is. The other built-in roles (Viewer,
+            // Participant) keep their own app-level permission set, but still get the source's record rules and field access — those only
+            // ever narrow what the role can see or change, so applying them can never widen access.
+            var isAdministrator = string.Equals(created.Name, "Administrator", StringComparison.OrdinalIgnoreCase);
+            if (created.IsSystem && isAdministrator)
             {
                 if (role.TablePermissions.Any(p => p.RecordFilter is not null || p.ModifyRecordFilter is not null || p.FieldPermissions.Count > 0) || role.DisableAccess || role.EditApp || role.ManageUsers)
                     skipped.Add(new ImportSkippedItem { LogicalRef = role.LogicalRef, Name = role.Name,
-                        Reason = $"'{role.Name}' is a built-in role: its permission set, record filters and field access were not changed by the import." });
+                        Reason = $"'{role.Name}' is the importing user's built-in role: its permission set, record filters and field access were not changed by the import." });
                 continue;
             }
 
-            try
+            if (created.IsSystem)
             {
-                await _roleRepo.SetPermissionsAsync(created.Id, PermissionCodesFor(role), null, ct);
+                if (role.DisableAccess || role.EditApp || role.ManageUsers)
+                    skipped.Add(new ImportSkippedItem { LogicalRef = role.LogicalRef, Name = role.Name,
+                        Reason = $"'{role.Name}' is a built-in role: its app-level permissions (disable access, manage users, edit app) were not changed by the import; its record rules and field access were applied." });
             }
-            catch (DomainException ex)
+            else
             {
-                skipped.Add(new ImportSkippedItem { LogicalRef = role.LogicalRef, Name = role.Name, Reason = $"Permissions not applied: {Describe(ex)}" });
+                try
+                {
+                    await _roleRepo.SetPermissionsAsync(created.Id, PermissionCodesFor(role), null, ct);
+                }
+                catch (DomainException ex)
+                {
+                    skipped.Add(new ImportSkippedItem { LogicalRef = role.LogicalRef, Name = role.Name, Reason = $"Permissions not applied: {Describe(ex)}" });
+                }
+            }
+
+            // Quickbase "Disable access" → PowerBase "Disable access to app for users with this role". Only ever switched on: an import
+            // never re-enables a role an admin has disabled.
+            if (!created.IsSystem && role.DisableAccess && !created.IsDisabled)
+            {
+                try
+                {
+                    await _roleRepo.SetDisabledAsync(created.Id, true, ct);
+                }
+                catch (DomainException ex)
+                {
+                    skipped.Add(new ImportSkippedItem { LogicalRef = role.LogicalRef, Name = role.Name, Reason = $"Access could not be disabled: {Describe(ex)}" });
+                }
             }
 
             if (role.RestrictAccessToNewTables)
@@ -154,7 +179,12 @@ public class PblPermissionsApplier
                     var byName = FieldIndex(fields);
                     foreach (var fp in permission.FieldPermissions)
                     {
-                        if (!byName.TryGetValue(fp.FieldName, out var field))
+                        var field = fp.ReportLinkSourceId is { } linkFid
+                            ? fields.FirstOrDefault(f => f.TypeCode == "ReportLink" && f.Fid == linkFid)
+                              ?? fields.FirstOrDefault(f => f.TypeCode == "ReportLink"
+                                  && (string.Equals(f.Label?.Trim(), fp.FieldName, StringComparison.OrdinalIgnoreCase) || string.Equals(f.Name, fp.FieldName, StringComparison.OrdinalIgnoreCase)))
+                            : byName.GetValueOrDefault(fp.FieldName);
+                        if (field is null)
                         {
                             skipped.Add(new ImportSkippedItem { LogicalRef = role.LogicalRef, Name = role.Name,
                                 Reason = $"Field access for '{fp.FieldName}' on '{table.Name}' not applied: the field was not created." });

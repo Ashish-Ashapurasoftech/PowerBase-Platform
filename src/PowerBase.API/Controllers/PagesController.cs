@@ -380,6 +380,9 @@ public class PagesController : ControllerBase
             GaugeFunction = chart.GaugeFunction,
             GaugeLowMaxPercent = chart.GaugeLowMaxPercent,
             GaugeMediumMaxPercent = chart.GaugeMediumMaxPercent,
+            GaugeLowColor = chart.GaugeLowColor,
+            GaugeMediumColor = chart.GaugeMediumColor,
+            GaugeHighColor = chart.GaugeHighColor,
         };
     }
 

@@ -169,8 +169,7 @@ public static class QblUnmappedSettings
                 messages.Add("The logarithmic scale is not carried.");
             if (AnyKey(report.Properties, "LegendColors", NonEmptyCollection) || AnyKey(report.Properties, "LegendColor", NotBlank))
                 messages.Add("The custom legend colours are not carried; PowerBase picks the colours.");
-            if (report.Type == "QB::Chart::Gauge" && report.Properties.TryGetValue("Colors", out var colors) && colors is not null)
-                messages.Add("The gauge colour bands and thresholds are not carried.");
+            // A gauge's colour bands and thresholds are carried (QblToPblConverter.ApplyChartReport).
         }
 
         if (report.Type == "QB::Report::Calendar")

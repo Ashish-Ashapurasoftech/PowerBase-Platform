@@ -85,4 +85,7 @@ public record ChartConfigCommand(
     string GaugeGoalType = "Fixed",
     long? GaugeGoalFieldId = null,
     string? GaugeGoalFunction = null,
-    string? GaugeFunction = null);
+    string? GaugeFunction = null,
+    string? GaugeLowColor = null,
+    string? GaugeMediumColor = null,
+    string? GaugeHighColor = null);

@@ -515,6 +515,63 @@ public class QblToPblConverterTests
     }
 
     [Fact]
+    public void Convert_SameNamedReportsListedOutOfIdOrder_NumbersThemByQuickbaseId()
+    {
+        // Real CFTSS file: "Activity Mismatch" id 150 is listed before id 149. The lowest id keeps the plain name, whatever the file order.
+        const string yaml = """
+        Version: '0.12'
+        Resources:
+          $App_Test:
+            Type: QB::Application
+            Properties:
+              Name: Test App
+            Tables:
+              $Table_Sessions:
+                Type: QB::Table
+                Properties:
+                  Name: Sessions
+                Fields: {}
+                Reports:
+                  $Report_Activity_Mismatch_1:
+                    Type: QB::Report::Table
+                    Id: 150
+                    Properties:
+                      Name: Activity Mismatch
+                  $Report_Embedded_4:
+                    Type: QB::Report::Table
+                    Id: 44
+                    Properties:
+                      Name: Embedded for User Settings
+                  $Report_Activity_Mismatch:
+                    Type: QB::Report::Table
+                    Id: 149
+                    Properties:
+                      Name: Activity Mismatch
+                  $Report_Embedded:
+                    Type: QB::Report::Table
+                    Id: 13
+                    Properties:
+                      Name: Embedded for User Settings
+                  $Report_Embedded_2:
+                    Type: QB::Report::Table
+                    Id: 21
+                    Properties:
+                      Name: Embedded for User Settings
+        """;
+
+        var reports = Convert(yaml).Document.Tables[0].Reports;
+
+        reports.Single(r => r.LogicalRef.EndsWith("$Report_Activity_Mismatch")).Name.Should().Be("Activity Mismatch");
+        reports.Single(r => r.LogicalRef.EndsWith("$Report_Activity_Mismatch_1")).Name.Should().Be("Activity Mismatch (2)");
+        reports.Single(r => r.LogicalRef.EndsWith("$Report_Embedded")).Name.Should().Be("Embedded for User Settings");
+        reports.Single(r => r.LogicalRef.EndsWith("$Report_Embedded_2")).Name.Should().Be("Embedded for User Settings (2)");
+        reports.Single(r => r.LogicalRef.EndsWith("$Report_Embedded_4")).Name.Should().Be("Embedded for User Settings (3)");
+        // The reports themselves keep the file's order.
+        reports.Select(r => r.LogicalRef.Split("::")[^1]).Should().Equal(
+            "$Report_Activity_Mismatch_1", "$Report_Embedded_4", "$Report_Activity_Mismatch", "$Report_Embedded", "$Report_Embedded_2");
+    }
+
+    [Fact]
     public void Convert_TwoReportsShareSameNameOnSameTable_KeepsBothNumberedWithWarningNotError()
     {
         // Confirmed real bug from an actual production QBL export: Quickbase can carry multiple

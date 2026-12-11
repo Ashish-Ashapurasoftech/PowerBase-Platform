@@ -206,6 +206,10 @@ public static class QblFieldMapper
         if (Bool(node, "DoesAverage") == true) s["showAverageInReports"] = true;
         if (!isFormula && Bool(node, "TreatBlankAsZero") == true) s["treatBlankAsZero"] = true;
 
+        // PowerBase has no separate currency formula type: a Quickbase currency formula is a Numeric formula shown as Currency
+        // (the field page's "Formula - Numeric - Currency"), the same as one made by hand.
+        if (isFormula && node.Type == "QB::Field::Currency::Formula") s["displayAs"] = "Currency";
+
         if (baseType == "Currency" || (isFormula && !string.IsNullOrWhiteSpace(Str(node, "CurrencySymbol"))))
         {
             if (!string.IsNullOrWhiteSpace(Str(node, "CurrencySymbol")) && Str(node, "CurrencySymbol")!.Length <= 10)

@@ -95,4 +95,8 @@ public sealed class PblFieldPermission
 
     /// <summary>View, Modify, or None.</summary>
     public string Access { get; set; } = "Modify";
+
+    /// <summary>Set for a report-link field: its source field id (kept as the PowerBase Fid), so the right link is found even when
+    /// another field carries the same label.</summary>
+    public int? ReportLinkSourceId { get; set; }
 }

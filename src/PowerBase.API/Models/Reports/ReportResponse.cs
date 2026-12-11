@@ -211,4 +211,7 @@ public class ChartConfigDto
     public string GaugeGoalType { get; init; } = "Fixed";
     public long? GaugeGoalFieldId { get; init; }
     public string? GaugeGoalFunction { get; init; }
+    public string? GaugeLowColor { get; init; }
+    public string? GaugeMediumColor { get; init; }
+    public string? GaugeHighColor { get; init; }
 }

@@ -44,15 +44,34 @@ public static class QblAppTableMapper
         }
 
         f.DateFormat = DateFormat(Str(app, "DateFormat"), issues, appRef);
-        f.TimeZone = TimeZoneId(Str(app, "TimeZone"));
+        // The export writes "Timezone" (lower-case z); "TimeZone" is kept for files that spell it the other way.
+        var qbTimeZone = Str(app, "Timezone") ?? Str(app, "TimeZone");
+        f.TimeZone = TimeZoneId(qbTimeZone);
+        if (f.TimeZone is null && !string.IsNullOrWhiteSpace(qbTimeZone))
+            issues.Add(Warn("QBL_APP_TIME_ZONE_UNSUPPORTED", $"Time zone '{qbTimeZone}' is not recognised; the app uses UTC. Set the app's time zone after import.", appRef));
         return f;
     }
 
+    /// <summary>The short names a Quickbase export writes for the US zones ("Timezone: Eastern").</summary>
+    private static readonly Dictionary<string, string> QbShortZoneNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ["Eastern"] = "America/New_York",
+        ["Central"] = "America/Chicago",
+        ["Mountain"] = "America/Denver",
+        ["Pacific"] = "America/Los_Angeles",
+        ["Alaska"] = "America/Anchorage",
+        ["Hawaii"] = "Pacific/Honolulu",
+        ["Arizona"] = "America/Phoenix",
+    };
+
     /// <summary>
-    /// Quickbase's app time zone ("(UTC-05:00) Eastern Time (US &amp; Canada)", a Windows id or an IANA id) → an IANA id;
-    /// null when missing or not a known zone.
+    /// Quickbase's app time zone (a short name such as "Eastern", "(UTC-05:00) Eastern Time (US &amp; Canada)", a Windows id or an
+    /// IANA id) → an IANA id; null when missing or not a known zone.
     /// </summary>
-    public static string? TimeZoneId(string? qbTimeZone) => PowerBase.Domain.ValueObjects.AppTimeZone.Normalize(qbTimeZone);
+    public static string? TimeZoneId(string? qbTimeZone) =>
+        qbTimeZone is not null && QbShortZoneNames.TryGetValue(qbTimeZone.Trim(), out var iana)
+            ? iana
+            : PowerBase.Domain.ValueObjects.AppTimeZone.Normalize(qbTimeZone);
 
     /// <summary>"MM-DD-YYYY", "DD-MM-YY", "YYYY-MM-DD" … → the same tokens in the same order, "-" separated; null/unknown → "MM-DD-YYYY".</summary>
     public static string DateFormat(string? qbDateFormat, List<PblIssue>? issues = null, string? ref_ = null)

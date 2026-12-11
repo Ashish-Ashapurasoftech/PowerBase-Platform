@@ -113,6 +113,36 @@ public class SetKeyCommandHandlerTests
     }
 
     [Fact]
+    public async Task Accepts_a_reference_field_as_the_key()
+    {
+        // CFTSS DSS (Supervision) is keyed on DSP ID, its Reference to DSS: one Supervision record per DSS.
+        var reference = Candidate();
+        reference.TypeCode = "Reference";
+        var table = Setup(currentKeyFieldId: null, fields: reference);
+        _recordRepo.HasDuplicatesAsync(table, reference, Arg.Any<CancellationToken>()).Returns(false);
+        _recordRepo.HasNullsAsync(table, reference, Arg.Any<CancellationToken>()).Returns(false);
+
+        var act = () => Sut().HandleAsync(new SetKeyCommand(table.PublicId, reference.Fid));
+
+        await act.Should().NotThrowAsync();
+        await _tableRepo.Received(1).SetKeyFieldAsync(table.Id, reference.Id, Arg.Any<CancellationToken>());
+        await _schemaEngine.Received(1).SetUniqueAsync(table, reference, true, Arg.Any<CancellationToken>());
+    }
+
+    [Fact]
+    public async Task Rejects_a_field_type_that_cannot_be_a_key()
+    {
+        var lookup = Candidate();
+        lookup.TypeCode = "Lookup";
+        var table = Setup(currentKeyFieldId: null, fields: lookup);
+
+        var act = () => Sut().HandleAsync(new SetKeyCommand(table.PublicId, lookup.Fid));
+
+        await act.Should().ThrowAsync<ValidationException>();
+        await _tableRepo.DidNotReceive().SetKeyFieldAsync(Arg.Any<long>(), Arg.Any<long?>(), Arg.Any<CancellationToken>());
+    }
+
+    [Fact]
     public async Task Rejects_a_field_with_duplicate_values()
     {
         var code = Candidate();

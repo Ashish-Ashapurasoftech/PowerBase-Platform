@@ -9,6 +9,7 @@ using PowerBase.Application.Import.Commands.ImportAppFromPbl;
 using PowerBase.Application.Import.FormulaTranslation;
 using PowerBase.Application.Import.Pbl;
 using PowerBase.Application.Relationships.Commands.UpdateReferenceFilter;
+using PowerBase.Application.Relationships.Commands.UpdateReferenceFormula;
 using PowerBase.Domain.Entities;
 using PowerBase.Domain.FieldSettings;
 using PowerBase.Domain.Exceptions;
@@ -36,6 +37,7 @@ public class PblSettingsApplier
     private readonly FormulaTranslator _formulaTranslator;
     private readonly IRelationshipRepository _relationshipRepo;
     private readonly UpdateReferenceFilterCommandHandler _updateReferenceFilterHandler;
+    private readonly UpdateReferenceFormulaCommandHandler? _updateReferenceFormulaHandler;
 
     public PblSettingsApplier(
         IAppRepository appRepo, IAppTableRepository tableRepo, IAppFieldRepository fieldRepo,
@@ -53,6 +55,19 @@ public class PblSettingsApplier
         _setKeyHandler = setKeyHandler;
         _updateFieldHandler = updateFieldHandler;
         _formulaTranslator = formulaTranslator;
+    }
+
+    /// <summary>With the handler that saves a calculated Reference's formula (<see cref="ApplyReferenceFormulasAsync"/>).</summary>
+    public PblSettingsApplier(
+        IAppRepository appRepo, IAppTableRepository tableRepo, IAppFieldRepository fieldRepo,
+        UpdateAppCommandHandler updateAppHandler, UpdateAppBrandingCommandHandler updateBrandingHandler,
+        SetKeyCommandHandler setKeyHandler, UpdateFieldCommandHandler updateFieldHandler, FormulaTranslator formulaTranslator,
+        IRelationshipRepository relationshipRepo, UpdateReferenceFilterCommandHandler updateReferenceFilterHandler,
+        UpdateReferenceFormulaCommandHandler updateReferenceFormulaHandler)
+        : this(appRepo, tableRepo, fieldRepo, updateAppHandler, updateBrandingHandler, setKeyHandler, updateFieldHandler, formulaTranslator,
+            relationshipRepo, updateReferenceFilterHandler)
+    {
+        _updateReferenceFormulaHandler = updateReferenceFormulaHandler;
     }
 
     // ---- descriptions of lookup / summary / reference fields ----
@@ -135,6 +150,63 @@ public class PblSettingsApplier
             catch (DomainException ex)
             {
                 skipped.Add(new ImportSkippedItem { LogicalRef = rel.LogicalRef, Name = field.Label ?? field.Name, Reason = $"Default value '{rel.ReferenceFieldDefaultValue}' not applied: {ex.Message}" });
+            }
+        }
+    }
+
+    // ---- formula of calculated reference fields ----
+
+    /// <summary>A source Reference field whose value is a formula (Quickbase's formula reference, e.g. CurrentUser = User()) becomes a
+    /// calculated Reference: the formula is translated like a formula field's and saved through the same command the field page uses, which
+    /// checks it fits the parent's key. One PowerBase refuses is reported and the field stays a normal Reference. Runs after every field
+    /// exists, since the formula can read any field of the table.</summary>
+    public virtual async Task ApplyReferenceFormulasAsync(PblDocument document, Guid appPublicId, List<ImportSkippedItem> skipped, CancellationToken ct)
+    {
+        var rels = (document.Relationships ?? []).Where(r => !string.IsNullOrWhiteSpace(r.ReferenceFormula)).ToList();
+        if (rels.Count == 0) return;
+        if (_updateReferenceFormulaHandler is null)
+        {
+            foreach (var rel in rels)
+                skipped.Add(new ImportSkippedItem { LogicalRef = rel.LogicalRef, Name = rel.ReferenceFieldLabel ?? rel.ReferenceFieldName, Reason = "Reference formula not applied: this import cannot save reference formulas." });
+            return;
+        }
+
+        var appId = await _appRepo.GetIdByPublicIdAsync(appPublicId, ct);
+        var tables = (await _tableRepo.ListByAppAsync(appId, ct)).ToDictionary(t => t.Name, StringComparer.OrdinalIgnoreCase);
+        var tableNameByRef = (document.Tables ?? []).ToDictionary(t => t.LogicalRef, t => t.Name, StringComparer.Ordinal);
+        var aliasSchema = await AppTableAliasSchema.BuildAsync(_tableRepo, appId, ct);
+
+        foreach (var rel in rels)
+        {
+            if (!tableNameByRef.TryGetValue(rel.ChildTableRef, out var tableName) || !tables.TryGetValue(tableName, out var table)) continue;
+            var fields = await _fieldRepo.ListByTableAsync(table.Id, ct);
+            var field = fields.FirstOrDefault(f => rel.ReferenceFieldSourceId.HasValue && f.Fid == rel.ReferenceFieldSourceId && f.TypeCode == "Reference")
+                ?? fields.FirstOrDefault(f => f.TypeCode == "Reference"
+                    && string.Equals(f.Label ?? f.Name, rel.ReferenceFieldLabel ?? rel.ReferenceFieldName, StringComparison.OrdinalIgnoreCase));
+            if (field is null) continue;
+            var name = field.Label ?? field.Name;
+
+            var translation = _formulaTranslator.Translate(rel.ReferenceFormulaResultType ?? "Text", rel.ReferenceFormula, fields, aliasSchema);
+            string? expression = null;
+            if (translation.Status != FormulaTranslationStatus.NeedsManualReview && translation.SettingsJson is not null)
+            {
+                using var doc = JsonDocument.Parse(translation.SettingsJson);
+                expression = doc.RootElement.TryGetProperty("expression", out var e) ? e.GetString() : null;
+            }
+            if (string.IsNullOrWhiteSpace(expression))
+            {
+                skipped.Add(new ImportSkippedItem { LogicalRef = rel.LogicalRef, Name = name,
+                    Reason = $"Reference formula not applied (needs manual review: {string.Join("; ", translation.Diagnostics)}); the parent is picked by hand. Source formula: {rel.ReferenceFormula}" });
+                continue;
+            }
+            try
+            {
+                await _updateReferenceFormulaHandler.HandleAsync(new UpdateReferenceFormulaCommand(table.PublicId, field.PublicId, expression, UPDATE_COMMIT_MESSAGE), ct);
+            }
+            catch (DomainException ex)
+            {
+                skipped.Add(new ImportSkippedItem { LogicalRef = rel.LogicalRef, Name = name,
+                    Reason = $"Reference formula not applied: {ex.Message} The parent is picked by hand. Source formula: {rel.ReferenceFormula}" });
             }
         }
     }
@@ -443,12 +515,16 @@ public class PblSettingsApplier
     /// <summary>Sets each table's key field. Must run right after the tables and their fields exist and BEFORE relationships,
     /// forms and reports: changing a key rewires the relationship fields that reference it, which is only safe while
     /// nothing has been built on top of them yet.</summary>
-    public virtual async Task ApplyTableKeysAsync(PblDocument document, Guid appPublicId, List<ImportSkippedItem> skipped, CancellationToken ct)
+    /// <para>A key that is a relationship's Reference field (CFTSS DSS (Supervision) keyed on DSP ID, one record per DSS) does not exist
+    /// until relationships are created, so those tables are left out of the first pass and set by a second call with
+    /// <paramref name="referenceKeys"/> true, right after relationships.</para>
+    public virtual async Task ApplyTableKeysAsync(PblDocument document, Guid appPublicId, List<ImportSkippedItem> skipped, CancellationToken ct,
+        bool referenceKeys = false)
     {
         var appId = await _appRepo.GetIdByPublicIdAsync(appPublicId, ct);
         var tables = (await _tableRepo.ListByAppAsync(appId, ct)).ToDictionary(t => t.Name, StringComparer.OrdinalIgnoreCase);
 
-        foreach (var table in (document.Tables ?? []).Where(t => t.KeyFieldName is not null))
+        foreach (var table in (document.Tables ?? []).Where(t => t.KeyFieldName is not null && IsReferenceKey(document, t) == referenceKeys))
         {
             if (!tables.TryGetValue(table.Name, out var created))
                 continue;
@@ -462,6 +538,13 @@ public class PblSettingsApplier
             });
         }
     }
+
+    /// <summary>True when the table's key is the Reference field of one of its own (child-side) relationships.</summary>
+    internal static bool IsReferenceKey(PblDocument document, PblTable table) =>
+        table.KeyFieldName is { } key && (document.Relationships ?? []).Any(r =>
+            r.ChildTableRef == table.LogicalRef
+            && (string.Equals(r.ReferenceFieldName, key, StringComparison.OrdinalIgnoreCase)
+                || string.Equals(r.ReferenceFieldLabel, key, StringComparison.OrdinalIgnoreCase)));
 
     /// <summary>Show-in-bar, auto-save, record title, record picker and unique flags. Needs every field to exist.</summary>
     public virtual async Task ApplyTableSettingsAsync(PblDocument document, Guid appPublicId, List<ImportSkippedItem> skipped, CancellationToken ct)

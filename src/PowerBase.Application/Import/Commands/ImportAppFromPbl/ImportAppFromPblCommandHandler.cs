@@ -959,6 +959,7 @@ public class ImportAppFromPblCommandHandler
             ImportProgress.Report("Creating roles, relationships and formulas", 30);
             applied = await ApplyDocumentAsync(document, createResult.PublicId, null, skipped, formulaTranslations, ct, fieldNotes);
             ImportProgress.Report("Applying table settings", 92);
+            await _settingsApplier.ApplyTableKeysAsync(document, createResult.PublicId, skipped, ct, referenceKeys: true);
             await _settingsApplier.ApplyTableSettingsAsync(document, createResult.PublicId, skipped, ct);
             await _settingsApplier.ApplyReferenceFiltersAsync(document, createResult.PublicId, skipped, ct);
             await _settingsApplier.ApplyRelationshipFieldDescriptionsAsync(document, createResult.PublicId, skipped, ct);
@@ -968,6 +969,7 @@ public class ImportAppFromPblCommandHandler
             await _settingsApplier.ApplyLookupUrlDisplaysAsync(document, createResult.PublicId, skipped, ct);
             ImportRuntime.Variables = await LoadVariableSchemaAsync(createResult.PublicId, ct); // the value set inside ApplyDocumentAsync does not reach this method
             await _settingsApplier.ApplyCustomDataRulesAsync(document, createResult.PublicId, skipped, ct);
+            await _settingsApplier.ApplyReferenceFormulasAsync(document, createResult.PublicId, skipped, ct);
             await StoreQuickbaseIdsAsync(document, parsed.AppRef, createResult.PublicId, quickbaseIds, onlyWhereEmpty: false, skipped, ct);
         }
         catch (Exception ex)
@@ -1681,25 +1683,41 @@ public class ImportAppFromPblCommandHandler
             }
 
             var series = pc.ChartType == "Pie" || pc.ChartType == "Gauge" ? null : Resolve(pc.Series);
+            // Line + Bar (combo): the values marked SecondaryAxis are drawn as bars, the rest as lines.
+            var secondaryAxisFids = new List<long>();
             foreach (var agg in report.Aggregations)
             {
                 if (agg.SummaryFormulaKey is { } formulaKey)
                 {
                     if (summaryFormulaIdByKey.TryGetValue(formulaKey, out var formulaId))
+                    {
                         aggregations.Add(new SummaryAggregationCommand(formulaId, SummaryFormulaFields.AggregationFunction, agg.DisplayAs));
+                        if (agg.SecondaryAxis) secondaryAxisFids.Add(formulaId);
+                    }
                     continue;
                 }
                 if (byName.TryGetValue(agg.FieldName, out var aggFid))
+                {
                     aggregations.Add(new SummaryAggregationCommand(aggFid, agg.Function, agg.DisplayAs));
+                    if (agg.SecondaryAxis) secondaryAxisFids.Add(aggFid);
+                }
             }
             // A chart with a series can only show one measured value.
             if (series is not null && aggregations.Count > 1)
                 aggregations = aggregations.Take(1).ToList();
+            var isGauge = pc.ChartType == "Gauge";
 
             chartConfig = new ChartConfigCommand(
-                pc.ChartType, series?.Fid, series?.Mode ?? "EqualValues", null, null, null, null, false, pc.SortBy, pc.SortDirection,
+                pc.ChartType, series?.Fid, series?.Mode ?? "EqualValues", null, null, isGauge ? pc.GaugeStartAt : null, null, false, pc.SortBy, pc.SortDirection,
                 pc.GoalValue, pc.GoalLabel, pc.DataLabelsVisible, false, null,
-                GaugeFieldId: gaugeFid, GaugeFunction: pc.ChartType == "Gauge" ? pc.GaugeFunction : null);
+                SecondaryAxisAggregationFieldIds: pc.ChartType == "LineBarCombo" ? secondaryAxisFids.Where(id => aggregations.Any(a => a.FieldId == id)).Distinct().ToList() : null,
+                GaugeFieldId: gaugeFid,
+                GaugeLowMaxPercent: isGauge && pc.GaugeLowMaxPercent is { } lowPct ? lowPct : 30,
+                GaugeMediumMaxPercent: isGauge && pc.GaugeMediumMaxPercent is { } medPct ? medPct : 70,
+                GaugeFunction: isGauge ? pc.GaugeFunction : null,
+                GaugeLowColor: isGauge ? pc.GaugeLowColor : null,
+                GaugeMediumColor: isGauge ? pc.GaugeMediumColor : null,
+                GaugeHighColor: isGauge ? pc.GaugeHighColor : null);
         }
 
         // Visibility from the source's per-role "listed" switches.
@@ -2432,6 +2450,30 @@ public class ImportAppFromPblCommandHandler
         return (created, deferred);
     }
 
+    /// <summary>For a relationship Quickbase builds on a lookup (<see cref="PblRelationship.ReferenceLookupName"/>): the Fid of that lookup
+    /// on the child table, to create the relationship on it, or null with the reason it gets a reference picked by hand instead. Null and
+    /// no reason for a normal relationship. PowerBase cannot decide a parent from a lookup that pulls through a calculated reference
+    /// (LookupAsReference); the lookup's own reference only becomes calculated at the end of the import (ApplyReferenceFormulasAsync),
+    /// so that is read from the document.</summary>
+    internal static (int? LookupFid, string? Note) ReferenceLookupFor(PblRelationship rel, IReadOnlyList<PblRelationship> relationships, IReadOnlyList<AppField> childFields)
+    {
+        if (rel.ReferenceLookupName is not { } lookupName) return (null, null);
+        var instead = $"the relationship got a reference picked by hand ('{rel.ReferenceFieldLabel ?? rel.ReferenceFieldName}') instead.";
+
+        var owner = relationships.FirstOrDefault(r => r != rel && r.ChildTableRef == rel.ChildTableRef
+            && r.Lookups.Any(l => string.Equals(l.Name, lookupName, StringComparison.OrdinalIgnoreCase)));
+        if (owner?.ReferenceFormula is { } ownerFormula)
+            return (null, $"In Quickbase the lookup '{lookupName}' is this relationship's reference. That lookup goes through " +
+                $"'{owner.ReferenceFieldLabel ?? owner.ReferenceFieldName}', whose parent is worked out by a formula ({ownerFormula.Trim()}), and PowerBase " +
+                $"cannot decide a parent from a lookup through a calculated reference; {instead}");
+
+        var lookup = childFields.FirstOrDefault(f => f.TypeCode == "Lookup" && !f.IsDeleted
+            && string.Equals((f.Label ?? f.Name).Trim(), lookupName.Trim(), StringComparison.OrdinalIgnoreCase));
+        return lookup?.Fid is int fid
+            ? (fid, null)
+            : (null, $"In Quickbase the lookup '{lookupName}' is this relationship's reference, but that lookup was not created; {instead}");
+    }
+
     private async Task<int> CreateRelationshipsAsync(
         List<PblRelationship> relationships,
         Dictionary<string, string> tableNameByRef,
@@ -2445,7 +2487,8 @@ public class ImportAppFromPblCommandHandler
     {
         var created = 0;
 
-        foreach (var rel in relationships)
+        // A relationship built on a lookup (ReferenceLookupName) comes after the others: that lookup belongs to one of them.
+        foreach (var rel in relationships.OrderBy(r => r.ReferenceLookupName is null ? 0 : 1))
         {
             if (!tableNameByRef.TryGetValue(rel.ParentTableRef, out var parentName) || !tableByName.TryGetValue(parentName, out var parentTable) ||
                 !tableNameByRef.TryGetValue(rel.ChildTableRef, out var childName) || !tableByName.TryGetValue(childName, out var childTable))
@@ -2551,40 +2594,56 @@ public class ImportAppFromPblCommandHandler
                 summaryBySpec[summarySpecs[^1]] = summary;
             }
 
+            // Quickbase's lookup used as the reference: the relationship is built on that lookup (made by an earlier relationship of this
+            // table), and PowerBase adds a hidden calculated Reference that works the parent out from the lookup's value.
+            var (referenceLookupFid, referenceLookupNote) = ReferenceLookupFor(rel, relationships, childFields);
+            if (referenceLookupNote is not null)
+                skipped.Add(new ImportSkippedItem { LogicalRef = rel.LogicalRef, Name = rel.ReferenceLookupName!, Code = "REFERENCE_LOOKUP_NOT_USED", Reason = referenceLookupNote });
+
             try
             {
                 RelationshipDto createdRel;
-                try
+                var summariesNow = summarySpecs;
+                while (true)   // each refusal below drops one thing and tries again; a refusal of anything else ends it
                 {
-                    createdRel = await _createRelationshipHandler.HandleAsync(new CreateRelationshipCommand(
+                    try
+                    {
+                        createdRel = await CreateRelationshipAsync(summariesNow);
+                        break;
+                    }
+                    catch (ValidationException ex) when (referenceLookupFid is not null && ex.Errors.ContainsKey("referenceFieldFid"))
+                    {
+                        // PowerBase refuses that lookup as a reference (for example its type does not match the parent's key): the relationship
+                        // is still made, with a reference picked by hand, so its own lookups and summaries are kept.
+                        skipped.Add(new ImportSkippedItem { LogicalRef = rel.LogicalRef, Name = rel.ReferenceLookupName!, Code = "REFERENCE_LOOKUP_NOT_USED",
+                            Reason = $"In Quickbase the lookup '{rel.ReferenceLookupName}' is this relationship's reference; PowerBase cannot use it ({string.Join(" ", ex.Errors.SelectMany(e => e.Value))}), so the relationship got a reference picked by hand ('{rel.ReferenceFieldLabel ?? rel.ReferenceFieldName}') instead." });
+                        referenceLookupFid = null;
+                    }
+                    catch (ValidationException) when (summariesNow.Count > 0)
+                    {
+                        // A summary PowerBase's relationship check refuses (for example Max of a Reference whose key is text) must not cost the whole
+                        // relationship: create it without the summaries, and add each one on its own afterwards, where a refusal is reported per
+                        // summary and leaves a repairable placeholder.
+                        summariesNow = [];
+                        pendingSummaries.AddRange(summarySpecs.Select(sp => summaryBySpec[sp]));
+                    }
+                }
+
+                Task<RelationshipDto> CreateRelationshipAsync(List<CreateSummarySpec> summaries) =>
+                    _createRelationshipHandler.HandleAsync(new CreateRelationshipCommand(
                         appPublicId,
                         parentTable.PublicId,
                         childTable.PublicId,
                         rel.ReferenceFieldLabel ?? rel.ReferenceFieldName,
                         rel.IsReferenceRequired,
                         lookupSpecs,
-                        summarySpecs,
+                        summaries,
+                        ReferenceFieldFid: referenceLookupFid,
                         ReportLinkFid: reportLink?.SourceId,
                         ReportLinkLabel: reportLink?.Label,
                         ReportLinkText: reportLink?.LinkText,
                         CreateReportLink: !explicitLinks || reportLink is not null,
                         CreateAddRecordLink: !explicitLinks), ct);
-                }
-                catch (ValidationException) when (summarySpecs.Count > 0)
-                {
-                    // A summary PowerBase's relationship check refuses (for example Max of a Reference whose key is text) must not cost the whole
-                    // relationship: create it without the summaries, and add each one on its own afterwards, where a refusal is reported per
-                    // summary and leaves a repairable placeholder.
-                    createdRel = await _createRelationshipHandler.HandleAsync(new CreateRelationshipCommand(
-                        appPublicId, parentTable.PublicId, childTable.PublicId,
-                        rel.ReferenceFieldLabel ?? rel.ReferenceFieldName, rel.IsReferenceRequired, lookupSpecs, [],
-                        ReportLinkFid: reportLink?.SourceId,
-                        ReportLinkLabel: reportLink?.Label,
-                        ReportLinkText: reportLink?.LinkText,
-                        CreateReportLink: !explicitLinks || reportLink is not null,
-                        CreateAddRecordLink: !explicitLinks), ct);
-                    pendingSummaries.AddRange(summarySpecs.Select(sp => summaryBySpec[sp]));
-                }
 
                 created++;
                 if (createdRelationshipIds is not null) createdRelationshipIds[rel.LogicalRef] = createdRel.PublicId;
