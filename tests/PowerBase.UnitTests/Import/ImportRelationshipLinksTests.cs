@@ -42,7 +42,7 @@ public class ImportRelationshipLinksTests
             return (_nextId++, Guid.NewGuid());
         });
 
-        var factory = new RelationshipFieldFactory(_fieldRepo, _fieldTypeRepo, Substitute.For<ISchemaEngineService>(), Substitute.For<IFormRepository>(),
+        var factory = new RelationshipFieldFactory(_fieldRepo, _fieldTypeRepo, PowerBase.UnitTests.Common.AtomicFieldCreateStub.Engine(_fieldRepo), Substitute.For<IFormRepository>(),
             Substitute.For<IQueryContext>(), _nameResolver);
         return new CreateRelationshipCommandHandler(_tableRepo, _fieldRepo, _fieldTypeRepo, _relRepo, factory, Substitute.For<IAuditRepository>(), _appRepo,
             Substitute.For<ISchemaEngineService>(), Substitute.For<IRecordRepository>(), Substitute.For<IFormulaProjector>(), Substitute.For<IRelationalProjector>());

@@ -70,6 +70,57 @@ public class DeleteRelationshipRestoreTests
         _fieldRepo.ListByTableAsync(ClientTableId, Arg.Any<CancellationToken>()).Returns(new List<AppField> { _clientName, _startDate });
     }
 
+    private const int FormulaTextTypeId = 30;
+
+    private void GivenFormulaConvertedToReference()
+    {
+        _rel.ReferenceFieldIsExisting = true;
+        _reference.Settings = $$"""{"relationshipId":{{RelId}},"parentTableId":{{ClientTableId}},"originalTypeCode":"Formula_Text","originalSettings":"{\"formula\":\"[Name]\"}"}""";
+        _reference.PhysicalColumnName = "f_7";
+        _fieldTypeRepo.GetByCodeAsync("Formula_Text", Arg.Any<CancellationToken>()).Returns(new FieldType { Id = FormulaTextTypeId, Code = "Formula_Text" });
+    }
+
+    // Dropping the column first left a Reference field without its column whenever the type update after it failed: a ghost field
+    // that breaks every read of the table (UAT, 10 Dec 2026). The type now goes back first; the column is dropped after.
+    [Fact]
+    public async Task Delete_ReferenceThatWasAFormula_PutsTheTypeBackBeforeDroppingTheColumn()
+    {
+        GivenFormulaConvertedToReference();
+
+        await Handler().HandleAsync(new DeleteRelationshipCommand(_rel.PublicId, Force: true));
+
+        Received.InOrder(() =>
+        {
+            _fieldRepo.UpdateFieldTypeAsync(_reference.Id, FormulaTextTypeId, Arg.Any<string?>(), Arg.Any<bool>(), Arg.Any<CancellationToken>());
+            _schemaEngine.DropColumnIfExistsAsync(_sessions, Arg.Is<AppField>(f => f.Id == _reference.Id), Arg.Any<CancellationToken>());
+        });
+    }
+
+    [Fact]
+    public async Task Delete_ReferenceThatWasAFormula_TypeUpdateFails_ColumnIsNotDropped()
+    {
+        GivenFormulaConvertedToReference();
+        _fieldRepo.UpdateFieldTypeAsync(_reference.Id, FormulaTextTypeId, Arg.Any<string?>(), Arg.Any<bool>(), Arg.Any<CancellationToken>())
+            .Returns<Task>(_ => throw new TimeoutException("db down"));
+
+        var act = () => Handler().HandleAsync(new DeleteRelationshipCommand(_rel.PublicId, Force: true));
+
+        await act.Should().ThrowAsync<TimeoutException>();
+        // The field is still a Reference, and it still has its column.
+        await _schemaEngine.DidNotReceiveWithAnyArgs().DropColumnIfExistsAsync(default!, default!, default);
+    }
+
+    [Fact]
+    public async Task Delete_ReferenceThatWasAFormula_ColumnDropFails_StillRestoresTheFormula()
+    {
+        GivenFormulaConvertedToReference();
+        _schemaEngine.DropColumnIfExistsAsync(default!, default!, default).ReturnsForAnyArgs<Task>(_ => throw new InvalidOperationException("table busy"));
+
+        await Handler().HandleAsync(new DeleteRelationshipCommand(_rel.PublicId, Force: true));
+
+        await _fieldRepo.Received(1).UpdateFieldTypeAsync(_reference.Id, FormulaTextTypeId, Arg.Any<string?>(), Arg.Any<bool>(), Arg.Any<CancellationToken>());
+    }
+
     [Fact]
     public async Task Delete_NewReferenceWithData_RewritesEveryRowAsKeyText_AndKeepsTheField()
     {

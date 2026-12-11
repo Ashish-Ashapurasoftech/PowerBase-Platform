@@ -59,11 +59,29 @@ public class AppSeeder : IAppSeeder
         table.Id = id;
         table.PublicId = publicId;
 
-        var physicalName = PhysicalNaming.TableName(id);
-        await _tableRepo.UpdatePhysicalNameAsync(id, physicalName, ct);
-        table.PhysicalTableName = physicalName;
+        // A table row whose data table could not be created would fail every read of it (a "ghost table", the table-level twin of the
+        // UAT ghost field of 10 Dec 2026). A brand-new table has no other users, so nothing can hold it and one transaction is not
+        // needed: if the CREATE fails or is cancelled, the row is taken back out with CancellationToken.None and the error rethrown.
+        try
+        {
+            var physicalName = PhysicalNaming.TableName(id);
+            await _tableRepo.UpdatePhysicalNameAsync(id, physicalName, ct);
+            table.PhysicalTableName = physicalName;
 
-        await _schemaEngine.CreateTableAsync(table, ct);
+            await _schemaEngine.CreateTableAsync(table, ct);
+        }
+        catch
+        {
+            try
+            {
+                await _tableRepo.DeleteAsync(publicId, CancellationToken.None);
+            }
+            catch (Exception)
+            {
+                // The original failure is the one to report; the consistency check lists a table row left without its table.
+            }
+            throw;
+        }
 
         // Seed system fields (Quickbase FID equivalents)
         var userTypeId = await _fieldTypeRepo.GetIdByCodeAsync("User", ct);

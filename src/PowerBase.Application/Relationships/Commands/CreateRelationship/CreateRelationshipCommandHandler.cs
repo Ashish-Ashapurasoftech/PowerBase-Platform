@@ -68,6 +68,23 @@ public class CreateRelationshipCommandHandler
 
     public async Task<RelationshipDto> HandleAsync(CreateRelationshipCommand command, CancellationToken ct = default)
     {
+        // A relationship is built in many writes (fields, the relationship row, settings, lookups, summaries, links), not one
+        // transaction. When one of them fails, what was already written is taken back, so a failed create never leaves a
+        // half-built relationship behind (e.g. a new reference field with no relationship).
+        var undo = new CreateUndo();
+        try
+        {
+            return await HandleCoreAsync(command, undo, ct);
+        }
+        catch (Exception ex)
+        {
+            await RollbackAsync(undo, ex);
+            throw;
+        }
+    }
+
+    private async Task<RelationshipDto> HandleCoreAsync(CreateRelationshipCommand command, CreateUndo undo, CancellationToken ct)
+    {
         // A label is only required when we're creating a brand-new reference field. When reusing an existing
         // child field (ReferenceFieldFid set) the field already has one.
         if (command.ReferenceFieldFid is null && string.IsNullOrWhiteSpace(command.ReferenceFieldLabel))
@@ -77,6 +94,8 @@ public class CreateRelationshipCommandHandler
         var child = await _tableRepo.GetByPublicIdAsync(command.ChildTablePublicId, ct);
         if (parent.AppId != child.AppId)
             throw new ValidationException(new Dictionary<string, string[]> { ["tables"] = ["Both tables must belong to the same app."] });
+        undo.Child = child;
+        undo.Parent = parent;
 
         var parentFields = await _fieldRepo.ListByTableAsync(parent.Id, ct);
         var childFields = await _fieldRepo.ListByTableAsync(child.Id, ct);
@@ -155,6 +174,7 @@ public class CreateRelationshipCommandHandler
             refField = await _fieldFactory.CreateAsync(
                 child, FieldTypeCodeNames.Reference, $"{sourceLookup.Label ?? sourceLookup.Name} (reference)", false,
                 new ReferenceSettings { ParentTableId = parent.Id, SourceLookupFid = sourceLookup.Fid }, ct, hidden: true);
+            undo.Created(child, refField);
             // Created for the relationship: deleting the relationship deletes it (the Lookup is left as it was).
             referenceIsExistingField = false;
         }
@@ -166,6 +186,7 @@ public class CreateRelationshipCommandHandler
                 child, FieldTypeCodeNames.Reference, command.ReferenceFieldLabel!.Trim(),
                 command.IsReferenceRequired,
                 new ReferenceSettings { ParentTableId = parent.Id }, ct);
+            undo.Created(child, refField);
         }
         else
         {
@@ -228,11 +249,17 @@ public class CreateRelationshipCommandHandler
             // original type is remembered so deleting the relationship can put it back.
             var metadataOnly = existing.TypeCode == nameof(Domain.Enums.FieldTypeCode.Number)
                 && keyTypeCode == nameof(Domain.Enums.FieldTypeCode.Number);
+            undo.RememberExisting(existing);
             if (!metadataOnly)
             {
                 originalTypeCode = existing.TypeCode;
                 originalSettings = existing.Settings;
-                (conversionWarning, originalFid) = await ConvertExistingFieldValuesAsync(child, childFields, existing, parent, keyField, refType, ct);
+                var existingIsFormula = PhysicalNaming.IsComputedTypeCode(existing.TypeCode);
+                (conversionWarning, originalFid) = await ConvertExistingFieldValuesAsync(child, childFields, existing, parent, keyField, refType, undo, ct);
+                // A Formula got a new column (its values are derived, so taking the column back loses nothing); a stored field's
+                // values were rewritten as parent Record IDs, which only the delete-relationship restore can turn back into text.
+                if (existingIsFormula) undo.ExistingFormulaColumn = existing.PhysicalColumnName;
+                else undo.ExistingDataConverted = true;
             }
 
             await _fieldRepo.UpdateFieldTypeAsync(
@@ -244,6 +271,7 @@ public class CreateRelationshipCommandHandler
                     SourceLookupFid = sourceLookup?.Fid,
                 }),
                 command.IsReferenceRequired, ct);
+            undo.ExistingTypeChanged = true;
             existing.FieldTypeId = refType.Id;
             existing.TypeCode = refType.Code;
             existing.IsRequired = command.IsReferenceRequired;
@@ -260,6 +288,7 @@ public class CreateRelationshipCommandHandler
             var original = await _fieldFactory.CreateAsync(child, nameof(Domain.Enums.FieldTypeCode.Text),
                 $"{refField.Label ?? refField.Name} (original)", false, new Dictionary<string, bool>(), ct,
                 isEncrypted: appEncrypted, hidden: true);
+            undo.Created(child, original);
             originalFid = original.Fid;
         }
 
@@ -275,6 +304,8 @@ public class CreateRelationshipCommandHandler
             ReferenceFieldIsExisting = referenceIsExistingField,
             DisplayKeyFieldId = displayKeyFieldId,
         }, ct);
+        undo.RelationshipId = relId;
+        undo.RelationshipPublicId = relPublicId;
 
         await _fieldRepo.UpdateSettingsAsync(refField.Id,
             Serialize(new ReferenceSettings
@@ -293,6 +324,7 @@ public class CreateRelationshipCommandHandler
             // The Lookup now points at its hidden Reference, so the field list shows it as the relationship's reference field and
             // the same Lookup can't be picked for a second relationship.
             await LookupAsReference.SetUsedAsReferenceAsync(_fieldRepo, sourceLookup, refField.Fid, ct);
+            undo.UsedLookup = sourceLookup;
             try
             {
                 // Link the records the child already has: each one's parent is the record whose key is its Lookup value.
@@ -380,6 +412,7 @@ public class CreateRelationshipCommandHandler
                     ResultTypeCode = resultTypeCode,
                     SourceSubField = spec.SourceSubField,
                 }, ct);
+            undo.Created(child, lookup);
             firstLookup ??= lookup;
             createdFields.Add(new(lookup.PublicId, lookup.Fid!.Value, lookup.Label ?? lookup.Name, "lookup", sourceTypeCode) { ResultTypeCode = resultTypeCode });
             childAddFids.Add(lookup.Fid!.Value);
@@ -413,6 +446,7 @@ public class CreateRelationshipCommandHandler
                         target is null ? null : TargetKeyType(target, referenceKeys, lookupSources, spec.Function) ?? FieldValueTypes.Of(target), spec.TargetSubField),
                     TargetSubField = spec.TargetSubField,
                 }, ct);
+            undo.Created(parent, summary);
             createdFields.Add(new(summary.PublicId, summary.Fid!.Value, summary.Name, "summary")
             {
                 ResultTypeCode = PowerBase.Application.Formulas.FormulaTypeMap.ParseSummarySettings(summary.Settings)?.ResultTypeCode,
@@ -438,6 +472,7 @@ public class CreateRelationshipCommandHandler
                     LinkText = string.IsNullOrWhiteSpace(command.ReportLinkText) ? $"See related {child.Name}" : command.ReportLinkText.Trim(),
                     OpenInNewWindow = false,
                 }, ct, explicitFid: command.ReportLinkFid);
+            undo.Created(parent, reportLink);
             createdFields.Add(new(reportLink.PublicId, reportLink.Fid!.Value, reportLink.Label ?? reportLink.Name, "reportlink", reportLink.TypeCode));
         }
         // No longer appended to forms automatically: the "{child} details" section (added by the wizard via
@@ -459,6 +494,7 @@ public class CreateRelationshipCommandHandler
                     DisplayAsButton = true,
                     OpenTarget = UrlOpenTargets.SamePage,
                 }, ct);
+            undo.Created(parent, addRecordLink);
             createdFields.Add(new(addRecordLink.PublicId, addRecordLink.Fid!.Value, addRecordLink.Label ?? addRecordLink.Name, "addrecord", addRecordLink.TypeCode));
         }
 
@@ -498,7 +534,7 @@ public class CreateRelationshipCommandHandler
     /// </summary>
     private async Task<(string? Warning, int? OriginalFid)> ConvertExistingFieldValuesAsync(
         AppTable child, IReadOnlyList<AppField> childFields, AppField existing,
-        AppTable parent, AppField? keyField, FieldType refType, CancellationToken ct)
+        AppTable parent, AppField? keyField, FieldType refType, CreateUndo undo, CancellationToken ct)
     {
         var isFormula = PhysicalNaming.IsComputedTypeCode(existing.TypeCode);
         var rows = await _recordRepo.ListAllRowsDecryptedAsync(child, childFields, ct);
@@ -611,7 +647,122 @@ public class CreateRelationshipCommandHandler
             throw;
         }
 
+        if (originalField is not null) undo.Created(child, originalField);
         return (warning, originalField?.Fid);
+    }
+
+    /// <summary>
+    /// Takes back what a failed create had already written, newest first, then records the failure in the audit log (a failed
+    /// create used to leave no trace there). Each step runs on its own: one that fails is noted and the rest still run.
+    /// </summary>
+    private async Task RollbackAsync(CreateUndo undo, Exception error)
+    {
+        if (!undo.HasChanges || undo.Child is null || undo.Parent is null) return;
+        var ct = CancellationToken.None;   // the request may have been cancelled; the clean-up must still happen
+        var child = undo.Child;
+        var parent = undo.Parent;
+        var problems = new List<string>();
+        async Task Step(string what, Func<Task> action)
+        {
+            try { await action(); }
+            catch (Exception ex) { problems.Add($"{what}: {ex.Message}"); }
+        }
+
+        // A stored field whose values were rewritten as parent Record IDs: once the relationship row exists, the delete-relationship
+        // restore rebuilds its text from the parent's key (and deletes the relationship's lookups, summaries and links with it).
+        var restoredByDelete = false;
+        if (undo.ExistingDataConverted && undo.RelationshipPublicId is Guid convertedRel)
+        {
+            await Step("restore the converted field", async () =>
+            {
+                await new DeleteRelationship.DeleteRelationshipCommandHandler(
+                        _tableRepo, _fieldRepo, _relRepo, _recordRepo, _auditRepo,
+                        refIndexer: _refIndexer, fieldTypeRepo: _fieldTypeRepo, schemaEngine: _schemaEngine)
+                    .HandleAsync(new DeleteRelationship.DeleteRelationshipCommand(convertedRel, Force: true, DeleteRelationship.OriginalFieldRestore.BestEffort), ct);
+                restoredByDelete = true;
+            });
+        }
+
+        // Every field this request created (deleting one already gone is a no-op).
+        for (var i = undo.CreatedFields.Count - 1; i >= 0; i--)
+        {
+            var (field, tableId) = undo.CreatedFields[i];
+            await Step($"delete field '{field.Label ?? field.Name}'", () => _fieldRepo.DeleteAsync(field.PublicId, tableId, ct));
+        }
+
+        if (undo.UsedLookup is { } usedLookup)
+            await Step("unmark the lookup", () => LookupAsReference.SetUsedAsReferenceAsync(_fieldRepo, usedLookup, null, ct));
+
+        if (undo.Existing is { } existing && !restoredByDelete)
+        {
+            if (undo.ExistingDataConverted)
+            {
+                // No relationship row yet, so nothing knows which parent key the Record IDs stand for: the field is left as it is.
+                problems.Add($"'{existing.Label ?? existing.Name}' was converted to a Reference and could not be put back");
+            }
+            else
+            {
+                if (undo.ExistingTypeChanged)
+                    await Step($"restore field '{existing.Label ?? existing.Name}'", () => _fieldRepo.UpdateFieldTypeAsync(
+                        existing.Id, undo.ExistingFieldTypeId, undo.ExistingSettings, undo.ExistingRequired, ct));
+                if (undo.ExistingFormulaColumn is { Length: > 0 } column)
+                    await Step($"remove the column added to '{existing.Label ?? existing.Name}'", async () =>
+                    {
+                        await _schemaEngine.DropColumnIfExistsAsync(child, new AppField
+                        {
+                            Id = existing.Id, Fid = existing.Fid, AppTableId = existing.AppTableId, Name = existing.Name,
+                            TypeCode = FieldTypeCodeNames.Reference, PhysicalColumnName = column,
+                        }, ct);
+                        await _fieldRepo.UpdatePhysicalColumnNameAsync(existing.Id, null!, ct);
+                    });
+            }
+        }
+
+        if (undo.RelationshipPublicId is Guid relPublicId && !restoredByDelete)
+        {
+            await Step("delete the relationship", () => _relRepo.SoftDeleteAsync(relPublicId, ct));
+            await Step("clear the relationship's usage", () => _refIndexer.RemoveSourceAsync(FieldReferenceSourceTypes.Relationship, relPublicId, ct));
+        }
+
+        var description = $"Relationship create failed and was undone: {child.Name} → {parent.Name}. Error: {error.Message}";
+        if (problems.Count > 0) description += " Not undone: " + string.Join("; ", problems);
+        if (description.Length > 1000) description = description[..1000];
+        await Step("audit", () => _auditRepo.LogActivityAsync(
+            AuditActions.SchemaChanged, AuditEntityTypes.AppField, (undo.RelationshipId ?? child.Id).ToString(),
+            description, appId: child.AppId, ct: ct, tableId: child.Id));
+    }
+
+    /// <summary>What a create has written so far, so a failure can take it back (see <see cref="RollbackAsync"/>).</summary>
+    private sealed class CreateUndo
+    {
+        public AppTable? Child { get; set; }
+        public AppTable? Parent { get; set; }
+        public List<(AppField Field, long TableId)> CreatedFields { get; } = [];
+        public long? RelationshipId { get; set; }
+        public Guid? RelationshipPublicId { get; set; }
+        public AppField? UsedLookup { get; set; }
+
+        /// <summary>The existing child field turned into the Reference, as it was before.</summary>
+        public AppField? Existing { get; private set; }
+        public long ExistingFieldTypeId { get; private set; }
+        public string? ExistingSettings { get; private set; }
+        public bool ExistingRequired { get; private set; }
+        public bool ExistingTypeChanged { get; set; }
+        public bool ExistingDataConverted { get; set; }
+        public string? ExistingFormulaColumn { get; set; }
+
+        public bool HasChanges => CreatedFields.Count > 0 || RelationshipId is not null || UsedLookup is not null
+            || ExistingTypeChanged || ExistingDataConverted || ExistingFormulaColumn is not null;
+
+        public void Created(AppTable table, AppField field) => CreatedFields.Add((field, table.Id));
+
+        public void RememberExisting(AppField field)
+        {
+            Existing = field;
+            ExistingFieldTypeId = field.FieldTypeId;
+            ExistingSettings = field.Settings;
+            ExistingRequired = field.IsRequired;
+        }
     }
 
     /// <summary>A stored/computed value as the culture-independent text used to look up the parent key. A

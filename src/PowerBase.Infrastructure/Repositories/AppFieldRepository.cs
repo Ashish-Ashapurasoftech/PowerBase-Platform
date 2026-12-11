@@ -758,6 +758,14 @@ public class AppFieldRepository : TenantRepositoryBase, IAppFieldRepository
         return Math.Max(next, floor + 1);
     }
 
+    public async Task<int> GetNextFidAsync(long tableId, IDbTransaction transaction, CancellationToken ct = default)
+    {
+        var next = await transaction.Connection!.ExecuteScalarAsync<int>(
+            new CommandDefinition(GetNextFidSql, new { tableId }, transaction, cancellationToken: ct));
+        var floor = PowerBase.Application.Import.Jobs.ImportRuntime.Fids?.FloorOf(tableId) ?? 0;
+        return Math.Max(next, floor + 1);
+    }
+
     public async Task<AppField?> GetByFidInTableAsync(long tableId, int fid, CancellationToken ct = default)
     {
         await using var connection = await ConnectionFactory.CreateAsync(ct);
@@ -770,7 +778,22 @@ public class AppFieldRepository : TenantRepositoryBase, IAppFieldRepository
         FieldsChanging(TableScope(field.AppTableId));
         await using var connection = await ConnectionFactory.CreateAsync(ct);
         var row = await connection.QuerySingleAsync(
-            new CommandDefinition(InsertSql, new
+            new CommandDefinition(InsertSql, InsertParameters(field), cancellationToken: ct));
+        // No index column is added here: fields are stored in the shared index's fixed slot columns (or, for a table with its own
+        // index, in columns created on first write). The f_{fid} column this used to add to the shared index was never written or read,
+        // and one per field ever created ran the index toward the service's column limit.
+        return ((long)row.Id, (Guid)row.PublicId);
+    }
+
+    public async Task<(long Id, Guid PublicId)> CreateAsync(AppField field, IDbTransaction transaction, CancellationToken ct = default)
+    {
+        FieldsChanging(TableScope(field.AppTableId), inTransaction: true);
+        var row = await transaction.Connection!.QuerySingleAsync(
+            new CommandDefinition(InsertSql, InsertParameters(field), transaction, cancellationToken: ct));
+        return ((long)row.Id, (Guid)row.PublicId);
+    }
+
+    private object InsertParameters(AppField field) => new
             {
                 tableId = field.AppTableId,
                 fieldTypeId = field.FieldTypeId,
@@ -794,12 +817,7 @@ public class AppFieldRepository : TenantRepositoryBase, IAppFieldRepository
                 settings = field.Settings,
                 displayOrder = field.DisplayOrder,
                 createdBy = QueryContext.UserId,
-            }, cancellationToken: ct));
-        // No index column is added here: fields are stored in the shared index's fixed slot columns (or, for a table with its own
-        // index, in columns created on first write). The f_{fid} column this used to add to the shared index was never written or read,
-        // and one per field ever created ran the index toward the service's column limit.
-        return ((long)row.Id, (Guid)row.PublicId);
-    }
+            };
 
     public async Task UpdatePhysicalColumnNameAsync(long id, string physicalColumnName, CancellationToken ct = default)
     {

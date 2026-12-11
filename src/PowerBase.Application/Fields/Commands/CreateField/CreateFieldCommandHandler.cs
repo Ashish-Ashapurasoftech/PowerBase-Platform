@@ -152,25 +152,17 @@ public class CreateFieldCommandHandler
             IsAutoFill = FieldAutoFillCapability.IsOnByDefault(fieldType.Code),
         };
 
-        var (id, publicId) = await _fieldRepo.CreateAsync(field, ct);
-        field.Id = id;
-        field.PublicId = publicId;
+        // The field row and its column are created as one unit (computed fields have no column), so a failed create leaves no
+        // field without a column. This comes before the picker slots below, so a field that failed is never named in them.
+        await PhysicalColumnProvisioner.CreateFieldAsync(_schemaEngine, _fieldRepo, table, field, keepFid: false, ct);
+        var (id, publicId) = (field.Id, field.PublicId);
+        var physicalColumn = PhysicalNaming.IsComputedTypeCode(field.TypeCode) ? string.Empty : field.PhysicalColumnName!;
 
         var nextPickerSlots = RecordPickerAutoAdvancer.NextSlots(table, existingFields, field.Id);
         if (nextPickerSlots is not null)
         {
             var (f1, f2, f3) = nextPickerSlots.Value;
             await _tableRepo.SetDefaultRecordPickerFieldsAsync(table.Id, f1, f2, f3, ct);
-        }
-
-        // Computed fields (Formula) have no physical column — skip column naming and DDL.
-        var physicalColumn = string.Empty;
-        if (!PhysicalNaming.IsComputedTypeCode(field.TypeCode))
-        {
-            physicalColumn = PhysicalNaming.ColumnName(field.Fid!.Value);
-            await _fieldRepo.UpdatePhysicalColumnNameAsync(id, physicalColumn, ct);
-            field.PhysicalColumnName = physicalColumn;
-            await _schemaEngine.AddColumnAsync(table, field, ct);
         }
 
         // Auto-append the new field to all forms on this table where AutoAddNewFields=true

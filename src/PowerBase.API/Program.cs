@@ -222,6 +222,7 @@ builder.Services.Configure<PowerBase.Application.Common.Configurations.MetadataC
 PowerBase.API.Middleware.TenantRateLimiting.AddTenantRateLimiting(builder.Services, builder.Configuration);
 // SQL protection for the heaviest reads (whole-table scans): a few at a time per tenant DB, slowed under high Azure SQL load (doc 21).
 builder.Services.Configure<PowerBase.Application.Common.Configurations.SqlWorkloadOptions>(builder.Configuration.GetSection(PowerBase.Application.Common.Configurations.SqlWorkloadOptions.SectionName));
+builder.Services.Configure<PowerBase.Application.Common.Configurations.SchemaDdlOptions>(builder.Configuration.GetSection(PowerBase.Application.Common.Configurations.SchemaDdlOptions.SectionName));
 builder.Services.AddSingleton<PowerBase.Infrastructure.Services.HeavyReadGovernor>();
 // In-memory summary runs: slow-run log threshold and the (off by default) parallel id-range workers. See ReportSummaryOptions.
 builder.Services.Configure<PowerBase.Application.Common.Configurations.ReportSummaryOptions>(builder.Configuration.GetSection(PowerBase.Application.Common.Configurations.ReportSummaryOptions.SectionName));
@@ -607,6 +608,10 @@ builder.Services.AddScoped<PowerBase.Application.Fields.Commands.CleanupExemptFi
 builder.Services.AddScoped<PowerBase.Application.Common.Interfaces.IDatabaseDecryptionService, PowerBase.Infrastructure.Services.DatabaseDecryptionService>();
 builder.Services.AddSingleton<PowerBase.Application.Common.Interfaces.DecryptionJobTracker>();
 builder.Services.AddHostedService<PowerBase.API.Workers.DecryptDatabaseOnStartupWorker>();
+builder.Services.Configure<PowerBase.Application.Common.Configurations.SchemaConsistencyOptions>(builder.Configuration.GetSection(PowerBase.Application.Common.Configurations.SchemaConsistencyOptions.SectionName));
+builder.Services.AddScoped<PowerBase.Application.Common.Interfaces.ISchemaConsistencyChecker, PowerBase.Infrastructure.Services.SchemaConsistencyChecker>();
+// Daily report-only ghost field/table check (off unless SchemaEngine:ConsistencyCheck:Enabled).
+builder.Services.AddHostedService<PowerBase.API.Workers.SchemaConsistencyCheckWorker>();
 builder.Services.AddScoped<IPermissionRepository, PermissionRepository>();
 builder.Services.AddScoped<IUserPermissionRepository, UserPermissionRepository>();
 builder.Services.AddScoped<IFormRepository, FormRepository>();
