@@ -159,7 +159,7 @@ public static class QblCriteriaTranslator
             var isRange = string.Equals(op, "IR", StringComparison.OrdinalIgnoreCase) || string.Equals(op, "XIR", StringComparison.OrdinalIgnoreCase);
             string pbOperator = "";
             if (!isRange && !Operators.TryGetValue(op, out pbOperator!))
-                throw new CriteriaException($"operator '{op}' has no PowerBase equivalent");
+                throw new CriteriaException($"operator '{op}' has no Dynaly equivalent");
 
             var value = ReadValue();
             if (_i >= _s.Length || _s[_i] != '}')
@@ -172,8 +172,8 @@ public static class QblCriteriaTranslator
             if (isRange)
             {
                 if (!_allowRelativeDates)
-                    throw new CriteriaException($"the relative period '{value}' has no PowerBase equivalent here");
-                var during = ParseRelativePeriod(value) ?? throw new CriteriaException($"the period '{value}' (operator {op.ToUpperInvariant()}) has no PowerBase equivalent");
+                    throw new CriteriaException($"the relative period '{value}' has no Dynaly equivalent here");
+                var during = ParseRelativePeriod(value) ?? throw new CriteriaException($"the period '{value}' (operator {op.ToUpperInvariant()}) has no Dynaly equivalent");
                 return new Leaf(new PblFilterCondition
                 {
                     FieldName = fieldName,
@@ -204,7 +204,7 @@ public static class QblCriteriaTranslator
             else if (string.Equals(value, "today", StringComparison.OrdinalIgnoreCase) || string.Equals(value, "yesterday", StringComparison.OrdinalIgnoreCase) || string.Equals(value, "tomorrow", StringComparison.OrdinalIgnoreCase))
             {
                 if (!_allowRelativeDates)
-                    throw new CriteriaException($"the relative date '{value}' has no PowerBase equivalent here");
+                    throw new CriteriaException($"the relative date '{value}' has no Dynaly equivalent here");
                 condition.ValueMode = value!.ToLowerInvariant();
                 condition.Value = null;
             }
@@ -213,7 +213,7 @@ public static class QblCriteriaTranslator
                 // "9 days ago", "-35650 days ago", "5 days from now": the runtime resolves pastDays / futureDays (a day count in Value)
                 // to a real date on every read. Left as text it would reach SQL as a date and fail the whole report or summary.
                 if (!_allowRelativeDates)
-                    throw new CriteriaException($"the relative date '{value}' has no PowerBase equivalent here");
+                    throw new CriteriaException($"the relative date '{value}' has no Dynaly equivalent here");
                 if (!int.TryParse(daysMatch.Groups["n"].Value, System.Globalization.NumberStyles.AllowLeadingSign, System.Globalization.CultureInfo.InvariantCulture, out var days))
                     throw new CriteriaException($"the relative date '{value}' has a day count that is too large");
                 var ago = daysMatch.Groups["dir"].Value.StartsWith("ago", StringComparison.OrdinalIgnoreCase);
@@ -235,7 +235,7 @@ public static class QblCriteriaTranslator
                     // "TV" (true value) against the current user: the user field holds / contains the current user.
                     "EX" or "TV" => "isCurrentUser",
                     "XEX" or "XTV" => "isNotCurrentUser",
-                    _ => throw new CriteriaException($"operator '{op}' against the current user has no PowerBase equivalent"),
+                    _ => throw new CriteriaException($"operator '{op}' against the current user has no Dynaly equivalent"),
                 };
                 condition.UseCurrentUser = true;
                 condition.Value = null;

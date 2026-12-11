@@ -16,7 +16,7 @@ public partial class EmailService
         if (string.IsNullOrWhiteSpace(host))
             throw new InvalidOperationException("Email sending is unavailable: the mail server is not configured.");
 
-        using var message = CreatePipelineMessage(email, _config["Email:FromAddress"] ?? "noreply@powerbase.io", _config["Email:FromName"] ?? "PowerBase");
+        using var message = CreatePipelineMessage(email, _config["Email:FromAddress"] ?? "noreply@powerbase.io", _config["Email:FromName"] ?? "Dynaly");
         if (email.UrlAttachments is { Count: > 0 })
         {
             using var downloader = EmailAttachmentDownloader.CreateClient();

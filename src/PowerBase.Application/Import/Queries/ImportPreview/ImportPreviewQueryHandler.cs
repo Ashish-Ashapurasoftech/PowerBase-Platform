@@ -236,13 +236,13 @@ public class ImportPreviewQueryHandler
                 item.Warnings.AddRange(prepared.NotImported.Select(p => new PblIssueDto
                 {
                     Code = "PIPELINE_ONLY_APP_NOT_FOUND",
-                    Message = $"PowerFlow '{p.Name}' is not imported: {p.Reason}",
+                    Message = $"DynaFlow '{p.Name}' is not imported: {p.Reason}",
                 }));
                 item.Warnings.AddRange(prepared.Binding.Notes.Select(n => new PblIssueDto { Code = "PIPELINE_ONLY_NOTE", Message = n }));
                 item.Warnings.AddRange(prepared.Binding.UnmatchedTables.Select(t => new PblIssueDto
                 {
                     Code = "PIPELINE_ONLY_TABLE_NOT_FOUND",
-                    Message = $"Quickbase table id '{t}' is not stored on any imported table (meta.AppTable.QBTableID); the PowerFlows that use it are not imported.",
+                    Message = $"Quickbase table id '{t}' is not stored on any imported table (meta.AppTable.QBTableID); the DynaFlows that use it are not imported.",
                 }));
             }
             item.Issues = PipelinesOnlyIssues(item);
@@ -280,7 +280,7 @@ public class ImportPreviewQueryHandler
                     list.Add(new PblIssueDto
                     {
                         Code = "PIPELINE_STEP_INCOMPLETE",
-                        Message = $"Step '{step.Name}' ({step.SourceLabel}): Required field '{(string.IsNullOrWhiteSpace(f.Label) ? f.Name : f.Label)}' has no value; set it before turning the PowerFlow on.",
+                        Message = $"Step '{step.Name}' ({step.SourceLabel}): Required field '{(string.IsNullOrWhiteSpace(f.Label) ? f.Name : f.Label)}' has no value; set it before turning the DynaFlow on.",
                         ElementRef = step.SourceLabel,
                     });
                 }
@@ -297,7 +297,7 @@ public class ImportPreviewQueryHandler
     private static ImportPreviewPipelineItem WithRename(PblPipeline pipeline, Dictionary<PblPipeline, string> renamed, ImportPreviewPipelineItem item)
     {
         if (renamed.TryGetValue(pipeline, out var name))
-            item.Issues.Add(new PblIssueDto { Code = "PIPELINE_RENAMED", Message = $"Another PowerFlow in this file is named '{pipeline.Name}'; this one is imported as '{name}'." });
+            item.Issues.Add(new PblIssueDto { Code = "PIPELINE_RENAMED", Message = $"Another DynaFlow in this file is named '{pipeline.Name}'; this one is imported as '{name}'." });
         return item;
     }
 
@@ -309,9 +309,9 @@ public class ImportPreviewQueryHandler
             ? (_configuration?["PipelineExecution:ApiBaseUrl"] is { Length: > 0 } a ? a : _configuration?["Api:BaseUrl"])
             : _configuration?["Frontend:BaseUrl"];
         if (PipelinePreviewIssues.UsesSite(pipeline, api: true) && string.IsNullOrWhiteSpace(Base(true)))
-            item.Issues.Add(new PblIssueDto { Code = "PIPELINE_STEP_INCOMPLETE", Message = "The PowerBase API address (PipelineExecution:ApiBaseUrl) is not configured; links to the PowerBase API are written as a relative path." });
+            item.Issues.Add(new PblIssueDto { Code = "PIPELINE_STEP_INCOMPLETE", Message = "The Dynaly API address (PipelineExecution:ApiBaseUrl) is not configured; links to the Dynaly API are written as a relative path." });
         if (PipelinePreviewIssues.UsesSite(pipeline, api: false) && string.IsNullOrWhiteSpace(Base(false)))
-            item.Issues.Add(new PblIssueDto { Code = "PIPELINE_STEP_INCOMPLETE", Message = "The PowerBase site address (Frontend:BaseUrl) is not configured; links to PowerBase pages are written as a relative path." });
+            item.Issues.Add(new PblIssueDto { Code = "PIPELINE_STEP_INCOMPLETE", Message = "The Dynaly site address (Frontend:BaseUrl) is not configured; links to Dynaly pages are written as a relative path." });
         return item;
     }
 
@@ -336,8 +336,8 @@ public class ImportPreviewQueryHandler
             // PowerFlows a user must complete stay the only warnings.
             Severity = PipelinePreviewIssues.IsInformation(i.Code) ? ImportIssueSeverity.Information : i.Severity,
             ApplicationName = i.ApplicationName,
-            TableName = $"PowerFlow: {i.FieldName}",
-            FieldName = StepOf(i.Description) ?? "PowerFlow",
+            TableName = $"DynaFlow: {i.FieldName}",
+            FieldName = StepOf(i.Description) ?? "DynaFlow",
             ElementType = i.ElementType,
             Description = i.Description,
             OriginalConfiguration = i.OriginalConfiguration,
@@ -351,8 +351,8 @@ public class ImportPreviewQueryHandler
         foreach (var group in issues.GroupBy(i => i.TableName ?? "", StringComparer.Ordinal))
         {
             var list = group.ToList();
-            if (list.All(i => i.ElementType == "Pipeline") && group.Key.StartsWith("PowerFlow: ", StringComparison.Ordinal)
-                && byName.TryGetValue(group.Key["PowerFlow: ".Length..], out var pipeline)
+            if (list.All(i => i.ElementType == "Pipeline") && group.Key.StartsWith("DynaFlow: ", StringComparison.Ordinal)
+                && byName.TryGetValue(group.Key["DynaFlow: ".Length..], out var pipeline)
                 && PipelinePreviewIssues.Status(item.AppName, pipeline.Name, list, pipeline.StepCount, pipeline.SkippedStepCount) is { } status)
                 withStatus.Add(status);
             withStatus.AddRange(list);
@@ -379,7 +379,7 @@ public class ImportPreviewQueryHandler
     /// PowerFlow's group (like the step issues of the imported ones), an unmatched Quickbase table the tables' group.</summary>
     private static ImportIssue Regrouped(ImportIssue i)
     {
-        const string PREFIX = "PowerFlow '", MIDDLE = "' is not imported: ";
+        const string PREFIX = "DynaFlow '", MIDDLE = "' is not imported: ";
         // The report builder drops the code of these entries, so they are told apart by their (fixed) message.
         (string? table, string? field) = i.Description switch
         {

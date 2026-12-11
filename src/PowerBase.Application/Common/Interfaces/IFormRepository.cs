@@ -41,7 +41,9 @@ public interface IFormRepository
     /// <summary>Removes every Report form element (on any form) that points at the given report. Rule actions
     /// aimed at such an element are cleared first.</summary>
     Task DeleteReportElementsAsync(Guid reportPublicId, CancellationToken ct = default);
-    Task<(long Id, Guid PublicId)> DuplicateAsync(Guid sourcePublicId, string newName, long userId, CancellationToken ct = default);
+    /// <summary>Copies a form's layout and pages. <c>Map</c> pairs each section, block, element and page of the
+    /// original with its copy, so the original's rules can be copied onto the new form.</summary>
+    Task<(long Id, Guid PublicId, PowerBase.Application.Forms.FormCopyIdMap Map)> DuplicateAsync(Guid sourcePublicId, string newName, long userId, CancellationToken ct = default);
     Task SetDefaultAsync(Guid tablePublicId, Guid formPublicId, CancellationToken ct = default);
     /// <summary>Flags/un-flags one form as a Quick Peek form. Non-exclusive: other forms on the
     /// table keep their own flag.</summary>

@@ -228,7 +228,7 @@ public class ImportAppFromPblCommandHandlerTests
 
         batch.Apps.Should().ContainSingle(a => a.AppName == "Ops");
         batch.Failed.Should().BeEmpty();
-        batch.Apps[0].Skipped.Should().Contain(s => s.Name == "PowerFlows" && s.Reason.Contains("boom"));
+        batch.Apps[0].Skipped.Should().Contain(s => s.Name == "DynaFlows" && s.Reason.Contains("boom"));
         await _appRepo.DidNotReceiveWithAnyArgs().DeleteAsync(default, default);
     }
 

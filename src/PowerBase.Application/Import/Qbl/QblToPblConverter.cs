@@ -256,7 +256,7 @@ public static class QblToPblConverter
                     if (relFieldsPerTable.TryGetValue(childTableRef, out var crossAppFields) && crossAppFields.References.TryGetValue(relRef, out var crossAppReference))
                         crossAppFields.Reasons[crossAppReference.FieldRef] = ("QBL_UNSUPPORTED_CROSS_APP_RELATIONSHIP", crossAppReason);
                     var crossAppTableLabel = tables.FirstOrDefault(t => t.LogicalRef == childTableRef)?.Name ?? InferFieldName(childTableRef, null);
-                    issues.Add(Warning("QBL_UNSUPPORTED_CROSS_APP_RELATIONSHIP", $"Table '{crossAppTableLabel}' has a relationship to a table in a different application. Linking tables across separate applications (Master/Child App mode) isn't supported by this import yet, so placeholder fields were created in its place. Please set up this relationship manually in PowerBase after import.", relRef));
+                    issues.Add(Warning("QBL_UNSUPPORTED_CROSS_APP_RELATIONSHIP", $"Table '{crossAppTableLabel}' has a relationship to a table in a different application. Linking tables across separate applications (Master/Child App mode) isn't supported by this import yet, so placeholder fields were created in its place. Please set up this relationship manually in Dynaly after import.", relRef));
                     continue;
                 }
 
@@ -508,7 +508,7 @@ public static class QblToPblConverter
         }
 
         if (appNode.Properties.ContainsKey("RoleOrder") && roles.Count > 1)
-            issues.Add(Warning("QBL_ROLE_ORDER_NOT_CARRIED", "Quickbase keeps the roles in a set order; PowerBase orders roles itself, so the order was not carried.", appRef));
+            issues.Add(Warning("QBL_ROLE_ORDER_NOT_CARRIED", "Quickbase keeps the roles in a set order; Dynaly orders roles itself, so the order was not carried.", appRef));
 
         var tablePermissionsByRoleRef = new Dictionary<string, List<PblTablePermission>>(StringComparer.Ordinal);
         var refreshTablesByRoleRef = new Dictionary<string, List<string>>(StringComparer.Ordinal);
@@ -543,7 +543,7 @@ public static class QblToPblConverter
 
             if (refreshTablesByRoleRef.TryGetValue(role.LogicalRef, out var refreshTables))
                 issues.Add(Warning("QBL_ROLE_SETTING_NOT_CARRIED",
-                    $"Role '{role.Name}': Quickbase lets this role refresh connected data on {string.Join(", ", refreshTables.Select(t => $"'{t}'"))}. PowerBase has no per-role setting for refreshing connected data.",
+                    $"Role '{role.Name}': Quickbase lets this role refresh connected data on {string.Join(", ", refreshTables.Select(t => $"'{t}'"))}. Dynaly has no per-role setting for refreshing connected data.",
                     role.LogicalRef));
         }
 
@@ -664,7 +664,7 @@ public static class QblToPblConverter
 
             if (string.IsNullOrEmpty(name))
             {
-                issues.Add(Warning("QBL_VARIABLE_NO_NAME", $"An application variable (identified only as '{InferFieldName(varRef, null)}' — no name is recorded for it) was skipped. Please check this variable in Quickbase and give it a name if you need it in PowerBase.", varRef));
+                issues.Add(Warning("QBL_VARIABLE_NO_NAME", $"An application variable (identified only as '{InferFieldName(varRef, null)}' — no name is recorded for it) was skipped. Please check this variable in Quickbase and give it a name if you need it in Dynaly.", varRef));
                 continue;
             }
             if (name.Length > MAX_VARIABLE_NAME_LENGTH)
@@ -674,7 +674,7 @@ public static class QblToPblConverter
             }
             if (!AppVariableNameRules.HasNoBracketCharacters(name) || AppVariableNameRules.IsReserved(name))
             {
-                issues.Add(Warning("QBL_VARIABLE_INVALID_NAME", $"Variable '{name}' has a name PowerBase cannot accept (brackets or a reserved id-style name); skipped.", varRef));
+                issues.Add(Warning("QBL_VARIABLE_INVALID_NAME", $"Variable '{name}' has a name Dynaly cannot accept (brackets or a reserved id-style name); skipped.", varRef));
                 continue;
             }
             if (value.Length > MAX_VARIABLE_VALUE_LENGTH)
@@ -710,7 +710,7 @@ public static class QblToPblConverter
             if (pageNode.Type != "QB::CodePage")
             {
                 var unsupportedPageLabel = NullIfBlank(ResolveScalar(pageNode, "Name")) ?? InferFieldName(pageRef, null);
-                issues.Add(Warning("QBL_UNSUPPORTED_PAGE_TYPE", $"Page '{unsupportedPageLabel}' is a '{pageNode.Type}' page, which has no equivalent in PowerBase, so it was not imported. Recreate this page manually in PowerBase if you need it.", pageRef));
+                issues.Add(Warning("QBL_UNSUPPORTED_PAGE_TYPE", $"Page '{unsupportedPageLabel}' is a '{pageNode.Type}' page, which has no equivalent in Dynaly, so it was not imported. Recreate this page manually in Dynaly if you need it.", pageRef));
                 continue;
             }
 
@@ -760,7 +760,7 @@ public static class QblToPblConverter
                     if (widget is null)
                     {
                         var widgetLabel = NullIfBlank(ResolveScalar(widgetNode, "Name")) ?? InferFieldName(widgetRef, null);
-                        issues.Add(Warning("QBL_UNSUPPORTED_DASHBOARD_WIDGET", $"Dashboard '{unique}' has a widget ('{widgetLabel}', type '{widgetNode.Type}') with no equivalent in PowerBase, so it was not imported. Recreate this widget manually on the dashboard if you need it.", pageRef));
+                        issues.Add(Warning("QBL_UNSUPPORTED_DASHBOARD_WIDGET", $"Dashboard '{unique}' has a widget ('{widgetLabel}', type '{widgetNode.Type}') with no equivalent in Dynaly, so it was not imported. Recreate this widget manually on the dashboard if you need it.", pageRef));
                         continue;
                     }
                     tab.Widgets.Add(widget);
@@ -1155,7 +1155,7 @@ public static class QblToPblConverter
                     var roleLabel = roleByRef.GetValueOrDefault(roleRef)?.Name ?? InferFieldName(roleRef, null);
                     if (access is not ("View" or "Modify" or "None"))
                     {
-                        issues.Add(Warning("QBL_FIELD_PERMISSION_UNKNOWN", $"Field '{fieldName}' has a permission entry for role '{roleLabel}' with access level '{access}', which PowerBase does not support (only View, Modify or None). That permission was not applied — please set this field's access for role '{roleLabel}' manually in PowerBase after import.", fieldRef));
+                        issues.Add(Warning("QBL_FIELD_PERMISSION_UNKNOWN", $"Field '{fieldName}' has a permission entry for role '{roleLabel}' with access level '{access}', which Dynaly does not support (only View, Modify or None). That permission was not applied — please set this field's access for role '{roleLabel}' manually in Dynaly after import.", fieldRef));
                         continue;
                     }
                     if (access == "Modify")
@@ -1179,7 +1179,7 @@ public static class QblToPblConverter
     {
         issues.Add(Warning(
             "QBL_UNSUPPORTED_ROLE_ACCESS_WHEN",
-            $"Table '{tableName}' role '{roleRefKey}' uses {key} value '{when}', which has no confirmed PowerBase equivalent; defaulting to no access.",
+            $"Table '{tableName}' role '{roleRefKey}' uses {key} value '{when}', which has no confirmed Dynaly equivalent; defaulting to no access.",
             roleRefKey));
         return "None";
     }
@@ -1380,7 +1380,7 @@ public static class QblToPblConverter
                 var function = MapSummaryFunction(qblFunction);
                 if (function is null)
                 {
-                    Fail("QBL_UNSUPPORTED_SUMMARY_FUNCTION", $"Summary field '{name}' uses function '{qblFunction}', which has no PowerBase equivalent", summaryPlaceholderType);
+                    Fail("QBL_UNSUPPORTED_SUMMARY_FUNCTION", $"Summary field '{name}' uses function '{qblFunction}', which has no Dynaly equivalent", summaryPlaceholderType);
                     return;
                 }
 
@@ -1394,7 +1394,7 @@ public static class QblToPblConverter
             case "QB::Field::ReferenceProxy":
                 // PowerBase derives a relationship's proxy from its first lookup (see ReferenceProxyRules); the proxy is not a separate field.
                 issues.Add(Warning("QBL_REFERENCE_PROXY_NOT_SEPARATE",
-                    $"Reference proxy field '{name}' is represented by the relationship's proxy field in PowerBase; no separate field is created.", fieldRef));
+                    $"Reference proxy field '{name}' is represented by the relationship's proxy field in Dynaly; no separate field is created.", fieldRef));
                 return;
             default:
                 // QB::Field::ReportLink is handled by AttachReportLinks (a relationship's own link, a standalone link, or a stand-in field).
@@ -1466,13 +1466,13 @@ public static class QblToPblConverter
         {
             if (relFieldsPerTable.TryGetValue(childTableRef, out var orphanFields) && orphanFields.References.TryGetValue(relRef, out var orphanReference))
                 orphanFields.Reasons[orphanReference.FieldRef] = ("QBL_RELATIONSHIP_MISSING_PARENT", $"Its relationship '{relRef}' has no resolvable parent table");
-            issues.Add(Warning("QBL_RELATIONSHIP_MISSING_PARENT", $"A relationship on table '{InferFieldName(childTableRef, null)}' does not point to a parent table that exists in the source file, so it could not be created. Its fields were created as placeholders — please verify the relationship in Quickbase and recreate it manually in PowerBase if needed.", relRef));
+            issues.Add(Warning("QBL_RELATIONSHIP_MISSING_PARENT", $"A relationship on table '{InferFieldName(childTableRef, null)}' does not point to a parent table that exists in the source file, so it could not be created. Its fields were created as placeholders — please verify the relationship in Quickbase and recreate it manually in Dynaly if needed.", relRef));
             return null;
         }
 
         if (!relFieldsPerTable.TryGetValue(childTableRef, out var childRelFields) || !childRelFields.References.TryGetValue(relRef, out var referenceInfo))
         {
-            issues.Add(Warning("QBL_RELATIONSHIP_MISSING_REFERENCE_FIELD", $"A relationship on table '{InferFieldName(childTableRef, null)}' is missing its reference field in the source file, so it could not be created. Its fields were created as placeholders — please verify the relationship in Quickbase and recreate it manually in PowerBase if needed.", relRef));
+            issues.Add(Warning("QBL_RELATIONSHIP_MISSING_REFERENCE_FIELD", $"A relationship on table '{InferFieldName(childTableRef, null)}' is missing its reference field in the source file, so it could not be created. Its fields were created as placeholders — please verify the relationship in Quickbase and recreate it manually in Dynaly if needed.", relRef));
             return null;
         }
 
@@ -1537,7 +1537,7 @@ public static class QblToPblConverter
                 rel.ProxyFieldName = proxyName;
             else
                 issues.Add(Warning("QBL_REFERENCE_PROXY_UNAVAILABLE",
-                    $"The proxy field '{InferFieldName(proxyRef, null)}' of reference '{reference.Name}' was not converted; PowerBase uses the relationship's first lookup as its proxy instead.",
+                    $"The proxy field '{InferFieldName(proxyRef, null)}' of reference '{reference.Name}' was not converted; Dynaly uses the relationship's first lookup as its proxy instead.",
                     rel.LogicalRef));
         }
     }
@@ -1620,7 +1620,7 @@ public static class QblToPblConverter
 
                 if (summaryTargetSubField is not null && summary.Function is "Sum" or "Avg")
                 {
-                    const string subFieldReason = "uses a total/average over an address sub-component, which PowerBase can't aggregate numerically";
+                    const string subFieldReason = "uses a total/average over an address sub-component, which Dynaly can't aggregate numerically";
                     if (relFieldsPerTable.TryGetValue(rel.ParentTableRef, out var subFieldOwner))
                         subFieldOwner.Reasons[summary.FieldRef] = ("QBL_UNSUPPORTED_SUMMARY_ADDRESS_SUBFIELD", $"Summary field '{summary.Name}' {subFieldReason}");
                     issues.Add(Warning("QBL_UNSUPPORTED_SUMMARY_ADDRESS_SUBFIELD", $"Summary field '{summary.Name}' {subFieldReason}; a placeholder field was created in its place.", summary.FieldRef));
@@ -2224,14 +2224,14 @@ public static class QblToPblConverter
         {
             var explanation = ResolveScalar(fieldNode, "Explanation");
             return PlaceholderFromNode(tableRef, fieldRef, fieldNode, name, label, QblPlaceholders.TEXT, type, "QBL_UNSUPPORTED_FIELD_TYPE",
-                string.IsNullOrWhiteSpace(explanation) ? $"QBL field type '{type}' has no PowerBase equivalent" : explanation.TrimEnd('.', ' '),
+                string.IsNullOrWhiteSpace(explanation) ? $"QBL field type '{type}' has no Dynaly equivalent" : explanation.TrimEnd('.', ' '),
                 NullIfBlank(ResolveScalar(fieldNode, "Formula")), issues);
         }
 
         if (QblFieldTypeMap.UnsupportedFormulaTypes.Contains(type))
         {
             return PlaceholderFromNode(tableRef, fieldRef, fieldNode, name, label, QblPlaceholders.TEXT, type, "QBL_UNSUPPORTED_FORMULA_RESULT_TYPE",
-                $"Formula field '{name}' has no PowerBase formula result type equivalent for '{type}'",
+                $"Formula field '{name}' has no Dynaly formula result type equivalent for '{type}'",
                 NullIfBlank(ResolveScalar(fieldNode, "Formula")), issues);
         }
 
@@ -2315,7 +2315,7 @@ public static class QblToPblConverter
             {
                 issues.Add(Warning(
                     "QBL_UNSUPPORTED_REPORT_TYPE",
-                    $"Report type '{reportNode.Type}' has no PowerBase equivalent.",
+                    $"Report type '{reportNode.Type}' has no Dynaly equivalent.",
                     reportRef));
             }
             return null;
@@ -2576,7 +2576,7 @@ public static class QblToPblConverter
                 // silently skipped (never reported); it is always reported now, same as every other
                 // unsupported construct.
                 issues.Add(Warning("QBL_SUMMARY_FORMULA_COLUMN_NOT_CARRIED",
-                    $"Summary report '{report.Name}' has a summarize column based on a formula or variable ('{column.Type}'), which PowerBase summary reports cannot hold, so that column was left out. Add the calculation as a formula field on the table and summarize that instead.",
+                    $"Summary report '{report.Name}' has a summarize column based on a formula or variable ('{column.Type}'), which Dynaly summary reports cannot hold, so that column was left out. Add the calculation as a formula field on the table and summarize that instead.",
                     reportRef));
                 continue;
             }
@@ -2612,7 +2612,7 @@ public static class QblToPblConverter
             var function = MapSummarizeBy(ResolveScalar(column, "SummarizeBy"));
             if (function is null)
             {
-                issues.Add(Warning("QBL_UNSUPPORTED_SUMMARY_REPORT_FUNCTION", $"Summary report '{report.Name}': summarize function '{ResolveScalar(column, "SummarizeBy")}' has no PowerBase equivalent; column skipped.", reportRef));
+                issues.Add(Warning("QBL_UNSUPPORTED_SUMMARY_REPORT_FUNCTION", $"Summary report '{report.Name}': summarize function '{ResolveScalar(column, "SummarizeBy")}' has no Dynaly equivalent; column skipped.", reportRef));
                 continue;
             }
 
@@ -2691,7 +2691,7 @@ public static class QblToPblConverter
             if (fieldName is null || function is null)
             {
                 issues.Add(Warning("QBL_SUMMARY_VARIABLE_NOT_CARRIED",
-                    $"A summary variable of report '{report.Name}' ({(fieldRef is null ? "no field or a report formula that was not carried" : $"field '{InferFieldName(fieldRef, null)}'")}, '{ResolveScalar(variableNode, "SummarizeBy")}') could not be carried: its field was not converted or the function has no PowerBase equivalent.", reportRef));
+                    $"A summary variable of report '{report.Name}' ({(fieldRef is null ? "no field or a report formula that was not carried" : $"field '{InferFieldName(fieldRef, null)}'")}, '{ResolveScalar(variableNode, "SummarizeBy")}') could not be carried: its field was not converted or the function has no Dynaly equivalent.", reportRef));
                 continue;
             }
 
@@ -2791,7 +2791,7 @@ public static class QblToPblConverter
         {
             if (report.Aggregations.Any(a => a.FieldName == value.FieldName && a.Function == value.Function && a.SummaryFormulaKey == value.SummaryFormulaKey))
             {
-                issues.Add(Warning("QBL_CHART_VALUE_REPEATED", $"Chart '{report.Name}' shows '{(value.SummaryFormulaKey is null ? value.FieldName : "a summary formula")}' ({value.Function}) on both its line and bar axes; PowerBase shows it once, as a line.", reportRef));
+                issues.Add(Warning("QBL_CHART_VALUE_REPEATED", $"Chart '{report.Name}' shows '{(value.SummaryFormulaKey is null ? value.FieldName : "a summary formula")}' ({value.Function}) on both its line and bar axes; Dynaly shows it once, as a line.", reportRef));
                 return;
             }
             report.Aggregations.Add(value);
@@ -2809,7 +2809,7 @@ public static class QblToPblConverter
                 report.Aggregations.Add(new PblSummaryAggregation { FieldName = name, Function = "Count", SecondaryAxis = secondaryAxis });
                 return;
             }
-            issues.Add(Warning("QBL_CHART_VALUE_REPEATED", $"Chart '{report.Name}' counts records on its {(secondaryAxis ? "bar" : "line")} axis too; PowerBase shows the record count once.", reportRef));
+            issues.Add(Warning("QBL_CHART_VALUE_REPEATED", $"Chart '{report.Name}' counts records on its {(secondaryAxis ? "bar" : "line")} axis too; Dynaly shows the record count once.", reportRef));
         }
 
         switch (node.Type)
@@ -3081,7 +3081,7 @@ public static class QblToPblConverter
         if (reportFormulas.Count >= ReportFormulaFields.MaxFormulas)
         {
             issues.Add(Warning(code,
-                $"Report '{reportName}' already has {ReportFormulaFields.MaxFormulas} report formulas (PowerBase's maximum per report); '{formula.Value.Name}' was left out of the {usage}. Add the calculation as a formula field on the table to use it.",
+                $"Report '{reportName}' already has {ReportFormulaFields.MaxFormulas} report formulas (Dynaly's maximum per report); '{formula.Value.Name}' was left out of the {usage}. Add the calculation as a formula field on the table to use it.",
                 reportRef));
             return null;
         }
@@ -3219,7 +3219,7 @@ public static class QblToPblConverter
                 };
                 if (mapped is null)
                 {
-                    issues.Add(Warning("QBL_CONNECTED_FILTER_OPERATOR", $"Connected table '{table.Name}': filter operator '{op}' has no PowerBase equivalent; that condition was not carried.", table.LogicalRef));
+                    issues.Add(Warning("QBL_CONNECTED_FILTER_OPERATOR", $"Connected table '{table.Name}': filter operator '{op}' has no Dynaly equivalent; that condition was not carried.", table.LogicalRef));
                     continue;
                 }
                 connected.FilterConditions.Add(new PblConnectedFilter
@@ -3501,7 +3501,7 @@ public static class QblToPblConverter
 
         if (section.Blocks.Count > 5)
         {
-            issues.Add(Warning("QBL_TOO_MANY_FORM_BLOCKS", $"Form section '{section.Name}' has {section.Blocks.Count} columns; PowerBase supports at most 5 — extra columns skipped.", sectionRef));
+            issues.Add(Warning("QBL_TOO_MANY_FORM_BLOCKS", $"Form section '{section.Name}' has {section.Blocks.Count} columns; Dynaly supports at most 5 — extra columns skipped.", sectionRef));
             section.Blocks = section.Blocks.Take(5).ToList();
         }
 
@@ -3799,7 +3799,7 @@ public static class QblToPblConverter
         var runTrigger = MapRunTrigger(ResolveScalar(ruleNode, "RunOn"));
         if (runTrigger is null)
         {
-            issues.Add(Warning("QBL_UNSUPPORTED_FORM_RULE_TRIGGER", $"Form rule '{name}' uses a RunOn value with no PowerBase equivalent; skipped.", ruleRef));
+            issues.Add(Warning("QBL_UNSUPPORTED_FORM_RULE_TRIGGER", $"Form rule '{name}' uses a RunOn value with no Dynaly equivalent; skipped.", ruleRef));
             return null;
         }
 
@@ -3831,7 +3831,7 @@ public static class QblToPblConverter
         }
         else
         {
-            issues.Add(Warning("QBL_UNSUPPORTED_FORM_RULE_CONDITION_STRUCTURE", $"Form rule '{name}' has a condition structure with no PowerBase equivalent; skipped.", ruleRef));
+            issues.Add(Warning("QBL_UNSUPPORTED_FORM_RULE_CONDITION_STRUCTURE", $"Form rule '{name}' has a condition structure with no Dynaly equivalent; skipped.", ruleRef));
             return null;
         }
 
@@ -3889,7 +3889,7 @@ public static class QblToPblConverter
             }
             else if (rule.Conditions.Count == 0)
             {
-                issues.Add(Warning("QBL_FORM_RULE_NO_SUPPORTED_CONDITIONS", $"Form rule '{name}' has no conditions PowerBase can represent; skipped.", ruleRef));
+                issues.Add(Warning("QBL_FORM_RULE_NO_SUPPORTED_CONDITIONS", $"Form rule '{name}' has no conditions Dynaly can represent; skipped.", ruleRef));
                 return null;
             }
         }
@@ -3902,7 +3902,7 @@ public static class QblToPblConverter
             var expression = BuildRuleExpression(tree, fieldNameByRef, roleNameByRef, fieldTypeByName, out var problem);
             if (expression is null)
             {
-                issues.Add(Warning("QBL_UNSUPPORTED_FORM_RULE_CONDITION_STRUCTURE", $"Form rule '{name}' has a condition structure with no PowerBase equivalent ({problem}); skipped.", ruleRef));
+                issues.Add(Warning("QBL_UNSUPPORTED_FORM_RULE_CONDITION_STRUCTURE", $"Form rule '{name}' has a condition structure with no Dynaly equivalent ({problem}); skipped.", ruleRef));
                 return null;
             }
 
@@ -3944,7 +3944,7 @@ public static class QblToPblConverter
 
         if (rule.Actions.Count == 0)
         {
-            issues.Add(Warning("QBL_FORM_RULE_NO_SUPPORTED_ACTIONS", $"Form rule '{name}' has no actions PowerBase can represent; skipped.", ruleRef));
+            issues.Add(Warning("QBL_FORM_RULE_NO_SUPPORTED_ACTIONS", $"Form rule '{name}' has no actions Dynaly can represent; skipped.", ruleRef));
             return null;
         }
 
@@ -4413,7 +4413,7 @@ public static class QblToPblConverter
 
         if (!IsType(conditionNode, FIELD_CONDITION) && !IsType(conditionNode, DAYS_AGO_CONDITION) && !IsType(conditionNode, RELATIVE_CONDITION) && !IsType(conditionNode, RANGE_CONDITION))
         {
-            issues.Add(Warning("QBL_UNSUPPORTED_FORM_RULE_CONDITION", $"Form rule '{ruleName}' uses condition type '{conditionNode.Type}', which has no PowerBase equivalent.", ruleRef));
+            issues.Add(Warning("QBL_UNSUPPORTED_FORM_RULE_CONDITION", $"Form rule '{ruleName}' uses condition type '{conditionNode.Type}', which has no Dynaly equivalent.", ruleRef));
             return null;
         }
 
@@ -4505,7 +4505,7 @@ public static class QblToPblConverter
 
         if (op is null)
         {
-            issues.Add(Warning("QBL_UNSUPPORTED_FORM_RULE_OPERATOR", $"Form rule '{ruleName}' uses comparison '{qblComparison}', which has no PowerBase equivalent.", ruleRef));
+            issues.Add(Warning("QBL_UNSUPPORTED_FORM_RULE_OPERATOR", $"Form rule '{ruleName}' uses comparison '{qblComparison}', which has no Dynaly equivalent.", ruleRef));
             return null;
         }
 
@@ -4670,7 +4670,7 @@ public static class QblToPblConverter
         var actionType = MapActionType(actionNode.Type);
         if (actionType is null)
         {
-            issues.Add(Warning("QBL_UNSUPPORTED_FORM_RULE_ACTION", $"Form rule '{ruleName}' uses action type '{actionNode.Type}', which has no PowerBase equivalent.", ruleRef));
+            issues.Add(Warning("QBL_UNSUPPORTED_FORM_RULE_ACTION", $"Form rule '{ruleName}' uses action type '{actionNode.Type}', which has no Dynaly equivalent.", ruleRef));
             return null;
         }
 
@@ -4788,7 +4788,7 @@ public static class QblToPblConverter
         }
         else
         {
-            issues.Add(Warning("QBL_FORM_RULE_ACTION_TARGET_UNAVAILABLE", $"Form rule '{ruleName}' action target scope has no PowerBase equivalent; skipped.", ruleRef));
+            issues.Add(Warning("QBL_FORM_RULE_ACTION_TARGET_UNAVAILABLE", $"Form rule '{ruleName}' action target scope has no Dynaly equivalent; skipped.", ruleRef));
             return null;
         }
 
@@ -4805,7 +4805,7 @@ public static class QblToPblConverter
                 formulaValue = CurrentValueFormula(targetValueType);
             if (formulaValue is null)
             {
-                issues.Add(Warning("QBL_FORM_RULE_ACTION_VALUE_UNSUPPORTED", $"Form rule '{ruleName}' action sets a value PowerBase can't represent ({string.Join(", ", valueMap.Keys)} for a {targetValueType ?? "non-field"} target); skipped.", ruleRef));
+                issues.Add(Warning("QBL_FORM_RULE_ACTION_VALUE_UNSUPPORTED", $"Form rule '{ruleName}' action sets a value Dynaly can't represent ({string.Join(", ", valueMap.Keys)} for a {targetValueType ?? "non-field"} target); skipped.", ruleRef));
                 return null;
             }
         }

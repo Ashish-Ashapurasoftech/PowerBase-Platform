@@ -166,7 +166,7 @@ public class AppAccessService : IAppAccessService
         // Whoever may create PowerFlows may set up their own new one: it is not running yet (a new PowerFlow starts switched off).
         if (!pipeline.IsActive && permissions.Contains(PermissionCodes.PowerFlowsCreate)) return;
         throw new UnauthorizedActionException(pipeline.IsActive
-            ? "Your role cannot change a PowerFlow that is switched on."
+            ? "Your role cannot change a DynaFlow that is switched on."
             : "You do not have permission to perform this action in this app.");
     }
 

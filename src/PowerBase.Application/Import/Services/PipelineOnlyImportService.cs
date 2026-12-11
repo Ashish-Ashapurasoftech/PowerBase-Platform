@@ -100,7 +100,7 @@ public class PipelineOnlyImportService(
             // imported): an empty PowerFlow would be created, so it is reported instead.
             if (pipeline.AppRef is not null && appRefs.Contains(pipeline.AppRef, StringComparer.Ordinal)
                 && pipeline.Issues.Any(i => i.Code == "PIPELINE_NO_VALID_START"))
-                notImported.Add((pipeline.Name, "Its trigger / first step uses a table that is not in your apps (a Quickbase app that was not imported, or a clone of one), so the steps on your tables cannot start a PowerFlow. "
+                notImported.Add((pipeline.Name, "Its trigger / first step uses a table that is not in your apps (a Quickbase app that was not imported, or a clone of one), so the steps on your tables cannot start a DynaFlow. "
                     + string.Join(" ", pipeline.Issues.Where(i => i.Code is "PIPELINE_STEP_TABLE_NOT_MATCHED").Select(i => $"Skipped: '{i.StepName}'.").Distinct().Take(5))));
             else if (pipeline.AppRef is not null && appRefs.Contains(pipeline.AppRef, StringComparer.Ordinal)
                      && PipelineCompleteness.Reason(pipeline) is { } incomplete)
@@ -139,7 +139,7 @@ public class PipelineOnlyImportService(
             imported[0].Report.Skipped.Add(new ImportSkippedItem
             {
                 LogicalRef = table, Name = $"Quickbase table {table}",
-                Reason = "No imported table has this Quickbase table id (meta.AppTable.QBTableID); the PowerFlows that use it were not imported.",
+                Reason = "No imported table has this Quickbase table id (meta.AppTable.QBTableID); the DynaFlows that use it were not imported.",
             });
 
         if (pipelinesImporter is not null)

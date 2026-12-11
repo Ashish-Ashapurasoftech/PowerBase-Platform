@@ -41,7 +41,7 @@ public sealed class MakeRequestExecutor
         if (config.IsPowerBase)
         {
             var value = resolve(config.Url);
-            if (string.IsNullOrWhiteSpace(value) || value.StartsWith("//") || value.Contains('\\')) throw Invalid("A valid PowerBase URL is required.");
+            if (string.IsNullOrWhiteSpace(value) || value.StartsWith("//") || value.Contains('\\')) throw Invalid("A valid Dynaly URL is required.");
             if (Uri.TryCreate(value, UriKind.Absolute, out var absolute) && absolute.Scheme is "http" or "https")
                 return PowerBase.Application.Import.Qbl.QuickbaseApiUrlMap.IsQuickbaseApi(absolute) ? QuickbaseToCompatible(absolute) : absolute;
             return new Uri(new Uri("https://powerbase.internal/"), value.TrimStart('/'));
@@ -253,7 +253,7 @@ public sealed class MakeRequestExecutor
             // transient retries "Remote service still reports an error after several retries: ...".
             var reported = config.IsPowerBase ? ReportedError(body) : null;
             var target = request.RequestUri?.ToString() ?? "";
-            var failure = reported != null ? $"PowerBase reported an error: {reported}"
+            var failure = reported != null ? $"Dynaly reported an error: {reported}"
                 : retries > 0 ? $"Remote service still reports an error after several retries: HTTP status code {status} for URL {target}"
                 : $"Remote service reported an error: HTTP status code {status} for URL {target}";
             if (status < 500 && status != 429) throw new PipelineRequestRejectedException(status, failure);

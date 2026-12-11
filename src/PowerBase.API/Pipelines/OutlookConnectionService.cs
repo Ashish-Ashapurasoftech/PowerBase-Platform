@@ -102,7 +102,7 @@ public sealed class OutlookConnectionService : IOutlookConnectionService
         try
         {
             var row = await _repository.GetByPublicIdForUserAsync(connectionId, ownerUserId, ct)
-                ?? throw new UnauthorizedAccessException("The selected Microsoft Outlook account is not available to this PowerFlow owner. Select or connect an account in the Send an Email step.");
+                ?? throw new UnauthorizedAccessException("The selected Microsoft Outlook account is not available to this DynaFlow owner. Select or connect an account in the Send an Email step.");
             if (row.Status == MicrosoftConnectionStatuses.ReconnectRequired)
                 throw new InvalidOperationException($"The Microsoft Outlook account {row.AccountEmail} must be reconnected.");
             if (row.EncryptedAccessToken != null && row.AccessTokenExpiresAt > DateTimeOffset.UtcNow.AddMinutes(2))

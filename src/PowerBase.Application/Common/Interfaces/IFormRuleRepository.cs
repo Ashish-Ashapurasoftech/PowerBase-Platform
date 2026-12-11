@@ -20,4 +20,7 @@ public interface IFormRuleRepository
     Task ReorderAsync(long formId, IReadOnlyList<Guid> orderedPublicIds, CancellationToken ct = default);
     Task<int> SetActiveAsync(Guid publicId, bool isActive, CancellationToken ct = default);
     Task<(long Id, Guid PublicId)> DuplicateAsync(Guid sourcePublicId, string newName, long userId, CancellationToken ct = default);
+    /// <summary>Copies one rule onto another form (a copied form), as it is — name, on/off, conditions, actions — with
+    /// its actions pointed at that form's layout through <paramref name="map"/>.</summary>
+    Task<(long Id, Guid PublicId)> CopyToFormAsync(FormRule source, long targetFormId, PowerBase.Application.Forms.FormCopyIdMap map, long userId, CancellationToken ct = default);
 }

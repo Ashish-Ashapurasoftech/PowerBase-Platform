@@ -134,7 +134,7 @@ public class InviteAppUserCommandHandler
         bool isExistingActiveUser = !isNewUser && !isPendingUser;
 
         var inviter = await _userRepo.GetByIdAsync(_queryContext.UserId, ct);
-        var tenantName = await _tenantRepo.GetTenantNameByIdAsync(_queryContext.TenantId, ct) ?? "PowerBase";
+        var tenantName = await _tenantRepo.GetTenantNameByIdAsync(_queryContext.TenantId, ct) ?? "Dynaly";
 
         if (isExistingActiveUser)
         {

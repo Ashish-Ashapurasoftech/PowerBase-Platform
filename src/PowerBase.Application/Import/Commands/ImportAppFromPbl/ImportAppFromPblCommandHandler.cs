@@ -378,11 +378,11 @@ public class ImportAppFromPblCommandHandler
         if (_pipelinesImporter is null || imported.Count == 0 || apps.All(a => (a.Pipelines?.Count ?? 0) == 0))
             return;
 
-        ImportProgress.Report("Creating PowerFlows", 98);
+        ImportProgress.Report("Creating DynaFlows", 98);
         try { await _pipelinesImporter.ImportAsync(apps, imported, ct, activate); }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            imported[0].Report.Skipped.Add(new ImportSkippedItem { LogicalRef = "", Name = "PowerFlows", Reason = $"The file's pipelines were not imported ({ex.Message})." });
+            imported[0].Report.Skipped.Add(new ImportSkippedItem { LogicalRef = "", Name = "DynaFlows", Reason = $"The file's pipelines were not imported ({ex.Message})." });
         }
     }
 
@@ -1492,7 +1492,7 @@ public class ImportAppFromPblCommandHandler
                 SourceFid = field.SourceId,
                 Severity = ImportNoteSeverities.Information,
                 Code = "IMPORT_FIELD_TEXT_SHORTENED",
-                Message = "Part of the label or description was longer than PowerBase holds and was shortened; the complete original text is kept here.",
+                Message = "Part of the label or description was longer than Dynaly holds and was shortened; the complete original text is kept here.",
                 SourceLogicalRef = field.LogicalRef,
                 SourceType = field.SourceType,
                 OriginalDefinition = string.Join(Environment.NewLine, fullText),
@@ -1845,7 +1845,7 @@ public class ImportAppFromPblCommandHandler
         {
             if (variables.Count >= SummaryFormulaFields.MaxVariables)
             {
-                Skip(v.Name, $"summary variable '{v.Name}' left out: PowerBase allows at most {SummaryFormulaFields.MaxVariables} per report.");
+                Skip(v.Name, $"summary variable '{v.Name}' left out: Dynaly allows at most {SummaryFormulaFields.MaxVariables} per report.");
                 continue;
             }
             if (!byName.TryGetValue(v.FieldName, out var fid) || fields.FirstOrDefault(f => f.Fid == fid) is not { } field)
@@ -1873,7 +1873,7 @@ public class ImportAppFromPblCommandHandler
         {
             if (formulas.Count >= SummaryFormulaFields.MaxFormulas)
             {
-                Skip(f.Name, $"summary formula '{f.Name}' left out: PowerBase allows at most {SummaryFormulaFields.MaxFormulas} per report.");
+                Skip(f.Name, $"summary formula '{f.Name}' left out: Dynaly allows at most {SummaryFormulaFields.MaxFormulas} per report.");
                 continue;
             }
 
@@ -1992,7 +1992,7 @@ public class ImportAppFromPblCommandHandler
                     {
                         TableName = table.Name, FieldName = field.Name, FieldLabel = label, SourceFid = KeptFid(field),
                         Severity = ImportNoteSeverities.Information, Code = "IMPORT_FIELD_TEXT_SHORTENED",
-                        Message = "The description was longer than PowerBase holds and was shortened; the complete original text is kept here.",
+                        Message = "The description was longer than Dynaly holds and was shortened; the complete original text is kept here.",
                         SourceLogicalRef = field.LogicalRef, SourceType = field.SourceType, OriginalDefinition = $"Description: {description}",
                     });
                     description = description[..(ImportFieldSanitizer.DESCRIPTION_MAX - 1)] + "…";
@@ -2025,7 +2025,7 @@ public class ImportAppFromPblCommandHandler
                     {
                         TableName = table.Name, FieldName = field.Name, FieldLabel = item.Label, SourceFid = KeptFid(field),
                         Severity = ImportNoteSeverities.Information, Code = "FORMULA_ADJUSTED",
-                        Message = "The formula was rewritten so PowerBase accepts it (Quickbase allows constructs PowerBase does not). The original text is kept here.",
+                        Message = "The formula was rewritten so Dynaly accepts it (Quickbase allows constructs Dynaly does not). The original text is kept here.",
                         SourceLogicalRef = field.LogicalRef, SourceType = field.SourceType,
                         OriginalDefinition = original,
                         OriginalMetadata = JsonSerializer.Serialize(new { kind = "Formula", sourceType = field.SourceType, resultType = field.ResultType, convertedExpression = converted }, NoteJson),
@@ -2163,7 +2163,7 @@ public class ImportAppFromPblCommandHandler
 
                 var problems = again.Status == FormulaTranslationStatus.NeedsManualReview && again.Diagnostics.Count > 0
                     ? again.Diagnostics.ToList()
-                    : ["It uses Quickbase syntax PowerBase does not accept as written."];
+                    : ["It uses Quickbase syntax Dynaly does not accept as written."];
                 report?.Diagnostics.Clear();
                 report?.Diagnostics.AddRange(problems);
                 report?.Diagnostics.Add("The formula was saved as a formula field, as written, so it can be fixed.");
@@ -2233,7 +2233,7 @@ public class ImportAppFromPblCommandHandler
                 {
                     LogicalRef = field.LogicalRef,
                     Name = field.Name,
-                    Reason = $"Field '{field.Name}' on table '{table.Name}' has choices that come from another field in Quickbase, but that field could not be found in this import. Set up the field's \"choices from another field\" setting manually in PowerBase.",
+                    Reason = $"Field '{field.Name}' on table '{table.Name}' has choices that come from another field in Quickbase, but that field could not be found in this import. Set up the field's \"choices from another field\" setting manually in Dynaly.",
                 });
                 continue;
             }
@@ -2530,7 +2530,7 @@ public class ImportAppFromPblCommandHandler
                     var (_, chainLength) = await LookupChain.ResolveAsync(sourceField, _fieldRepo, ct);
                     if (chainLength + 1 > LookupChain.MaxLength)
                     {
-                        skipped.Add(new ImportSkippedItem { LogicalRef = lookup.LogicalRef, Name = lookup.Name, Reason = $"Lookup of '{lookup.SourceFieldName}' would chain through more than {LookupChain.MaxLength} lookups, which PowerBase does not allow." });
+                        skipped.Add(new ImportSkippedItem { LogicalRef = lookup.LogicalRef, Name = lookup.Name, Reason = $"Lookup of '{lookup.SourceFieldName}' would chain through more than {LookupChain.MaxLength} lookups, which Dynaly does not allow." });
                         continue;
                     }
                 }
@@ -2784,7 +2784,7 @@ public class ImportAppFromPblCommandHandler
         catch (NotFoundException) { return "that report was not found"; }
         return PowerBase.Application.Forms.RecordPickerRules.IsEligibleReport(report, report.AppTableId)
             ? null
-            : "PowerBase bases a dropdown only on a shared Table report, and that one is a chart, summary or limited to some roles";
+            : "Dynaly bases a dropdown only on a shared Table report, and that one is a chart, summary or limited to some roles";
     }
 
     /// <summary>Sets each Summary / Chart report's drill-down report (Quickbase "DrilldownReport") once every report exists. PowerBase keeps it

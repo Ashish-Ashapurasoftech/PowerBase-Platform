@@ -23,7 +23,7 @@ public class ListPipelineRunsQueryHandler
     {
         var pipeline = await _pipelineRepo.GetByPublicIdAsync(query.PipelinePublicId, ct);
         if (pipeline == null)
-            throw new NotFoundException("PowerFlow", query.PipelinePublicId);
+            throw new NotFoundException("PowerFlow", query.PipelinePublicId, "DynaFlow");
 
         var page = query.Page < 1 ? 1 : query.Page;
         var pageSize = query.PageSize is < 1 or > 100 ? 10 : query.PageSize;

@@ -377,7 +377,7 @@ public partial class PipelineEngine : IPipelineEngine
                         {
                             if (run.LockedUntil.HasValue && run.LockedUntil.Value > DateTime.UtcNow)
                             {
-                                throw new PipelineRunRunningException($"PowerFlow run {messageGuid.Value} is actively locked by worker {run.LockedBy} until {run.LockedUntil.Value:o}.");
+                                throw new PipelineRunRunningException($"DynaFlow run {messageGuid.Value} is actively locked by worker {run.LockedBy} until {run.LockedUntil.Value:o}.");
                             }
 
                             // Lease expired: attempt stale reclaim
@@ -534,12 +534,12 @@ public partial class PipelineEngine : IPipelineEngine
             if (pipelineMeta == null)
             {
                 isSkipped = true;
-                skipReason = "Missing PowerFlow metadata";
+                skipReason = "Missing DynaFlow metadata";
             }
             else if (pipelineMeta.IsDeleted)
             {
                 isSkipped = true;
-                skipReason = "PowerFlow is deleted";
+                skipReason = "DynaFlow is deleted";
             }
 
             // Mismatch validation before execution starts
@@ -556,7 +556,7 @@ public partial class PipelineEngine : IPipelineEngine
 
             var eventName = task.TriggerEvent?.ToLowerInvariant() ?? "manual";
             if (!isSkipped && eventName == "pipeline-called" && task.TriggeredBy != pipelineMeta!.CreatedBy)
-                throw new PipelineNonRetryableException("Callable execution must use the called PowerFlow owner's identity.");
+                throw new PipelineNonRetryableException("Callable execution must use the called DynaFlow owner's identity.");
             var normalizedEventName = eventName.Replace("-", "").Replace("_", "");
             if (normalizedEventName is "recordadded" or "recordupdated" or "recorddeleted" or "newevent")
             {
@@ -577,18 +577,18 @@ public partial class PipelineEngine : IPipelineEngine
                 {
                     if (!PipelineScheduleEligibility.IsRunnableRoot(firstQueryStep))
                     {
-                        throw new PowerBase.Domain.Exceptions.PipelineNonRetryableException("Activation trigger event requires a Search/Query, Make Request, Copy Records, Import with CSV, Prepare Bulk Record Upsert, Pause, Send Email, Create Record, Update Record, Delete Record, Upload a File or Call Another PowerFlow first step.");
+                        throw new PowerBase.Domain.Exceptions.PipelineNonRetryableException("Activation trigger event requires a Search/Query, Make Request, Copy Records, Import with CSV, Prepare Bulk Record Upsert, Pause, Send Email, Create Record, Update Record, Delete Record, Upload a File or Call Another DynaFlow first step.");
                     }
                 }
                 else if (normalizedEventName == "pipeline_schedule")
                 {
                     if (!PipelineScheduleEligibility.IsRunnableRoot(firstQueryStep))
                     {
-                        throw new PowerBase.Domain.Exceptions.PipelineNonRetryableException("PowerFlow schedule trigger event requires a Search/Query, Make Request, Copy Records, Import with CSV, Prepare Bulk Record Upsert, Pause, Send Email, Create Record, Update Record, Delete Record, Upload a File or Call Another PowerFlow first step.");
+                        throw new PowerBase.Domain.Exceptions.PipelineNonRetryableException("DynaFlow schedule trigger event requires a Search/Query, Make Request, Copy Records, Import with CSV, Prepare Bulk Record Upsert, Pause, Send Email, Create Record, Update Record, Delete Record, Upload a File or Call Another DynaFlow first step.");
                     }
                     if (activeSteps.Any(s => s.Type == "trigger"))
                     {
-                        throw new PowerBase.Domain.Exceptions.PipelineNonRetryableException("PowerFlow schedule trigger event is incompatible with trigger steps on the canvas.");
+                        throw new PowerBase.Domain.Exceptions.PipelineNonRetryableException("DynaFlow schedule trigger event is incompatible with trigger steps on the canvas.");
                     }
                 }
                 else if (normalizedEventName == "schedule")
@@ -630,7 +630,7 @@ public partial class PipelineEngine : IPipelineEngine
                 if (!pipelineMeta.IsActive)
                 {
                     isSkipped = true;
-                    skipReason = "PowerFlow is inactive";
+                    skipReason = "DynaFlow is inactive";
                 }
                 else
                 {
@@ -649,7 +649,7 @@ public partial class PipelineEngine : IPipelineEngine
                 if (!CallablePipelineFilter.Matches(rootStep.ConfigJson, callPayload.RootElement, rootStep.RefId))
                 {
                     isSkipped = true;
-                    skipReason = "PowerFlow Called trigger conditions did not match. " +
+                    skipReason = "DynaFlow Called trigger conditions did not match. " +
                         CallablePipelineFilter.DescribeMismatch(rootStep.ConfigJson, callPayload.RootElement, rootStep.RefId);
                 }
             }
@@ -1112,11 +1112,11 @@ public partial class PipelineEngine : IPipelineEngine
             var pipeline = await _pipelineRepo.GetByIdAsync(step.PipelineId, ct);
             if (pipeline != null && pipeline.IsDeleted)
             {
-                throw new PipelineStopExecutionException("Execution halted: PowerFlow was deleted.");
+                throw new PipelineStopExecutionException("Execution halted: DynaFlow was deleted.");
             }
             else if (pipeline != null && !pipeline.IsActive)
             {
-                throw new PipelineStopExecutionException("Execution halted: PowerFlow was deactivated.");
+                throw new PipelineStopExecutionException("Execution halted: DynaFlow was deactivated.");
             }
 
             var currentPath = $"{executionPath}/{step.RefId}";
@@ -1504,7 +1504,7 @@ public partial class PipelineEngine : IPipelineEngine
             var requestConfig = MakeRequestDefinition.Read(step.ConfigJson ?? "{}");
             connectionPublicId ??= requestConfig.Connection;
             if (!Guid.TryParse(connectionPublicId, out var accountId) || PipelineStepValidator.SystemConnectionIds.Contains(accountId))
-                throw new PipelineNonRetryableException("A valid PowerBase account is required.");
+                throw new PipelineNonRetryableException("A valid Dynaly account is required.");
         }
         long createdBy = contextDict.TryGetValue("_CreatedBy", out var cbObj) && cbObj is long cbVal ? cbVal : 0L;
         Guid messageGuid = contextDict.TryGetValue("_MessageId", out var msgObj) && msgObj is Guid msgGuid ? msgGuid : Guid.Empty;
@@ -1548,7 +1548,7 @@ public partial class PipelineEngine : IPipelineEngine
         {
             if (!Guid.TryParse(connectionPublicId, out var requestAccount) ||
                 await _tenantRepo.GetTenantForUserAsync(requestAccount, createdBy, ct) == null)
-                throw new UnauthorizedAccessException("The selected PowerBase account is unavailable to the PowerFlow owner.");
+                throw new UnauthorizedAccessException("The selected Dynaly account is unavailable to the DynaFlow owner.");
         }
         if (accountScope != null)
         {
@@ -1693,7 +1693,7 @@ public partial class PipelineEngine : IPipelineEngine
             config.OAuthScope = saved.OAuthScope; config.OAuthClientAuth = saved.OAuthClientAuth; config.OAuthAccessToken = saved.OAuthAccessToken;
         }
         if (config.IsPowerBase && string.IsNullOrWhiteSpace(config.ConnectionPublicId ?? config.Connection))
-            throw new PipelineNonRetryableException("PowerBase requests require a connected account.");
+            throw new PipelineNonRetryableException("Dynaly requests require a connected account.");
         // Redirects must never forward connection credentials to another endpoint.
         // "Disable SSL Certificate Validation" (Webhooks / Quickbase channel): a client that accepts any server certificate.
         var insecure = string.Equals(config.DisableSsl, "Yes", StringComparison.OrdinalIgnoreCase);
@@ -1703,7 +1703,7 @@ public partial class PipelineEngine : IPipelineEngine
             ? services.GetRequiredService<IPipelineApiRequestDispatcher>().SendAsync(request, services, token)
             : client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token));
         stepRun.InputContext = SerializeAndSanitizeAudit(new { RequestMode = config.RequestMode ?? "http", Method = config.Method,
-            Url = config.IsPowerBase ? "PowerBase API" : new Uri(MakeRequestExecutor.BuildUrl(config, Resolve).GetLeftPart(UriPartial.Path)).ToString() });
+            Url = config.IsPowerBase ? "Dynaly API" : new Uri(MakeRequestExecutor.BuildUrl(config, Resolve).GetLeftPart(UriPartial.Path)).ToString() });
         MakeRequestResult result;
         try { result = await executor.ExecuteAsync(config, Resolve, ct, audit => stepRun.InputContext = SerializeAndSanitizeAudit(audit, int.MaxValue)); }
         catch (InvalidOperationException ex) { throw new PipelineNonRetryableException(ex.Message); }
@@ -1929,7 +1929,7 @@ public partial class PipelineEngine : IPipelineEngine
                 !envelope.TryGetProperty("CallDefinition", out var receivedDefinition) || receivedDefinition.GetString() != definition.Definition ||
                 !envelope.TryGetProperty("Arguments", out var args) || args.ValueKind != JsonValueKind.Object ||
                 !envelope.TryGetProperty("TriggerStepId", out var triggerId) || triggerId.GetInt64() != step.Id)
-                throw new PipelineNonRetryableException("PowerFlow Called requires a matching callable invocation.");
+                throw new PipelineNonRetryableException("DynaFlow Called requires a matching callable invocation.");
             var received = new Dictionary<string, object?>(StringComparer.Ordinal);
             foreach (var name in definition.Arguments)
             {
@@ -2777,7 +2777,7 @@ public partial class PipelineEngine : IPipelineEngine
                 await PipelineReferenceTargets.EnsureAvailableAsync(fields, values, tableRepo, ct);
                 var searchPub = CurrentStepServices.GetService<IMessagePublisher>();
                 var persisted = await recordWriteService.ApplyAsync(
-                    table, fields, recordPublicId, values, AuditActions.Updated, "Record updated via PowerFlow action step", ct, uow.Transaction,
+                    table, fields, recordPublicId, values, AuditActions.Updated, "Record updated via DynaFlow action step", ct, uow.Transaction,
                     onIndexMessageCreated: searchPub != null ? msg => searchIndexMessage = msg : null);
                 var output = new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase)
                 {
@@ -2958,7 +2958,7 @@ public partial class PipelineEngine : IPipelineEngine
                 Reason = reason
             });
 
-            throw new PipelineStopExecutionException(string.IsNullOrWhiteSpace(reason) ? "Execution halted by PowerFlow stop action." : reason);
+            throw new PipelineStopExecutionException(string.IsNullOrWhiteSpace(reason) ? "Execution halted by DynaFlow stop action." : reason);
         }
         else if (string.Equals(step.Type, "condition", StringComparison.OrdinalIgnoreCase) || string.Equals(step.Subtype, "condition", StringComparison.OrdinalIgnoreCase))
         {
@@ -4121,7 +4121,7 @@ public partial class PipelineEngine : IPipelineEngine
                                 recordPublicId.Value,
                                 row,
                                 Domain.Constants.AuditActions.Updated,
-                                $"PowerFlow '{step.PipelineId}' step '{step.Id}' updated record {recordPublicId.Value}",
+                                $"DynaFlow '{step.PipelineId}' step '{step.Id}' updated record {recordPublicId.Value}",
                                 ct,
                                 uow.Transaction,
                                 suppressInterception: true,
@@ -4479,13 +4479,13 @@ public partial class PipelineEngine : IPipelineEngine
                 if (recordWriteService is IFileRecordWriteService fileRecordWriteService)
                 {
                     await fileRecordWriteService.ApplyFileWriteAsync(table, fields, recordPublicId,
-                        fileValues, AuditActions.Updated, "File uploaded via PowerFlow action step",
+                        fileValues, AuditActions.Updated, "File uploaded via DynaFlow action step",
                         ct, uow.Transaction, onIndexMessageCreated: searchPub != null ? msg => searchIndexMessage = msg : null);
                 }
                 else
                 {
                     await recordWriteService.ApplyAsync(table, fields, recordPublicId,
-                        fileValues, AuditActions.Updated, "File uploaded via PowerFlow action step",
+                        fileValues, AuditActions.Updated, "File uploaded via DynaFlow action step",
                         ct, uow.Transaction, onIndexMessageCreated: searchPub != null ? msg => searchIndexMessage = msg : null);
                 }
                 await idempotencyRepo.InsertAsync(new PipelineStepIdempotencyLog
@@ -5772,7 +5772,7 @@ public partial class PipelineEngine : IPipelineEngine
             bool isDynamicInput = System.Text.RegularExpressions.Regex.IsMatch(input.Trim(), @"\{\{\s*(?:steps\.|trigger\.|variables\.|[a-zA-Z0-9_]+\.)");
             if (isDynamicInput && (string.IsNullOrEmpty(result) || result.Contains("{{") || result.Contains("[NOT_FOUND]")))
             {
-                throw new PipelineStepException($"Failed to resolve dynamic token '{input}' in PowerFlow step execution context.");
+                throw new PipelineStepException($"Failed to resolve dynamic token '{input}' in DynaFlow step execution context.");
             }
 
             return result;
@@ -5786,7 +5786,7 @@ public partial class PipelineEngine : IPipelineEngine
             bool isDynamicInput = System.Text.RegularExpressions.Regex.IsMatch(input.Trim(), @"\{\{\s*(?:steps\.|trigger\.|variables\.|[a-zA-Z0-9_]+\.)");
             if (isDynamicInput)
             {
-                throw new PipelineStepException($"Failed to resolve dynamic token '{input}' in PowerFlow step execution context: {ex.Message}");
+                throw new PipelineStepException($"Failed to resolve dynamic token '{input}' in DynaFlow step execution context: {ex.Message}");
             }
             return input;
         }

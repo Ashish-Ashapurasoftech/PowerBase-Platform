@@ -188,7 +188,7 @@ public class MakeRequestQuickbaseParityTests
         var c = new MakeRequestDefinition { RequestMode = "quickbase", Connection = Guid.NewGuid().ToString(), Url = "https://api.example.test/v1/fields?tableId=bad", Method = "GET" };
         var ex = await Assert.ThrowsAsync<PipelineRequestRejectedException>(() =>
             Capture(status: 404, body: "{\"message\":\"No such database\",\"description\":\"We can't find it\"}").Executor.ExecuteAsync(c, Resolve, default));
-        Assert.Equal("PowerBase reported an error: No such database; We can't find it", ex.Message);
+        Assert.Equal("Dynaly reported an error: No such database; We can't find it", ex.Message);
     }
 
     // ------------------------------------------------------------------ Webhooks channel

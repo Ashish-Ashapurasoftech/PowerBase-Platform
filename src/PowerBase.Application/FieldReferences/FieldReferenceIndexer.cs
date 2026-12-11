@@ -160,7 +160,7 @@ public sealed class FieldReferenceIndexer : IFieldReferenceIndexer
         });
 
     public Task ReindexPipelineAsync(Guid pipelinePublicId, CancellationToken ct = default) =>
-        SafelyAsync($"PowerFlow {pipelinePublicId}", () => IndexPipelineAsync(pipelinePublicId, ct));
+        SafelyAsync($"DynaFlow {pipelinePublicId}", () => IndexPipelineAsync(pipelinePublicId, ct));
 
     private async Task IndexPipelineAsync(Guid pipelinePublicId, CancellationToken ct)
     {

@@ -109,7 +109,7 @@ public class DeleteAppCommandHandler
                 AuditActions.Deleted,
                 AuditEntityTypes.Pipeline,
                 pipeline.PublicId.ToString(),
-                $"PowerFlow workflow deleted (app deleted): {pipeline.Name}",
+                $"DynaFlow deleted (app deleted): {pipeline.Name}",
                 appId: pipeline.AppId,
                 ct: ct);
         }

@@ -21,7 +21,7 @@ public class SavePipelineStepsCommandValidator : AbstractValidator<SavePipelineS
         var steps = command.Steps;
         if (steps == null || steps.Count == 0)
         {
-            context.AddFailure("Steps", "PowerFlow must contain at least one step.");
+            context.AddFailure("Steps", "DynaFlow must contain at least one step.");
             return;
         }
 
@@ -37,7 +37,7 @@ public class SavePipelineStepsCommandValidator : AbstractValidator<SavePipelineS
             (firstStep.Type == "file" && firstStep.Subtype == "upload-file");
         if (!isValidFirstStep)
         {
-            context.AddFailure("Steps", "A PowerFlow must begin with a Trigger, Search/Query, Make Request, Copy Records, Import with CSV, Handle Errors, Prepare Bulk Record Upsert, Pause, Send Email, Create Record, Update Record, Delete Record, Upload a File or Call Another PowerFlow step.");
+            context.AddFailure("Steps", "A DynaFlow must begin with a Trigger, Search/Query, Make Request, Copy Records, Import with CSV, Handle Errors, Prepare Bulk Record Upsert, Pause, Send Email, Create Record, Update Record, Delete Record, Upload a File or Call Another DynaFlow step.");
         }
 
         var stepById = new Dictionary<string, SavePipelineStepDto>();
@@ -82,7 +82,7 @@ public class SavePipelineStepsCommandValidator : AbstractValidator<SavePipelineS
         // Rule 2 & 3: Only one trigger is allowed in a pipeline, and no nested triggers
         if (triggerCount > 1)
         {
-            context.AddFailure("Steps", "Multiple triggers are forbidden in a single PowerFlow.");
+            context.AddFailure("Steps", "Multiple triggers are forbidden in a single DynaFlow.");
         }
 
         bool IsAncestor(string childRefId, string ancestorRefId)
@@ -157,7 +157,7 @@ public class SavePipelineStepsCommandValidator : AbstractValidator<SavePipelineS
             }
             if ((step.Subtype == "pipeline-called" && (step.Type != "trigger" || step != firstStep)) ||
                 (step.Subtype == "call-another-pipeline" && step.Type != "action"))
-                context.AddFailure("Steps", "PowerFlow Called must be the first root trigger; Call Another PowerFlow must be an action.");
+                context.AddFailure("Steps", "DynaFlow Called must be the first root trigger; Call Another DynaFlow must be an action.");
             // Rule 3 (Nested triggers check): If trigger, it must be at the root (parentRefId == null)
             if (step.Type == "trigger" && parentRefId != null)
             {
