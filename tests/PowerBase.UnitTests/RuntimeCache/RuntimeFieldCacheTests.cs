@@ -55,6 +55,22 @@ public class RuntimeFieldCacheTests
         RuntimeCacheValues.ToValue(7, null, "ValueNum").Should().Be(new RuntimeCacheValue(7, null, null, null));
     }
 
+    [Fact]
+    public void HasValue_IsTrueWhenAnyOfTheThreeColumnsIsFilled_AndZeroFalseAndEmptyTextCount()
+    {
+        RuntimeCacheValues.HasValue(new RuntimeCacheValue(1, "a", null, null)).Should().BeTrue();
+        RuntimeCacheValues.HasValue(new RuntimeCacheValue(1, null, 0m, null)).Should().BeTrue("0 and false are values");
+        RuntimeCacheValues.HasValue(new RuntimeCacheValue(1, null, null, new DateTime(2026, 12, 1))).Should().BeTrue();
+        RuntimeCacheValues.HasValue(new RuntimeCacheValue(1, null, null, null)).Should().BeFalse();
+        // What the projectors give for "nothing" never becomes a stored row: null, an empty text, a number that does not parse, a date that does not parse.
+        RuntimeCacheValues.HasValue(RuntimeCacheValues.ToValue(1, null, "ValueNum")).Should().BeFalse();
+        RuntimeCacheValues.HasValue(RuntimeCacheValues.ToValue(1, "", "ValueText")).Should().BeFalse();
+        RuntimeCacheValues.HasValue(RuntimeCacheValues.ToValue(1, "not a number", "ValueNum")).Should().BeFalse();
+        RuntimeCacheValues.HasValue(RuntimeCacheValues.ToValue(1, "not a date", "ValueDate")).Should().BeFalse();
+        RuntimeCacheValues.HasValue(RuntimeCacheValues.ToValue(1, false, "ValueNum")).Should().BeTrue();
+        RuntimeCacheValues.HasValue(RuntimeCacheValues.ToValue(1, 0, "ValueNum")).Should().BeTrue();
+    }
+
     // ── stand-in ───────────────────────────────────────────────────────────────────────────────────────
 
     [Fact]

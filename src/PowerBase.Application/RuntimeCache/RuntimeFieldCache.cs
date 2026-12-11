@@ -103,7 +103,8 @@ public interface IRuntimeFieldCacheStore
     /// <summary>Claims the build of one field (no other live builder has it), marks it Building and removes its old values.</summary>
     Task<bool> TryStartAsync(long cacheKey, long tableId, int fid, long fieldId, CancellationToken ct = default);
 
-    /// <summary>Writes one batch of values and the running count.</summary>
+    /// <summary>Writes one batch of values and the running count. A value with nothing in it is not stored (see
+    /// <see cref="RuntimeCacheValues.HasValue"/>), but it still counts in <paramref name="done"/>: that is the number of records worked out.</summary>
     Task WriteAsync(long cacheKey, long tableId, int fid, IReadOnlyList<RuntimeCacheValue> values, int done, CancellationToken ct = default);
 
     /// <summary>Marks the build Ready, or Failed with <paramref name="error"/>.</summary>
@@ -168,8 +169,8 @@ public interface IRuntimeFieldCacheStore
     /// <summary>The Ready / Building cached fields whose value reads one of these tables (or any table).</summary>
     Task<IReadOnlyList<RuntimeCachedField>> FieldsReadingAsync(IReadOnlyCollection<long> tableIds, CancellationToken ct = default);
 
-    /// <summary>Replaces the cached values of these records (a record missing from <paramref name="values"/> but in
-    /// <paramref name="recordIds"/> was deleted: its value is removed).</summary>
+    /// <summary>Replaces the cached values of these records. A record missing from <paramref name="values"/> but in
+    /// <paramref name="recordIds"/> was deleted, and a record whose new value is empty has nothing to store: either way its old row is removed.</summary>
     Task ReplaceAsync(long cacheKey, long tableId, int fid, IReadOnlyCollection<long> recordIds, IReadOnlyList<RuntimeCacheValue> values,
         CancellationToken ct = default);
 
@@ -234,6 +235,10 @@ public static class RuntimeCacheValues
         "Text" or "TextMultiLine" or "Email" or "Phone" or "Url" or "SingleSelect" or "MultiSelect" or "Time" => TextColumn,
         _ => null
     };
+
+    /// <summary>True when the value holds something. A record whose value is empty is not stored at all: a report reads the cache through a
+    /// scalar subquery on the record's Id (<see cref="StandIn"/>), so a missing row reads as NULL, exactly what a row of three NULLs read as.</summary>
+    public static bool HasValue(RuntimeCacheValue value) => value.Text is not null || value.Num is not null || value.Date is not null;
 
     /// <summary>The stored form of a value worked out by the projectors.</summary>
     public static RuntimeCacheValue ToValue(long recordId, object? value, string column)

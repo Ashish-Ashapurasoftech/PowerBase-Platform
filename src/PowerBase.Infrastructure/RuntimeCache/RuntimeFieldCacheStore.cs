@@ -152,7 +152,10 @@ public sealed class RuntimeFieldCacheStore : TenantRepositoryBase, IRuntimeField
     public async Task WriteAsync(long cacheKey, long tableId, int fid, IReadOnlyList<RuntimeCacheValue> values, int done, CancellationToken ct = default)
     {
         await using var connection = await OpenConnectionAsync(ct);
-        if (values.Count > 0)
+        // An empty value is not stored: reports read a missing row as NULL (subquery on the record's Id), the same as a row of NULLs, and
+        // most records of most cached fields are empty. The progress below still counts them: `done` is records worked out, not rows.
+        var stored = values.Where(RuntimeCacheValues.HasValue).ToList();
+        if (stored.Count > 0)
         {
             using var data = new DataTable();
             data.Columns.Add("CacheKey", typeof(long));
@@ -162,7 +165,7 @@ public sealed class RuntimeFieldCacheStore : TenantRepositoryBase, IRuntimeField
             data.Columns.Add("ValueText", typeof(string));
             data.Columns.Add("ValueNum", typeof(decimal));
             data.Columns.Add("ValueDate", typeof(DateTime));
-            foreach (var v in values)
+            foreach (var v in stored)
                 data.Rows.Add(cacheKey, tableId, fid, v.RecordId, (object?)v.Text ?? DBNull.Value, (object?)v.Num ?? DBNull.Value, (object?)v.Date ?? DBNull.Value);
 
             using var bulk = new SqlBulkCopy((SqlConnection)connection) { DestinationTableName = "rt.RuntimeFieldValue", BulkCopyTimeout = CommandTimeoutSeconds };
@@ -277,10 +280,13 @@ public sealed class RuntimeFieldCacheStore : TenantRepositoryBase, IRuntimeField
             await connection.ExecuteAsync(new CommandDefinition(
                 "DELETE rt.RuntimeFieldValue WHERE CacheKey = @cacheKey AND TableId = @tableId AND Fid = @fid AND RecordId IN @ids",
                 new { cacheKey, tableId, fid, ids = chunk }, tx, cancellationToken: ct));
-        await connection.ExecuteAsync(new CommandDefinition("""
-            INSERT rt.RuntimeFieldValue (CacheKey, TableId, Fid, RecordId, ValueText, ValueNum, ValueDate)
-            VALUES (@cacheKey, @tableId, @fid, @RecordId, @Text, @Num, @Date)
-            """, values.Select(v => new { cacheKey, tableId, fid, v.RecordId, v.Text, v.Num, v.Date }).ToList(), tx, cancellationToken: ct));
+        // The old rows are gone; only a record that now has a value gets a new one (an empty value reads as a missing row).
+        var stored = values.Where(RuntimeCacheValues.HasValue).Select(v => new { cacheKey, tableId, fid, v.RecordId, v.Text, v.Num, v.Date }).ToList();
+        if (stored.Count > 0)
+            await connection.ExecuteAsync(new CommandDefinition("""
+                INSERT rt.RuntimeFieldValue (CacheKey, TableId, Fid, RecordId, ValueText, ValueNum, ValueDate)
+                VALUES (@cacheKey, @tableId, @fid, @RecordId, @Text, @Num, @Date)
+                """, stored, tx, cancellationToken: ct));
         await tx.CommitAsync(ct);
     }
 
