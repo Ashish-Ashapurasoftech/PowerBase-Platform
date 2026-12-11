@@ -74,7 +74,7 @@ public class BulkDeleteFieldsCommandHandler
         if (fidsToDelete.Count > 0 && await _pipelineRepo.GetCrossAccountTriggerCountAsync(table.PublicId, fidsToDelete, ct) > 0)
             throw new ValidationException(new Dictionary<string, string[]>
             {
-                { "Fields", new[] { "Cannot delete these fields because a PowerFlow in another account is triggered through one of them." } }
+                { "Fields", new[] { "Cannot delete these fields because a DynaFlow in another account is triggered through one of them." } }
             });
 
         foreach (var field in fieldsToDelete)
@@ -94,8 +94,8 @@ public class BulkDeleteFieldsCommandHandler
                     var activeReferences = await _pipelineRepo.GetActivePipelineReferencesForFieldAsync(field, table.PublicId, ct);
                     if (activeReferences.Any())
                     {
-                        var refDetails = string.Join("; ", activeReferences.Select(r => $"PowerFlow '{r.PipelineName}' (Step: '{r.StepLabel}')"));
-                        blockedFieldsErrors[field.Name] = new[] { $"Cannot delete field '{(string.IsNullOrWhiteSpace(field.Label) ? field.Name : field.Label)}' because it is referenced in the following PowerFlows: {refDetails}" };
+                        var refDetails = string.Join("; ", activeReferences.Select(r => $"DynaFlow '{r.PipelineName}' (Step: '{r.StepLabel}')"));
+                        blockedFieldsErrors[field.Name] = new[] { $"Cannot delete field '{(string.IsNullOrWhiteSpace(field.Label) ? field.Name : field.Label)}' because it is referenced in the following DynaFlows: {refDetails}" };
                     }
                 }
             }
@@ -140,7 +140,7 @@ public class BulkDeleteFieldsCommandHandler
             foreach (var p in pipelinesToDeactivate.Values)
             {
                 await _auditRepo.LogActivityAsync(
-                    AuditActions.SchemaChanged, AuditEntityTypes.AppField, p.PublicId.ToString(), $"PowerFlow '{p.Name}' automatically deactivated due to bulk deletion of referenced fields", appId: table.AppId, ct: ct, tableId: table.Id);
+                    AuditActions.SchemaChanged, AuditEntityTypes.AppField, p.PublicId.ToString(), $"DynaFlow '{p.Name}' automatically deactivated due to bulk deletion of referenced fields", appId: table.AppId, ct: ct, tableId: table.Id);
             }
 
             var deletedFieldsCount = fieldsToDelete.Count;

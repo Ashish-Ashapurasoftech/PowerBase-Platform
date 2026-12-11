@@ -87,7 +87,7 @@ public static class QblFieldMapper
                 else
                 {
                     if (fromAnotherField)
-                        notes.Add("The choices come from another field's values in Quickbase, but which field could not be determined from the import file; set the field's \"choices from another field\" setting manually in PowerBase.");
+                        notes.Add("The choices come from another field's values in Quickbase, but which field could not be determined from the import file; set the field's \"choices from another field\" setting manually in Dynaly.");
                     var options = Choices(node);
                     if (options.Count > 0) s["options"] = options;
                 }

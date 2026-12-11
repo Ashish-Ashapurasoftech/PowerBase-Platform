@@ -305,7 +305,7 @@ public class UpdateAppFromPblCommandHandler
         if (_pipelinesImporter is null)
         {
             foreach (var item in pipelineDiff.Where(i => addRefs.Contains(i.SourceLogicalRef) || overwrites.ContainsKey(i.SourceLogicalRef)))
-                outcomes.Add(Outcome(item, ImportOutcome.Failed, "PowerFlows cannot be imported here."));
+                outcomes.Add(Outcome(item, ImportOutcome.Failed, "DynaFlows cannot be imported here."));
             return [];
         }
 
@@ -323,7 +323,7 @@ public class UpdateAppFromPblCommandHandler
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            failures.Add($"PowerFlows could not be imported: {ex.Message}. Re-running the import will not duplicate the ones already added.");
+            failures.Add($"DynaFlows could not be imported: {ex.Message}. Re-running the import will not duplicate the ones already added.");
             results = [];
         }
 
@@ -334,7 +334,7 @@ public class UpdateAppFromPblCommandHandler
             var result = results.FirstOrDefault(r => string.Equals(r.LogicalRef, item.SourceLogicalRef, StringComparison.Ordinal));
             if (result?.PipelinePublicId is not { } publicId)
             {
-                outcomes.Add(Outcome(item, ImportOutcome.Failed, Describe(result) ?? "The PowerFlow was not created."));
+                outcomes.Add(Outcome(item, ImportOutcome.Failed, Describe(result) ?? "The DynaFlow was not created."));
                 continue;
             }
             if (!isOverwrite && _pipelineRepo is not null)
@@ -344,7 +344,7 @@ public class UpdateAppFromPblCommandHandler
                 outcomes.Add(Outcome(item, isOverwrite ? ImportOutcome.Failed : ImportOutcome.Added, Describe(result)));
             else
                 outcomes.Add(Outcome(item, isOverwrite ? ImportOutcome.Overwritten : ImportOutcome.Added,
-                    result.NeedsReview ? "Turned off: review it before turning it on (see the PowerFlow's issues)." : null));
+                    result.NeedsReview ? "Turned off: review it before turning it on (see the DynaFlow's issues)." : null));
         }
         if (created.Count > 0)
             await _sourceRefRepo.UpsertManyAsync(appId, created, ct);

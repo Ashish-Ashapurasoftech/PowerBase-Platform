@@ -261,7 +261,7 @@ public class AdminInviteCommandHandlerTests
 
         await _emailService.Received(1).SendInviteSetupEmailAsync(
             "platform@acme.com",
-            "PowerBase",
+            "Dynaly",
             "Inviter Name",
             Arg.Is<string>(s => s.StartsWith("http://frontend.com/auth/accept-invite?token=")),
             Arg.Any<CancellationToken>()
@@ -307,7 +307,7 @@ public class AdminInviteCommandHandlerTests
 
         await _emailService.Received(1).SendInviteSetupEmailAsync(
             "platform-inactive@acme.com",
-            "PowerBase",
+            "Dynaly",
             "Inviter Name",
             Arg.Is<string>(s => s.StartsWith("http://frontend.com/auth/accept-invite?token=")),
             Arg.Any<CancellationToken>()

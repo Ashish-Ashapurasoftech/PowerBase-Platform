@@ -280,16 +280,16 @@ public class PipelineGapsVerificationTests
         await queueRepo.Received(1).CancelPendingJobsForPipelinesAsync(
             1L, 
             Arg.Is<IEnumerable<long>>(ids => ids.Contains(10L)), 
-            "PowerFlow deleted", 
+            "DynaFlow deleted", 
             Arg.Any<CancellationToken>()
         );
         
         // Simulating the row state updates that CancelPendingJobsForPipelinesAsync does:
         var job = new PipelineQueue { Status = "Pending", AttemptCount = 2, NextAttemptOn = DateTime.UtcNow };
-        UpdateJobStateOnDeletion(job, "PowerFlow deleted");
+        UpdateJobStateOnDeletion(job, "DynaFlow deleted");
 
         job.Status.Should().Be("Skipped");
-        job.SkipReason.Should().Be("PowerFlow deleted");
+        job.SkipReason.Should().Be("DynaFlow deleted");
         job.NextAttemptOn.Should().BeNull();
         job.PausedNextAttemptOn.Should().BeNull();
         job.LockedBy.Should().BeNull();
@@ -320,7 +320,7 @@ public class PipelineGapsVerificationTests
         await queueRepo.Received(1).CancelPendingJobsForPipelinesAsync(
             1L, 
             Arg.Is<IEnumerable<long>>(ids => ids.Contains(10L)), 
-            "PowerFlow deleted", 
+            "DynaFlow deleted", 
             Arg.Any<CancellationToken>()
         );
 
@@ -333,10 +333,10 @@ public class PipelineGapsVerificationTests
             NextAttemptOn = sentinelDate, 
             PausedNextAttemptOn = DateTime.UtcNow.AddMinutes(5) 
         };
-        UpdateJobStateOnDeletion(job, "PowerFlow deleted");
+        UpdateJobStateOnDeletion(job, "DynaFlow deleted");
 
         job.Status.Should().Be("Skipped");
-        job.SkipReason.Should().Be("PowerFlow deleted");
+        job.SkipReason.Should().Be("DynaFlow deleted");
         job.NextAttemptOn.Should().BeNull();
         job.PausedNextAttemptOn.Should().BeNull();
         job.LockedBy.Should().BeNull();
@@ -370,16 +370,16 @@ public class PipelineGapsVerificationTests
         await queueRepo.Received(1).CancelPendingJobsForPipelinesAsync(
             1L, 
             Arg.Is<IEnumerable<long>>(ids => ids.Contains(10L)), 
-            "PowerFlow deleted", 
+            "DynaFlow deleted", 
             Arg.Any<CancellationToken>()
         );
 
         // Simulating row state updates:
         var job = new PipelineQueue { Status = "Pending", AttemptCount = 1, NextAttemptOn = DateTime.UtcNow };
-        UpdateJobStateOnDeletion(job, "PowerFlow deleted");
+        UpdateJobStateOnDeletion(job, "DynaFlow deleted");
 
         job.Status.Should().Be("Skipped");
-        job.SkipReason.Should().Be("PowerFlow deleted");
+        job.SkipReason.Should().Be("DynaFlow deleted");
         job.NextAttemptOn.Should().BeNull();
         job.PausedNextAttemptOn.Should().BeNull();
         job.LockedBy.Should().BeNull();
@@ -413,7 +413,7 @@ public class PipelineGapsVerificationTests
         await queueRepo.Received(1).CancelPendingJobsForPipelinesAsync(
             1L, 
             Arg.Is<IEnumerable<long>>(ids => ids.Contains(10L)), 
-            "PowerFlow deleted", 
+            "DynaFlow deleted", 
             Arg.Any<CancellationToken>()
         );
 
@@ -426,10 +426,10 @@ public class PipelineGapsVerificationTests
             NextAttemptOn = sentinelDate, 
             PausedNextAttemptOn = DateTime.UtcNow.AddMinutes(10) 
         };
-        UpdateJobStateOnDeletion(job, "PowerFlow deleted");
+        UpdateJobStateOnDeletion(job, "DynaFlow deleted");
 
         job.Status.Should().Be("Skipped");
-        job.SkipReason.Should().Be("PowerFlow deleted");
+        job.SkipReason.Should().Be("DynaFlow deleted");
         job.NextAttemptOn.Should().BeNull();
         job.PausedNextAttemptOn.Should().BeNull();
         job.LockedBy.Should().BeNull();

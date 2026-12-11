@@ -67,7 +67,7 @@ public static class QuickbaseUrlRewriter
         string Restore(string s) => Regex.Replace(s, "qbtok(\\d+)z", t => tokens[int.Parse(t.Groups[1].Value)]);
         string Remove(string why)
         {
-            problems.Add($"'{original}' {why}; it was removed. Put the PowerBase address there");
+            problems.Add($"'{original}' {why}; it was removed. Put the Dynaly address there");
             return string.Empty;
         }
 
@@ -92,8 +92,8 @@ public static class QuickbaseUrlRewriter
             if (isXml && !QbId.IsMatch(segments[1]) && !segments[1].Equals("main", StringComparison.OrdinalIgnoreCase))
             {
                 // A dbid computed at run time: kept as is on the PowerBase XML endpoint; the value must be a PowerBase id there.
-                if (!QuickbaseApiUrlMap.XmlActions.Contains(action!)) return Remove($"calls Quickbase XML action '{action}', which PowerBase does not have");
-                problems.Add($"'{original}' builds its dbid at run time ({Restore(segments[1])}); it now calls PowerBase, so that value must give the PowerBase table id");
+                if (!QuickbaseApiUrlMap.XmlActions.Contains(action!)) return Remove($"calls Quickbase XML action '{action}', which Dynaly does not have");
+                problems.Add($"'{original}' builds its dbid at run time ({Restore(segments[1])}); it now calls Dynaly, so that value must give the Dynaly table id");
                 var kept = pairs.Where(p => !Credentials.Contains(p.Key)).Select(p => p.Key + "=" + p.Value);
                 return prefix + Restore("/db/" + segments[1] + "?" + string.Join("&", kept));
             }
@@ -112,9 +112,9 @@ public static class QuickbaseUrlRewriter
                     case QuickbaseApiUrlMap.AppId a when a.QbAppId is null || ctx.IsApp(a.QbAppId): sb.Append(Marker(a.QbAppId is null ? ANY_APP : APP, a.QbAppId)); break;
                     default: return Remove("names a Quickbase table or app that is not imported");
                 }
-            notes.Add($"'{original}' now calls PowerBase '{mapped.Endpoint}'");
-            if (mapped.Review is { } review) problems.Add($"'{original}' now calls PowerBase '{mapped.Endpoint}', but {review}");
-            if (mapped.ResponseDiffers) problems.Add($"'{original}' now calls PowerBase '{mapped.Endpoint}', whose response differs from Quickbase's");
+            notes.Add($"'{original}' now calls Dynaly '{mapped.Endpoint}'");
+            if (mapped.Review is { } review) problems.Add($"'{original}' now calls Dynaly '{mapped.Endpoint}', but {review}");
+            if (mapped.ResponseDiffers) problems.Add($"'{original}' now calls Dynaly '{mapped.Endpoint}', whose response differs from Quickbase's");
             return sb.ToString();
         }
 
@@ -138,10 +138,10 @@ public static class QuickbaseUrlRewriter
         }
         else if (segments.Length == 0)
         {
-            notes.Add($"'{original}' now points at the PowerBase home page");
+            notes.Add($"'{original}' now points at the Dynaly home page");
             return Marker(SITE) + "/app/apps";
         }
-        else return Remove("is a Quickbase page PowerBase has no equivalent for");
+        else return Remove("is a Quickbase page Dynaly has no equivalent for");
 
         if (table is not null && !ctx.IsTable(table))
         {
@@ -159,7 +159,7 @@ public static class QuickbaseUrlRewriter
         var site = Marker(SITE) + "/app/";
         if (table is null)
         {
-            notes.Add($"'{original}' now opens the PowerBase app");
+            notes.Add($"'{original}' now opens the Dynaly app");
             return site + (app is not null && ctx.IsApp(app) ? Marker(APP, app) : Marker(ANY_APP));
         }
         var tableRoute = site + Marker(APP_OF_TABLE, table) + "/tables/" + Marker(TABLE, table);
@@ -170,21 +170,21 @@ public static class QuickbaseUrlRewriter
                 var rid = Restore(Q("rid") ?? string.Empty);
                 var record = RecordIdToken.Match(rid);
                 if (!record.Success)
-                    return Remove(rid.Length == 0 ? "opens a record without saying which one" : $"opens record '{rid}' by its Quickbase number; PowerBase opens a record by its id, so use the record of a step");
-                notes.Add($"'{original}' now opens the PowerBase record");
+                    return Remove(rid.Length == 0 ? "opens a record without saying which one" : $"opens record '{rid}' by its Quickbase number; Dynaly opens a record by its id, so use the record of a step");
+                notes.Add($"'{original}' now opens the Dynaly record");
                 return tableRoute + "/records/{{" + record.Groups[1].Value + "." + RECORD_KEY + "}}" + (page == "er" ? "/edit" : "/view");
             }
             case "nwr" or "genaddrecordform":
-                notes.Add($"'{original}' now opens the PowerBase add-record page");
+                notes.Add($"'{original}' now opens the Dynaly add-record page");
                 return tableRoute + "/records/new";
             case "q" or "td" or "tablehome" or null:
                 if (page == "q" && Q("qid") is { } qid)
-                    problems.Add($"'{original}' opens Quickbase report {Restore(qid)}; it now opens the PowerBase table, choose the report there if needed");
+                    problems.Add($"'{original}' opens Quickbase report {Restore(qid)}; it now opens the Dynaly table, choose the report there if needed");
                 else
-                    notes.Add($"'{original}' now opens the PowerBase table");
+                    notes.Add($"'{original}' now opens the Dynaly table");
                 return tableRoute;
             default:
-                return Remove($"opens Quickbase page '{page}', which PowerBase has no equivalent for");
+                return Remove($"opens Quickbase page '{page}', which Dynaly has no equivalent for");
         }
     }
 

@@ -40,7 +40,7 @@ public static class QblAppTableMapper
         {
             f.ThousandSeparator = ".";
             f.DecimalSeparator = ",";
-            issues.Add(Warn("QBL_APP_DECIMAL_COMMA_UNSUPPORTED", "The source app writes decimals with a comma (1.234.567,89); PowerBase always uses a decimal point, so only the '.' digit grouping is carried.", appRef));
+            issues.Add(Warn("QBL_APP_DECIMAL_COMMA_UNSUPPORTED", "The source app writes decimals with a comma (1.234.567,89); Dynaly always uses a decimal point, so only the '.' digit grouping is carried.", appRef));
         }
 
         f.DateFormat = DateFormat(Str(app, "DateFormat"), issues, appRef);
@@ -90,7 +90,7 @@ public static class QblAppTableMapper
         s.RequireAppTokens = Bool(app, "RequireAppToken");
 
         if (app.Properties.ContainsKey("Searchable"))
-            issues.Add(Warn("QBL_APP_SEARCHABLE_NOT_MAPPED", "'Searchable' (Quickbase global search) is not the same setting as PowerBase's 'hide from public search'; left at the default.", appRef));
+            issues.Add(Warn("QBL_APP_SEARCHABLE_NOT_MAPPED", "'Searchable' (Quickbase global search) is not the same setting as Dynaly's 'hide from public search'; left at the default.", appRef));
 
         return s;
     }

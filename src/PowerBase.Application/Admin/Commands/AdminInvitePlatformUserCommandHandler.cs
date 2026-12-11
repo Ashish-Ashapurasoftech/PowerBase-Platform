@@ -70,7 +70,7 @@ public class AdminInvitePlatformUserCommandHandler
 
         var baseUrl = command.FrontendBaseUrl.TrimEnd('/');
         var setupLink = $"{baseUrl}/auth/accept-invite?token={rawToken}";
-        await _emailService.SendInviteSetupEmailAsync(command.Email, "PowerBase", inviter.Name, setupLink, ct);
+        await _emailService.SendInviteSetupEmailAsync(command.Email, "Dynaly", inviter.Name, setupLink, ct);
     }
 
     private static string ComputeSha256(string input)

@@ -270,7 +270,7 @@ public class ImportDiffBuilder
                 items.Add(existing is null
                     ? NewItem(ImportElementTypes.Pipeline, pipeline.LogicalRef, pipeline.Name, null, "")
                     : Matched(ImportElementTypes.Pipeline, pipeline.LogicalRef, pipeline.Name, null, "", existing.PublicId, existing.Id, matchedBy,
-                        [new ImportPropertyChange { Property = "Steps", Before = $"PowerFlow '{existing.Name}' as it is now", After = "Steps, schedule and description from the file (the PowerFlow is turned off)" }],
+                        [new ImportPropertyChange { Property = "Steps", Before = $"DynaFlow '{existing.Name}' as it is now", After = "Steps, schedule and description from the file (the DynaFlow is turned off)" }],
                         canOverwrite: true));
             }
         }

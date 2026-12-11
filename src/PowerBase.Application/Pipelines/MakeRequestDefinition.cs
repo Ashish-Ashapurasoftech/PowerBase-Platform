@@ -75,7 +75,7 @@ public sealed class MakeRequestDefinition
         if (RequestMode is not (null or "http" or "quickbase" or "webhooks")) throw new InvalidOperationException("Invalid request mode.");
         var url = IsPowerBase || IsWebhooks ? Url : string.IsNullOrWhiteSpace(BaseUrl) ? Url : BaseUrl;
         if (string.IsNullOrWhiteSpace(url)) throw new InvalidOperationException("Request URL is required.");
-        if (IsPowerBase && !Guid.TryParse(ConnectionPublicId ?? Connection, out _)) throw new InvalidOperationException("A PowerBase account is required.");
+        if (IsPowerBase && !Guid.TryParse(ConnectionPublicId ?? Connection, out _)) throw new InvalidOperationException("A Dynaly account is required.");
         if (!string.IsNullOrWhiteSpace(Method) && !Method.Contains("{{") && !new[] {"GET","POST","PUT","PATCH","DELETE","HEAD","OPTIONS"}.Contains(Method.ToUpperInvariant())) throw new InvalidOperationException("Invalid request method.");
         // HTTP-only options must not invalidate the account-based Make Request action.
         if (IsPowerBase) return;

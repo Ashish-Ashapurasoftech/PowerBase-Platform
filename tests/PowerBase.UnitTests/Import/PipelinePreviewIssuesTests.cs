@@ -25,7 +25,7 @@ public class PipelinePreviewIssuesTests
         status.Severity.Should().Be(ImportIssueSeverity.Warning);
         status.Code.Should().Be("PIPELINE_PARTIAL_IMPORT");
         status.Description.Should().StartWith("Partial import").And.Contain("2 item(s)");
-        status.TableName.Should().Be("PowerFlow: Flow");
+        status.TableName.Should().Be("DynaFlow: Flow");
         status.FieldName.Should().Be(PipelinePreviewIssues.StatusField);
     }
 
@@ -66,10 +66,10 @@ public class PipelinePreviewIssuesTests
     [Fact]
     public void NotImportedAction_ForAMissingQuickbaseId_SaysToImportThatAppFirst()
     {
-        PipelinePreviewIssues.NotImportedAction("PowerFlow 'X' is not imported: Not found among the imported apps: Quickbase table id b1")
+        PipelinePreviewIssues.NotImportedAction("DynaFlow 'X' is not imported: Not found among the imported apps: Quickbase table id b1")
             .Should().StartWith("Import the Quickbase application");
-        PipelinePreviewIssues.NotImportedAction("PowerFlow 'X' is not imported: step 'Fetch JSON' has no PowerFlows equivalent")
-            .Should().Contain("build it in PowerFlows by hand");
+        PipelinePreviewIssues.NotImportedAction("DynaFlow 'X' is not imported: step 'Fetch JSON' has no DynaFlows equivalent")
+            .Should().Contain("build it in DynaFlows by hand");
     }
 
     [Fact]

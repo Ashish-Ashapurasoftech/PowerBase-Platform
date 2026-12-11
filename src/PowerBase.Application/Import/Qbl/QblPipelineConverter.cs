@@ -30,8 +30,8 @@ public static class QblPipelineConverter
 {
     public const string PIPELINE_TYPE = "QB::Pipeline";
     public const string CHANNEL_ACCOUNT_TYPE = "QB::PipelineChannelAccount";
-    public const string UNSUPPORTED_STEP_MESSAGE = "Unsupported – This step is not available in the current PowerFlows application.";
-    public const string LINK_IGNORED_MESSAGE = "Link configuration is not supported in the current PowerFlows application and will be ignored.";
+    public const string UNSUPPORTED_STEP_MESSAGE = "Unsupported – This step is not available in the current DynaFlows application.";
+    public const string LINK_IGNORED_MESSAGE = "Link configuration is not supported in the current DynaFlows application and will be ignored.";
 
     private static readonly HashSet<string> KnownStepProperties = new(StringComparer.Ordinal)
     {
@@ -615,14 +615,14 @@ public static class QblPipelineConverter
                 do generated = $"ref_{next++}"; while (sourceIds.Contains(generated) || !used.Add(generated));
                 step.RefId = generated;
                 if (step.Id is not null)
-                    Note(step, "PIPELINE_STEP_ID_CHANGED", $"Step id '{step.Id}' cannot be used in PowerFlows; the step is referred to as '{generated}'.", changesExecution: false);
+                    Note(step, "PIPELINE_STEP_ID_CHANGED", $"Step id '{step.Id}' cannot be used in DynaFlows; the step is referred to as '{generated}'.", changesExecution: false);
             }
         }
 
         private void NotePipelineProperties()
         {
             if (node.Properties.TryGetValue("Tags", out var tags) && tags is IList<object?> { Count: > 0 })
-                _pipeline.Issues.Add(new PblPipelineIssue { Code = "PIPELINE_TAGS_NOT_IMPORTED", Message = "Pipeline tags are not imported; PowerFlows has no tags." });
+                _pipeline.Issues.Add(new PblPipelineIssue { Code = "PIPELINE_TAGS_NOT_IMPORTED", Message = "Pipeline tags are not imported; DynaFlows has no tags." });
             foreach (var key in node.Properties.Keys.Where(k => !KnownPipelineProperties.Contains(k)))
                 _pipeline.Issues.Add(new PblPipelineIssue { Code = "PIPELINE_SETTING_NOT_IMPORTED", Message = $"Pipeline setting '{key}' is not imported.", ChangesExecution = true });
         }
@@ -694,7 +694,7 @@ public static class QblPipelineConverter
                 {
                     if (step.Subtype == "stop" && step.Parent is null)
                     {
-                        Remove(step, "PIPELINE_STEP_PLACEMENT", "Skipped because PowerFlows only allows Stop inside a Condition or Loop.");
+                        Remove(step, "PIPELINE_STEP_PLACEMENT", "Skipped because DynaFlows only allows Stop inside a Condition or Loop.");
                         changed = true;
                         continue;
                     }
@@ -740,7 +740,7 @@ public static class QblPipelineConverter
                 _ => false,
             };
             if (!usable)
-                return ("PIPELINE_STEP_TARGET_INVALID", $"Skipped because PowerFlows cannot use step '{target.Name}' ({target.Label}) as its target.");
+                return ("PIPELINE_STEP_TARGET_INVALID", $"Skipped because DynaFlows cannot use step '{target.Name}' ({target.Label}) as its target.");
             // The target is written as a token ({{steps.x.…}}), which PowerFlows only accepts for a reachable step.
             if (step.Subtype is "update-record" or "delete-record" && !IsReachable(target, step))
                 return ("PIPELINE_STEP_TARGET_INVALID", $"Skipped because its target step '{target.Name}' ({target.Label}) is inside a branch or loop it cannot see.");
@@ -807,14 +807,14 @@ public static class QblPipelineConverter
             _pipeline.Issues.Add(new PblPipelineIssue
             {
                 Code = "PIPELINE_NO_VALID_START",
-                Message = $"The PowerFlow was created without steps: PowerFlows must start with a trigger, Search Records, Look Up a Record, Copy Records, Make Request, Import with CSV, Handle Errors, Prepare Bulk Record Upsert, Pause, Send an Email, Create Record or Call Another PowerFlow, and the first imported step is '{first.Name}'. Add the steps by hand.",
+                Message = $"The DynaFlow was created without steps: DynaFlows must start with a trigger, Search Records, Look Up a Record, Copy Records, Make Request, Import with CSV, Handle Errors, Prepare Bulk Record Upsert, Pause, Send an Email, Create Record or Call Another DynaFlow, and the first imported step is '{first.Name}'. Add the steps by hand.",
                 ChangesExecution = true,
             });
             foreach (var step in Flatten(_pipeline.Steps))
                 _pipeline.Issues.Add(new PblPipelineIssue
                 {
                     Code = "PIPELINE_STEP_NOT_SAVED",
-                    Message = "Not saved because the PowerFlow has no valid first step.",
+                    Message = "Not saved because the DynaFlow has no valid first step.",
                     StepId = step.SourceLabel,
                     StepName = step.Name,
                     IsSkippedStep = true,
@@ -921,7 +921,7 @@ public static class QblPipelineConverter
             {
                 step.IsComplete = false;
                 Note(source, "PIPELINE_QUICKBASE_URL_REMOVED",
-                    $"'{path}' held a Quickbase address ({QuickbaseUrlRewriter.UrlPattern.Match(text).Value}) and was emptied: PowerFlows never call or link to Quickbase. Set the PowerBase value before turning the PowerFlow on.", changesExecution: true);
+                    $"'{path}' held a Quickbase address ({QuickbaseUrlRewriter.UrlPattern.Match(text).Value}) and was emptied: DynaFlows never call or link to Quickbase. Set the Dynaly value before turning the DynaFlow on.", changesExecution: true);
                 return string.Empty;
             }
             foreach (var key in step.Config.Keys.ToList())
@@ -976,11 +976,11 @@ public static class QblPipelineConverter
                     return;
                 var channel = accountRef["PipelineChannelAccount"] is { } accountKey && reader._accountChannels.TryGetValue(accountKey, out var found) ? found : null;
                 if (step.Subtype == "send-email-outlook" && channel == "microsoft-outlook")
-                    reader.Note(source, "PIPELINE_EMAIL_PLATFORM_SMTP", "The Outlook account is not imported: select or connect a Microsoft Outlook account in the Send an Email step. Until then PowerFlows sends this email through the platform email service (SMTP).", changesExecution: false);
+                    reader.Note(source, "PIPELINE_EMAIL_PLATFORM_SMTP", "The Outlook account is not imported: select or connect a Microsoft Outlook account in the Send an Email step. Until then DynaFlows sends this email through the platform email service (SMTP).", changesExecution: false);
                 else if (step.Subtype == "make-request" && channel == "http")
                     return; // MakeRequest() asks for the HTTP connection.
                 else if (channel != "quickbase")
-                    Incomplete("PIPELINE_ACCOUNT_UNSUPPORTED", "The step's channel account is not a Quickbase account in this file; choose the connection before turning the PowerFlow on.");
+                    Incomplete("PIPELINE_ACCOUNT_UNSUPPORTED", "The step's channel account is not a Quickbase account in this file; choose the connection before turning the DynaFlow on.");
             }
 
             public void NoteUnusedSettings()
@@ -992,7 +992,7 @@ public static class QblPipelineConverter
                 foreach (var key in source.DataSources.Keys.Where(k => !_usedSources.Contains(k)))
                     reader.Note(source, "PIPELINE_SETTING_NOT_IMPORTED", $"Data source '{key}' is not imported.", changesExecution: true);
                 if (source.Node.Properties.ContainsKey("Filters") && step.Subtype is not ("new-event" or "new-bulk-event" or "search-records" or "if-else"))
-                    Incomplete("PIPELINE_FILTER_NOT_VERIFIED", "This step's filter has not been verified for import and was left empty. Set it again before turning the PowerFlow on.");
+                    Incomplete("PIPELINE_FILTER_NOT_VERIFIED", "This step's filter has not been verified for import and was left empty. Set it again before turning the DynaFlow on.");
             }
 
             // -- shared pieces
@@ -1020,7 +1020,7 @@ public static class QblPipelineConverter
                 }
                 else
                 {
-                    Incomplete("PIPELINE_TABLE_MISSING", "The step's table is not in the file; choose it before turning the PowerFlow on.");
+                    Incomplete("PIPELINE_TABLE_MISSING", "The step's table is not in the file; choose it before turning the DynaFlow on.");
                 }
             }
 
@@ -1154,7 +1154,7 @@ public static class QblPipelineConverter
                 }
                 if (candidates.Count == 0 && RenamedListedField(fields, wanted, owner, preferSource, detail) is { } renamed)
                 {
-                    reader.Note(source, "PIPELINE_FIELD_MATCHED_BY_SELECTION", $"Key '{key}' names no field by label; it is the field '{renamed.Label}' the step selected in Quickbase (the label was renamed after the PowerFlow was built).", changesExecution: false);
+                    reader.Note(source, "PIPELINE_FIELD_MATCHED_BY_SELECTION", $"Key '{key}' names no field by label; it is the field '{renamed.Label}' the step selected in Quickbase (the label was renamed after the DynaFlow was built).", changesExecution: false);
                     return renamed;
                 }
                 return candidates.Count == 1 ? candidates[0] : null;
@@ -1267,7 +1267,7 @@ public static class QblPipelineConverter
                     foreach (var note in rewritten.Notes)
                         reader.Note(source, "PIPELINE_QUICKBASE_URL_REPLACED", $"{where}: {note}.", changesExecution: false);
                     foreach (var problem in rewritten.Problems)
-                        Incomplete("PIPELINE_QUICKBASE_URL_REVIEW", $"{where}: {problem}. Check it before turning the PowerFlow on.");
+                        Incomplete("PIPELINE_QUICKBASE_URL_REVIEW", $"{where}: {problem}. Check it before turning the DynaFlow on.");
                     text = rewritten.Text;
                 }
                 return Markers(TextCore(text, where));
@@ -1330,7 +1330,7 @@ public static class QblPipelineConverter
                     }) is { } jinja)
                 {
                     if (jinja.Problem is null) return jinja.Value!;
-                    Incomplete("PIPELINE_REFERENCE_CLEARED", $"{where} '{text}' was cleared: {jinja.Problem}. Set it again before turning the PowerFlow on.");
+                    Incomplete("PIPELINE_REFERENCE_CLEARED", $"{where} '{text}' was cleared: {jinja.Problem}. Set it again before turning the DynaFlow on.");
                     return string.Empty;
                 }
 
@@ -1345,7 +1345,7 @@ public static class QblPipelineConverter
                     var problem = TokenProblem(token, out var resolved);
                     if (problem is not null)
                     {
-                        Incomplete("PIPELINE_REFERENCE_CLEARED", $"{where} '{text}' was cleared: {problem}. Set it again before turning the PowerFlow on.");
+                        Incomplete("PIPELINE_REFERENCE_CLEARED", $"{where} '{text}' was cleared: {problem}. Set it again before turning the DynaFlow on.");
                         return string.Empty;
                     }
                     parts.AddRange(resolved!);
@@ -1387,10 +1387,10 @@ public static class QblPipelineConverter
                 parts = null;
                 _lastFieldType = null;
                 if (!token.Value.StartsWith("{{", StringComparison.Ordinal))
-                    return "Jinja statements are not supported in PowerFlows";
+                    return "Jinja statements are not supported in DynaFlows";
                 var path = PathToken.Match(token.Groups[1].Value);
                 if (!path.Success)
-                    return $"'{token.Value}' has no PowerFlows equivalent";
+                    return $"'{token.Value}' has no DynaFlows equivalent";
 
                 var stepId = path.Groups[1].Value;
                 var keys = path.Groups[2].Value.TrimStart('.').Split('.');
@@ -1402,7 +1402,7 @@ public static class QblPipelineConverter
                     if (!source.IsInErrorBranch())
                         return "the error details can only be read inside the On Error branch of Handle Errors";
                     if (keys.Length != 1 || !ErrorDetails.Contains(key))
-                        return $"error detail '{string.Join('.', keys)}' has no PowerFlows equivalent";
+                        return $"error detail '{string.Join('.', keys)}' has no DynaFlows equivalent";
                     parts = [$"{{{{steps.ERROR.{key}}}}}"];
                     return null;
                 }
@@ -1419,7 +1419,7 @@ public static class QblPipelineConverter
                 if (target.Removed)
                     return $"step '{target.Name}' ({target.Label}) was not imported";
                 if (!IsReachable(target, source))
-                    return $"step '{target.Name}' ({target.Label}) is not reachable from here in PowerFlows";
+                    return $"step '{target.Name}' ({target.Label}) is not reachable from here in DynaFlows";
 
                 // The URL rewriter's rid: the record's PowerBase id (a PowerBase page opens a record by it, not by its number).
                 if (key == QuickbaseUrlRewriter.RECORD_KEY && keys.Length == 1)
@@ -1451,7 +1451,7 @@ public static class QblPipelineConverter
                         _ => null,
                     };
                     if (mapped is null)
-                        return $"'{string.Join('.', keys)}' of Make Request '{target.Name}' ({target.Label}) has no PowerFlows equivalent";
+                        return $"'{string.Join('.', keys)}' of Make Request '{target.Name}' ({target.Label}) has no DynaFlows equivalent";
                     parts = [$"{{{{steps.{target.RefId}.{mapped}}}}}"];
                     return null;
                 }
@@ -1459,7 +1459,7 @@ public static class QblPipelineConverter
                 {
                     // Copy Records' outputs keep their Quickbase names ({{steps.x.records_processed}}).
                     if (keys.Length != 1 || !CopyRecordsOutputs.Contains(key))
-                        return $"'{string.Join('.', keys)}' of Copy Records '{target.Name}' ({target.Label}) has no PowerFlows equivalent";
+                        return $"'{string.Join('.', keys)}' of Copy Records '{target.Name}' ({target.Label}) has no DynaFlows equivalent";
                     parts = [$"{{{{steps.{target.RefId}.{key}}}}}"];
                     return null;
                 }
@@ -1468,7 +1468,7 @@ public static class QblPipelineConverter
                     // An Incoming Request's output: what the editor offers ({{steps.x.body}}, {{steps.x.body_params.name}}…).
                     var nested = key is "json" or "url_params" or "body_params" or "jwt_payload";
                     if (!WebhookOutputs.Contains(key) || (keys.Length > 1 && !nested))
-                        return $"'{string.Join('.', keys)}' of Incoming Request '{target.Name}' ({target.Label}) has no PowerFlows equivalent";
+                        return $"'{string.Join('.', keys)}' of Incoming Request '{target.Name}' ({target.Label}) has no DynaFlows equivalent";
                     parts = [$"{{{{steps.{target.RefId}.{string.Join('.', keys)}}}}}"];
                     return null;
                 }
@@ -1513,7 +1513,7 @@ public static class QblPipelineConverter
                 // reference itself is used.
                 if (keys.Length == 2 && keys[1] is "email" or "id" && field.ParentTable is { } parentTable && _sameParentReference == parentTable)
                 {
-                    reader.Note(source, "PIPELINE_REFERENCE_PERSON_AS_RECORD", $"'{string.Join('.', keys)}' of step '{target.Name}' ({target.Label}) is read as the reference '{field.Label}' itself: PowerBase keeps the related person as a reference to the same parent records.", changesExecution: false);
+                    reader.Note(source, "PIPELINE_REFERENCE_PERSON_AS_RECORD", $"'{string.Join('.', keys)}' of step '{target.Name}' ({target.Label}) is read as the reference '{field.Label}' itself: Dynaly keeps the related person as a reference to the same parent records.", changesExecution: false);
                     parts = [prefix, Value(field), "}}"];
                     return null;
                 }
@@ -1533,7 +1533,7 @@ public static class QblPipelineConverter
                     parts = [prefix, Value(field), $".{keys[1]}}}}}"];
                     return null;
                 }
-                return $"'{string.Join('.', keys)}' of step '{target.Name}' ({target.Label}) has no PowerFlows equivalent";
+                return $"'{string.Join('.', keys)}' of step '{target.Name}' ({target.Label}) has no DynaFlows equivalent";
             }
 
             private static readonly HashSet<string> TriggerContextKeys = new(StringComparer.Ordinal)
@@ -1549,13 +1549,13 @@ public static class QblPipelineConverter
             {
                 parts = null;
                 if (keys.Length < 2)
-                    return $"'metadata.{string.Join('.', keys)}' has no PowerFlows equivalent";
+                    return $"'metadata.{string.Join('.', keys)}' has no DynaFlows equivalent";
                 if (!reader._byId.TryGetValue(keys[0], out var target))
                     return $"step '{keys[0]}' is not in the pipeline";
                 if (target.Removed)
                     return $"step '{target.Name}' ({target.Label}) was not imported";
                 if (!IsReachable(target, source))
-                    return $"step '{target.Name}' ({target.Label}) is not reachable from here in PowerFlows";
+                    return $"step '{target.Name}' ({target.Label}) is not reachable from here in DynaFlows";
 
                 var prefix = $"{{{{steps.{target.RefId}._metadata.";
                 var rest = keys[1..];
@@ -1580,12 +1580,12 @@ public static class QblPipelineConverter
                         if (FieldByKey(target.Table.Value, fieldKey, target, "export_fields") is not { } prevField)
                             return $"field '{fieldKey}' of step '{target.Name}' ({target.Label}) was not found";
                         if (rest.Length == 4 && !(UserFieldTypes.Contains(prevField.Type) && UserDetails.Contains(rest[3])))
-                            return $"'metadata.{string.Join('.', keys)}' of step '{target.Name}' ({target.Label}) has no PowerFlows equivalent";
+                            return $"'metadata.{string.Join('.', keys)}' of step '{target.Name}' ({target.Label}) has no DynaFlows equivalent";
                         parts = [prefix + "record.previous.", Value(prevField), rest.Length == 4 ? $".{rest[3]}}}}}" : "}}"];
                         return null;
                     }
                 }
-                return $"'metadata.{string.Join('.', keys)}' of step '{target.Name}' ({target.Label}) has no PowerFlows equivalent";
+                return $"'metadata.{string.Join('.', keys)}' of step '{target.Name}' ({target.Label}) has no DynaFlows equivalent";
             }
 
             /// <summary>A PowerFlow Called trigger's output: its call arguments and <c>calling_pipeline</c>.</summary>
@@ -1624,7 +1624,7 @@ public static class QblPipelineConverter
                             continue;
                         }
                         if (table is not null && AddressPart(table.Value, key) is { } part)
-                            Incomplete("PIPELINE_ADDRESS_PART_INPUT", $"Input '{key}' sets one part ('{part.Label}') of the address field '{reader.Index.AddressOf(part)?.Label}'; PowerFlows sets an address as a whole, so it was left out. Set the address before turning the PowerFlow on.");
+                            Incomplete("PIPELINE_ADDRESS_PART_INPUT", $"Input '{key}' sets one part ('{part.Label}') of the address field '{reader.Index.AddressOf(part)?.Label}'; DynaFlows sets an address as a whole, so it was left out. Set the address before turning the DynaFlow on.");
                         else
                             Incomplete("PIPELINE_FIELD_NOT_FOUND", $"Input '{key}' does not match a field of the step's table and was left out.");
                         continue;
@@ -1633,7 +1633,7 @@ public static class QblPipelineConverter
                     // write is left out and reported. The field and its formula are not touched.
                     if (field.IsComputed)
                     {
-                        reader.Note(source, "PIPELINE_COMPUTED_FIELD_WRITE", $"Input '{key}' writes to '{field.Label}', a calculated field (formula, lookup or summary) that PowerFlows cannot set; the write was left out.", changesExecution: true);
+                        reader.Note(source, "PIPELINE_COMPUTED_FIELD_WRITE", $"Input '{key}' writes to '{field.Label}', a calculated field (formula, lookup or summary) that DynaFlows cannot set; the write was left out.", changesExecution: true);
                         continue;
                     }
                     result.Add((Value(field), TextForReference(raw, $"Value of '{key}'", field.ParentTable)));
@@ -1743,7 +1743,7 @@ public static class QblPipelineConverter
 
             private bool FilterNotVerified(string message)
             {
-                Incomplete("PIPELINE_FILTER_NOT_VERIFIED", message + " Set it again before turning the PowerFlow on.");
+                Incomplete("PIPELINE_FILTER_NOT_VERIFIED", message + " Set it again before turning the DynaFlow on.");
                 return false;
             }
 
@@ -1752,7 +1752,7 @@ public static class QblPipelineConverter
             {
                 if (Scalar(expression, "Type") == "custom-expression")
                 {
-                    FilterNotVerified("A Search/trigger filter with a custom expression has no PowerFlows equivalent; it was left empty.");
+                    FilterNotVerified("A Search/trigger filter with a custom expression has no DynaFlows equivalent; it was left empty.");
                     return null;
                 }
                 var key = Scalar(expression, "Field");
@@ -1809,7 +1809,7 @@ public static class QblPipelineConverter
                         key = "id";
                     else
                     {
-                        FilterNotVerified($"The condition tests whether step '{tested.Name}' ({tested.Label}) returned anything, which has no verified PowerFlows equivalent; it was left empty.");
+                        FilterNotVerified($"The condition tests whether step '{tested.Name}' ({tested.Label}) returned anything, which has no verified DynaFlows equivalent; it was left empty.");
                         return null;
                     }
                 }
@@ -1867,13 +1867,13 @@ public static class QblPipelineConverter
                 };
                 if (found is null)
                 {
-                    Incomplete("PIPELINE_FILTER_OPERATOR", $"Filter operator '{Scalar(expression, "Operator")}' on step '{search.Name}' ({search.Label}) has no confirmed PowerFlows equivalent; the filter was left empty.");
+                    Incomplete("PIPELINE_FILTER_OPERATOR", $"Filter operator '{Scalar(expression, "Operator")}' on step '{search.Name}' ({search.Label}) has no confirmed DynaFlows equivalent; the filter was left empty.");
                     return null;
                 }
                 // The Search was not imported: a rule on its count would point at a missing step (and stop every step from saving).
                 if (search.Removed)
                 {
-                    Incomplete("PIPELINE_REFERENCE_CLEARED", $"The rule on step '{search.Name}' ({search.Label}) was cleared: that step is not imported. Set it again before turning the PowerFlow on.");
+                    Incomplete("PIPELINE_REFERENCE_CLEARED", $"The rule on step '{search.Name}' ({search.Label}) was cleared: that step is not imported. Set it again before turning the DynaFlow on.");
                     return null;
                 }
                 return new Dictionary<string, object?>(StringComparer.Ordinal)
@@ -1961,7 +1961,7 @@ public static class QblPipelineConverter
                 };
                 if (mapped is null)
                 {
-                    Incomplete("PIPELINE_FILTER_OPERATOR", $"Filter operator '{op}' has no confirmed PowerFlows equivalent; the filter was left empty.");
+                    Incomplete("PIPELINE_FILTER_OPERATOR", $"Filter operator '{op}' has no confirmed DynaFlows equivalent; the filter was left empty.");
                     return null;
                 }
                 if (mapped.Value.Unary)
@@ -2163,7 +2163,7 @@ public static class QblPipelineConverter
                     Config["triggerOnDeleted"] = source.Selector == "on_delete";
                 }
                 if (Config["triggerOnAdded"] is false && Config["triggerOnModified"] is false && Config["triggerOnDeleted"] is false)
-                    Incomplete("PIPELINE_TRIGGER_NO_EVENT", "No event (added, modified or deleted) was imported for the trigger; choose one before turning the PowerFlow on.");
+                    Incomplete("PIPELINE_TRIGGER_NO_EVENT", "No event (added, modified or deleted) was imported for the trigger; choose one before turning the DynaFlow on.");
                 Config["subsequentFields"] = FieldList("export_fields", keepAddressParts: true);
 
                 // "Trigger on all fields" off: only changes to the fields in trigger_fields start the PowerFlow.
@@ -2175,7 +2175,7 @@ public static class QblPipelineConverter
                     Config["triggerFields"] = monitored;
                     Config["monitoredFields"] = new List<object?>(monitored);
                     if (monitored.Count == 0)
-                        Incomplete("PIPELINE_TRIGGER_FIELDS_MISSING", "The trigger watches specific fields, but none are in the file; choose them before turning the PowerFlow on.");
+                        Incomplete("PIPELINE_TRIGGER_FIELDS_MISSING", "The trigger watches specific fields, but none are in the file; choose them before turning the DynaFlow on.");
                 }
                 else
                 {
@@ -2202,7 +2202,7 @@ public static class QblPipelineConverter
                 if (string.IsNullOrWhiteSpace(mode) || !mode.Contains("maximum", StringComparison.OrdinalIgnoreCase))
                 {
                     if (!string.IsNullOrWhiteSpace(mode) && rawThreshold is not null)
-                        reader.Note(source, "PIPELINE_SETTING_NOT_IMPORTED", $"Trigger setting '{mode}' ({rawThreshold}) has no PowerFlows equivalent and is not imported.", changesExecution: true);
+                        reader.Note(source, "PIPELINE_SETTING_NOT_IMPORTED", $"Trigger setting '{mode}' ({rawThreshold}) has no DynaFlows equivalent and is not imported.", changesExecution: true);
                     return;
                 }
                 if (int.TryParse(rawThreshold?.ToString(), out var threshold) && threshold > 0)
@@ -2213,7 +2213,7 @@ public static class QblPipelineConverter
                 else
                 {
                     Config["limitRecords"] = true;
-                    Incomplete("PIPELINE_TRIGGER_LIMIT_INVALID", $"The maximum number of records '{rawThreshold}' cannot be used; set it before turning the PowerFlow on.");
+                    Incomplete("PIPELINE_TRIGGER_LIMIT_INVALID", $"The maximum number of records '{rawThreshold}' cannot be used; set it before turning the DynaFlow on.");
                 }
             }
 
@@ -2228,7 +2228,7 @@ public static class QblPipelineConverter
                     if (int.TryParse(limit?.ToString(), out var maxResults) && maxResults > 0)
                         Config["maxResults"] = maxResults;
                     else
-                        Incomplete("PIPELINE_INPUT_INVALID", $"The record limit '{limit}' cannot be used; set it before turning the PowerFlow on.");
+                        Incomplete("PIPELINE_INPUT_INVALID", $"The record limit '{limit}' cannot be used; set it before turning the DynaFlow on.");
                 }
                 Filters();
             }
@@ -2255,8 +2255,8 @@ public static class QblPipelineConverter
                 }
                 else
                     Incomplete("PIPELINE_INPUT_MISSING", key is null && source.Table is null
-                        ? "The table to look up in is not in the file, so its key field is unknown; set the look up field and value before turning the PowerFlow on."
-                        : "The record id or key field value to look up is not in the file; set it before turning the PowerFlow on.");
+                        ? "The table to look up in is not in the file, so its key field is unknown; set the look up field and value before turning the DynaFlow on."
+                        : "The record id or key field value to look up is not in the file; set it before turning the DynaFlow on.");
             }
 
             public void CreateRecord()
@@ -2314,7 +2314,7 @@ public static class QblPipelineConverter
                 _usedSources.Add("table");
                 _usedSources.Add("source_table");
                 if (destination is null || origin is null)
-                    Incomplete("PIPELINE_TABLE_MISSING", "The source or destination table is not in the file; choose it before turning the PowerFlow on.");
+                    Incomplete("PIPELINE_TABLE_MISSING", "The source or destination table is not in the file; choose it before turning the DynaFlow on.");
                 if (origin is { } from) Config["sourceTable"] = new PblPipelineTableValue(from.App, from.Table);
                 if (destination is { } to) Config["destinationTable"] = new PblPipelineTableValue(to.App, to.Table);
 
@@ -2333,7 +2333,7 @@ public static class QblPipelineConverter
                     if (destinationField is null)
                     {
                         destinationFields.Add(string.Empty);
-                        Incomplete("PIPELINE_FIELD_NOT_FOUND", $"Source field '{sourceField.Label}' has no destination field in the file; it is kept with no destination. Choose one before turning the PowerFlow on.");
+                        Incomplete("PIPELINE_FIELD_NOT_FOUND", $"Source field '{sourceField.Label}' has no destination field in the file; it is kept with no destination. Choose one before turning the DynaFlow on.");
                         continue;
                     }
                     // PowerFlows only copies into writable fields: not calculated fields or attachments. Built-in fields (Record ID#,
@@ -2343,14 +2343,14 @@ public static class QblPipelineConverter
                     if (destinationInfo is not null && (destinationInfo.IsComputed || destinationInfo.Type == "QB::Field::FileAttachment"))
                     {
                         destinationFields.Add(string.Empty);
-                        Incomplete("PIPELINE_COPY_DESTINATION_READ_ONLY", $"Source field '{sourceField.Label}' copies into '{destinationField.Label}', which PowerFlows cannot write (read-only, calculated or a file attachment). The source field is kept with no destination; choose a writable one or remove the column before turning the PowerFlow on.");
+                        Incomplete("PIPELINE_COPY_DESTINATION_READ_ONLY", $"Source field '{sourceField.Label}' copies into '{destinationField.Label}', which DynaFlows cannot write (read-only, calculated or a file attachment). The source field is kept with no destination; choose a writable one or remove the column before turning the DynaFlow on.");
                         continue;
                     }
                     // PowerFlows copies into each destination field once; the first source column keeps it.
                     if (!copiedFrom.TryAdd(destinationField.FieldRef, sourceField.Label))
                     {
                         destinationFields.Add(string.Empty);
-                        Incomplete("PIPELINE_COPY_DESTINATION_REPEATED", $"Source field '{sourceField.Label}' copies into '{destinationField.Label}', which '{copiedFrom[destinationField.FieldRef]}' already fills; PowerFlows allows each destination field once. The source field is kept with no destination; choose another or remove the column before turning the PowerFlow on.");
+                        Incomplete("PIPELINE_COPY_DESTINATION_REPEATED", $"Source field '{sourceField.Label}' copies into '{destinationField.Label}', which '{copiedFrom[destinationField.FieldRef]}' already fills; DynaFlows allows each destination field once. The source field is kept with no destination; choose another or remove the column before turning the DynaFlow on.");
                         continue;
                     }
                     destinationFields.Add(destinationField);
@@ -2362,7 +2362,7 @@ public static class QblPipelineConverter
                 if (unpaired.Count > 0)
                 {
                     foreach (var key in unpaired) _usedSources.Add(key);
-                    Incomplete("PIPELINE_COPY_PAIRS_UNREAD", $"The destination fields chosen for {string.Join(", ", unpaired.Select(k => $"'{k["qb_field_for_".Length..]}'"))} could not be paired: their source fields are not in the file. Choose the source fields and their destinations before turning the PowerFlow on.");
+                    Incomplete("PIPELINE_COPY_PAIRS_UNREAD", $"The destination fields chosen for {string.Join(", ", unpaired.Select(k => $"'{k["qb_field_for_".Length..]}'"))} could not be paired: their source fields are not in the file. Choose the source fields and their destinations before turning the DynaFlow on.");
                 }
                 Config["sourceFields"] = sourceFields;
                 Config["destinationFields"] = destinationFields;
@@ -2382,7 +2382,7 @@ public static class QblPipelineConverter
                 }
                 catch (ArgumentException ex)
                 {
-                    Incomplete("PIPELINE_PAUSE_INVALID", $"Pause duration '{text}' cannot be used in PowerFlows ({ex.Message}).");
+                    Incomplete("PIPELINE_PAUSE_INVALID", $"Pause duration '{text}' cannot be used in DynaFlows ({ex.Message}).");
                 }
             }
 
@@ -2393,7 +2393,7 @@ public static class QblPipelineConverter
                 if (TryFilter(forCondition: true, out var ruleGroups) && ruleGroups is not null)
                     groups.AddRange(ruleGroups.Select(g => (object?)new Dictionary<string, object?>(StringComparer.Ordinal) { ["logicalOp"] = "AND", ["rules"] = g.Cast<object?>().ToList() }));
                 else if (!source.Node.Properties.ContainsKey("Filters"))
-                    Incomplete("PIPELINE_FILTER_NOT_VERIFIED", "The condition has no filter in the file; set it before turning the PowerFlow on.");
+                    Incomplete("PIPELINE_FILTER_NOT_VERIFIED", "The condition has no filter in the file; set it before turning the DynaFlow on.");
                 Config["ruleGroups"] = groups;
             }
 
@@ -2417,7 +2417,7 @@ public static class QblPipelineConverter
                 var method = Setting("Method")?.ToString()?.Trim().ToUpperInvariant();
                 Config["method"] = method is not null && HttpMethods.Contains(method) ? method : "GET";
                 if (method is not null && !HttpMethods.Contains(method))
-                    Incomplete("PIPELINE_INPUT_INVALID", $"Request method '{method}' cannot be used; choose it before turning the PowerFlow on.");
+                    Incomplete("PIPELINE_INPUT_INVALID", $"Request method '{method}' cannot be used; choose it before turning the DynaFlow on.");
             }
 
             public void MakeRequest()
@@ -2448,9 +2448,9 @@ public static class QblPipelineConverter
                 var url = Setting("Url")?.ToString()?.Trim();
                 Config["url"] = url is null ? string.Empty : Text(url, "URL");
                 if (url is null)
-                    Incomplete("PIPELINE_INPUT_MISSING", "The request URL is not in the file; set it before turning the PowerFlow on.");
+                    Incomplete("PIPELINE_INPUT_MISSING", "The request URL is not in the file; set it before turning the DynaFlow on.");
                 else if (Uri.TryCreate(url, UriKind.Absolute, out var absolute) && absolute.Host.EndsWith("quickbase.com", StringComparison.OrdinalIgnoreCase))
-                    Incomplete("PIPELINE_REQUEST_URL_QUICKBASE", $"The request URL '{url}' calls the Quickbase API, which PowerBase's API does not mirror; it was kept as is. Change it before turning the PowerFlow on.");
+                    Incomplete("PIPELINE_REQUEST_URL_QUICKBASE", $"The request URL '{url}' calls the Quickbase API, which Dynaly's API does not mirror; it was kept as is. Change it before turning the DynaFlow on.");
                 var headers = RequestHeaders().Select(h => (object?)new Dictionary<string, object?>(StringComparer.Ordinal) { ["name"] = h.Name, ["value"] = h.Value }).ToList();
                 Config["headersList"] = headers.Count > 0 ? headers : new List<object?> { new Dictionary<string, object?>(StringComparer.Ordinal) { ["name"] = "", ["value"] = "" } };
                 var authentication = Setting("Authentication")?.ToString()?.Trim();
@@ -2459,7 +2459,7 @@ public static class QblPipelineConverter
                     // Quickbase keeps the label ("HTTP Basic", "HTTP Digest", "OAuth 2.0 Client Credentials"), as the editor does.
                     if (MakeRequestDefinition.NormalizeAuthentication(authentication) is { } code && MakeRequestDefinition.WebhookAuthentications.Contains(code))
                         Config["authentication"] = code switch { "http-basic" => "HTTP Basic", "http-digest" => "HTTP Digest", _ => "OAuth 2.0 Client Credentials" };
-                    else Incomplete("PIPELINE_INPUT_INVALID", $"Authentication '{authentication}' cannot be used; choose it before turning the PowerFlow on.");
+                    else Incomplete("PIPELINE_INPUT_INVALID", $"Authentication '{authentication}' cannot be used; choose it before turning the DynaFlow on.");
                 }
                 if (Setting("Username") is { } username) Config["username"] = Text(username, "Username");
                 if (Setting("Password") is { } password) Config["password"] = Text(password, "Password");
@@ -2469,7 +2469,7 @@ public static class QblPipelineConverter
                 Config["disableSsl"] = YesNo(Setting("Disable_Ssl_Verification"));
                 Config["proxyViaAgent"] = YesNo(Setting("Proxy_Via_Agent"));
                 if (Config["proxyViaAgent"] as string == "Yes")
-                    reader.Note(source, "PIPELINE_REQUEST_AGENT", "The request goes through Quickbase's On Premises Agent, which PowerFlows does not have: it is sent directly.", changesExecution: true);
+                    reader.Note(source, "PIPELINE_REQUEST_AGENT", "The request goes through Quickbase's On Premises Agent, which DynaFlows does not have: it is sent directly.", changesExecution: true);
             }
 
             private static string YesNo(object? value) =>
@@ -2525,16 +2525,16 @@ public static class QblPipelineConverter
                     && accountRef["PipelineChannelAccount"] is { } accountKey && reader._accountAliases.TryGetValue(accountKey, out var found) ? found : null;
                 if (alias is null)
                 {
-                    Incomplete("PIPELINE_HTTP_ACCOUNT_MISSING", "The step's HTTP account is not in the file; connect an HTTP account (name, base URL and authentication) in the step before turning the PowerFlow on.");
+                    Incomplete("PIPELINE_HTTP_ACCOUNT_MISSING", "The step's HTTP account is not in the file; connect an HTTP account (name, base URL and authentication) in the step before turning the DynaFlow on.");
                     return;
                 }
                 Config["accountName"] = alias;
-                Incomplete("PIPELINE_HTTP_CONNECTION_MISSING", $"HTTP account '{alias}' is imported by name only: its base URL and authentication are not in the file. Connect it in the step before turning the PowerFlow on.");
+                Incomplete("PIPELINE_HTTP_CONNECTION_MISSING", $"HTTP account '{alias}' is imported by name only: its base URL and authentication are not in the file. Connect it in the step before turning the DynaFlow on.");
             }
 
             private string Unknown(string setting, string value, string fallback)
             {
-                Incomplete("PIPELINE_INPUT_INVALID", $"{setting} '{value}' has no PowerFlows equivalent; '{fallback}' was used. Check it before turning the PowerFlow on.");
+                Incomplete("PIPELINE_INPUT_INVALID", $"{setting} '{value}' has no DynaFlows equivalent; '{fallback}' was used. Check it before turning the DynaFlow on.");
                 return fallback;
             }
 
@@ -2551,7 +2551,7 @@ public static class QblPipelineConverter
                 var dropped = all.Where(h => h.Name.Equals("Authorization", StringComparison.OrdinalIgnoreCase) || h.Name.Equals("QB-Realm-Hostname", StringComparison.OrdinalIgnoreCase)
                     || h.Name.Equals("QB-App-Token", StringComparison.OrdinalIgnoreCase)).Select(h => h.Name).ToList();
                 if (dropped.Count > 0)
-                    reader.Note(source, "PIPELINE_REQUEST_HEADER_DROPPED", $"Quickbase header(s) {string.Join(", ", dropped)} were left out: the PowerBase account authenticates the request.", changesExecution: false);
+                    reader.Note(source, "PIPELINE_REQUEST_HEADER_DROPPED", $"Quickbase header(s) {string.Join(", ", dropped)} were left out: the Dynaly account authenticates the request.", changesExecution: false);
                 var headers = all.Where(h => !dropped.Contains(h.Name)).Select(h => (object?)new Dictionary<string, object?>(StringComparer.Ordinal) { ["name"] = h.Name, ["value"] = h.Value }).ToList();
                 Config["headersList"] = headers.Count > 0 ? headers : new List<object?> { new Dictionary<string, object?>(StringComparer.Ordinal) { ["name"] = "", ["value"] = "" } };
                 RequestMethod();
@@ -2575,11 +2575,11 @@ public static class QblPipelineConverter
                         if (hs.Count == 0) hs.Add(new Dictionary<string, object?>(StringComparer.Ordinal) { ["name"] = "", ["value"] = "" });
                     }
                     if (Config["url"] is string { Length: 0 })
-                        Incomplete("PIPELINE_INPUT_MISSING", "The request URL called Quickbase and has no PowerBase equivalent; set the PowerBase endpoint before turning the PowerFlow on.");
+                        Incomplete("PIPELINE_INPUT_MISSING", "The request URL called Quickbase and has no Dynaly equivalent; set the Dynaly endpoint before turning the DynaFlow on.");
                     var bodyIds = QuickbaseApiUrlMap.BodyTableIds(Setting("Body")?.ToString());
                     var unknown = bodyIds.Where(t => reader.Index.TableByQbId(t) is null).ToList();
                     if (unknown.Count > 0)
-                        Incomplete("PIPELINE_REQUEST_NEEDS_REVIEW", $"The request body names Quickbase table '{string.Join("', '", unknown)}', which is not one of the imported tables; put the PowerBase table id there before turning the PowerFlow on.");
+                        Incomplete("PIPELINE_REQUEST_NEEDS_REVIEW", $"The request body names Quickbase table '{string.Join("', '", unknown)}', which is not one of the imported tables; put the Dynaly table id there before turning the DynaFlow on.");
                     else if (bodyIds.Count > 0)
                         Config["body"] = BodyWithTables(Config["body"], bodyIds);
                 }
@@ -2588,7 +2588,7 @@ public static class QblPipelineConverter
                 else
                 {
                     Config["url"] = string.Empty;
-                    Incomplete("PIPELINE_INPUT_MISSING", "The request URL is not in the file; set it before turning the PowerFlow on.");
+                    Incomplete("PIPELINE_INPUT_MISSING", "The request URL is not in the file; set it before turning the DynaFlow on.");
                 }
             }
 
@@ -2664,11 +2664,11 @@ public static class QblPipelineConverter
                 }
                 var methodNote = string.Equals(originalMethod, mapped.Method, StringComparison.OrdinalIgnoreCase) ? "" : $" (method {originalMethod} → {mapped.Method}, the only one Quickbase accepts there)";
                 reader.Note(source, "PIPELINE_REQUEST_URL_MAPPED",
-                    $"The Quickbase API call '{originalMethod} {absolute}' was changed to the PowerBase endpoint '{mapped.Endpoint}'{methodNote}.", changesExecution: false);
+                    $"The Quickbase API call '{originalMethod} {absolute}' was changed to the Dynaly endpoint '{mapped.Endpoint}'{methodNote}.", changesExecution: false);
                 if (mapped.ResponseDiffers)
-                    Incomplete("PIPELINE_REQUEST_BODY_FORMAT", $"The request now calls PowerBase '{mapped.Endpoint}', whose request and response format differ from Quickbase's; check the body and the steps that read the response before turning the PowerFlow on.");
+                    Incomplete("PIPELINE_REQUEST_BODY_FORMAT", $"The request now calls Dynaly '{mapped.Endpoint}', whose request and response format differ from Quickbase's; check the body and the steps that read the response before turning the DynaFlow on.");
                 if (mapped.Review is { } review)
-                    Incomplete("PIPELINE_REQUEST_NEEDS_REVIEW", $"The request now calls PowerBase '{mapped.Endpoint}', but {review}. Fix it before turning the PowerFlow on.");
+                    Incomplete("PIPELINE_REQUEST_NEEDS_REVIEW", $"The request now calls Dynaly '{mapped.Endpoint}', but {review}. Fix it before turning the DynaFlow on.");
                 return true;
             }
 
@@ -2690,10 +2690,10 @@ public static class QblPipelineConverter
                     // Inside an expression the Quickbase id stays: PowerBase's Quickbase-compatible API finds a table by the Quickbase
                     // id stored when it was imported (meta.AppTable.QBTableID), so a call to an imported table works unchanged.
                     case var _ when qbTableIds.All(id => reader.Index.TableByQbId(id) is not null):
-                        reader.Note(source, "PIPELINE_REQUEST_QB_TABLE_ID_KEPT", $"The request body names Quickbase table '{string.Join("', '", qbTableIds)}' inside an expression; the id is kept and PowerBase's Quickbase-compatible API finds the imported table by it.", changesExecution: false);
+                        reader.Note(source, "PIPELINE_REQUEST_QB_TABLE_ID_KEPT", $"The request body names Quickbase table '{string.Join("', '", qbTableIds)}' inside an expression; the id is kept and Dynaly's Quickbase-compatible API finds the imported table by it.", changesExecution: false);
                         return body;
                     default:
-                        Incomplete("PIPELINE_REQUEST_NEEDS_REVIEW", $"The request body names Quickbase table '{string.Join("', '", qbTableIds)}' inside an expression; put the imported table's id there before turning the PowerFlow on.");
+                        Incomplete("PIPELINE_REQUEST_NEEDS_REVIEW", $"The request body names Quickbase table '{string.Join("', '", qbTableIds)}' inside an expression; put the imported table's id there before turning the DynaFlow on.");
                         return body;
                 }
             }
@@ -2709,10 +2709,10 @@ public static class QblPipelineConverter
                         Config["authType"] = "jwt";
                         if (Setting("Jwt_Algorithm") is { } algorithm) Config["jwtAlgorithm"] = algorithm.ToString();
                         if (Setting("Public_Key") is { } key) Config["publicKey"] = key.ToString();
-                        else Incomplete("PIPELINE_INPUT_MISSING", "The JWT public key is not in the file; enter it before turning the PowerFlow on.");
+                        else Incomplete("PIPELINE_INPUT_MISSING", "The JWT public key is not in the file; enter it before turning the DynaFlow on.");
                         break;
                     default:
-                        Incomplete("PIPELINE_INPUT_INVALID", $"Authentication '{auth}' has no PowerFlows equivalent; choose it before turning the PowerFlow on.");
+                        Incomplete("PIPELINE_INPUT_INVALID", $"Authentication '{auth}' has no DynaFlows equivalent; choose it before turning the DynaFlow on.");
                         break;
                 }
                 var method = Setting("Method_Type")?.ToString()?.Trim().ToUpperInvariant();
@@ -2721,9 +2721,9 @@ public static class QblPipelineConverter
                 else if (IncomingWebhookConfig.Methods.Contains(method))
                     Config["methodType"] = method;
                 else
-                    Incomplete("PIPELINE_INPUT_INVALID", $"Request method '{method}' cannot be used; choose it before turning the PowerFlow on.");
+                    Incomplete("PIPELINE_INPUT_INVALID", $"Request method '{method}' cannot be used; choose it before turning the DynaFlow on.");
                 if (Setting("Proxy_Via_Agent") is { } proxy) Config["proxyViaOnPremisesAgent"] = IsTrue(proxy);
-                reader.Note(source, "PIPELINE_WEBHOOK_NEW_URL", "PowerFlows gives this Incoming Request its own URL; point the sender at it after import.", changesExecution: true);
+                reader.Note(source, "PIPELINE_WEBHOOK_NEW_URL", "DynaFlows gives this Incoming Request its own URL; point the sender at it after import.", changesExecution: true);
             }
 
             public void HandleErrors()
@@ -2734,7 +2734,7 @@ public static class QblPipelineConverter
                 else if (string.Equals(mode, "Ignore", StringComparison.OrdinalIgnoreCase))
                     Config["fallbackAction"] = "ignore";
                 else
-                    Incomplete("PIPELINE_SETTING_NOT_IMPORTED", $"Handle Errors mode '{mode}' has no PowerFlows equivalent; choose it before turning the PowerFlow on.");
+                    Incomplete("PIPELINE_SETTING_NOT_IMPORTED", $"Handle Errors mode '{mode}' has no DynaFlows equivalent; choose it before turning the DynaFlow on.");
             }
 
             public void UploadFile()
@@ -2747,7 +2747,7 @@ public static class QblPipelineConverter
                 if (Inputs.TryGetValue("Url", out var url))
                     Config["fileUrl"] = Text(url, "File URL");
                 else
-                    Incomplete("PIPELINE_INPUT_MISSING", "The file URL is not in the file; set it before turning the PowerFlow on.");
+                    Incomplete("PIPELINE_INPUT_MISSING", "The file URL is not in the file; set it before turning the DynaFlow on.");
                 // Quickbase names the file attachment field by its id ("Field: 9") on the record of the target step.
                 _usedInputs.Add("Field");
                 var fileField = Inputs.TryGetValue("Field", out var rawField) && int.TryParse(rawField?.ToString(), out var fileFid) && Target.Table is { } targetTable
@@ -2764,7 +2764,7 @@ public static class QblPipelineConverter
                     };
                 }
                 else
-                    Incomplete("PIPELINE_INPUT_MISSING", "The file attachment field to upload into is not in the file; choose it before turning the PowerFlow on.");
+                    Incomplete("PIPELINE_INPUT_MISSING", "The file attachment field to upload into is not in the file; choose it before turning the DynaFlow on.");
             }
 
             /// <summary>Quickbase "Import with CSV" (bulk_record_set/csv_import) → the PowerFlows step of the same name (csv-import),
@@ -2789,12 +2789,12 @@ public static class QblPipelineConverter
                     if (SingleField("merge_field") is { } merge) Config["mergeField"] = merge;
                 }
                 else
-                    Incomplete("PIPELINE_INPUT_MISSING", "The Merge field is not in the file; choose it before turning the PowerFlow on.");
+                    Incomplete("PIPELINE_INPUT_MISSING", "The Merge field is not in the file; choose it before turning the DynaFlow on.");
 
                 if (Setting("Csv_Url") is { } url && (url.ToString() ?? "").Trim().Length > 0)
                     Config["csvUrl"] = Text(url, "CSV URL");
                 else
-                    Incomplete("PIPELINE_INPUT_MISSING", "The CSV URL is not in the file; set it before turning the PowerFlow on.");
+                    Incomplete("PIPELINE_INPUT_MISSING", "The CSV URL is not in the file; set it before turning the DynaFlow on.");
 
                 var separatorText = Setting("Row_Separator")?.ToString();
                 var separator = separatorText switch { ";" => ';', "\t" or "\\t" => '\t', _ => ',' };
@@ -2814,7 +2814,7 @@ public static class QblPipelineConverter
                 if (headerText.Trim().Length > 0)
                     Config["headerRow"] = Text(headerRaw, "Header row");
                 else
-                    Incomplete("PIPELINE_INPUT_MISSING", "The Header row is not in the file; set it before turning the PowerFlow on.");
+                    Incomplete("PIPELINE_INPUT_MISSING", "The Header row is not in the file; set it before turning the DynaFlow on.");
 
                 var mappings = new Dictionary<string, object?>(StringComparer.Ordinal);
                 var pending = source.DataSources.Keys.Where(k => k.StartsWith("qb_field_for_", StringComparison.Ordinal)).ToHashSet(StringComparer.Ordinal);
@@ -2853,7 +2853,7 @@ public static class QblPipelineConverter
                         Config[key] = Text(value, input.Replace('_', ' '));
                 }
                 if (!Inputs.ContainsKey("To_Addresses"))
-                    Incomplete("PIPELINE_INPUT_MISSING", "The recipient (To) is not in the file; set it before turning the PowerFlow on.");
+                    Incomplete("PIPELINE_INPUT_MISSING", "The recipient (To) is not in the file; set it before turning the DynaFlow on.");
 
                 _usedInputs.Add("Content_Type");
                 _usedInputs.Add("Importance");
@@ -2890,9 +2890,9 @@ public static class QblPipelineConverter
                 var text = Scalar(source.Meta, "Call_Definition");
                 Config["callDefinition"] = definition?.Definition ?? text ?? string.Empty;
                 if (definition is null)
-                    Incomplete("PIPELINE_CALL_DEFINITION_INVALID", $"Call definition '{text}' cannot be used in PowerFlows; set it before turning the PowerFlow on.");
+                    Incomplete("PIPELINE_CALL_DEFINITION_INVALID", $"Call definition '{text}' cannot be used in DynaFlows; set it before turning the DynaFlow on.");
                 else if (definition.Arguments.Contains("calling_pipeline", StringComparer.Ordinal))
-                    Incomplete("PIPELINE_CALL_DEFINITION_INVALID", "The call argument 'calling_pipeline' is reserved in PowerFlows; rename it before turning the PowerFlow on.");
+                    Incomplete("PIPELINE_CALL_DEFINITION_INVALID", "The call argument 'calling_pipeline' is reserved in DynaFlows; rename it before turning the DynaFlow on.");
                 return definition;
             }
 
@@ -2907,7 +2907,7 @@ public static class QblPipelineConverter
                     var input = Inputs.Keys.FirstOrDefault(k => SameArgument(argument, k));
                     if (input is null)
                     {
-                        Incomplete("PIPELINE_INPUT_MISSING", $"No value for call argument '{argument}' is in the file; set it before turning the PowerFlow on.");
+                        Incomplete("PIPELINE_INPUT_MISSING", $"No value for call argument '{argument}' is in the file; set it before turning the DynaFlow on.");
                         continue;
                     }
                     _usedInputs.Add(input);
