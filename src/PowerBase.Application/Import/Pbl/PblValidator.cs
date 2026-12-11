@@ -244,7 +244,8 @@ public class PblValidator
             var validFieldNames = tableOk ? fieldNamesByTableRef.GetValueOrDefault(perm.TableRef, []) : [];
             foreach (var fieldPerm in perm.FieldPermissions ?? [])
             {
-                if (tableOk && !validFieldNames.Contains(fieldPerm.FieldName))
+                // A report link is created by the relationship / link itself, not listed among the table's fields; it is found by its id.
+                if (tableOk && fieldPerm.ReportLinkSourceId is null && !validFieldNames.Contains(fieldPerm.FieldName))
                     issues.Add(Error("UNKNOWN_FIELD_PERMISSION_FIELD", $"Role '{role.Name}' references unknown field '{fieldPerm.FieldName}' on table '{perm.TableRef}'.", role.LogicalRef));
 
                 if (!ValidFieldAccesses.Contains(fieldPerm.Access))

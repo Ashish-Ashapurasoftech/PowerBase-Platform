@@ -110,6 +110,48 @@ public class ReferenceWriteValidatorTests
     }
 
     [Fact]
+    public async Task Untouched_key_text_keeps_the_stored_parent_even_when_a_row_with_that_id_exists()
+    {
+        // Clients keyed on Client ID: the session points at row 7501 (Client ID 7762) and the edit form resends "7762".
+        // Row 7762 is another client — it must not take over.
+        _tableRepo.GetByIdAsync(ParentTableId, Arg.Any<CancellationToken>())
+            .Returns(new AppTable { Id = ParentTableId, Name = "Clients", KeyFieldId = 5 });
+        _fieldRepo.ListByTableAsync(ParentTableId, Arg.Any<CancellationToken>())
+            .Returns(new List<AppField> { ScalarField(5, "Client ID") });
+        _recordRepo.ExistsAsync(Arg.Any<AppTable>(), 7762L, Arg.Any<CancellationToken>()).Returns(true);
+        _recordRepo.GetColumnValuesByIdsAsync(Arg.Any<AppTable>(), PowerBase.Domain.Constants.PhysicalNaming.ColumnName(5),
+                Arg.Any<IReadOnlyCollection<long>>(), Arg.Any<CancellationToken>())
+            .Returns(new Dictionary<long, object?> { [7501L] = 7762m });
+
+        var overrides = await ReferenceWriteValidator.ValidateAsync(
+            [RefField()], new Dictionary<long, object?> { [RefFid] = "7762" },
+            _tableRepo, _fieldRepo, _recordRepo, _relRepo, CancellationToken.None,
+            existingValues: new Dictionary<long, object?> { [RefFid] = 7501L });
+
+        overrides[RefFid].Should().Be(7501L);
+    }
+
+    [Fact]
+    public async Task A_new_row_id_on_an_update_is_still_taken_as_the_picked_parent()
+    {
+        _tableRepo.GetByIdAsync(ParentTableId, Arg.Any<CancellationToken>())
+            .Returns(new AppTable { Id = ParentTableId, Name = "Clients", KeyFieldId = 5 });
+        _fieldRepo.ListByTableAsync(ParentTableId, Arg.Any<CancellationToken>())
+            .Returns(new List<AppField> { ScalarField(5, "Client ID") });
+        _recordRepo.ExistsAsync(Arg.Any<AppTable>(), 8000L, Arg.Any<CancellationToken>()).Returns(true);
+        _recordRepo.GetColumnValuesByIdsAsync(Arg.Any<AppTable>(), Arg.Any<string>(),
+                Arg.Any<IReadOnlyCollection<long>>(), Arg.Any<CancellationToken>())
+            .Returns(new Dictionary<long, object?> { [7501L] = 7762m });
+
+        var overrides = await ReferenceWriteValidator.ValidateAsync(
+            [RefField()], new Dictionary<long, object?> { [RefFid] = "8000" },
+            _tableRepo, _fieldRepo, _recordRepo, _relRepo, CancellationToken.None,
+            existingValues: new Dictionary<long, object?> { [RefFid] = 7501L });
+
+        overrides.Should().BeEmpty();
+    }
+
+    [Fact]
     public async Task Blank_value_is_skipped()
     {
         var overrides = await Run(new Dictionary<long, object?> { [RefFid] = "" });

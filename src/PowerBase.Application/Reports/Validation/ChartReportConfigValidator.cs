@@ -32,7 +32,8 @@ public sealed class ChartReportConfigValidator : IReportConfigValidator
         { "Value", "PercentOfSeries" };
     private static readonly HashSet<string> AllowedGaugeGoalType = new(StringComparer.OrdinalIgnoreCase) { "Fixed", "DataValue" };
     private static readonly HashSet<string> AllowedGaugeGoalFunction = new(StringComparer.OrdinalIgnoreCase) { "Sum", "Avg" };
-    private static readonly HashSet<string> AllowedGaugeFunction = new(StringComparer.OrdinalIgnoreCase) { "Sum", "Avg", "Max", "Min" };
+    private static readonly HashSet<string> AllowedGaugeFunction = new(StringComparer.OrdinalIgnoreCase) { "Sum", "Avg", "Max", "Min", "Count" };
+    private static readonly System.Text.RegularExpressions.Regex HexColor = new("^#[0-9a-fA-F]{6}$", System.Text.RegularExpressions.RegexOptions.CultureInvariant);
 
     public string ReportType => "Chart";
 
@@ -46,7 +47,9 @@ public sealed class ChartReportConfigValidator : IReportConfigValidator
         CommonReportValidationHelpers.ValidateDynamicFilterFields(input, validFieldIds, errors);
         CommonReportValidationHelpers.ValidateAggregations(input.Aggregations, validFieldIds, errors);
 
-        CommonReportValidationHelpers.RequirePopulated(input.GroupByFieldId.HasValue, "groupByFieldId", "Chart", errors);
+        // A "Count of records" gauge measures no field and has no category: it is the only chart that runs without a group-by field.
+        if (!IsCountGauge(input.Chart))
+            CommonReportValidationHelpers.RequirePopulated(input.GroupByFieldId.HasValue, "groupByFieldId", "Chart", errors);
         if (input.GroupByFieldId.HasValue && !validFieldIds.Contains(input.GroupByFieldId.Value))
             CommonReportValidationHelpers.AddError(errors, "groupByFieldId", $"Unknown field ID: {input.GroupByFieldId.Value}");
         if (!string.IsNullOrWhiteSpace(input.GroupByMode) && input.GroupByFieldId.HasValue
@@ -82,6 +85,11 @@ public sealed class ChartReportConfigValidator : IReportConfigValidator
 
         return errors;
     }
+
+    /// <summary>A gauge on "Count" counts the records the report's filter matches; it needs no measured field.</summary>
+    internal static bool IsCountGauge(ChartConfigCommand? chart) =>
+        chart is not null && string.Equals(chart.ChartType, "Gauge", StringComparison.OrdinalIgnoreCase)
+        && string.Equals(chart.GaugeFunction, "Count", StringComparison.OrdinalIgnoreCase);
 
     private static void ValidateChart(
         ChartConfigCommand chart, HashSet<long> validFieldIds, Dictionary<long, AppField> fieldMap, IDictionary<string, string[]> errors)
@@ -127,13 +135,18 @@ public sealed class ChartReportConfigValidator : IReportConfigValidator
         var isGauge = string.Equals(chart.ChartType, "Gauge", StringComparison.OrdinalIgnoreCase);
         if (isGauge)
         {
-            CommonReportValidationHelpers.RequirePopulated(chart.GaugeFieldId.HasValue, "chart.gaugeFieldId", "Gauge", errors);
+            if (!IsCountGauge(chart))
+                CommonReportValidationHelpers.RequirePopulated(chart.GaugeFieldId.HasValue, "chart.gaugeFieldId", "Gauge", errors);
             if (chart.GaugeFieldId.HasValue && !validFieldIds.Contains(chart.GaugeFieldId.Value))
                 CommonReportValidationHelpers.AddError(errors, "chart.gaugeFieldId", $"Unknown field ID: {chart.GaugeFieldId.Value}");
 
             if (!string.IsNullOrWhiteSpace(chart.GaugeFunction) && !AllowedGaugeFunction.Contains(chart.GaugeFunction))
                 CommonReportValidationHelpers.AddError(errors, "chart.gaugeFunction",
                     $"gaugeFunction must be one of: {string.Join(", ", AllowedGaugeFunction)}");
+
+            foreach (var (key, color) in new[] { ("chart.gaugeLowColor", chart.GaugeLowColor), ("chart.gaugeMediumColor", chart.GaugeMediumColor), ("chart.gaugeHighColor", chart.GaugeHighColor) })
+                if (!string.IsNullOrWhiteSpace(color) && !HexColor.IsMatch(color))
+                    CommonReportValidationHelpers.AddError(errors, key, "A gauge band colour must be a #rrggbb colour.");
 
             var goalType = string.IsNullOrWhiteSpace(chart.GaugeGoalType) ? "Fixed" : chart.GaugeGoalType;
             if (!AllowedGaugeGoalType.Contains(goalType))

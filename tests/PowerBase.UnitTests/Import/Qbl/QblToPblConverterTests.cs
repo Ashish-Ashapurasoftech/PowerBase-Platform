@@ -515,6 +515,63 @@ public class QblToPblConverterTests
     }
 
     [Fact]
+    public void Convert_SameNamedReportsListedOutOfIdOrder_NumbersThemByQuickbaseId()
+    {
+        // Real CFTSS file: "Activity Mismatch" id 150 is listed before id 149. The lowest id keeps the plain name, whatever the file order.
+        const string yaml = """
+        Version: '0.12'
+        Resources:
+          $App_Test:
+            Type: QB::Application
+            Properties:
+              Name: Test App
+            Tables:
+              $Table_Sessions:
+                Type: QB::Table
+                Properties:
+                  Name: Sessions
+                Fields: {}
+                Reports:
+                  $Report_Activity_Mismatch_1:
+                    Type: QB::Report::Table
+                    Id: 150
+                    Properties:
+                      Name: Activity Mismatch
+                  $Report_Embedded_4:
+                    Type: QB::Report::Table
+                    Id: 44
+                    Properties:
+                      Name: Embedded for User Settings
+                  $Report_Activity_Mismatch:
+                    Type: QB::Report::Table
+                    Id: 149
+                    Properties:
+                      Name: Activity Mismatch
+                  $Report_Embedded:
+                    Type: QB::Report::Table
+                    Id: 13
+                    Properties:
+                      Name: Embedded for User Settings
+                  $Report_Embedded_2:
+                    Type: QB::Report::Table
+                    Id: 21
+                    Properties:
+                      Name: Embedded for User Settings
+        """;
+
+        var reports = Convert(yaml).Document.Tables[0].Reports;
+
+        reports.Single(r => r.LogicalRef.EndsWith("$Report_Activity_Mismatch")).Name.Should().Be("Activity Mismatch");
+        reports.Single(r => r.LogicalRef.EndsWith("$Report_Activity_Mismatch_1")).Name.Should().Be("Activity Mismatch (2)");
+        reports.Single(r => r.LogicalRef.EndsWith("$Report_Embedded")).Name.Should().Be("Embedded for User Settings");
+        reports.Single(r => r.LogicalRef.EndsWith("$Report_Embedded_2")).Name.Should().Be("Embedded for User Settings (2)");
+        reports.Single(r => r.LogicalRef.EndsWith("$Report_Embedded_4")).Name.Should().Be("Embedded for User Settings (3)");
+        // The reports themselves keep the file's order.
+        reports.Select(r => r.LogicalRef.Split("::")[^1]).Should().Equal(
+            "$Report_Activity_Mismatch_1", "$Report_Embedded_4", "$Report_Activity_Mismatch", "$Report_Embedded", "$Report_Embedded_2");
+    }
+
+    [Fact]
     public void Convert_TwoReportsShareSameNameOnSameTable_KeepsBothNumberedWithWarningNotError()
     {
         // Confirmed real bug from an actual production QBL export: Quickbase can carry multiple
@@ -1112,6 +1169,47 @@ public class QblToPblConverterTests
         // Groups are kept (children carry a GroupRef) instead of being flattened with a warning.
         block.Elements.Should().ContainSingle(e => e.FieldName == "Company Name");
         result.Issues.Should().NotContain(i => i.Code == "QBL_FORM_ELEMENT_GROUP_FLATTENED");
+    }
+
+    [Theory]
+    // 8 Dec feedback: Quickbase's add button sits in the embedded report's toolbar, so a hidden toolbar shows no
+    // "New record" button even though the export says AllowCreateRecords: true.
+    [InlineData("true", "true", false, false)]
+    [InlineData("false", "true", true, true)]
+    [InlineData("false", "false", true, false)]
+    public void Convert_FormElementReport_CreateButtonFollowsTheToolbar(string hideToolbar, string allowCreate, bool showToolbar, bool showCreate)
+    {
+        var result = Convert(TableWithForm($"""
+              $FormV2_Main_Form:
+                Type: QB::FormV2
+                Properties:
+                  Name: Main Form
+                Pages:
+                  $FormV2Page_1:
+                    Type: QB::FormV2::Page
+                    Sections:
+                      $FormV2Section_1:
+                        Type: QB::FormV2::Section
+                        Properties:
+                          Title: Section 1
+                        Columns:
+                          $FormV2Column_1:
+                            Type: QB::FormV2::Column
+                            Elements:
+                              $FormV2Element_1:
+                                Type: QB::FormV2::Element::Report
+                                Properties:
+                                  ShouldOpenInEmbedded: true
+                                  HideToolbar: {hideToolbar}
+                                  AllowCreateRecords: {allowCreate}
+                                  Report: !Ref
+                                    Table: $Table_Clients
+                                    Report: $Report_List_All
+            """));
+
+        var element = result.Document.Forms[0].Sections[0].Blocks[0].Elements.Should().ContainSingle(e => e.ElementType == "Report").Which;
+        element.ShowToolbar.Should().Be(showToolbar);
+        element.AllowCreateRecords.Should().Be(showCreate);
     }
 
     [Fact]

@@ -130,7 +130,7 @@ public class ImportCompletionFormulaAndCriteriaTests
         var result = QblCriteriaTranslator.Translate("{'11'.IR.'this wk'}", Resolve, allowRelativeDates: false);
 
         result.Succeeded.Should().BeFalse();
-        result.Problem.Should().Contain("no PowerBase equivalent");
+        result.Problem.Should().Contain("no Dynaly equivalent");
     }
 
     [Fact]
@@ -176,7 +176,7 @@ public class ImportCompletionFormulaAndCriteriaTests
         var result = QblCriteriaTranslator.Translate("{'11'.OAF.'9 days ago'}", Resolve, allowRelativeDates: false);
 
         result.Succeeded.Should().BeFalse();
-        result.Problem.Should().Contain("no PowerBase equivalent");
+        result.Problem.Should().Contain("no Dynaly equivalent");
     }
 
     [Fact]

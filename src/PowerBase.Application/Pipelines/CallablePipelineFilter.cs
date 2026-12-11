@@ -25,12 +25,12 @@ public static class CallablePipelineFilter
             {
                 var expression = rule.Value?.Contains("{{") == true ? rule.Value : "{{ " + rule.Value + " }}";
                 if (string.IsNullOrWhiteSpace(rule.Value) || Template.Parse(expression).HasErrors)
-                    throw new PipelineNonRetryableException("Enter a valid PowerFlow trigger expression.");
+                    throw new PipelineNonRetryableException("Enter a valid DynaFlow trigger expression.");
             }
             else if (!fields.Contains(rule.Field) || !PipelineFilterEvaluator.AllowedOperatorsByTypeCategory[Category(rule.Field)].Contains(rule.Operator))
-                throw new PipelineNonRetryableException("Select a valid PowerFlow trigger field and operator.");
+                throw new PipelineNonRetryableException("Select a valid DynaFlow trigger field and operator.");
             else if (rule.Operator is not ("is-empty" or "is-not-empty") && string.IsNullOrWhiteSpace(rule.Value))
-                throw new PipelineNonRetryableException("Enter a PowerFlow trigger filter value.");
+                throw new PipelineNonRetryableException("Enter a DynaFlow trigger filter value.");
         }
         return config;
     }

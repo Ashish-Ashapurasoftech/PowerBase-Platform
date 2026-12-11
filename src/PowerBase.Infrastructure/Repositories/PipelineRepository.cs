@@ -320,7 +320,7 @@ public class PipelineRepository : TenantRepositoryBase, IPipelineRepository
         await using var connection = await ConnectionFactory.CreateAsync(ct);
         var pipeline = await connection.QuerySingleOrDefaultAsync<Pipeline>(
             new CommandDefinition(GetByPublicIdSql, new { publicId }, cancellationToken: ct));
-        return pipeline ?? throw new NotFoundException("PowerFlow", publicId);
+        return pipeline ?? throw new NotFoundException("PowerFlow", publicId, "DynaFlow");
     }
 
     public async Task<Pipeline?> GetByIdAsync(long id, CancellationToken ct = default)
@@ -336,7 +336,7 @@ public class PipelineRepository : TenantRepositoryBase, IPipelineRepository
         await using var connection = await ConnectionFactory.CreateAsync(ct);
         var id = await connection.ExecuteScalarAsync<long?>(
             new CommandDefinition(GetIdByPublicIdSql, new { publicId }, cancellationToken: ct));
-        return id ?? throw new NotFoundException("PowerFlow", publicId);
+        return id ?? throw new NotFoundException("PowerFlow", publicId, "DynaFlow");
     }
 
     public async Task<IReadOnlyList<PipelineListItemDetail>> ListByUserPagedAsync(
@@ -582,7 +582,7 @@ public class PipelineRepository : TenantRepositoryBase, IPipelineRepository
         var affected = await connection.ExecuteAsync(
             new CommandDefinition(SoftDeletePipelineSql, new { publicId, modifiedBy = QueryContext.UserId }, cancellationToken: ct));
         if (affected == 0)
-            throw new NotFoundException("PowerFlow", publicId);
+            throw new NotFoundException("PowerFlow", publicId, "DynaFlow");
         await SyncTriggerSubscriptionsAsync(pipelineId, null, ct);
     }
 
@@ -613,7 +613,7 @@ public class PipelineRepository : TenantRepositoryBase, IPipelineRepository
 
         if (affected < publicIds.Count())
         {
-            throw new ConcurrencyException("One or more PowerFlows were modified or deleted by another process.");
+            throw new ConcurrencyException("One or more DynaFlows were modified or deleted by another process.");
         }
 
         foreach (var id in pipelineIds)
@@ -941,7 +941,7 @@ public class PipelineRepository : TenantRepositoryBase, IPipelineRepository
         var affected = await connection.ExecuteAsync(
             new CommandDefinition(SoftDeleteConnectionSql, new { publicId, modifiedBy = QueryContext.UserId }, cancellationToken: ct));
         if (affected == 0)
-            throw new NotFoundException("PowerFlowConnection", publicId);
+            throw new NotFoundException("PowerFlowConnection", publicId, "DynaFlow connection");
     }
 
     public async Task<(Guid PublicId, long Id)> CreateRunAsync(PipelineRun run, CancellationToken ct = default)
@@ -1778,7 +1778,7 @@ public class PipelineRepository : TenantRepositoryBase, IPipelineRepository
         var affected = await connection.ExecuteAsync(
             new CommandDefinition(sql, new { publicId, modifiedBy = QueryContext.UserId }, cancellationToken: ct));
         if (affected == 0)
-            throw new NotFoundException("PowerFlowSchedule", publicId);
+            throw new NotFoundException("PowerFlowSchedule", publicId, "DynaFlow schedule");
     }
 
     public async Task<IReadOnlyList<PipelineSchedule>> GetActivePipelineSchedulesAsync(CancellationToken ct = default)

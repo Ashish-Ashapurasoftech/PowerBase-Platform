@@ -176,9 +176,11 @@ public sealed class RecordCreatePreparer
     }
 
     /// <summary>Required / Unique / format, then the Custom Data Rule, then Form Rules — throws on the
-    /// first that fails. Used by single-record create.</summary>
+    /// first that fails. Used by single-record create. <paramref name="reportId"/> / <paramref name="formId"/>
+    /// are the record page's ?reportId= / ?dfid=, which pick the form whose rules are checked (FormPicker).</summary>
     public async Task ValidateAsync(
-        AppTable table, IReadOnlyList<AppField> fields, IReadOnlyDictionary<long, object?> effectiveValues, string dateFormat, CancellationToken ct)
+        AppTable table, IReadOnlyList<AppField> fields, IReadOnlyDictionary<long, object?> effectiveValues, string dateFormat, CancellationToken ct,
+        Guid? reportId = null, Guid? formId = null)
     {
         // Field-level Required / Unique / Format constraints (Quickbase-style) — checked against
         // the final values about to be persisted, after defaults and reference-override resolution.
@@ -198,7 +200,8 @@ public sealed class RecordCreatePreparer
         // 'changed'/'notChanged' conditions never match here.
         await FormRuleServerValidator.ValidateAsync(
             table, fields, effectiveValues, oldValuesByFid: null, _queryContext.UserId,
-            _formRuleRepo, _formRepo, _tableRepo, _fieldRepo, _recordRepo, _userRepo, _appUserRepo, _engine, ct, timeZone: zone, dateFormat: formulaDateFormat);
+            _formRuleRepo, _formRepo, _tableRepo, _fieldRepo, _recordRepo, _userRepo, _appUserRepo, _engine, ct,
+            reportRepo: _reportRepo, reportId: reportId, timeZone: zone, dateFormat: formulaDateFormat, formId: formId);
     }
 
     /// <summary>The same checks as <see cref="ValidateAsync"/>, but every failure is collected instead of

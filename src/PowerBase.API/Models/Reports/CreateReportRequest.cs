@@ -169,6 +169,9 @@ public class ChartConfigRequest
     public string GaugeGoalType { get; set; } = "Fixed";
     public long? GaugeGoalFieldId { get; set; }
     public string? GaugeGoalFunction { get; set; }
+    public string? GaugeLowColor { get; set; }
+    public string? GaugeMediumColor { get; set; }
+    public string? GaugeHighColor { get; set; }
 }
 
 // ── Filter tree request models ────────────────────────────────────────────────

@@ -51,6 +51,9 @@ public class QbTimeZoneTests
     [Theory]
     [InlineData("(UTC-05:00) Eastern Time (US & Canada)", "America/New_York")]
     [InlineData("America/Chicago", "America/Chicago")]
+    [InlineData("Eastern", "America/New_York")] // what a QBL export writes (CFTSS: "Timezone: Eastern")
+    [InlineData(" pacific ", "America/Los_Angeles")]
+    [InlineData("Arizona", "America/Phoenix")]
     [InlineData(null, null)]
     [InlineData("Nowhere", null)]
     public void QblImport_MapsAppTimeZoneToIana(string? qb, string? expected) =>

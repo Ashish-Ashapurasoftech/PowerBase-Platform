@@ -10,6 +10,7 @@ using PowerBase.Application.Pipelines;
 using PowerBase.Application.Records;
 using PowerBase.Application.Relationships;
 using PowerBase.Application.Reports;
+using PowerBase.Application.Reports.Validation;
 using PowerBase.Domain.Constants;
 using PowerBase.Domain.Entities;
 using PowerBase.Domain.Exceptions;
@@ -2985,6 +2986,12 @@ public class RunReportQueryHandler
     /// level's field is unknown/hidden — RunSummaryAsync/ExportSummaryAsync treat null as "return
     /// an empty result", matching the pre-existing single-field behavior. Shared with
     /// ExportReportQueryHandler (same convention as ResolveUserNamesAsync below).</summary>
+    /// <summary>A gauge on "Count" (Quickbase's "Count of records" gauge): it counts the matching records and has no measured field.</summary>
+    internal static bool IsCountGauge(ChartConfig? chart) =>
+        chart is not null && string.Equals(chart.ChartType, "Gauge", StringComparison.OrdinalIgnoreCase)
+        && string.Equals(chart.GaugeFunction, "Count", StringComparison.OrdinalIgnoreCase)
+        && chart.GaugeFieldId is null;
+
     internal static List<(AppField Field, string Mode)>? ResolveRowGroupLevels(
         ReportDefinition definition, Dictionary<long, AppField> fieldMap, HashSet<long> visibleFieldIds)
     {
@@ -2997,6 +3004,20 @@ public class RunReportQueryHandler
         else if (definition.GroupByFieldId.HasValue)
         {
             rawLevels.Add((definition.GroupByFieldId.Value, string.IsNullOrWhiteSpace(definition.GroupByMode) ? "EqualValues" : definition.GroupByMode));
+        }
+        else if (IsCountGauge(definition.Chart))
+        {
+            // A "Count of records" gauge measures no field: its needle is the number of records the filter matches, the sum of the
+            // Count column over all groups. Any grouping gives that exact sum, so use one with few groups: Date Created (or Date
+            // Modified) by year. Only when the viewer can see neither is it grouped by Record ID# (one group per record, still exact).
+            // Records with an empty value fall in one more group, so they are still counted.
+            foreach (var (fid, mode) in new[] { (1L, "Year"), (2L, "Year"), (3L, "EqualValues") })
+                if (fieldMap.TryGetValue(fid, out var countGroupField) && visibleFieldIds.Contains(fid))
+                {
+                    var allowed = GroupByModeCategoryHelper.GetAllowedGroupByModesForSummaryOrChart(countGroupField);
+                    rawLevels.Add((fid, allowed.Contains(mode, StringComparer.OrdinalIgnoreCase) ? mode : "EqualValues"));
+                    break;
+                }
         }
         if (rawLevels.Count == 0) return null;
 

@@ -1006,12 +1006,13 @@ public class FormRepository : TenantRepositoryBase, IFormRepository
         await tx.CommitAsync(ct);
     }
 
-    public async Task<(long Id, Guid PublicId)> DuplicateAsync(Guid sourcePublicId, string newName, long userId, CancellationToken ct = default)
+    public async Task<(long Id, Guid PublicId, PowerBase.Application.Forms.FormCopyIdMap Map)> DuplicateAsync(Guid sourcePublicId, string newName, long userId, CancellationToken ct = default)
     {
         FormsChanging();
         var source = await GetByPublicIdAsync(sourcePublicId, ct);
         var sourceLayout = await GetLayoutAsync(source.Id, ct);
         var sourcePages = await GetPagesAsync(source.Id, ct);
+        var map = new PowerBase.Application.Forms.FormCopyIdMap();
 
         // Sections/blocks/elements need fresh PublicIds for the same reason pages already get
         // them below — meta.FormSection/FormSectionBlock/FormElement.PublicId are each unique
@@ -1020,15 +1021,25 @@ public class FormRepository : TenantRepositoryBase, IFormRepository
         // tries to insert the first section, since the source form's own row under that exact
         // PublicId still exists. Mutated in place (not copied into new objects) so sectionPageLinks/
         // elementPageLinks below — keyed by object reference — still resolve correctly.
+        // The old → new pairs are kept (map) so the original's rules can be pointed at the copy's layout.
         foreach (var section in sourceLayout)
         {
-            section.PublicId = Guid.NewGuid();
+            var newSection = Guid.NewGuid();
+            map.Sections[section.PublicId] = newSection;
+            map.SectionIds[section.Id] = newSection;
+            section.PublicId = newSection;
             foreach (var block in section.Blocks)
             {
-                block.PublicId = Guid.NewGuid();
+                var newBlock = Guid.NewGuid();
+                map.Blocks[block.PublicId] = newBlock;
+                map.BlockIds[block.Id] = newBlock;
+                block.PublicId = newBlock;
                 foreach (var element in block.Elements)
                 {
-                    element.PublicId = Guid.NewGuid();
+                    var newElement = Guid.NewGuid();
+                    map.Elements[element.PublicId] = newElement;
+                    map.ElementIds[element.Id] = newElement;
+                    element.PublicId = newElement;
                 }
             }
         }
@@ -1058,6 +1069,8 @@ public class FormRepository : TenantRepositoryBase, IFormRepository
         }).ToList();
         var newPageIdByOldPageId = sourcePages.Zip(newPages, (old, fresh) => (old.Id, fresh.PublicId))
             .ToDictionary(x => x.Id, x => x.PublicId);
+        foreach (var (old, fresh) in sourcePages.Zip(newPages))
+            map.Pages[old.PublicId] = fresh.PublicId;
 
         var sectionPageLinks = sourceLayout
             .Where(s => s.FormPageId.HasValue && newPageIdByOldPageId.ContainsKey(s.FormPageId.Value))
@@ -1068,7 +1081,7 @@ public class FormRepository : TenantRepositoryBase, IFormRepository
 
         await SaveLayoutAsync(newId, sourceLayout, newPages, source.PageNavMode, source.AlwaysTabsOnView,
             source.ThemeJson, sectionPageLinks, elementPageLinks, ct);
-        return (newId, newPublicId);
+        return (newId, newPublicId, map);
     }
 
     public async Task SetDefaultAsync(Guid tablePublicId, Guid formPublicId, CancellationToken ct = default)

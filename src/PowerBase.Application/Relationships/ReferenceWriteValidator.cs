@@ -117,6 +117,30 @@ public static class ReferenceWriteValidator
 
             var parent = await tableRepo.GetByIdAsync(parentTableId, ct);
 
+            // 0. Unchanged on an update. A Reference to a parent with a Set Key / Display Key is read back as that key's text
+            //    (Client ID "7762" for row 7501), and an edit form resends it untouched. It must keep the stored parent: read
+            //    as a row Id first (step 1), "7762" would re-link the record to row 7762 — another client — when that row exists.
+            if (existingValues is not null
+                && existingValues.TryGetValue(field.Fid!.Value, out var storedRaw)
+                && long.TryParse(Convert.ToString(storedRaw, System.Globalization.CultureInfo.InvariantCulture), out var storedRowId)
+                && !SameValue(storedRaw, s))
+            {
+                Relationship? storedRel = settings.RelationshipId is long storedRelId && relRepo is not null
+                    ? await relRepo.GetByIdAsync(storedRelId, ct)
+                    : null;
+                var storedKeyField = KeyFieldResolver.ResolveDisplayKey(storedRel, parent, await fieldRepo.ListByTableAsync(parent.Id, ct));
+                if (storedKeyField is not null)
+                {
+                    var storedKeys = await recordRepo.GetColumnValuesByIdsAsync(parent, KeyFieldResolver.ColumnName(storedKeyField), [storedRowId], ct);
+                    if (storedKeys.TryGetValue(storedRowId, out var storedKey) && storedKey is not null && SameValue(storedKey, s))
+                    {
+                        checks.Add((field, settings, parent, storedRowId, false));
+                        overrides[field.Fid!.Value] = storedRowId;
+                        continue;
+                    }
+                }
+            }
+
             // 1. Already a row Id pointing at a live parent record — the common (picker) path.
             if (long.TryParse(s, out var parentRowId) && await recordRepo.ExistsAsync(parent, parentRowId, ct))
             {

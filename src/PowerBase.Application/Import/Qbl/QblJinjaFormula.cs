@@ -214,7 +214,7 @@ internal static class QblJinjaFormula
                 {
                     var keyword = m.Groups[5].Value;
                     if (keyword is not ("if" or "elif" or "else" or "endif" or "set"))
-                        throw new JinjaNotSupported($"the Jinja statement '{{% {keyword} %}}' has no PowerFlows formula equivalent");
+                        throw new JinjaNotSupported($"the Jinja statement '{{% {keyword} %}}' has no DynaFlows formula equivalent");
                     _items.Add((keyword, m.Groups[6].Value.Trim()));
                     trimNext = m.Groups[7].Length > 0;
                 }
@@ -255,10 +255,10 @@ internal static class QblJinjaFormula
         {
             var m = Regex.Match(text, @"^([A-Za-z_][A-Za-z0-9_]*)\s*=(?!=)(.+)$", RegexOptions.Singleline);
             if (!m.Success || _depth > 0)
-                throw new JinjaNotSupported("the Jinja statement '{% set %}' has no PowerFlows formula equivalent");
+                throw new JinjaNotSupported("the Jinja statement '{% set %}' has no DynaFlows formula equivalent");
             var name = m.Groups[1].Value;
             if (name is "time" or "runtime" or "loop" or "true" or "false" or "none" or "True" or "False" or "None")
-                throw new JinjaNotSupported("the Jinja statement '{% set %}' has no PowerFlows formula equivalent");
+                throw new JinjaNotSupported("the Jinja statement '{% set %}' has no DynaFlows formula equivalent");
             var node = new Parser(m.Groups[2].Value, _resolve, _refs).ParseAll();
             var type = node.Type switch
             {
@@ -266,7 +266,7 @@ internal static class QblJinjaFormula
                 _ => null,
             };
             if (_locals is null || type is null || node.Offset is not null || node.SplitText is not null)
-                throw new JinjaNotSupported("the Jinja statement '{% set %}' has no PowerFlows formula equivalent for this value");
+                throw new JinjaNotSupported("the Jinja statement '{% set %}' has no DynaFlows formula equivalent for this value");
             _locals[name] = node with { Code = Hoist(type, node.Code) };
         }
 
@@ -380,7 +380,7 @@ internal static class QblJinjaFormula
     {
         var fn = span.Type == T.Months ? "AdjustMonth" : "AdjustYear";
         var d = AsDate(l);
-        if (l.Offset is not null) throw new JinjaNotSupported("date arithmetic on a value converted with |timezone has no PowerFlows formula equivalent");
+        if (l.Offset is not null) throw new JinjaNotSupported("date arithmetic on a value converted with |timezone has no DynaFlows formula equivalent");
         if (d.Type == T.DateTime)
             return new Node($"(ToTimestamp({fn}(ToDate({d.Code}), {count})) + ({d.Code} - ToTimestamp(ToDate({d.Code}))))", T.DateTime, Py: l.Py);
         return new Node($"{fn}({d.Code}, {count})", T.Date, Py: l.Py);
@@ -390,7 +390,7 @@ internal static class QblJinjaFormula
     /// of a date and time.</summary>
     private static Node SetParts(Node l, Node parts)
     {
-        if (l.Offset is not null) throw new JinjaNotSupported("time.delta(...) on a value converted with |timezone has no PowerFlows formula equivalent");
+        if (l.Offset is not null) throw new JinjaNotSupported("time.delta(...) on a value converted with |timezone has no DynaFlows formula equivalent");
         var d = AsDate(l);
         var p = parts.Parts!;
         string Part(string key, string current) => p.TryGetValue(key, out var v) ? v.Code : current;
@@ -431,7 +431,7 @@ internal static class QblJinjaFormula
     /// <summary>|timezone('zone'): the UTC date and time in that zone (Python astimezone), with its offset for printing.</summary>
     private static Node Timezone(Node x, string zone)
     {
-        if (x.Offset is not null) throw new JinjaNotSupported("|timezone on a value already converted has no PowerFlows formula equivalent");
+        if (x.Offset is not null) throw new JinjaNotSupported("|timezone on a value already converted has no DynaFlows formula equivalent");
         var u = AsDate(x);
         var t = Hoist("dateTime", u.Type == T.DateTime ? u.Code : $"ToTimestamp({u.Code})");
         string offset;
@@ -445,7 +445,7 @@ internal static class QblJinjaFormula
             var end = $"(ToTimestamp({Sunday(11, 1)}) + Hours({1 - std}))";
             offset = Hoist("number", $"({std} + If({t} >= {start} and {t} < {end}, 1, 0))");
         }
-        else throw new JinjaNotSupported($"the timezone '{zone}' has no PowerFlows formula equivalent");
+        else throw new JinjaNotSupported($"the timezone '{zone}' has no DynaFlows formula equivalent");
         return new Node(Hoist("dateTime", $"({t} + Minutes({offset} * 60))"), T.DateTime, Py: "aware", Offset: offset);
     }
 
@@ -512,7 +512,7 @@ internal static class QblJinjaFormula
         private bool IsOp(string op) => Peek.Kind == K.Op && Peek.Text == op;
         private void Expect(string op)
         {
-            if (!IsOp(op)) throw new JinjaNotSupported($"'{_source}' is not an expression PowerFlows can write as a formula");
+            if (!IsOp(op)) throw new JinjaNotSupported($"'{_source}' is not an expression DynaFlows can write as a formula");
             _pos++;
         }
 
@@ -520,7 +520,7 @@ internal static class QblJinjaFormula
         {
             var node = ParseExpr();
             if (Peek.Kind != K.End)
-                throw new JinjaNotSupported($"'{{{{{_source}}}}}' uses '{Peek.Text}', which PowerFlows formulas have no equivalent for");
+                throw new JinjaNotSupported($"'{{{{{_source}}}}}' uses '{Peek.Text}', which DynaFlows formulas have no equivalent for");
             return node;
         }
 
@@ -619,7 +619,7 @@ internal static class QblJinjaFormula
         private static Node CompareValues(Node l, string op, Node r)
         {
             if (l.Offset is not null || r.Offset is not null)
-                throw new JinjaNotSupported("comparing a value converted with |timezone has no PowerFlows formula equivalent");
+                throw new JinjaNotSupported("comparing a value converted with |timezone has no DynaFlows formula equivalent");
             if (l.Type == T.Number || r.Type == T.Number) return new Node($"({AsNumber(l).Code} {op} {AsNumber(r).Code})", T.Bool);
             if (DateLike(l) || DateLike(r)) return new Node($"({AsDate(l).Code} {op} {AsDate(r).Code})", T.Bool);
             if (l.Type == T.Bool && r.Type == T.Bool) return new Node($"({l.Code} {op} {r.Code})", T.Bool);
@@ -635,7 +635,7 @@ internal static class QblJinjaFormula
                     : new Node("(" + string.Join(" or ", items.Select(i => CompareValues(needle, "=", i).Code)) + ")", T.Bool);
             if (haystack.Type == T.List)
             {
-                if (haystack.SplitText is null) throw new JinjaNotSupported("'in' on this list has no PowerFlows formula equivalent");
+                if (haystack.SplitText is null) throw new JinjaNotSupported("'in' on this list has no DynaFlows formula equivalent");
                 var sep = haystack.SplitSep!;
                 return new Node($"Contains({sep} & {haystack.SplitText} & {sep}, {sep} & {AsText(needle).Code} & {sep})", T.Bool);
             }
@@ -646,7 +646,7 @@ internal static class QblJinjaFormula
         private Node Test(Node x)
         {
             var name = Next();
-            if (name.Kind != K.Name) throw new JinjaNotSupported($"'{_source}' has a test PowerFlows cannot read");
+            if (name.Kind != K.Name) throw new JinjaNotSupported($"'{_source}' has a test DynaFlows cannot read");
             Node Arg()
             {
                 if (IsOp("(")) { var a = Arguments(); if (a.Positional.Count == 1 && a.Named.Count == 0) return a.Positional[0]; }
@@ -673,7 +673,7 @@ internal static class QblJinjaFormula
                 // "is true" / "is false" ask for the boolean itself: a text such as a field is neither.
                 "true" => new Node(x.Type == T.Bool ? $"({x.Code} = true)" : "false", T.Bool),
                 "false" => new Node(x.Type == T.Bool ? $"({x.Code} = false)" : "false", T.Bool),
-                _ => throw new JinjaNotSupported($"the '{name.Text}' test has no PowerFlows formula equivalent"),
+                _ => throw new JinjaNotSupported($"the '{name.Text}' test has no DynaFlows formula equivalent"),
             };
         }
 
@@ -764,7 +764,7 @@ internal static class QblJinjaFormula
             // relativedelta(day=1) subtracted still sets the day (an absolute part is not negated).
             if (r.Type == T.Parts) return SetParts(l, r);
             if (l.Offset is not null || r.Offset is not null)
-                throw new JinjaNotSupported("date arithmetic on a value converted with |timezone has no PowerFlows formula equivalent");
+                throw new JinjaNotSupported("date arithmetic on a value converted with |timezone has no DynaFlows formula equivalent");
             if (r.Type == T.Duration) return new Node($"({AsDate(l).Code} - {r.Code})", AsDate(l).Type, Py: l.Py);
             if (DateLike(l) || DateLike(r))
             {
@@ -805,7 +805,7 @@ internal static class QblJinjaFormula
                     Expect(")");
                     return inner;
                 case K.Name: break;
-                default: throw new JinjaNotSupported($"'{{{{{_source}}}}}' is not an expression PowerFlows can write as a formula");
+                default: throw new JinjaNotSupported($"'{{{{{_source}}}}}' is not an expression DynaFlows can write as a formula");
             }
 
             var path = new List<string> { tok.Text };
@@ -826,7 +826,7 @@ internal static class QblJinjaFormula
                 {
                     "time.delta" => Delta(args),
                     "time.parse" when args.Positional.Count == 1 => new Node($"ToDate({AsText(args.Positional[0]).Code})", T.Date, Py: "naive"),
-                    _ => throw new JinjaNotSupported($"'{name}(…)' has no PowerFlows formula equivalent"),
+                    _ => throw new JinjaNotSupported($"'{name}(…)' has no DynaFlows formula equivalent"),
                 };
             }
             switch (name)
@@ -846,7 +846,7 @@ internal static class QblJinjaFormula
             if (path.Count == 1 && _locals is not null && _locals.TryGetValue(name, out var local))
                 return local;
             if (path.Count < 2 || path[0] is "time" or "runtime" or "loop")
-                throw new JinjaNotSupported($"'{name}' has no PowerFlows formula equivalent");
+                throw new JinjaNotSupported($"'{name}' has no DynaFlows formula equivalent");
 
             var problem = _resolve(name, out var parts, out var kind);
             if (problem is not null)
@@ -886,7 +886,7 @@ internal static class QblJinjaFormula
             "hour" => new Node($"Hour({AsTimestamp(d).Code})", T.Number),
             "minute" => new Node($"Minute({AsTimestamp(d).Code})", T.Number),
             "second" => new Node($"Second({AsTimestamp(d).Code})", T.Number),
-            _ => throw new JinjaNotSupported($"'.{part}' has no PowerFlows formula equivalent"),
+            _ => throw new JinjaNotSupported($"'.{part}' has no DynaFlows formula equivalent"),
         };
 
         private static Node AsTimestamp(Node d) => d.Type == T.DateTime ? d : new Node($"ToTimestamp({AsDate(d).Code})", T.DateTime);
@@ -899,7 +899,7 @@ internal static class QblJinjaFormula
                 {
                     _pos++;
                     var filter = Next();
-                    if (filter.Kind != K.Name) throw new JinjaNotSupported($"'{_source}' has a filter PowerFlows cannot read");
+                    if (filter.Kind != K.Name) throw new JinjaNotSupported($"'{_source}' has a filter DynaFlows cannot read");
                     var args = IsOp("(") ? Arguments() : new Args([], []);
                     node = Filter(node, filter.Text, args);
                     continue;
@@ -919,7 +919,7 @@ internal static class QblJinjaFormula
                         ("days", T.Duration) => new Node($"ToDays({node.Code})", T.Number),
                         ("seconds", T.Duration) => new Node($"ToSeconds({node.Code})", T.Number),
                         (_, T.Date or T.DateTime) when DateParts.Contains(member) => DatePart(node, member),
-                        _ => throw new JinjaNotSupported($"'.{member}' has no PowerFlows formula equivalent"),
+                        _ => throw new JinjaNotSupported($"'.{member}' has no DynaFlows formula equivalent"),
                     };
                     continue;
                 }
@@ -938,7 +938,7 @@ internal static class QblJinjaFormula
         private static Node Method(Node node, string member, Args args)
         {
             var p = args.Positional;
-            if (args.Named.Count > 0) throw new JinjaNotSupported($"'.{member}(…)' with named arguments has no PowerFlows formula equivalent");
+            if (args.Named.Count > 0) throw new JinjaNotSupported($"'.{member}(…)' with named arguments has no DynaFlows formula equivalent");
             return (member, p.Count) switch
             {
                 ("date", 0) => new Node($"ToDate({AsDate(node).Code})", T.Date, Py: node.Py is null ? null : "date"),
@@ -969,7 +969,7 @@ internal static class QblJinjaFormula
                 ("find", 1) => new Node($"(Find({AsText(node).Code}, {AsText(p[0]).Code}) - 1)", T.Number),
                 ("count", 1) => new Node($"((Length({AsText(node).Code}) - Length(SearchAndReplace({AsText(node).Code}, {AsText(p[0]).Code}, \"\"))) / Length({AsText(p[0]).Code}))", T.Number),
                 ("split", 1) => new Node($"Split({AsText(node).Code}, {AsText(p[0]).Code})", T.List, AsText(node).Code, AsText(p[0]).Code),
-                _ => throw new JinjaNotSupported($"'.{member}(…)' has no PowerFlows formula equivalent"),
+                _ => throw new JinjaNotSupported($"'.{member}(…)' has no DynaFlows formula equivalent"),
             };
         }
 
@@ -1003,7 +1003,7 @@ internal static class QblJinjaFormula
                 if (IsOp(":") || IsOp("]")) return null;
                 var minus = IsOp("-");
                 if (minus) _pos++;
-                if (Peek.Kind != K.Num || Peek.Text.Contains('.')) throw new JinjaNotSupported($"'{_source}' indexes with a value PowerFlows formulas cannot slice by");
+                if (Peek.Kind != K.Num || Peek.Text.Contains('.')) throw new JinjaNotSupported($"'{_source}' indexes with a value DynaFlows formulas cannot slice by");
                 var n = int.Parse(Next().Text, CultureInfo.InvariantCulture);
                 return minus ? -n : n;
             }
@@ -1014,7 +1014,7 @@ internal static class QblJinjaFormula
                 if (start is not { } i) throw new JinjaNotSupported($"'{_source}' has an empty index");
                 if (node.Type == T.List)
                 {
-                    if (node.SplitText is null || i < 0) throw new JinjaNotSupported("this list index has no PowerFlows formula equivalent");
+                    if (node.SplitText is null || i < 0) throw new JinjaNotSupported("this list index has no DynaFlows formula equivalent");
                     return new Node($"Part({node.SplitText}, {i + 1}, {node.SplitSep})", T.Text);
                 }
                 var s = AsText(node).Code;
@@ -1023,7 +1023,7 @@ internal static class QblJinjaFormula
             Expect(":");
             var end = Index();
             Expect("]");
-            if (node.Type == T.List) throw new JinjaNotSupported("slicing a list has no PowerFlows formula equivalent");
+            if (node.Type == T.List) throw new JinjaNotSupported("slicing a list has no DynaFlows formula equivalent");
             var x = AsText(node).Code;
             var code = (start, end) switch
             {
@@ -1035,7 +1035,7 @@ internal static class QblJinjaFormula
                 (>= 0, >= 0) => end > start ? $"Mid({x}, {start + 1}, {end - start})" : "\"\"",
                 (>= 0, < 0) => $"NotRight(NotLeft({x}, {start}), {-end})",
                 (< 0, < 0) => end > start ? $"NotRight(Right({x}, {-start}), {-end})" : "\"\"",
-                _ => throw new JinjaNotSupported($"'{_source}' slices in a way PowerFlows formulas cannot"),
+                _ => throw new JinjaNotSupported($"'{_source}' slices in a way DynaFlows formulas cannot"),
             };
             return new Node(code, T.Text);
         }
@@ -1071,7 +1071,7 @@ internal static class QblJinjaFormula
             if (args.Named.Keys.All(k => k is "year" or "month" or "day" or "hour" or "minute" or "second"))
                 return new Node("", T.Parts, Parts: args.Named.ToDictionary(kv => kv.Key, kv => AsNumber(kv.Value)));
             if (args.Named.Keys.Any(k => k is "year" or "month" or "day" or "hour" or "minute" or "second"))
-                throw new JinjaNotSupported("time.delta(...) mixing set parts and spans has no PowerFlows formula equivalent");
+                throw new JinjaNotSupported("time.delta(...) mixing set parts and spans has no DynaFlows formula equivalent");
             if (args.Named.Count == 1 && args.Named.First().Key is "months" or "years")
                 return new Node(AsNumber(args.Named.First().Value).Code, args.Named.First().Key == "months" ? T.Months : T.Years);
             var spans = args.Named.Select(kv => kv.Key switch
@@ -1081,7 +1081,7 @@ internal static class QblJinjaFormula
                 "minutes" => $"Minutes({AsNumber(kv.Value).Code})",
                 "seconds" => $"Seconds({AsNumber(kv.Value).Code})",
                 "weeks" => $"Weeks({AsNumber(kv.Value).Code})",
-                _ => throw new JinjaNotSupported($"time.delta({kv.Key}=…) has no PowerFlows formula equivalent"),
+                _ => throw new JinjaNotSupported($"time.delta({kv.Key}=…) has no DynaFlows formula equivalent"),
             });
             return new Node("(" + string.Join(" + ", spans) + ")", T.Duration);
         }
@@ -1092,7 +1092,7 @@ internal static class QblJinjaFormula
         private static Node Filter(Node x, string name, Args args)
         {
             Node Only(Node result) => args.Positional.Count == 0 && args.Named.Count == 0 ? result
-                : throw new JinjaNotSupported($"the '{name}' filter with arguments has no PowerFlows formula equivalent");
+                : throw new JinjaNotSupported($"the '{name}' filter with arguments has no DynaFlows formula equivalent");
             switch (name)
             {
                 case "date_mdy" or "date_ymd" or "date_dmy":
@@ -1156,7 +1156,7 @@ internal static class QblJinjaFormula
                             $"(If(Abs({scaled} - Int({scaled})) = 0.5, 2 * Round({scaled} / 2, 0), Round({scaled}, 0)) / (10 ^ {digits}))",
                         "\"floor\"" => $"RoundDown({value}, {digits})",
                         "\"ceil\"" => $"RoundUp({value}, {digits})",
-                        _ => throw new JinjaNotSupported("round(…) with that method has no PowerFlows formula equivalent"),
+                        _ => throw new JinjaNotSupported("round(…) with that method has no DynaFlows formula equivalent"),
                     };
                     return new Node(code, T.Number, Float: true);
                 }
@@ -1178,7 +1178,7 @@ internal static class QblJinjaFormula
                         else if (piece.Length > 0) codes.Add(Str(piece));
                     }
                     if (next != args.Positional.Count || codes.Count == 0)
-                        throw new JinjaNotSupported("format(…) has no PowerFlows formula equivalent for these values");
+                        throw new JinjaNotSupported("format(…) has no DynaFlows formula equivalent for these values");
                     return new Node("(" + string.Join(" & ", codes) + ")", T.Text);
                 }
                 case "replace" when args.Named.Count == 0 && args.Positional.Count == 2:
@@ -1189,7 +1189,7 @@ internal static class QblJinjaFormula
                     // default(v) leaves it as it is (prints nothing); only default(v, true) replaces an empty (falsy) value.
                     var boolean = args.Positional.ElementAtOrDefault(1) ?? (args.Named.TryGetValue("boolean", out var b) ? b : null);
                     if (boolean is null || boolean.Code == "false") return x;
-                    if (boolean.Code != "true") throw new JinjaNotSupported("default(…) with a computed second value has no PowerFlows formula equivalent");
+                    if (boolean.Code != "true") throw new JinjaNotSupported("default(…) with a computed second value has no DynaFlows formula equivalent");
                     var fallback = args.Positional[0];
                     var empty = AsBool(x).Code;
                     return x.Type == fallback.Type && x.Type is not T.Any
@@ -1208,7 +1208,7 @@ internal static class QblJinjaFormula
                 case "truncate" when args.Positional.Count <= 4 && args.Named.Keys.All(k => k is "length" or "killwords" or "end" or "leeway"):
                     return Truncate(x, args);
                 default:
-                    throw new JinjaNotSupported($"the '{name}' filter has no PowerFlows formula equivalent");
+                    throw new JinjaNotSupported($"the '{name}' filter has no DynaFlows formula equivalent");
             }
         }
 
@@ -1232,7 +1232,7 @@ internal static class QblJinjaFormula
                     return x.Code.StartsWith('"') ? new Node(quoted, T.Text)
                         : new Node($"If(Length({text}) = 0, {Str("null")}, {quoted})", T.Text);
                 }
-                default: throw new JinjaNotSupported("this value has no PowerFlows formula equivalent for |tojson");
+                default: throw new JinjaNotSupported("this value has no DynaFlows formula equivalent for |tojson");
             }
         }
 
@@ -1249,7 +1249,7 @@ internal static class QblJinjaFormula
             {
                 null or "false" => false,
                 "true" => true,
-                _ => throw new JinjaNotSupported("truncate(…) with a computed killwords has no PowerFlows formula equivalent"),
+                _ => throw new JinjaNotSupported("truncate(…) with a computed killwords has no DynaFlows formula equivalent"),
             };
             var endNode = Arg(2, "end");
             if (endNode is not null && !(endNode.Type == T.Text && endNode.Code.StartsWith('"')))
@@ -1291,7 +1291,7 @@ internal static class QblJinjaFormula
                     'A' => $"NameOfDay({d.Code})",
                     'a' => $"Left(NameOfDay({d.Code}), 3)",
                     '%' => null,
-                    var other => throw new JinjaNotSupported($"strftime '%{other}' has no PowerFlows formula equivalent"),
+                    var other => throw new JinjaNotSupported($"strftime '%{other}' has no DynaFlows formula equivalent"),
                 };
                 if (code is null) { literal.Append('%'); continue; }
                 Flush();

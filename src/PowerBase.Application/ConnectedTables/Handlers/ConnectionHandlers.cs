@@ -24,7 +24,7 @@ public sealed class CreateConnectionCommandValidator : AbstractValidator<CreateC
         RuleFor(c => c.AuthMode).Must(m => ConnectedAuthModes.All.Contains(m)).WithMessage("Choose how the connection signs in.");
         RuleFor(c => c.AppPublicId).NotEmpty().WithMessage("Enter the Application ID of the source app.");
         RuleFor(c => c.UserToken).NotEmpty().When(c => c.AuthMode == ConnectedAuthModes.UserToken).WithMessage("Enter a user token.");
-        RuleFor(c => c.Realm).NotEmpty().When(c => c.AuthMode == ConnectedAuthModes.UserToken).WithMessage("Enter the PowerBase URL of the source realm.");
+        RuleFor(c => c.Realm).NotEmpty().When(c => c.AuthMode == ConnectedAuthModes.UserToken).WithMessage("Enter the Dynaly URL of the source realm.");
     }
 }
 
@@ -74,7 +74,7 @@ public sealed class ConnectionHandlers(
         {
             realm = await control.GetTenantBySlugAsync(ConnectedTokens.RealmSlug(command.Realm!), ct);
             if (realm is null || !realm.IsUsable)
-                throw ConnectedTableException.Forbidden(ConnectedErrorCodes.SourceUnavailable, "No active PowerBase realm was found at that URL.");
+                throw ConnectedTableException.Forbidden(ConnectedErrorCodes.SourceUnavailable, "No active Dynaly realm was found at that URL.");
             // The raw token lives only for this call: from here on only its hash and masked prefix are used.
             tokenHash = ConnectedTokens.Hash(command.UserToken!);
             tokenPrefix = ConnectedTokens.Prefix(command.UserToken!);

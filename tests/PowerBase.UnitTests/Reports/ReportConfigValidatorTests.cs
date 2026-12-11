@@ -609,6 +609,44 @@ public class ReportConfigValidatorTests
     }
 
     [Fact]
+    public void Gauge_CountOfRecords_NeedsNoFieldAndNoGroupBy()
+    {
+        var sut = new ChartReportConfigValidator();
+        var fields = new List<AppField> { MakeField(1) };
+        var chart = new ChartConfigCommand("Gauge", null, "EqualValues", null, null, null, null, false, "Labels", "Asc", null, null, false, false, null,
+            GaugeFunction: "Count", GaugeLowColor: "#005ef5", GaugeMediumColor: "#005EF5", GaugeHighColor: "#005ef5");
+
+        var errors = sut.Validate(EmptyInput(groupByFieldId: null, chart: chart), fields);
+
+        errors.Should().BeEmpty();
+    }
+
+    [Fact]
+    public void Gauge_BandColourThatIsNotHex_IsRejected()
+    {
+        var sut = new ChartReportConfigValidator();
+        var fields = new List<AppField> { MakeField(1, "Number") };
+        var chart = new ChartConfigCommand("Gauge", null, "EqualValues", null, null, null, null, false, "Labels", "Asc", null, null, false, false, null,
+            GaugeFieldId: 1, GaugeLowColor: "red");
+
+        var errors = sut.Validate(EmptyInput(groupByFieldId: 1, chart: chart), fields);
+
+        errors.Should().ContainKey("chart.gaugeLowColor");
+    }
+
+    [Fact]
+    public void ChartOtherThanCountGauge_WithoutGroupBy_IsStillRejected()
+    {
+        var sut = new ChartReportConfigValidator();
+        var fields = new List<AppField> { MakeField(1) };
+        var chart = new ChartConfigCommand("Bar", null, "EqualValues", null, null, null, null, false, "Labels", "Asc", null, null, false, false, null);
+
+        var errors = sut.Validate(EmptyInput(groupByFieldId: null, chart: chart), fields);
+
+        errors.Should().ContainKey("groupByFieldId");
+    }
+
+    [Fact]
     public void Gauge_FixedGoal_DoesNotRequireGoalField()
     {
         var sut = new ChartReportConfigValidator();

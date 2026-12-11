@@ -90,7 +90,7 @@ public class PblPipelinesImporter(
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
                 item.NeedsReview = true;
-                Issue(item, "PIPELINE_IMPORT_FAILED", $"The PowerFlow could not be imported completely ({Describe(ex)}).");
+                Issue(item, "PIPELINE_IMPORT_FAILED", $"The DynaFlow could not be imported completely ({Describe(ex)}).");
             }
             finally
             {
@@ -145,7 +145,7 @@ public class PblPipelinesImporter(
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
                 item.NeedsReview = true;
-                Issue(item, "PIPELINE_IMPORT_FAILED", $"The PowerFlow could not be imported completely ({Describe(ex)}).");
+                Issue(item, "PIPELINE_IMPORT_FAILED", $"The DynaFlow could not be imported completely ({Describe(ex)}).");
             }
             finally
             {
@@ -177,7 +177,7 @@ public class PblPipelinesImporter(
         if (item.PipelinePublicId is { } id)
         {
             try { await pipelineRepo.DeleteAsync(id, ct); }
-            catch (Exception ex) when (ex is not OperationCanceledException) { Issue(item, "PIPELINE_SKIP_CLEANUP_FAILED", $"Could not remove the partial PowerFlow ({Describe(ex)})."); }
+            catch (Exception ex) when (ex is not OperationCanceledException) { Issue(item, "PIPELINE_SKIP_CLEANUP_FAILED", $"Could not remove the partial DynaFlow ({Describe(ex)})."); }
         }
         item.PipelinePublicId = null;
         item.Status = PipelineImportStatuses.Skipped;
@@ -221,7 +221,7 @@ public class PblPipelinesImporter(
         item.PipelinePublicId = pipelinePublicId;
 
         if (updatePipelineHandler is null)
-            throw new InvalidOperationException("PowerFlows cannot be updated here.");
+            throw new InvalidOperationException("DynaFlows cannot be updated here.");
         await updatePipelineHandler.HandleAsync(new UpdatePipelineCommand(pipelinePublicId, existing.Name, pipeline.Description, false, existing.RowVersion), ct);
         item.Status = PipelineImportStatuses.Created;
 
@@ -238,7 +238,7 @@ public class PblPipelinesImporter(
 
         if (item.Status != PipelineImportStatuses.Created)
         {
-            Issue(item, "PIPELINE_OVERWRITE_STEPS_KEPT", "The file's steps could not be saved, so the PowerFlow keeps its previous steps and schedule. It was turned off; review it before turning it on.");
+            Issue(item, "PIPELINE_OVERWRITE_STEPS_KEPT", "The file's steps could not be saved, so the DynaFlow keeps its previous steps and schedule. It was turned off; review it before turning it on.");
             return;
         }
         item.StepsImported = Count(steps);
@@ -256,7 +256,7 @@ public class PblPipelinesImporter(
 
         var name = await UniqueNameAsync(pipeline.Name, ct);
         if (!string.Equals(name, pipeline.Name, StringComparison.Ordinal))
-            Issue(item, "PIPELINE_RENAMED", $"Imported as '{name}': you already have a PowerFlow named '{pipeline.Name}'.");
+            Issue(item, "PIPELINE_RENAMED", $"Imported as '{name}': you already have a DynaFlow named '{pipeline.Name}'.");
         var created = await createPipelineHandler.HandleAsync(new CreatePipelineCommand(report.AppPublicId, name, pipeline.Description), ct);
         item.Name = created.Name;
         item.PipelinePublicId = created.PublicId;
@@ -300,7 +300,7 @@ public class PblPipelinesImporter(
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
                 step.IsValidated = false;
-                Issue(item, "PIPELINE_HTTP_CONNECTION_MISSING", $"Step '{step.Label}': the HTTP account for {baseUrl} could not be created; connect it in the step before turning the PowerFlow on.");
+                Issue(item, "PIPELINE_HTTP_CONNECTION_MISSING", $"Step '{step.Label}': the HTTP account for {baseUrl} could not be created; connect it in the step before turning the DynaFlow on.");
             }
             step.ConfigJson = config.ToJsonString();
         }
@@ -324,7 +324,7 @@ public class PblPipelinesImporter(
                     item.Issues.Add(new PipelineImportIssueItem
                     {
                         Code = "PIPELINE_TRIGGER_NOT_SAVED",
-                        Message = $"The trigger '{trigger.Label}' was left out: its table is not in the file, so PowerFlows cannot save it ({Describe(triggerFailure!)}). Add the trigger by hand; the other steps were saved as drafts.",
+                        Message = $"The trigger '{trigger.Label}' was left out: its table is not in the file, so DynaFlows cannot save it ({Describe(triggerFailure!)}). Add the trigger by hand; the other steps were saved as drafts.",
                         StepName = trigger.Label,
                     });
                 return;
@@ -332,7 +332,7 @@ public class PblPipelinesImporter(
             catch (DomainException first) when (Flatten(steps).Any(s => s.IsValidated))
             {
                 // Validated steps also get the database-backed checks; one that fails there is saved as a draft, like the editor does.
-                Issue(item, "PIPELINE_STEP_INCOMPLETE", $"Some steps did not pass PowerFlows validation and were saved as drafts ({Describe(first)}).");
+                Issue(item, "PIPELINE_STEP_INCOMPLETE", $"Some steps did not pass DynaFlows validation and were saved as drafts ({Describe(first)}).");
                 foreach (var step in Flatten(steps))
                     step.IsValidated = false;
             }
@@ -381,7 +381,7 @@ public class PblPipelinesImporter(
     private static void NotSaved(PipelineImportReportItem item, DomainException failed)
     {
         item.Status = PipelineImportStatuses.CreatedWithoutSteps;
-        Issue(item, "PIPELINE_STEPS_NOT_SAVED", $"The PowerFlow was created, but its steps could not be saved ({Describe(failed)}). Add them by hand.");
+        Issue(item, "PIPELINE_STEPS_NOT_SAVED", $"The DynaFlow was created, but its steps could not be saved ({Describe(failed)}). Add them by hand.");
     }
 
     /// <summary>A Quickbase schedule becomes the PowerFlow's schedule, created the way <c>CopyPipelineCommandHandler</c> copies one:
@@ -410,7 +410,7 @@ public class PblPipelinesImporter(
         var pipelineId = await pipelineRepo.GetIdByPublicIdAsync(pipelinePublicId, ct);
         if (!PipelineScheduleEligibility.IsPipelineScheduleable(await pipelineRepo.GetStepsByPipelineIdAsync(pipelineId, ct)))
         {
-            Issue(item, "PIPELINE_SCHEDULE_NOT_IMPORTED", $"The schedule '{pipeline.Crontab}' was not imported: PowerFlows only schedules a PowerFlow that has no trigger and starts with an action or query.");
+            Issue(item, "PIPELINE_SCHEDULE_NOT_IMPORTED", $"The schedule '{pipeline.Crontab}' was not imported: DynaFlows only schedules a DynaFlow that has no trigger and starts with an action or query.");
             return;
         }
 
@@ -436,7 +436,7 @@ public class PblPipelinesImporter(
     {
         if (item.NeedsReview)
         {
-            Issue(item, "PIPELINE_NOT_ACTIVATED", "Left off: the PowerFlow needs review (see the other issues) before it can be turned on.");
+            Issue(item, "PIPELINE_NOT_ACTIVATED", "Left off: the DynaFlow needs review (see the other issues) before it can be turned on.");
             return;
         }
         if (updatePipelineHandler is null)
@@ -450,7 +450,7 @@ public class PblPipelinesImporter(
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             item.NeedsReview = true;
-            Issue(item, "PIPELINE_NOT_ACTIVATED", $"Left off: the PowerFlow could not be turned on ({Describe(ex)}).");
+            Issue(item, "PIPELINE_NOT_ACTIVATED", $"Left off: the DynaFlow could not be turned on ({Describe(ex)}).");
         }
     }
 
@@ -594,8 +594,8 @@ public class PblPipelinesImporter(
                 case PblPipelineSiteValue site:
                     // Not configured: the link stays relative to the PowerBase site (it works inside PowerBase, not in an email).
                     if (owner.SiteBase(site.Api) is { } siteBase) return siteBase;
-                    problems.Add(site.Api ? "The PowerBase API address (PipelineExecution:ApiBaseUrl) is not configured; the link was written as a relative path."
-                                          : "The PowerBase site address (Frontend:BaseUrl) is not configured; the link was written as a relative path.");
+                    problems.Add(site.Api ? "The Dynaly API address (PipelineExecution:ApiBaseUrl) is not configured; the link was written as a relative path."
+                                          : "The Dynaly site address (Frontend:BaseUrl) is not configured; the link was written as a relative path.");
                     return string.Empty;
                 case PblPipelineAppValue app:
                     if (Home(app.AppRef) is { } home) return home.Report.AppPublicId.ToString();
@@ -755,7 +755,7 @@ public class PblPipelinesImporter(
                 .ToHashSet(StringComparer.Ordinal);
             return (await FieldsAsync(table, ct))
                 .Where(f => f.IsRequired && !f.IsSystem && f.Fid.HasValue && !PhysicalNaming.IsComputedTypeCode(f.TypeCode) && !mapped.Contains($"fid_{f.Fid}"))
-                .Select(f => $"Required field '{(string.IsNullOrWhiteSpace(f.Label) ? f.Name : f.Label)}' has no value; set it before turning the PowerFlow on.")
+                .Select(f => $"Required field '{(string.IsNullOrWhiteSpace(f.Label) ? f.Name : f.Label)}' has no value; set it before turning the DynaFlow on.")
                 .ToList();
         }
 

@@ -55,7 +55,7 @@ public sealed class DataSharingHandlers(
     {
         var provider = await control.GetTenantBySlugAsync(ConnectedTokens.RealmSlug(command.Realm), ct);
         if (provider is null || !provider.IsUsable)
-            throw new BadRequestException(ConnectedErrorCodes.SourceUnavailable, "No active PowerBase realm was found at that URL.");
+            throw new BadRequestException(ConnectedErrorCodes.SourceUnavailable, "No active Dynaly realm was found at that URL.");
         if (provider.Id == context.TenantId)
             throw new BadRequestException(ConnectedErrorCodes.Forbidden, "Tables in your own realm don't need a sharing approval.");
 
@@ -244,7 +244,7 @@ public sealed class DataSharingHandlers(
                 connected data according to their own permissions; you can stop future refreshes at any time, but data already copied stays with them.
                 """;
             foreach (var admin in admins.Where(a => a.IsActive && !string.IsNullOrWhiteSpace(a.Email)))
-                await email.SendEmailAsync(admin.Email, $"\"{consumer}\" asks to connect to your PowerBase data", body, isHtml: false, ct);
+                await email.SendEmailAsync(admin.Email, $"\"{consumer}\" asks to connect to your Dynaly data", body, isHtml: false, ct);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {

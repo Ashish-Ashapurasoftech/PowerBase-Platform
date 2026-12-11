@@ -4,7 +4,7 @@ using Xunit;
 
 namespace PowerBase.UnitTests.Import;
 
-/// <summary>A role's "modify" rule that differs from its "view" rule is carried as PowerBase's separate Modify record filter.</summary>
+/// <summary>A role's custom "modify" rule is always carried, as written, as PowerBase's separate Modify record filter.</summary>
 public class ImportFixPlanModifyFilterTests
 {
     private static string App(string view, string modify) => $$"""
@@ -66,13 +66,13 @@ public class ImportFixPlanModifyFilterTests
     }
 
     [Fact]
-    public void ModifyRuleSameAsViewRule_NeedsNoSecondFilter()
+    public void ModifyRuleSameAsViewRule_IsStillCarriedAsTheModifyFilter()
     {
         var permission = Permission(Custom("({'8'.CT.'Open'})"), Custom("({'8'.CT.'Open'})"), out _);
 
         permission.ModifyScope.Should().Be("AllRecords");
-        permission.ModifyRecordFilter.Should().BeNull();
-        permission.RecordFilter.Should().NotBeNull();
+        permission.ModifyRecordFilter.Should().NotBeNull();
+        permission.ModifyRecordFilter.Should().BeEquivalentTo(permission.RecordFilter);
     }
 
     [Fact]
@@ -91,6 +91,6 @@ public class ImportFixPlanModifyFilterTests
 
         permission.ModifyScope.Should().Be("None");
         permission.ModifyRecordFilter.Should().BeNull();
-        issues.Should().Contain(i => i.Code == "QBL_ROLE_MODIFY_CRITERIA_DIFFERS");
+        issues.Should().NotContain(i => i.Code == "QBL_ROLE_MODIFY_CRITERIA_DIFFERS");
     }
 }

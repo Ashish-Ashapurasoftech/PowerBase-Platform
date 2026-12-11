@@ -58,7 +58,7 @@ public class FormRuleRepository : TenantRepositoryBase, IFormRuleRepository
                r.IsDeleted, r.CreatedOn, r.CreatedBy, r.ModifiedOn, r.ModifiedBy, r.RowVersion
         FROM meta.FormRule r
         JOIN meta.Form f ON f.Id = r.FormId
-        WHERE f.AppTableId = @appTableId AND r.IsDeleted = 0 AND r.IsActive = 1
+        WHERE f.AppTableId = @appTableId AND f.IsDeleted = 0 AND r.IsDeleted = 0 AND r.IsActive = 1
         ORDER BY r.FormId, r.DisplayOrder, r.Id
         """;
 
@@ -69,7 +69,7 @@ public class FormRuleRepository : TenantRepositoryBase, IFormRuleRepository
         FROM meta.FormRuleCondition c
         JOIN meta.FormRule r ON r.Id = c.FormRuleId
         JOIN meta.Form f ON f.Id = r.FormId
-        WHERE f.AppTableId = @appTableId AND r.IsDeleted = 0 AND r.IsActive = 1
+        WHERE f.AppTableId = @appTableId AND f.IsDeleted = 0 AND r.IsDeleted = 0 AND r.IsActive = 1
         ORDER BY c.FormRuleId, c.DisplayOrder
         """;
 
@@ -81,7 +81,7 @@ public class FormRuleRepository : TenantRepositoryBase, IFormRuleRepository
         FROM meta.FormRuleAction a
         JOIN meta.FormRule r ON r.Id = a.FormRuleId
         JOIN meta.Form f ON f.Id = r.FormId
-        WHERE f.AppTableId = @appTableId AND r.IsDeleted = 0 AND r.IsActive = 1
+        WHERE f.AppTableId = @appTableId AND f.IsDeleted = 0 AND r.IsDeleted = 0 AND r.IsActive = 1
         ORDER BY a.FormRuleId, a.DisplayOrder
         """;
 
@@ -355,6 +355,44 @@ public class FormRuleRepository : TenantRepositoryBase, IFormRuleRepository
         await using var conn = await ConnectionFactory.CreateAsync(ct);
         return await conn.ExecuteAsync(
             new CommandDefinition(SetActiveSql, new { publicId, isActive, modifiedBy = QueryContext.UserId }, cancellationToken: ct));
+    }
+
+    public async Task<(long Id, Guid PublicId)> CopyToFormAsync(FormRule source, long targetFormId, PowerBase.Application.Forms.FormCopyIdMap map, long userId, CancellationToken ct = default)
+    {
+        FormsChanging();
+        // Unlike "Duplicate" on one rule (which starts the copy switched off), a copied form keeps each rule's
+        // on/off state, so the copy behaves like the original. CreateAsync appends, so copying in the original's
+        // order keeps the order.
+        var (newId, newPublicId) = await CreateAsync(new FormRule
+        {
+            FormId              = targetFormId,
+            Name                = source.Name,
+            Description         = source.Description,
+            Tags                = source.Tags,
+            IsActive            = source.IsActive,
+            IsExpressionMode    = source.IsExpressionMode,
+            ExpressionText      = source.ExpressionText,
+            RunTrigger          = source.RunTrigger,
+            ConditionLogic      = source.ConditionLogic,
+            ConditionGroupsJson = source.ConditionGroupsJson,
+            CreatedBy           = userId,
+        }, ct);
+
+        if (source.Conditions.Count > 0 || source.Actions.Count > 0)
+        {
+            await using var conn = await ConnectionFactory.CreateAsync(ct);
+            await conn.OpenAsync(ct);
+            await using var tx = await conn.BeginTransactionAsync(ct);
+            foreach (var c in source.Conditions)
+                await conn.ExecuteAsync(new CommandDefinition(InsertConditionSql, new { formRuleId = newId, conditionKind = c.ConditionKind, appFieldId = c.AppFieldId, @operator = c.Operator, value = c.Value, valueType = c.ValueType, valueFieldId = c.ValueFieldId, displayOrder = c.DisplayOrder, groupKey = c.GroupKey,
+                changeFromOperator = c.ChangeFromOperator, changeFromValue = c.ChangeFromValue, changeFromValueType = c.ChangeFromValueType, changeFromValueFieldId = c.ChangeFromValueFieldId,
+                changeToOperator = c.ChangeToOperator, changeToValue = c.ChangeToValue, changeToValueType = c.ChangeToValueType, changeToValueFieldId = c.ChangeToValueFieldId }, tx, cancellationToken: ct));
+            foreach (var a in source.Actions.Select(map.Remap))
+                await conn.ExecuteAsync(new CommandDefinition(InsertActionSql, new { formRuleId = newId, actionType = a.ActionType, targetType = a.TargetType, targetElementId = a.TargetElementId, targetSectionId = a.TargetSectionId, targetBlockId = a.TargetBlockId, targetElementPublicId = a.TargetElementPublicId, targetSectionPublicId = a.TargetSectionPublicId, targetBlockPublicId = a.TargetBlockPublicId, targetPagePublicId = a.TargetPagePublicId, actionValue = a.ActionValue, runOnceOnActivation = a.RunOnceOnActivation, isExpressionValue = a.IsExpressionValue, valueSource = a.ValueSource, sourceFieldId = a.SourceFieldId, messageType = a.MessageType, messageSeverity = a.MessageSeverity, targetFieldId = a.TargetFieldId, displayOrder = a.DisplayOrder }, tx, cancellationToken: ct));
+            await tx.CommitAsync(ct);
+        }
+
+        return (newId, newPublicId);
     }
 
     public async Task<(long Id, Guid PublicId)> DuplicateAsync(Guid sourcePublicId, string newName, long userId, CancellationToken ct = default)

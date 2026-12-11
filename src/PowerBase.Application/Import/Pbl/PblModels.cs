@@ -566,6 +566,9 @@ public sealed class PblSummaryAggregation
 
     /// <summary>"Normal" or "PercentOfColumnTotal".</summary>
     public string DisplayAs { get; set; } = "Normal";
+
+    /// <summary>Line + Bar (combo) charts: true when this value is drawn as bars (Quickbase's bar axis); false = a line.</summary>
+    public bool SecondaryAxis { get; set; }
 }
 
 /// <summary>A chart report's settings (Chart reports: Pie, StackedBar, Gauge …). The measured values are the report's <see cref="PblReport.Aggregations"/>
@@ -591,9 +594,22 @@ public sealed class PblChart
     public string? GoalLabel { get; set; }
     public bool DataLabelsVisible { get; set; }
 
-    /// <summary>Gauge: the measured field and how it is summarized (Sum, Avg, Max, Min).</summary>
+    /// <summary>Gauge: the measured field and how it is summarized (Sum, Avg, Max, Min). GaugeFunction "Count" (no field) counts the records
+    /// the report's filter matches — Quickbase's "Count of records" gauge.</summary>
     public string? GaugeFieldName { get; set; }
     public string? GaugeFunction { get; set; }
+
+    /// <summary>Gauge: the value the dial starts at (Quickbase's GaugeLimits.StartAt). Null = 0.</summary>
+    public decimal? GaugeStartAt { get; set; }
+
+    /// <summary>Gauge: upper bound (% of the dial) of the Low and Medium bands (Quickbase's Colors.Low/Medium.Threshold). Null = PowerBase's 30 / 70.</summary>
+    public decimal? GaugeLowMaxPercent { get; set; }
+    public decimal? GaugeMediumMaxPercent { get; set; }
+
+    /// <summary>Gauge: Low / Medium / High band colours (#rrggbb). Null = PowerBase's default red / amber / green.</summary>
+    public string? GaugeLowColor { get; set; }
+    public string? GaugeMediumColor { get; set; }
+    public string? GaugeHighColor { get; set; }
 }
 
 public sealed class PblSortSpec

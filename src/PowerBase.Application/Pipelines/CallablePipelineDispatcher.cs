@@ -16,7 +16,7 @@ public sealed class CallablePipelineDispatcher(IPipelineRepository repository, I
         object? callingPipeline = null)
     {
         if (tenantId <= 0 || ownerId <= 0 || parentMessageId == Guid.Empty)
-            throw new PipelineNonRetryableException("Callable dispatch requires a tenant, PowerFlow owner and stable run message identity.");
+            throw new PipelineNonRetryableException("Callable dispatch requires a tenant, DynaFlow owner and stable run message identity.");
         var targets = await repository.FindCallablePipelinesAsync(ownerId, definition.Definition, ct);
         if (targets.Count == 0) return Array.Empty<Guid>();
         var messages = new List<Guid>();
@@ -28,12 +28,12 @@ public sealed class CallablePipelineDispatcher(IPipelineRepository repository, I
         {
             ct.ThrowIfCancellationRequested();
             if (target.CreatedBy != ownerId || !target.IsActive || target.IsDeleted)
-                throw new PipelineNonRetryableException("The called PowerFlow is unavailable.");
+                throw new PipelineNonRetryableException("The called DynaFlow is unavailable.");
             var steps = await repository.GetStepsByPipelineIdAsync(target.Id, ct);
             var trigger = steps.Where(step => !step.IsDeleted && step.ParentStepId == null).OrderBy(step => step.DisplayOrder).ThenBy(step => step.Id).FirstOrDefault();
             if (trigger is null || !trigger.IsValidated || trigger.Type != "trigger" || trigger.Subtype != "pipeline-called" ||
                 CallablePipelineDefinition.ValidateConfig(trigger.ConfigJson, false).Definition != definition.Definition)
-                throw new PipelineNonRetryableException("The called PowerFlow's definition changed. Retry with the matching definition.");
+                throw new PipelineNonRetryableException("The called DynaFlow's definition changed. Retry with the matching definition.");
 
             var messageId = CreateMessageId(parentMessageId, callerStepId, executionPath, target.PublicId);
             queue.QueueTask(new PipelineExecutionTask

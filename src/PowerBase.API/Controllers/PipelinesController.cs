@@ -467,7 +467,7 @@ public class PipelinesController : ControllerBase
         };
 
         queue.QueueTask(task);
-        return Ok(new { message = "PowerFlow run requested and enqueued.", messageId = messageId.ToString(), correlationId });
+        return Ok(new { message = "DynaFlow run requested and enqueued.", messageId = messageId.ToString(), correlationId });
     }
 
     /// <summary>List pipeline execution runs with pagination.</summary>
@@ -477,7 +477,7 @@ public class PipelinesController : ControllerBase
         [FromServices] IPipelineRepository pipelineRepo, CancellationToken ct = default)
     {
         var pipeline = await pipelineRepo.GetByPublicIdAsync(publicId, ct);
-        if (pipeline == null) throw new PowerBase.Domain.Exceptions.NotFoundException("PowerFlow", publicId);
+        if (pipeline == null) throw new PowerBase.Domain.Exceptions.NotFoundException("PowerFlow", publicId, "DynaFlow");
         var statistics = await pipelineRepo.GetStatisticsAsync(pipeline.Id, DateTime.UtcNow, ct);
         return Ok(new ApiResponse<PipelineStatistics>(statistics));
     }
@@ -594,11 +594,11 @@ public class PipelinesController : ControllerBase
     {
         var run = await pipelineRepo.GetRunByPublicIdAsync(runPublicId, ct);
         if (run == null)
-            return NotFound(new { error = new { code = "NOT_FOUND", message = $"PowerFlow run {runPublicId} not found." } });
+            return NotFound(new { error = new { code = "NOT_FOUND", message = $"DynaFlow run {runPublicId} not found." } });
 
         var pipeline = await pipelineRepo.GetByIdAsync(run.PipelineId, ct);
         if (pipeline == null)
-            return NotFound(new { error = new { code = "NOT_FOUND", message = "Parent PowerFlow not found." } });
+            return NotFound(new { error = new { code = "NOT_FOUND", message = "Parent DynaFlow not found." } });
 
         try
         {
@@ -619,10 +619,10 @@ public class PipelinesController : ControllerBase
     {
         var run = await pipelineRepo.GetRunByPublicIdAsync(runPublicId, ct);
         if (run == null)
-            return NotFound(new { error = new { code = "NOT_FOUND", message = $"PowerFlow run {runPublicId} not found." } });
+            return NotFound(new { error = new { code = "NOT_FOUND", message = $"DynaFlow run {runPublicId} not found." } });
         var pipeline = await pipelineRepo.GetByIdAsync(run.PipelineId, ct);
         if (pipeline == null)
-            return NotFound(new { error = new { code = "NOT_FOUND", message = "Parent PowerFlow not found." } });
+            return NotFound(new { error = new { code = "NOT_FOUND", message = "Parent DynaFlow not found." } });
         try
         {
             await appAccessService.RequirePermissionByPipelinePublicIdAsync(pipeline.PublicId, PermissionCodes.PowerFlowsRead, ct);

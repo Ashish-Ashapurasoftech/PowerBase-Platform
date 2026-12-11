@@ -87,7 +87,7 @@ public static class QblFieldMapper
                 else
                 {
                     if (fromAnotherField)
-                        notes.Add("The choices come from another field's values in Quickbase, but which field could not be determined from the import file; set the field's \"choices from another field\" setting manually in PowerBase.");
+                        notes.Add("The choices come from another field's values in Quickbase, but which field could not be determined from the import file; set the field's \"choices from another field\" setting manually in Dynaly.");
                     var options = Choices(node);
                     if (options.Count > 0) s["options"] = options;
                 }
@@ -205,6 +205,10 @@ public static class QblFieldMapper
         if (Bool(node, "DoesTotal") == true) s["showTotalInReports"] = true;
         if (Bool(node, "DoesAverage") == true) s["showAverageInReports"] = true;
         if (!isFormula && Bool(node, "TreatBlankAsZero") == true) s["treatBlankAsZero"] = true;
+
+        // PowerBase has no separate currency formula type: a Quickbase currency formula is a Numeric formula shown as Currency
+        // (the field page's "Formula - Numeric - Currency"), the same as one made by hand.
+        if (isFormula && node.Type == "QB::Field::Currency::Formula") s["displayAs"] = "Currency";
 
         if (baseType == "Currency" || (isFormula && !string.IsNullOrWhiteSpace(Str(node, "CurrencySymbol"))))
         {

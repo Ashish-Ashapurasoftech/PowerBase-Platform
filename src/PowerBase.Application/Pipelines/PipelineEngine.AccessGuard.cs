@@ -77,7 +77,7 @@ public partial class PipelineEngine
         if (access.ViewFilter != null && computed.Count > 0 &&
             Formulas.FormulaFilterSorter.TreeContainsFormulaField(access.ViewFilter, computed))
             throw new PipelineNonRetryableException(
-                "The role's record filter uses calculated fields, which a PowerFlow search cannot apply. Ask an administrator to adjust the role.");
+                "The role's record filter uses calculated fields, which a DynaFlow search cannot apply. Ask an administrator to adjust the role.");
 
         var combined = new FilterGroup { Logic = "and", Nodes = new List<FilterNode>() };
         if (tree != null) combined.Nodes.Add(new FilterNode { Group = tree });
@@ -120,7 +120,7 @@ public partial class PipelineEngine
                     .Select(f => (long)f.Fid!.Value).ToHashSet();
                 if (computedFids.Count > 0 && Formulas.FormulaFilterSorter.TreeContainsFormulaField(access.ModifyFilter, computedFids))
                     throw new UnauthorizedActionException(
-                        "The role's modify rules use calculated fields, which a PowerFlow step cannot apply. Ask an administrator to adjust the role.");
+                        "The role's modify rules use calculated fields, which a DynaFlow step cannot apply. Ask an administrator to adjust the role.");
                 if (!await recordRepo.ExistsWithViewFilterAsync(table, fields, recordPublicId, access.ModifyFilter, null, ct))
                     throw new UnauthorizedActionException($"The record cannot be modified by this user in table '{table.Name}'.");
             }

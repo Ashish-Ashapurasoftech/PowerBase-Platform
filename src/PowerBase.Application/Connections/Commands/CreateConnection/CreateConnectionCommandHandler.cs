@@ -182,6 +182,6 @@ public class CreateConnectionCommandHandler
             action,
             AuditEntityTypes.PipelineConnection,
             account.PublicId.ToString(),
-            $"PowerFlows account '{account.Name}' connected to realm '{account.Subdomain}'",
+            $"DynaFlows account '{account.Name}' connected to realm '{account.Subdomain}'",
             ct: ct);
 }

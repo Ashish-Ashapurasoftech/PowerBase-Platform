@@ -27,13 +27,13 @@ public static class PipelineDependencyGuard
             var byFid = withFid.GroupBy(f => f.Fid!.Value).ToDictionary(g => g.Key, g => g.First());
             var details = references
                 .GroupBy(r => (r.PipelineName, r.StepLabel))
-                .Select(g => $"PowerFlow '{g.Key.PipelineName}' (Step: '{g.Key.StepLabel}') uses: " +
+                .Select(g => $"DynaFlow '{g.Key.PipelineName}' (Step: '{g.Key.StepLabel}') uses: " +
                              string.Join(", ", g.Select(r => r.Fid).Distinct().Select(fid => FieldDisplay(byFid[fid]))));
-            throw Blocked("Field", $"Cannot remove field(s) of table '{table.Name}' because they are used in PowerFlows. {string.Join("; ", details)}");
+            throw Blocked("Field", $"Cannot remove field(s) of table '{table.Name}' because they are used in DynaFlows. {string.Join("; ", details)}");
         }
 
         if (await pipelineRepo.GetCrossAccountTriggerCountAsync(table.PublicId, withFid.Select(f => f.Fid!.Value).ToList(), ct) > 0)
-            throw Blocked("Field", $"Cannot remove field(s) of table '{table.Name}' because a PowerFlow in another account is triggered through them.");
+            throw Blocked("Field", $"Cannot remove field(s) of table '{table.Name}' because a DynaFlow in another account is triggered through them.");
     }
 
     public static string FieldDisplay(AppField field) => string.IsNullOrWhiteSpace(field.Label) ? field.Name : field.Label;

@@ -30,7 +30,7 @@ public sealed class PowerBaseApiRequestDispatcher : IPipelineApiRequestDispatche
     {
         var identity = connectionServices.GetRequiredService<IQueryContext>();
         if (identity.UserId <= 0 || identity.TenantId <= 0)
-            throw new UnauthorizedAccessException("A verified PowerBase account is required.");
+            throw new UnauthorizedAccessException("A verified Dynaly account is required.");
         var uri = request.RequestUri ?? throw new InvalidOperationException("URL is required.");
         // Relative URLs never leave this process. Full URLs must match a configured API origin.
         if (uri.IsAbsoluteUri && uri.Host != "powerbase.internal")
@@ -38,7 +38,7 @@ public sealed class PowerBaseApiRequestDispatcher : IPipelineApiRequestDispatche
             var origins = new[] { _configuration["PipelineExecution:ApiBaseUrl"], _configuration["urls"] }
                 .Where(value => !string.IsNullOrWhiteSpace(value)).SelectMany(value => value!.Split(';'));
             if (!origins.Any(value => Uri.TryCreate(value, UriKind.Absolute, out var allowed) && allowed.Scheme == uri.Scheme && allowed.Authority == uri.Authority))
-                throw new InvalidOperationException("Full PowerBase URLs must match PipelineExecution:ApiBaseUrl. Use a relative API path for this account.");
+                throw new InvalidOperationException("Full Dynaly URLs must match PipelineExecution:ApiBaseUrl. Use a relative API path for this account.");
         }
         await using var scope = _root.CreateAsyncScope();
         var scopedIdentity = scope.ServiceProvider.GetRequiredService<IQueryContext>();
@@ -57,7 +57,7 @@ public sealed class PowerBaseApiRequestDispatcher : IPipelineApiRequestDispatche
         foreach (var header in request.Headers)
         {
             if (header.Key.Equals("Authorization", StringComparison.OrdinalIgnoreCase) || header.Key.Equals("Host", StringComparison.OrdinalIgnoreCase))
-                throw new InvalidOperationException("PowerBase account authentication cannot be overridden by request headers.");
+                throw new InvalidOperationException("Dynaly account authentication cannot be overridden by request headers.");
             context.Request.Headers[header.Key] = header.Value.ToArray();
         }
         if (request.Content != null)
@@ -79,7 +79,7 @@ public sealed class PowerBaseApiRequestDispatcher : IPipelineApiRequestDispatche
     }
     private sealed class BoundedResponseStream : MemoryStream
     {
-        private void Check(int count) { if (Length + count > MakeRequestExecutor.MaxBytes) throw new InvalidOperationException("PowerBase response content exceeds 10 MB."); }
+        private void Check(int count) { if (Length + count > MakeRequestExecutor.MaxBytes) throw new InvalidOperationException("Dynaly response content exceeds 10 MB."); }
         public override void Write(byte[] buffer, int offset, int count) { Check(count); base.Write(buffer, offset, count); }
         public override void Write(ReadOnlySpan<byte> buffer) { Check(buffer.Length); base.Write(buffer); }
         public override Task WriteAsync(byte[] buffer, int offset, int count, CancellationToken ct) { Check(count); return base.WriteAsync(buffer, offset, count, ct); }

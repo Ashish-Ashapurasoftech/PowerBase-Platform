@@ -47,7 +47,7 @@ public class UpdatePipelineScheduleCommandHandler
         {
             throw new ValidationException(new Dictionary<string, string[]>
             {
-                { "Pipeline", new[] { "PowerFlow schedule is only allowed when the first step is an executable Action or Query step, and no trigger step exists." } }
+                { "Pipeline", new[] { "DynaFlow schedule is only allowed when the first step is an executable Action or Query step, and no trigger step exists." } }
             });
         }
 

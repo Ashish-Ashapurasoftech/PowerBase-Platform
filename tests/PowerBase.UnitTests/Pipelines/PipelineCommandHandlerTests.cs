@@ -176,7 +176,7 @@ public class PipelineCommandHandlerTests
         var exception = await handler.Invoking(h => h.HandleAsync(command, CancellationToken.None))
             .Should().ThrowAsync<ValidationException>();
         exception.Which.Errors.Should().ContainKey("Steps");
-        exception.Which.Errors["Steps"].Should().Contain("Cannot activate PowerFlow with incomplete step configurations.");
+        exception.Which.Errors["Steps"].Should().Contain("Cannot activate DynaFlow with incomplete step configurations.");
     }
 
     [Fact]

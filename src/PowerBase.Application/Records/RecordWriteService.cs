@@ -35,7 +35,8 @@ public interface IRecordWriteService
         IReadOnlyDictionary<string, object?>? existingRecord = null,
         Guid? reportId = null,
         bool isGridEditSave = false,
-        bool showDuplicateRecordId = false);
+        bool showDuplicateRecordId = false,
+        Guid? formId = null);
 }
 
 public sealed class RecordWriteService : IRecordWriteService
@@ -139,7 +140,8 @@ public sealed class RecordWriteService : IRecordWriteService
         IReadOnlyDictionary<string, object?>? existingRecord = null,
         Guid? reportId = null,
         bool isGridEditSave = false,
-        bool showDuplicateRecordId = false)
+        bool showDuplicateRecordId = false,
+        Guid? formId = null)
     {
         // Bulk upsert already loaded the row on its transaction. Reusing that snapshot avoids a
         // second connection waiting on locks held by the bulk commit itself.
@@ -230,7 +232,7 @@ public sealed class RecordWriteService : IRecordWriteService
         await FormRuleServerValidator.ValidateAsync(
             table, fields, effectiveValues, oldValuesByFid, _queryContext.UserId,
             _formRuleRepo, _formRepo, _tableRepo, _fieldRepo, _recordRepo, _userRepo, _appUserRepo, _engine, ct,
-            reportRepo: _reportRepo, reportId: reportId, isGridEditSave: isGridEditSave, timeZone: appZone, dateFormat: formulaDateFormat);
+            reportRepo: _reportRepo, reportId: reportId, isGridEditSave: isGridEditSave, timeZone: appZone, dateFormat: formulaDateFormat, formId: formId);
 
         await _recordRepo.UpdateAsync(table, fields, recordPublicId, effectiveValues, transaction, ct, onIndexMessageCreated);
 

@@ -54,7 +54,7 @@ public class DeleteFieldDependencyTests
             .Should().ThrowAsync<ValidationException>();
 
         exception.Which.Errors.Should().ContainKey("Field");
-        exception.Which.Errors["Field"][0].Should().Contain("referenced in the following PowerFlows");
+        exception.Which.Errors["Field"][0].Should().Contain("referenced in the following DynaFlows");
 
         await _fieldRepo.DidNotReceive().DeleteAsync(Arg.Any<Guid>(), Arg.Any<long>(), Arg.Any<CancellationToken>());
     }

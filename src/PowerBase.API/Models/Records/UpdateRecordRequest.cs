@@ -16,6 +16,9 @@ public class UpdateRecordRequest
     /// <summary>True only for the report grid's own inline Grid Edit save. The ONLY write that
     /// may set this — it's what allows ReportId (above) to narrow Form Rule enforcement, or skip
     /// it entirely when ReportId is absent. The Add/Edit Record form, Quick Peek, and child-record
-    /// grids must never set this, and keep the full table-wide check unconditionally.</summary>
+    /// grids must never set this; they are checked against their own form's rules.</summary>
     public bool IsGridEditSave { get; set; }
+
+    /// <summary>The record page's ?dfid=: when it is a form of this table, only its Form Rules are checked.</summary>
+    public Guid? FormId { get; set; }
 }

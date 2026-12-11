@@ -104,7 +104,7 @@ public static class QuickbaseApiUrlMap
         }
 
         var result = Pick();
-        if (result is null) reason = failure ?? $"PowerBase has no endpoint for Quickbase '{method} {url.AbsolutePath}'";
+        if (result is null) reason = failure ?? $"Dynaly has no endpoint for Quickbase '{method} {url.AbsolutePath}'";
         return result;
 
         Mapped? Pick()
@@ -164,7 +164,7 @@ public static class QuickbaseApiUrlMap
             action = null; // the action is then in the QUICKBASE-ACTION header, which the caller keeps
         if (action is not null && !XmlActions.Contains(action))
         {
-            reason = $"PowerBase has no XML API action '{action}'";
+            reason = $"Dynaly has no XML API action '{action}'";
             return null;
         }
         var parts = new List<Part> { new Literal("/db/") };
@@ -189,7 +189,7 @@ public static class QuickbaseApiUrlMap
         var qid = query.FirstOrDefault(p => p.Key.Equals("qid", StringComparison.OrdinalIgnoreCase)).Value?.Trim();
         var qidReview = action is not null && action.StartsWith("API_DoQuery", StringComparison.OrdinalIgnoreCase)
                         && qid is { Length: > 0 } && qid is not ("1" or "2")
-            ? $"qid '{qid}' is the Quickbase query number of a report; check it is the same report in PowerBase (or use qname=<report name>)"
+            ? $"qid '{qid}' is the Quickbase query number of a report; check it is the same report in Dynaly (or use qname=<report name>)"
             : null;
         // API_RunImport: <id> is the number of a Quickbase saved import. PowerBase's saved imports have their own ids, and saved imports
         // are not part of an application export, so the import must exist in PowerBase and its id be set (action in the URL, or the
@@ -199,11 +199,11 @@ public static class QuickbaseApiUrlMap
         var runImport = string.Equals(action, "API_RunImport", StringComparison.OrdinalIgnoreCase)
                         || (action is null && body is not null && Regex.IsMatch(body, "<qdbapi>", RegexOptions.IgnoreCase) && importId is not null);
         var importReview = runImport
-            ? $"it runs Quickbase saved import '{importId ?? "?"}'; saved imports are not in the application export and PowerBase numbers its own imports, so create that import on the table in PowerBase and put its id (or Guid) in <id>"
+            ? $"it runs Quickbase saved import '{importId ?? "?"}'; saved imports are not in the application export and Dynaly numbers its own imports, so create that import on the table in Dynaly and put its id (or Guid) in <id>"
             : null;
         var reviews = new[]
         {
-            hasCredentialsInBody ? "the XML body carries Quickbase credentials (usertoken / ticket / apptoken); remove them, the PowerBase account signs the call" : null,
+            hasCredentialsInBody ? "the XML body carries Quickbase credentials (usertoken / ticket / apptoken); remove them, the Dynaly account signs the call" : null,
             qidReview, importReview,
         }.OfType<string>().ToList();
         // PowerBase answers GET and POST like Quickbase; the method is kept.
@@ -213,7 +213,7 @@ public static class QuickbaseApiUrlMap
 
     /// <summary>Quickbase report ids are numbers per table (1, 2, …); PowerBase report ids are its own, so the id must be chosen again.</summary>
     private static string ReportReview(string reportId) =>
-        $"report id '{reportId}' is the Quickbase report number; replace it with the PowerBase report id (its Guid) of the same report";
+        $"report id '{reportId}' is the Quickbase report number; replace it with the Dynaly report id (its Guid) of the same report";
 
     private static List<Part> Merge(List<Part> parts)
     {

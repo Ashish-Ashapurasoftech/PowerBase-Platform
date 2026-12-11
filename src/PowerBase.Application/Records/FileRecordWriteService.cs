@@ -28,7 +28,8 @@ public interface IFileRecordWriteService
         bool bypassFileReservation = false,
         Guid? reportId = null,
         bool isGridEditSave = false,
-        bool showDuplicateRecordId = false);
+        bool showDuplicateRecordId = false,
+        Guid? formId = null);
 }
 
 /// <summary>
@@ -64,9 +65,10 @@ public sealed class FileRecordWriteService : IRecordWriteService, IFileRecordWri
         IReadOnlyDictionary<string, object?>? existingRecord = null,
         Guid? reportId = null,
         bool isGridEditSave = false,
-        bool showDuplicateRecordId = false)
+        bool showDuplicateRecordId = false,
+        Guid? formId = null)
         => _inner.ApplyAsync(table, fields, recordPublicId, fieldValues, auditAction, entityTitle,
-            ct, transaction, suppressInterception, onIndexMessageCreated, existingRecord, reportId, isGridEditSave, showDuplicateRecordId);
+            ct, transaction, suppressInterception, onIndexMessageCreated, existingRecord, reportId, isGridEditSave, showDuplicateRecordId, formId);
 
     public async Task<IReadOnlyDictionary<long, object?>> ApplyFileWriteAsync(
         AppTable table,
@@ -83,7 +85,8 @@ public sealed class FileRecordWriteService : IRecordWriteService, IFileRecordWri
         bool bypassFileReservation = false,
         Guid? reportId = null,
         bool isGridEditSave = false,
-        bool showDuplicateRecordId = false)
+        bool showDuplicateRecordId = false,
+        Guid? formId = null)
     {
         var oldRecord = existingRecord ??
             await _recordRepository.GetByPublicIdAsync(table, fields, recordPublicId, transaction, ct);
@@ -108,7 +111,7 @@ public sealed class FileRecordWriteService : IRecordWriteService, IFileRecordWri
         }
 
         return await _inner.ApplyAsync(table, fields, recordPublicId, effectiveValues, auditAction,
-            entityTitle, ct, transaction, suppressInterception, onIndexMessageCreated, oldRecord, reportId, isGridEditSave, showDuplicateRecordId);
+            entityTitle, ct, transaction, suppressInterception, onIndexMessageCreated, oldRecord, reportId, isGridEditSave, showDuplicateRecordId, formId);
     }
 
     private static int GetRevisionLimit(string? settingsJson)

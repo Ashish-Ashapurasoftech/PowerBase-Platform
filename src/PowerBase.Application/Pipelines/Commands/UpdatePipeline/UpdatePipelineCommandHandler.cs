@@ -75,7 +75,7 @@ public class UpdatePipelineCommandHandler
             {
                 throw new ValidationException(new Dictionary<string, string[]>
                 {
-                    { "Steps", new[] { "Cannot activate PowerFlow with incomplete step configurations." } }
+                    { "Steps", new[] { "Cannot activate DynaFlow with incomplete step configurations." } }
                 });
             }
 
@@ -144,7 +144,7 @@ public class UpdatePipelineCommandHandler
         if (!string.Equals(pipeline.Name, command.Name, StringComparison.OrdinalIgnoreCase))
         {
             if (await _pipelineRepo.NameExistsForUserAsync(_queryContext.UserId, command.Name, ct))
-                throw new DuplicateException("PowerFlow", "name", command.Name);
+                throw new DuplicateException("PowerFlow", $"DynaFlow with name '{command.Name}' already exists.");
         }
 
         // Optimistic concurrency check (Dapper update checks rowversion)
@@ -158,7 +158,7 @@ public class UpdatePipelineCommandHandler
         var affected = await _pipelineRepo.UpdateAsync(pipeline, null, ct);
         if (affected == 0)
         {
-            throw new ConcurrencyException("PowerFlow config has been modified by another process. Please reload and try again.");
+            throw new ConcurrencyException("DynaFlow config has been modified by another process. Please reload and try again.");
         }
 
         var logger = _serviceProvider.GetService<ILogger<UpdatePipelineCommandHandler>>();
@@ -192,7 +192,7 @@ public class UpdatePipelineCommandHandler
             AuditActions.Updated,
             AuditEntityTypes.Pipeline,
             pipeline.PublicId.ToString(),
-            $"PowerFlow workflow updated: {command.Name} (Active: {command.IsActive})",
+            $"DynaFlow updated: {command.Name} (Active: {command.IsActive})",
             appId: pipeline.AppId,
             ct: ct);
     }

@@ -226,6 +226,7 @@ public static class QblToPblConverter
                 fieldNameByRef[fieldRef] = field.Name;
             }
 
+            ScalePercentFormulas(table, tableNode, issues);
             tables.Add(table);
             tableNodeByRef[tableRef] = tableNode;
             fieldNameByRefPerTable[tableRef] = fieldNameByRef;
@@ -255,7 +256,7 @@ public static class QblToPblConverter
                     if (relFieldsPerTable.TryGetValue(childTableRef, out var crossAppFields) && crossAppFields.References.TryGetValue(relRef, out var crossAppReference))
                         crossAppFields.Reasons[crossAppReference.FieldRef] = ("QBL_UNSUPPORTED_CROSS_APP_RELATIONSHIP", crossAppReason);
                     var crossAppTableLabel = tables.FirstOrDefault(t => t.LogicalRef == childTableRef)?.Name ?? InferFieldName(childTableRef, null);
-                    issues.Add(Warning("QBL_UNSUPPORTED_CROSS_APP_RELATIONSHIP", $"Table '{crossAppTableLabel}' has a relationship to a table in a different application. Linking tables across separate applications (Master/Child App mode) isn't supported by this import yet, so placeholder fields were created in its place. Please set up this relationship manually in PowerBase after import.", relRef));
+                    issues.Add(Warning("QBL_UNSUPPORTED_CROSS_APP_RELATIONSHIP", $"Table '{crossAppTableLabel}' has a relationship to a table in a different application. Linking tables across separate applications (Master/Child App mode) isn't supported by this import yet, so placeholder fields were created in its place. Please set up this relationship manually in Dynaly after import.", relRef));
                     continue;
                 }
 
@@ -290,10 +291,13 @@ public static class QblToPblConverter
         // Dependent dropdowns, now that every field of both tables has a name.
         foreach (var rel in relationships)
         {
-            if (relFieldsPerTable.TryGetValue(rel.ChildTableRef, out var ownFields) && ownFields.References.TryGetValue(rel.LogicalRef, out var ownReference))
+            // A lookup used as the reference: its comment and settings went to the lookup, not to the hidden reference.
+            if (rel.ReferenceLookupName is null
+                && relFieldsPerTable.TryGetValue(rel.ChildTableRef, out var ownFields) && ownFields.References.TryGetValue(rel.LogicalRef, out var ownReference))
             {
                 rel.ReferenceFieldDescription = ownReference.Description;
                 rel.ReferenceFieldDefaultValue = ownReference.DefaultValue;
+                ApplyReferenceFormula(rel, ownReference, issues);
             }
             if (!relFieldsPerTable.TryGetValue(rel.ChildTableRef, out var childFields)
                 || !childFields.References.TryGetValue(rel.LogicalRef, out var referenceInfo)
@@ -404,6 +408,7 @@ public static class QblToPblConverter
             // Pie / stacked-bar / gauge charts sit under the table's own "Charts" key, beside "Reports".
             var tableReportsAndCharts = tableNode.ChildMap("Reports").Concat(tableNode.ChildMap("Charts"))
                 .ToDictionary(x => x.Key, x => x.Value, StringComparer.Ordinal);
+            var convertedReports = new List<(string Ref, int? SourceId, PblReport Report)>();
             foreach (var (reportRef, reportNode) in tableReportsAndCharts)
             {
                 // A report-level formula column's own definition (Report::Formula::Text/Numeric/...) — not a report
@@ -413,19 +418,24 @@ public static class QblToPblConverter
 
                 var report = ConvertReport(table.LogicalRef, reportRef, reportNode, reportFieldNameByRef, fieldNameBySourceId.GetValueOrDefault(table.LogicalRef) ?? [], tableReportsAndCharts, issues,
                     TableDefaultColorCoding(tableNode));
-                if (report is null)
-                    continue;
+                if (report is not null)
+                    convertedReports.Add((reportRef, reportNode.SourceId, report));
+            }
 
-                // Report names are unique per table in PowerBase: a repeat (Quickbase has many auto-named "Embedded for X") is kept, numbered.
+            // Report names are unique per table in PowerBase: a repeat (Quickbase has many auto-named "Embedded for X") is kept, numbered.
+            // Numbering goes by Quickbase report id, not by the order the file lists them, so the lowest id keeps the plain name and
+            // "Name (2)", "Name (3)"… follow in id order — the same copy every time the app is imported.
+            foreach (var (reportRef, _, report) in convertedReports.OrderBy(x => x.SourceId ?? int.MaxValue))
+            {
                 var uniqueReportName = NumberedName(seenReportNames, report.Name);
                 if (!string.Equals(uniqueReportName, report.Name, StringComparison.Ordinal))
                 {
                     issues.Add(Warning("QBL_DUPLICATE_REPORT_NAME", $"Report '{report.Name}' is already used on table '{table.Name}'; imported as '{uniqueReportName}'.", reportRef));
                     report.Name = uniqueReportName;
                 }
-
-                table.Reports.Add(report);
             }
+
+            table.Reports.AddRange(convertedReports.Select(x => x.Report));
 
             ConvertTableHomePageSettings(tableNode, table, roleNameByRef, issues);
 
@@ -498,7 +508,7 @@ public static class QblToPblConverter
         }
 
         if (appNode.Properties.ContainsKey("RoleOrder") && roles.Count > 1)
-            issues.Add(Warning("QBL_ROLE_ORDER_NOT_CARRIED", "Quickbase keeps the roles in a set order; PowerBase orders roles itself, so the order was not carried.", appRef));
+            issues.Add(Warning("QBL_ROLE_ORDER_NOT_CARRIED", "Quickbase keeps the roles in a set order; Dynaly orders roles itself, so the order was not carried.", appRef));
 
         var tablePermissionsByRoleRef = new Dictionary<string, List<PblTablePermission>>(StringComparer.Ordinal);
         var refreshTablesByRoleRef = new Dictionary<string, List<string>>(StringComparer.Ordinal);
@@ -533,26 +543,24 @@ public static class QblToPblConverter
 
             if (refreshTablesByRoleRef.TryGetValue(role.LogicalRef, out var refreshTables))
                 issues.Add(Warning("QBL_ROLE_SETTING_NOT_CARRIED",
-                    $"Role '{role.Name}': Quickbase lets this role refresh connected data on {string.Join(", ", refreshTables.Select(t => $"'{t}'"))}. PowerBase has no per-role setting for refreshing connected data.",
+                    $"Role '{role.Name}': Quickbase lets this role refresh connected data on {string.Join(", ", refreshTables.Select(t => $"'{t}'"))}. Dynaly has no per-role setting for refreshing connected data.",
                     role.LogicalRef));
         }
 
-        ApplyFieldPermissions(tables, tableNodeByRef, fieldNameByRefPerTable, roles, issues);
-
-        // "Disable access" means the role may do nothing: every table permission is cut to none.
-        foreach (var role in roles.Where(r => r.DisableAccess))
+        // A table whose permission list leaves a role out gives that role no access in Quickbase (its role page shows None / None).
+        // PowerBase's default for a missing row is "view all records", so the role gets an explicit no-access row instead.
+        foreach (var table in tables)
         {
-            foreach (var permission in role.TablePermissions)
-            {
-                permission.ViewScope = "None";
-                permission.ModifyScope = "None";
-                permission.CanAdd = false;
-                permission.CanDelete = false;
-                permission.CanSaveSharedReports = false;
-                permission.CanEditFieldProperties = false;
-                permission.RecordFilter = null;
-            }
+            if (!tableNodeByRef[table.LogicalRef].Properties.TryGetValue("RolePermissions", out var rpRaw) || rpRaw is not Dictionary<string, object?> listed)
+                continue;
+            foreach (var role in roles.Where(r => !listed.ContainsKey(r.LogicalRef)))
+                role.TablePermissions.Add(new PblTablePermission { TableRef = table.LogicalRef, ViewScope = "None", ModifyScope = "None" });
         }
+
+        ApplyFieldPermissions(tables, tableNodeByRef, fieldNameByRefPerTable, relationships, roles, issues);
+
+        // "Disable access" keeps the role's table permissions exactly as in Quickbase; the role itself is imported as disabled
+        // (PowerBase's "Disable access to app for users with this role"), so nobody gets in until an admin turns it back on.
 
         var variables = ConvertVariables(appNode, issues);
         var pages = ConvertCodePages(appNode, issues);
@@ -656,7 +664,7 @@ public static class QblToPblConverter
 
             if (string.IsNullOrEmpty(name))
             {
-                issues.Add(Warning("QBL_VARIABLE_NO_NAME", $"An application variable (identified only as '{InferFieldName(varRef, null)}' — no name is recorded for it) was skipped. Please check this variable in Quickbase and give it a name if you need it in PowerBase.", varRef));
+                issues.Add(Warning("QBL_VARIABLE_NO_NAME", $"An application variable (identified only as '{InferFieldName(varRef, null)}' — no name is recorded for it) was skipped. Please check this variable in Quickbase and give it a name if you need it in Dynaly.", varRef));
                 continue;
             }
             if (name.Length > MAX_VARIABLE_NAME_LENGTH)
@@ -666,7 +674,7 @@ public static class QblToPblConverter
             }
             if (!AppVariableNameRules.HasNoBracketCharacters(name) || AppVariableNameRules.IsReserved(name))
             {
-                issues.Add(Warning("QBL_VARIABLE_INVALID_NAME", $"Variable '{name}' has a name PowerBase cannot accept (brackets or a reserved id-style name); skipped.", varRef));
+                issues.Add(Warning("QBL_VARIABLE_INVALID_NAME", $"Variable '{name}' has a name Dynaly cannot accept (brackets or a reserved id-style name); skipped.", varRef));
                 continue;
             }
             if (value.Length > MAX_VARIABLE_VALUE_LENGTH)
@@ -702,7 +710,7 @@ public static class QblToPblConverter
             if (pageNode.Type != "QB::CodePage")
             {
                 var unsupportedPageLabel = NullIfBlank(ResolveScalar(pageNode, "Name")) ?? InferFieldName(pageRef, null);
-                issues.Add(Warning("QBL_UNSUPPORTED_PAGE_TYPE", $"Page '{unsupportedPageLabel}' is a '{pageNode.Type}' page, which has no equivalent in PowerBase, so it was not imported. Recreate this page manually in PowerBase if you need it.", pageRef));
+                issues.Add(Warning("QBL_UNSUPPORTED_PAGE_TYPE", $"Page '{unsupportedPageLabel}' is a '{pageNode.Type}' page, which has no equivalent in Dynaly, so it was not imported. Recreate this page manually in Dynaly if you need it.", pageRef));
                 continue;
             }
 
@@ -752,7 +760,7 @@ public static class QblToPblConverter
                     if (widget is null)
                     {
                         var widgetLabel = NullIfBlank(ResolveScalar(widgetNode, "Name")) ?? InferFieldName(widgetRef, null);
-                        issues.Add(Warning("QBL_UNSUPPORTED_DASHBOARD_WIDGET", $"Dashboard '{unique}' has a widget ('{widgetLabel}', type '{widgetNode.Type}') with no equivalent in PowerBase, so it was not imported. Recreate this widget manually on the dashboard if you need it.", pageRef));
+                        issues.Add(Warning("QBL_UNSUPPORTED_DASHBOARD_WIDGET", $"Dashboard '{unique}' has a widget ('{widgetLabel}', type '{widgetNode.Type}') with no equivalent in Dynaly, so it was not imported. Recreate this widget manually on the dashboard if you need it.", pageRef));
                         continue;
                     }
                     tab.Widgets.Add(widget);
@@ -1044,27 +1052,17 @@ public static class QblToPblConverter
         };
 
         // PowerBase keeps a separate "modify" record filter beside the view filter (what the role may edit or delete, bounded by what it can
-        // see). A modify rule that differs from the view rule is carried as that second filter. If its criteria could not be translated
-        // there is nothing to carry, and modify access stays at None (least privilege) with the reason reported.
-        if (modify.Scope == "AllRecords" && modify.IsCustomRule && !string.Equals(modify.CriteriaKey, view.CriteriaKey, StringComparison.Ordinal))
+        // see). A Quickbase custom Modify rule is always carried as that filter, as written — even when it is the same as the view rule —
+        // so the role screen shows "Custom Rules" on Modify like Quickbase does. If its criteria could not be translated there is nothing
+        // to carry, and modify access stays at None (least privilege; ParseRecordAccess reported why).
+        if (view.Scope == "None")
         {
-            if (view.Scope != "None" && modify.Filter is not null)
-            {
-                permission.ModifyScope = "AllRecords";
-                permission.ModifyRecordFilter = modify.Filter;
-            }
-            else
-            {
-                issues.Add(Warning(
-                    "QBL_ROLE_MODIFY_CRITERIA_DIFFERS",
-                    $"Table '{tableName}' role '{roleRefKey}': the modify rule differs from the view rule and could not be carried; modify access was set to none.",
-                    roleRefKey));
-                permission.ModifyScope = "None";
-            }
+            permission.ModifyScope = "None"; // cannot modify what you cannot see — the same in Quickbase
         }
-        else if (view.Scope == "None")
+        else if (modify.Scope == "AllRecords" && modify.IsCustomRule && modify.Filter is not null)
         {
-            permission.ModifyScope = "None"; // cannot modify what you cannot see
+            permission.ModifyScope = "AllRecords";
+            permission.ModifyRecordFilter = modify.Filter;
         }
         else
         {
@@ -1074,7 +1072,7 @@ public static class QblToPblConverter
         return permission;
     }
 
-    private sealed record RecordAccess(string Scope, PblFilterGroup? Filter, bool IsCustomRule, string? CriteriaKey);
+    private sealed record RecordAccess(string Scope, PblFilterGroup? Filter, bool IsCustomRule);
 
     /// <summary>
     /// Quickbase's <c>When</c> is Always / Never / CustomRule; the criteria text only counts for CustomRule (every role carries
@@ -1086,31 +1084,31 @@ public static class QblToPblConverter
         Dictionary<int, string> fieldNameBySourceId, List<PblIssue> issues)
     {
         if (!perms.TryGetValue(key, out var raw) || raw is not Dictionary<string, object?> access)
-            return new RecordAccess("None", null, false, null);
+            return new RecordAccess("None", null, false);
 
         var when = access.TryGetValue("When", out var w) ? w?.ToString() : null;
 
         switch (when)
         {
             case "Always":
-                return new RecordAccess("AllRecords", null, false, null);
+                return new RecordAccess("AllRecords", null, false);
             case "Never":
-                return new RecordAccess("None", null, false, null);
+                return new RecordAccess("None", null, false);
             case "CustomRule":
             {
                 var criteria = access.TryGetValue("CustomAccessCriteria", out var crit) ? crit?.ToString() : null;
                 var result = QblCriteriaTranslator.Translate(criteria, id => fieldNameBySourceId.GetValueOrDefault(id));
                 if (result.Succeeded)
-                    return new RecordAccess("AllRecords", result.Filter, true, string.Concat((criteria ?? "").Where(c => !char.IsWhiteSpace(c))));
+                    return new RecordAccess("AllRecords", result.Filter, true);
 
                 issues.Add(Warning(
                     "QBL_ROLE_CUSTOM_RULE_UNTRANSLATABLE",
                     $"Table '{tableName}' role '{roleRefKey}': {key} uses a custom rule that cannot be translated ({result.Problem}); the role has no record access on this table.",
                     roleRefKey));
-                return new RecordAccess("None", null, true, null);
+                return new RecordAccess("None", null, true);
             }
             default:
-                return new RecordAccess(WarnUnknownAccessWhen(when, key, tableName, roleRefKey, issues), null, false, null);
+                return new RecordAccess(WarnUnknownAccessWhen(when, key, tableName, roleRefKey, issues), null, false);
         }
     }
 
@@ -1118,7 +1116,8 @@ public static class QblToPblConverter
     /// restricted on are listed — anything not listed keeps PowerBase's default (Modify), the same as in the source.</summary>
     private static void ApplyFieldPermissions(
         List<PblTable> tables, Dictionary<string, QblResourceNode> tableNodeByRef,
-        Dictionary<string, Dictionary<string, string>> fieldNameByRefPerTable, List<PblRole> roles, List<PblIssue> issues)
+        Dictionary<string, Dictionary<string, string>> fieldNameByRefPerTable, List<PblRelationship> relationships,
+        List<PblRole> roles, List<PblIssue> issues)
     {
         var roleByRef = roles.ToDictionary(r => r.LogicalRef, StringComparer.Ordinal);
 
@@ -1129,8 +1128,26 @@ public static class QblToPblConverter
             {
                 if (!fieldNode.Properties.TryGetValue("RolePermissions", out var rpRaw) || rpRaw is not Dictionary<string, object?> byRole)
                     continue;
+
+                // A report link is not converted as an ordinary field (PowerBase creates it per relationship / standalone link), so it is
+                // not in the field-name map: it is found by its link label and, when applied, by its source field id.
+                int? reportLinkSourceId = null;
                 if (!names.TryGetValue(fieldRef, out var fieldName))
-                    continue;
+                {
+                    if (fieldNode.Type != "QB::Field::ReportLink")
+                        continue;
+                    var qualifiedLink = Qualify(table.LogicalRef, fieldRef);
+                    var standalone = table.ReportLinks.FirstOrDefault(l => l.LogicalRef == qualifiedLink);
+                    var relLink = relationships.FirstOrDefault(r => r.ReportLink?.LogicalRef == qualifiedLink)?.ReportLink;
+                    fieldName = relLink?.Label ?? standalone?.Label ?? standalone?.Name;
+                    reportLinkSourceId = relLink?.SourceId ?? standalone?.SourceId;
+                    if (reportLinkSourceId is null)
+                    {
+                        issues.Add(Warning("QBL_FIELD_PERMISSION_FIELD_UNRESOLVED", $"Table '{table.Name}': report link '{fieldName ?? fieldRef}' has field access set per role, but the link was not imported with its field id, so that field access was not applied.", fieldRef));
+                        continue;
+                    }
+                    fieldName = string.IsNullOrWhiteSpace(fieldName) ? $"#{reportLinkSourceId}" : fieldName;
+                }
 
                 foreach (var (roleRef, accessRaw) in byRole)
                 {
@@ -1138,7 +1155,7 @@ public static class QblToPblConverter
                     var roleLabel = roleByRef.GetValueOrDefault(roleRef)?.Name ?? InferFieldName(roleRef, null);
                     if (access is not ("View" or "Modify" or "None"))
                     {
-                        issues.Add(Warning("QBL_FIELD_PERMISSION_UNKNOWN", $"Field '{fieldName}' has a permission entry for role '{roleLabel}' with access level '{access}', which PowerBase does not support (only View, Modify or None). That permission was not applied — please set this field's access for role '{roleLabel}' manually in PowerBase after import.", fieldRef));
+                        issues.Add(Warning("QBL_FIELD_PERMISSION_UNKNOWN", $"Field '{fieldName}' has a permission entry for role '{roleLabel}' with access level '{access}', which Dynaly does not support (only View, Modify or None). That permission was not applied — please set this field's access for role '{roleLabel}' manually in Dynaly after import.", fieldRef));
                         continue;
                     }
                     if (access == "Modify")
@@ -1152,7 +1169,7 @@ public static class QblToPblConverter
                     }
 
                     permission.FieldAccessLevel = "CustomAccess";
-                    permission.FieldPermissions.Add(new PblFieldPermission { FieldName = fieldName, Access = access });
+                    permission.FieldPermissions.Add(new PblFieldPermission { FieldName = fieldName, Access = access, ReportLinkSourceId = reportLinkSourceId });
                 }
             }
         }
@@ -1162,7 +1179,7 @@ public static class QblToPblConverter
     {
         issues.Add(Warning(
             "QBL_UNSUPPORTED_ROLE_ACCESS_WHEN",
-            $"Table '{tableName}' role '{roleRefKey}' uses {key} value '{when}', which has no confirmed PowerBase equivalent; defaulting to no access.",
+            $"Table '{tableName}' role '{roleRefKey}' uses {key} value '{when}', which has no confirmed Dynaly equivalent; defaulting to no access.",
             roleRefKey));
         return "None";
     }
@@ -1205,11 +1222,33 @@ public static class QblToPblConverter
         string Kind, string FieldRef, string Name, string? Label, int? SourceId, string? Description, string? HelpText,
         string QblType, string PlaceholderType, string Definition, string MetadataJson);
 
-    private sealed record ReferenceFieldInfo(string FieldRef, string Name, string? Label, bool IsRequired, int? SourceId = null, string? FilterFieldRef = null, string? MatchFieldRef = null, string? Description = null, bool LinkToParent = false, PblFieldFlags? Flags = null, string? ProxyFieldRef = null, string? DefaultValue = null);
+    private sealed record ReferenceFieldInfo(string FieldRef, string Name, string? Label, bool IsRequired, int? SourceId = null, string? FilterFieldRef = null, string? MatchFieldRef = null, string? Description = null, bool LinkToParent = false, PblFieldFlags? Flags = null, string? ProxyFieldRef = null, string? DefaultValue = null, string? Formula = null, string? FormulaDisplayType = null, string? LookupRelRef = null);
     /// <summary>A Reference field's Quickbase default (the parent record's key a new child record starts linked to, e.g. "1"); "None" and blank =
     /// no default.</summary>
     private static string? ReferenceDefault(string? raw) =>
         string.IsNullOrWhiteSpace(raw) || string.Equals(raw.Trim(), "None", StringComparison.OrdinalIgnoreCase) ? null : raw.Trim();
+
+    /// <summary>A Quickbase reference field whose value is a formula ("CurrentUser" = User(), "GeneralSettings" = 1, "RecordID" = [Record ID#]):
+    /// the parent is worked out by the formula, not picked. PowerBase's calculated Reference does the same, so the formula goes with the
+    /// relationship and is set on the reference field once it exists. A formula with no result line (all comments) keeps its comments and
+    /// returns blank, the same as Quickbase.</summary>
+    private static void ApplyReferenceFormula(PblRelationship rel, ReferenceFieldInfo reference, List<PblIssue> issues)
+    {
+        if (reference.Formula is not { } formula) return;
+        var resultType = reference.FormulaDisplayType is { } displayType && QblFieldTypeMap.TryMapFormulaResultType(displayType, out var mapped) ? mapped : null;
+        if (HasNoResultLine(formula))
+        {
+            if (resultType is null || BlankFormulaFor(resultType) is not { } blank) return;
+            issues.Add(Warning("QBL_EMPTY_FORMULA", $"Reference field '{reference.Name}' has a formula with no result line; imported as a calculated reference that stays blank.", rel.LogicalRef));
+            formula = WithBlankResult(formula, blank);
+        }
+        rel.ReferenceFormula = formula;
+        rel.ReferenceFormulaResultType = resultType;
+    }
+
+    /// <summary>A formula that has no result line (every line is a comment, or only <c>var</c> lines) with a blank result added as its last
+    /// line: the comments stay readable in the formula, and the result is blank, the same as Quickbase's.</summary>
+    internal static string WithBlankResult(string formula, string blank) => formula.TrimEnd() + "\n" + blank;
 
     private sealed record LookupFieldInfo(string FieldRef, string Name, string? Label, string? TargetFieldRef, int? SourceId = null, string? Description = null, bool LinkToParent = false, PblFieldFlags? Flags = null,
         PowerBase.Domain.FieldSettings.RelationshipDisplaySettings? UrlDisplay = null);
@@ -1274,7 +1313,18 @@ public static class QblToPblConverter
                 }
                 // Quickbase's "Proxy field" of this reference: the child field that stands in for it on forms and reports.
                 var proxyFieldRef = NestedRef(fieldNode, "Reference", "Proxy")?["Field"];
-                collector.References[relRef] = new ReferenceFieldInfo(fieldRef, name, NullIfBlank(label), fieldNode.PropertyBool("IsRequired"), fieldNode.SourceId, filterFieldRef, matchFieldRef, NullIfBlank(ResolveScalar(fieldNode, "Comments")), NestedBool(fieldNode, "Reference", "DisplayAsLinkToParent"), FlagsOf(fieldNode), proxyFieldRef, ReferenceDefault(ResolveScalar(fieldNode, "DefaultValue")));
+                // A lookup used as the reference (Quickbase: a Reference field with its own "Reference: Lookup"): the field is that lookup, of
+                // another relationship of this table. It is collected as that relationship's lookup too; the relationship is then built on it.
+                var (lookupRelRef, lookupTargetRef) = ReferenceLookupOf(fieldNode);
+                if (lookupRelRef is not null)
+                {
+                    if (!collector.Lookups.TryGetValue(lookupRelRef, out var lookupList))
+                        collector.Lookups[lookupRelRef] = lookupList = [];
+                    lookupList.Add(new LookupFieldInfo(fieldRef, name, NullIfBlank(label), lookupTargetRef, fieldNode.SourceId, NullIfBlank(ResolveScalar(fieldNode, "Comments")),
+                        NestedBool(fieldNode, "Reference", "DisplayAsLinkToParent"), FlagsOf(fieldNode)));
+                }
+                collector.References[relRef] = new ReferenceFieldInfo(fieldRef, name, NullIfBlank(label), fieldNode.PropertyBool("IsRequired"), fieldNode.SourceId, filterFieldRef, matchFieldRef, NullIfBlank(ResolveScalar(fieldNode, "Comments")), NestedBool(fieldNode, "Reference", "DisplayAsLinkToParent"), FlagsOf(fieldNode), proxyFieldRef, ReferenceDefault(ResolveScalar(fieldNode, "DefaultValue")),
+                    NullIfBlank(ResolveScalar(fieldNode, "Formula")), NestedString(fieldNode, "Reference", "DisplayType"), lookupRelRef);
                 return;
             }
             case "QB::Field::Lookup":
@@ -1330,7 +1380,7 @@ public static class QblToPblConverter
                 var function = MapSummaryFunction(qblFunction);
                 if (function is null)
                 {
-                    Fail("QBL_UNSUPPORTED_SUMMARY_FUNCTION", $"Summary field '{name}' uses function '{qblFunction}', which has no PowerBase equivalent", summaryPlaceholderType);
+                    Fail("QBL_UNSUPPORTED_SUMMARY_FUNCTION", $"Summary field '{name}' uses function '{qblFunction}', which has no Dynaly equivalent", summaryPlaceholderType);
                     return;
                 }
 
@@ -1344,7 +1394,7 @@ public static class QblToPblConverter
             case "QB::Field::ReferenceProxy":
                 // PowerBase derives a relationship's proxy from its first lookup (see ReferenceProxyRules); the proxy is not a separate field.
                 issues.Add(Warning("QBL_REFERENCE_PROXY_NOT_SEPARATE",
-                    $"Reference proxy field '{name}' is represented by the relationship's proxy field in PowerBase; no separate field is created.", fieldRef));
+                    $"Reference proxy field '{name}' is represented by the relationship's proxy field in Dynaly; no separate field is created.", fieldRef));
                 return;
             default:
                 // QB::Field::ReportLink is handled by AttachReportLinks (a relationship's own link, a standalone link, or a stand-in field).
@@ -1391,7 +1441,9 @@ public static class QblToPblConverter
         var suffix = unique[original.Length..];
         relationship.ReferenceFieldName = unique;
         relationship.ReferenceFieldLabel = (relationship.ReferenceFieldLabel ?? original) + suffix;
-        fieldNameByRef[referenceFieldRef] = unique;
+        // A lookup used as the reference keeps the source field (and its ref) for itself; only the hidden reference was renamed.
+        if (relationship.ReferenceLookupName is null)
+            fieldNameByRef[referenceFieldRef] = unique;
 
         var tableName = tables.FirstOrDefault(t => t.LogicalRef == relationship.ChildTableRef)?.Name ?? relationship.ChildTableRef;
         issues.Add(Warning("QBL_DUPLICATE_FIELD_NAME", $"Reference field '{original}' clashes with another field on table '{tableName}'; imported as '{unique}'.", relRef));
@@ -1414,13 +1466,13 @@ public static class QblToPblConverter
         {
             if (relFieldsPerTable.TryGetValue(childTableRef, out var orphanFields) && orphanFields.References.TryGetValue(relRef, out var orphanReference))
                 orphanFields.Reasons[orphanReference.FieldRef] = ("QBL_RELATIONSHIP_MISSING_PARENT", $"Its relationship '{relRef}' has no resolvable parent table");
-            issues.Add(Warning("QBL_RELATIONSHIP_MISSING_PARENT", $"A relationship on table '{InferFieldName(childTableRef, null)}' does not point to a parent table that exists in the source file, so it could not be created. Its fields were created as placeholders — please verify the relationship in Quickbase and recreate it manually in PowerBase if needed.", relRef));
+            issues.Add(Warning("QBL_RELATIONSHIP_MISSING_PARENT", $"A relationship on table '{InferFieldName(childTableRef, null)}' does not point to a parent table that exists in the source file, so it could not be created. Its fields were created as placeholders — please verify the relationship in Quickbase and recreate it manually in Dynaly if needed.", relRef));
             return null;
         }
 
         if (!relFieldsPerTable.TryGetValue(childTableRef, out var childRelFields) || !childRelFields.References.TryGetValue(relRef, out var referenceInfo))
         {
-            issues.Add(Warning("QBL_RELATIONSHIP_MISSING_REFERENCE_FIELD", $"A relationship on table '{InferFieldName(childTableRef, null)}' is missing its reference field in the source file, so it could not be created. Its fields were created as placeholders — please verify the relationship in Quickbase and recreate it manually in PowerBase if needed.", relRef));
+            issues.Add(Warning("QBL_RELATIONSHIP_MISSING_REFERENCE_FIELD", $"A relationship on table '{InferFieldName(childTableRef, null)}' is missing its reference field in the source file, so it could not be created. Its fields were created as placeholders — please verify the relationship in Quickbase and recreate it manually in Dynaly if needed.", relRef));
             return null;
         }
 
@@ -1436,6 +1488,18 @@ public static class QblToPblConverter
             ReferenceDisplayAsLinkToParent = referenceInfo.LinkToParent,
             ReferenceFlags = referenceInfo.Flags,
         };
+        if (referenceInfo.LookupRelRef is not null)
+        {
+            // The source field is a lookup of another relationship (collected there, with its name and number). This relationship is built
+            // on it: PowerBase adds a hidden calculated Reference, named as PowerBase names it (CreateRelationshipCommandHandler).
+            relationship.ReferenceLookupName = referenceInfo.Name;
+            relationship.ReferenceFieldName = $"{referenceInfo.Name} (reference)";
+            relationship.ReferenceFieldLabel = $"{referenceInfo.Label ?? referenceInfo.Name} (reference)";
+            relationship.ReferenceFieldSourceId = null;
+            relationship.IsReferenceRequired = false;
+            relationship.ReferenceDisplayAsLinkToParent = false;
+            relationship.ReferenceFlags = null;
+        }
 
         // Enrich Pass A's field-name maps so Pass C (Reports) — and other relationships'
         // chained Lookups/Summaries — can resolve against this relationship's Reference field,
@@ -1473,7 +1537,7 @@ public static class QblToPblConverter
                 rel.ProxyFieldName = proxyName;
             else
                 issues.Add(Warning("QBL_REFERENCE_PROXY_UNAVAILABLE",
-                    $"The proxy field '{InferFieldName(proxyRef, null)}' of reference '{reference.Name}' was not converted; PowerBase uses the relationship's first lookup as its proxy instead.",
+                    $"The proxy field '{InferFieldName(proxyRef, null)}' of reference '{reference.Name}' was not converted; Dynaly uses the relationship's first lookup as its proxy instead.",
                     rel.LogicalRef));
         }
     }
@@ -1556,7 +1620,7 @@ public static class QblToPblConverter
 
                 if (summaryTargetSubField is not null && summary.Function is "Sum" or "Avg")
                 {
-                    const string subFieldReason = "uses a total/average over an address sub-component, which PowerBase can't aggregate numerically";
+                    const string subFieldReason = "uses a total/average over an address sub-component, which Dynaly can't aggregate numerically";
                     if (relFieldsPerTable.TryGetValue(rel.ParentTableRef, out var subFieldOwner))
                         subFieldOwner.Reasons[summary.FieldRef] = ("QBL_UNSUPPORTED_SUMMARY_ADDRESS_SUBFIELD", $"Summary field '{summary.Name}' {subFieldReason}");
                     issues.Add(Warning("QBL_UNSUPPORTED_SUMMARY_ADDRESS_SUBFIELD", $"Summary field '{summary.Name}' {subFieldReason}; a placeholder field was created in its place.", summary.FieldRef));
@@ -1628,6 +1692,7 @@ public static class QblToPblConverter
             {
                 var label = NullIfBlank(ResolveScalar(linkNode, "Label"));
                 var name = InferFieldName(linkRef, label);
+                (name, label) = UniqueReportLinkName(table, relationships, seenFieldNamesByTableRef.GetValueOrDefault(table.LogicalRef), linkRef, name, label, issues);
                 foreach (var message in QblUnmappedSettings.ForField(linkNode))
                     issues.Add(Warning("QBL_FIELD_SETTING_NOT_CARRIED", $"Field '{name}': {message}", Qualify(table.LogicalRef, linkRef)));
 
@@ -1744,6 +1809,25 @@ public static class QblToPblConverter
                 });
             }
         }
+    }
+
+    /// <summary>Quickbase lets two fields of a table share a label (CFTSS Sessions: lookup 392 and report link 553 are both "Goals And
+    /// Objectives"). PowerBase finds fields by name, so a form asking for the lookup would get the report link. A report link whose label
+    /// is already taken is numbered, as a clashing lookup or summary is; forms reach a report link through its target, not its name.</summary>
+    private static (string Name, string? Label) UniqueReportLinkName(PblTable table, List<PblRelationship> relationships, HashSet<string>? seenNames,
+        string linkRef, string name, string? label, List<PblIssue> issues)
+    {
+        var used = UsedLabels(table, relationships);
+        var wantedLabel = (label ?? name).Trim();
+        bool Taken(string candidateLabel, string candidateName) =>
+            used.Contains(candidateLabel) || (seenNames?.Contains(candidateName) ?? false);
+
+        if (!Taken(wantedLabel, name)) return (name, label);
+        var n = 2;
+        while (Taken($"{wantedLabel} ({n})", $"{name} ({n})")) n++;
+        issues.Add(Warning("QBL_DUPLICATE_FIELD_NAME",
+            $"Report link '{wantedLabel}' has the same name as another field on table '{table.Name}'; imported as '{wantedLabel} ({n})'.", Qualify(table.LogicalRef, linkRef)));
+        return ($"{name} ({n})", $"{wantedLabel} ({n})");
     }
 
     /// <summary>Every label a table already uses (its fields, relationship fields, report links and the seeded system fields).</summary>
@@ -1933,6 +2017,10 @@ public static class QblToPblConverter
     }
 
     /// <summary>A boolean inside a nested property block (e.g. <c>Reference.DisplayAsLinkToParent</c>); false when absent.</summary>
+    private static string? NestedString(QblResourceNode node, string propertyName, string innerName) =>
+        node.Properties.TryGetValue(propertyName, out var raw) && raw is IDictionary<string, object?> nested && nested.TryGetValue(innerName, out var v)
+            ? NullIfBlank(v?.ToString()) : null;
+
     private static bool NestedBool(QblResourceNode node, string propertyName, string innerName) =>
         node.Properties.TryGetValue(propertyName, out var raw) && raw is IDictionary<string, object?> nested
         && nested.TryGetValue(innerName, out var v) && (v is true || (v is string s && bool.TryParse(s, out var b) && b));
@@ -1959,7 +2047,67 @@ public static class QblToPblConverter
         return null;
     }
 
+    /// <summary>A Reference field's own <c>Reference: Lookup</c> (relationship and target field), or nulls when it has none.</summary>
+    private static (string? RelationshipRef, string? TargetFieldRef) ReferenceLookupOf(QblResourceNode node)
+    {
+        if (node.Properties.TryGetValue("Reference", out var raw) && raw is Dictionary<string, object?> reference
+            && reference.TryGetValue("Lookup", out var lookupRaw) && lookupRaw is Dictionary<string, object?> lookup
+            && (lookup.GetValueOrDefault("Relationship") as QblRef)?["Relationship"] is { } relRef)
+            return (relRef, (lookup.GetValueOrDefault("TargetField") as QblRef)?["Field"]);
+        return (null, null);
+    }
+
     // ── Fields ──────────────────────────────────────────────────────────────
+
+    private static readonly Regex FieldReference = new(@"\[(?<name>[^\[\]]+)\]", RegexOptions.Compiled);
+    private static readonly Regex VarStatement = new(@"(^|[;\n])\s*var\s", RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+    /// <summary>
+    /// Quickbase keeps a percent as a fraction (0.83 shows as 83%); PowerBase keeps it as a whole number (83 shows as 83%), for stored
+    /// Percent fields and for a Numeric formula shown as Percent alike. So a Quickbase percent formula becomes a Numeric formula shown
+    /// as Percent whose expression is multiplied by 100 (CFTSS Clients › FSD Utilization: Billed/FSD).
+    /// <para>Left as a plain Numeric formula, with a warning, when the ×100 would not give Quickbase's number: the formula reads another
+    /// percent field (that value is already ×100 in PowerBase), or it is written with <c>var</c> statements (the last line is the
+    /// result, so wrapping the whole text would not parse).</para>
+    /// </summary>
+    private static void ScalePercentFormulas(PblTable table, QblResourceNode tableNode, List<PblIssue> issues)
+    {
+        var percentFields = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var (_, node) in tableNode.ChildMap("Fields"))
+        {
+            if (node.Type is not ("QB::Field::Percent" or "QB::Field::Percent::Formula")) continue;
+            if (NullIfBlank(ResolveScalar(node, "Label"))?.Trim() is { } percentLabel) percentFields.Add(percentLabel);
+            if (node.SourceId is { } percentId) { percentFields.Add($"_fid_{percentId}"); percentFields.Add(percentId.ToString()); }
+        }
+
+        foreach (var field in table.Fields.Where(f => f.SourceType == "QB::Field::Percent::Formula" && f.FormulaExpression is not null))
+        {
+            var expression = field.FormulaExpression!;
+            if (field.OriginalFormula is null || HasNoResultLine(field.OriginalFormula))
+                continue; // a blank result stays blank
+
+            var readsPercent = FieldReference.Matches(StripStringLiterals(expression))
+                .Any(m => percentFields.Contains(m.Groups["name"].Value.Trim()) && !string.Equals(m.Groups["name"].Value.Trim(), field.Label ?? field.Name, StringComparison.OrdinalIgnoreCase));
+            if (readsPercent || VarStatement.IsMatch(StripStringLiterals(expression)))
+            {
+                issues.Add(Warning("QBL_PERCENT_FORMULA_NOT_SCALED",
+                    $"Percent formula '{field.Name}' on table '{table.Name}' {(readsPercent ? "reads another percent field" : "uses var statements")}; imported as a Numeric formula " +
+                    "showing Quickbase's fraction (0.83, not 83%). Multiply the result by 100 and set Display as Percent by hand.", field.LogicalRef));
+                continue;
+            }
+
+            // The new line before ")" ends a trailing // comment.
+            field.FormulaExpression = $"(\n{expression}\n) * 100";
+            var settings = string.IsNullOrWhiteSpace(field.Settings)
+                ? new System.Text.Json.Nodes.JsonObject()
+                : System.Text.Json.Nodes.JsonNode.Parse(field.Settings)!.AsObject();
+            settings["displayAs"] = "Percent";
+            field.Settings = settings.ToJsonString();
+        }
+    }
+
+    /// <summary>The formula with its "…" string literals blanked, so a bracket or "var" inside text is not read as code.</summary>
+    private static string StripStringLiterals(string formula) => Regex.Replace(formula, "\"(?:[^\"\\\\]|\\\\.)*\"", "\"\"");
 
     private static PblField? ConvertField(string tableRef, string fieldRef, QblResourceNode fieldNode, List<PblIssue> issues)
     {
@@ -2018,14 +2166,16 @@ public static class QblToPblConverter
             {
                 // PowerBase will not save a blank expression; a typed constant that evaluates to blank gives the same result as
                 // Quickbase's empty formula, and keeps the field (and everything that points at it).
-                formula = BlankFormulaFor(resultType);
+                var blank = BlankFormulaFor(resultType);
+                // An all-comment (or var-only) formula keeps its text, with the blank result as its last line, so it reads as in Quickbase.
+                formula = blank is null ? null : string.IsNullOrWhiteSpace(formula) ? blank : WithBlankResult(formula, blank);
                 if (formula is null)
                 {
                     // No blank constant exists for this result type: the field is kept as a plain field of the same type.
                     return PlaceholderFromNode(tableRef, fieldRef, fieldNode, name, label, QblPlaceholders.TypeForFormula(type), type,
                         "QBL_EMPTY_FORMULA", $"Formula field '{name}' has no expression in the source", originalFormula, issues);
                 }
-                issues.Add(Warning("QBL_EMPTY_FORMULA", $"Formula field '{name}' has no expression in the source; imported with a blank result ({formula}).", fieldRef));
+                issues.Add(Warning("QBL_EMPTY_FORMULA", $"Formula field '{name}' has no expression in the source; imported with a blank result ({blank}){(originalFormula is null ? "" : "; its comments are kept")}.", fieldRef));
             }
 
             // The source type, not only the compiled result, picks Formula_Url / _Email / _Phone / _RichText.
@@ -2059,6 +2209,9 @@ public static class QblToPblConverter
                 Settings = mappedFormula.SettingsJson,
                 Description = mappedFormula.Description,
                 HelpText = mappedFormula.HelpText,
+                // Quickbase lets a formula be Unique; PowerBase enforces it on the formula's stored column. Applied after the
+                // fields exist (PblSettingsApplier.MakeUniqueAsync), like a stored field's Unique.
+                IsUnique = mappedFormula.IsUnique,
                 IsAuditable = mappedFormula.IsAuditable,
                 IsSearchable = mappedFormula.IsSearchable,
                 IsReportable = mappedFormula.IsReportable,
@@ -2071,14 +2224,14 @@ public static class QblToPblConverter
         {
             var explanation = ResolveScalar(fieldNode, "Explanation");
             return PlaceholderFromNode(tableRef, fieldRef, fieldNode, name, label, QblPlaceholders.TEXT, type, "QBL_UNSUPPORTED_FIELD_TYPE",
-                string.IsNullOrWhiteSpace(explanation) ? $"QBL field type '{type}' has no PowerBase equivalent" : explanation.TrimEnd('.', ' '),
+                string.IsNullOrWhiteSpace(explanation) ? $"QBL field type '{type}' has no Dynaly equivalent" : explanation.TrimEnd('.', ' '),
                 NullIfBlank(ResolveScalar(fieldNode, "Formula")), issues);
         }
 
         if (QblFieldTypeMap.UnsupportedFormulaTypes.Contains(type))
         {
             return PlaceholderFromNode(tableRef, fieldRef, fieldNode, name, label, QblPlaceholders.TEXT, type, "QBL_UNSUPPORTED_FORMULA_RESULT_TYPE",
-                $"Formula field '{name}' has no PowerBase formula result type equivalent for '{type}'",
+                $"Formula field '{name}' has no Dynaly formula result type equivalent for '{type}'",
                 NullIfBlank(ResolveScalar(fieldNode, "Formula")), issues);
         }
 
@@ -2150,7 +2303,7 @@ public static class QblToPblConverter
             // client-side view toggle on Table reports) — a QuickBase grid-edit report imports
             // as a plain Table report.
             "QB::Report::GridEdit" => "Table",
-            "QB::Chart::Pie" or "QB::Chart::StackedBar" or "QB::Chart::Bar" or "QB::Chart::Gauge" => "Chart",
+            "QB::Chart::Pie" or "QB::Chart::StackedBar" or "QB::Chart::Bar" or "QB::Chart::Gauge" or "QB::Chart::LineBar" => "Chart",
             _ => null,
         };
 
@@ -2162,9 +2315,7 @@ public static class QblToPblConverter
             {
                 issues.Add(Warning(
                     "QBL_UNSUPPORTED_REPORT_TYPE",
-                    reportNode.Type == "QB::Chart::LineBar"
-                        ? $"Report '{ResolveScalar(reportNode, "Name") ?? reportRef}' is a line-and-bar combination chart (two data axes); PowerBase's combination chart needs a different setup, so it was not created."
-                        : $"Report type '{reportNode.Type}' has no PowerBase equivalent.",
+                    $"Report type '{reportNode.Type}' has no Dynaly equivalent.",
                     reportRef));
             }
             return null;
@@ -2179,7 +2330,7 @@ public static class QblToPblConverter
 
         if (reportType == "Chart")
         {
-            if (!ApplyChartReport(report, reportNode, fieldNameByRef, issues, reportRef, ReportFormulaName))
+            if (!ApplyChartReport(report, reportNode, fieldNameByRef, issues, reportRef, ReportFormulaName, fieldNameBySourceId))
                 return null;
         }
         else if (reportType == "Summary")
@@ -2425,7 +2576,7 @@ public static class QblToPblConverter
                 // silently skipped (never reported); it is always reported now, same as every other
                 // unsupported construct.
                 issues.Add(Warning("QBL_SUMMARY_FORMULA_COLUMN_NOT_CARRIED",
-                    $"Summary report '{report.Name}' has a summarize column based on a formula or variable ('{column.Type}'), which PowerBase summary reports cannot hold, so that column was left out. Add the calculation as a formula field on the table and summarize that instead.",
+                    $"Summary report '{report.Name}' has a summarize column based on a formula or variable ('{column.Type}'), which Dynaly summary reports cannot hold, so that column was left out. Add the calculation as a formula field on the table and summarize that instead.",
                     reportRef));
                 continue;
             }
@@ -2461,7 +2612,7 @@ public static class QblToPblConverter
             var function = MapSummarizeBy(ResolveScalar(column, "SummarizeBy"));
             if (function is null)
             {
-                issues.Add(Warning("QBL_UNSUPPORTED_SUMMARY_REPORT_FUNCTION", $"Summary report '{report.Name}': summarize function '{ResolveScalar(column, "SummarizeBy")}' has no PowerBase equivalent; column skipped.", reportRef));
+                issues.Add(Warning("QBL_UNSUPPORTED_SUMMARY_REPORT_FUNCTION", $"Summary report '{report.Name}': summarize function '{ResolveScalar(column, "SummarizeBy")}' has no Dynaly equivalent; column skipped.", reportRef));
                 continue;
             }
 
@@ -2540,7 +2691,7 @@ public static class QblToPblConverter
             if (fieldName is null || function is null)
             {
                 issues.Add(Warning("QBL_SUMMARY_VARIABLE_NOT_CARRIED",
-                    $"A summary variable of report '{report.Name}' ({(fieldRef is null ? "no field or a report formula that was not carried" : $"field '{InferFieldName(fieldRef, null)}'")}, '{ResolveScalar(variableNode, "SummarizeBy")}') could not be carried: its field was not converted or the function has no PowerBase equivalent.", reportRef));
+                    $"A summary variable of report '{report.Name}' ({(fieldRef is null ? "no field or a report formula that was not carried" : $"field '{InferFieldName(fieldRef, null)}'")}, '{ResolveScalar(variableNode, "SummarizeBy")}') could not be carried: its field was not converted or the function has no Dynaly equivalent.", reportRef));
                 continue;
             }
 
@@ -2584,10 +2735,10 @@ public static class QblToPblConverter
     private static IReadOnlyDictionary<string, object?>? Prop(QblResourceNode node, string name) =>
         node.Properties.TryGetValue(name, out var v) ? AsMap(v) : null;
 
-    /// <summary>Pie, Bar, StackedBar and Gauge charts → a PowerBase chart report. Returns false (with the reason reported) when the chart cannot be
-    /// expressed: it is grouped by a report formula, or it is a gauge that counts records (PowerBase's gauge measures a field).</summary>
+    /// <summary>Pie, Bar, StackedBar, Line-and-bar and Gauge charts → a PowerBase chart report. Returns false (with the reason reported) when the chart cannot be
+    /// expressed: it is grouped by a report formula or a field it uses is missing.</summary>
     private static bool ApplyChartReport(PblReport report, QblResourceNode node, Dictionary<string, string> fieldNameByRef, List<PblIssue> issues, string reportRef,
-        Func<string, string?>? reportFormulaName = null)
+        Func<string, string?>? reportFormulaName = null, Dictionary<int, string>? fieldNameBySourceId = null)
     {
         var chart = new PblChart();
         var details = Prop(node, "DataDetails");
@@ -2617,12 +2768,12 @@ public static class QblToPblConverter
             return new PblSummaryGroup { FieldName = fieldName, GroupMode = GroupMode(groupBy) };
         }
 
-        void Aggregate(object? source, string? summarizeBy)
+        void Aggregate(object? source, string? summarizeBy, bool secondaryAxis = false)
         {
             if ((source as QblRef)?["SummaryFormula"] is { } formulaKey)
             {
                 if (report.SummaryFormulas.Any(f => f.Key == formulaKey))
-                    report.Aggregations.Add(new PblSummaryAggregation { Function = "Formula", SummaryFormulaKey = formulaKey });
+                    AddValue(new PblSummaryAggregation { Function = "Formula", SummaryFormulaKey = formulaKey, SecondaryAxis = secondaryAxis });
                 return;
             }
             var fieldRef = (source as QblRef)?["Field"];
@@ -2632,7 +2783,33 @@ public static class QblToPblConverter
             if (fieldName is null) return; // CountOfRecords (the default) or unavailable
             var function = MapSummarizeBy(summarizeBy);
             if (function is not null)
-                report.Aggregations.Add(new PblSummaryAggregation { FieldName = fieldName, Function = function });
+                AddValue(new PblSummaryAggregation { FieldName = fieldName, Function = function, SecondaryAxis = secondaryAxis });
+        }
+
+        // A value is one column of the chart's data: the same field and function cannot be both a line and a bar.
+        void AddValue(PblSummaryAggregation value)
+        {
+            if (report.Aggregations.Any(a => a.FieldName == value.FieldName && a.Function == value.Function && a.SummaryFormulaKey == value.SummaryFormulaKey))
+            {
+                issues.Add(Warning("QBL_CHART_VALUE_REPEATED", $"Chart '{report.Name}' shows '{(value.SummaryFormulaKey is null ? value.FieldName : "a summary formula")}' ({value.Function}) on both its line and bar axes; Dynaly shows it once, as a line.", reportRef));
+                return;
+            }
+            report.Aggregations.Add(value);
+        }
+
+        // Line + Bar: "Count of records" on an axis. PowerBase's record count is a single built-in column that cannot be both a line and a bar, so
+        // the count is drawn as the count of a field every record has: Record ID# (Quickbase field 3), else Date Created (1), else Date Modified (2).
+        // Counting a field that is never empty gives exactly the record count.
+        void CountOfRecords(bool secondaryAxis)
+        {
+            foreach (var id in new[] { 3, 1, 2 })
+            {
+                if (fieldNameBySourceId?.GetValueOrDefault(id) is not { } name) continue;
+                if (report.Aggregations.Any(a => a.FieldName == name && a.Function == "Count")) continue;
+                report.Aggregations.Add(new PblSummaryAggregation { FieldName = name, Function = "Count", SecondaryAxis = secondaryAxis });
+                return;
+            }
+            issues.Add(Warning("QBL_CHART_VALUE_REPEATED", $"Chart '{report.Name}' counts records on its {(secondaryAxis ? "bar" : "line")} axis too; Dynaly shows the record count once.", reportRef));
         }
 
         switch (node.Type)
@@ -2671,26 +2848,81 @@ public static class QblToPblConverter
                 chart.SortDirection = string.Equals(sorting?.GetValueOrDefault("Direction")?.ToString(), "Descending", StringComparison.OrdinalIgnoreCase) ? "Desc" : "Asc";
                 break;
             }
+            case "QB::Chart::LineBar":
+            {
+                // Quickbase's line-and-bar chart → PowerBase's Line + Bar (combo): the line axis values are lines, the bar axis values are bars.
+                chart.ChartType = "LineBarCombo";
+                chart.Category = Group(AsMap(details?.GetValueOrDefault("CategoryAxis")), "category axis");
+                foreach (var (axis, isBar) in new[] { ("DataAxisLine", false), ("DataAxisBar", true) })
+                {
+                    var dataAxis = AsMap(details?.GetValueOrDefault(axis));
+                    if (dataAxis?.GetValueOrDefault("Data") is not IEnumerable<object?> data || dataAxis.GetValueOrDefault("Data") is string) continue;
+                    foreach (var d in data)
+                    {
+                        if (AsMap(d) is not { } dm) continue;
+                        var source = dm.GetValueOrDefault("Source");
+                        if (source is not QblRef && string.Equals(source?.ToString(), "CountOfRecords", StringComparison.Ordinal))
+                            CountOfRecords(isBar);
+                        else
+                            Aggregate(source, dm.GetValueOrDefault("SummarizeBy")?.ToString(), isBar);
+                    }
+                }
+                if (report.Aggregations.Count == 0)
+                {
+                    issues.Add(Warning("QBL_CHART_WITHOUT_VALUES", $"Line and bar chart '{report.Name}': none of its values could be carried; chart skipped.", reportRef));
+                    return false;
+                }
+                chart.DataLabelsVisible = !string.Equals(details?.GetValueOrDefault("DataLabels")?.ToString(), "None", StringComparison.OrdinalIgnoreCase) && details?.GetValueOrDefault("DataLabels") is not null;
+                var sorting = AsMap(details?.GetValueOrDefault("Sorting"));
+                chart.SortBy = string.Equals(sorting?.GetValueOrDefault("SortBy")?.ToString(), "Category", StringComparison.OrdinalIgnoreCase) ? "Labels" : "Values";
+                chart.SortDirection = string.Equals(sorting?.GetValueOrDefault("Direction")?.ToString(), "Descending", StringComparison.OrdinalIgnoreCase) ? "Desc" : "Asc";
+                break;
+            }
             default: // Gauge
             {
                 chart.ChartType = "Gauge";
                 var data = Prop(node, "Data");
-                var fieldRef = (data?.GetValueOrDefault("Source") as QblRef)?["Field"];
+                var source = data?.GetValueOrDefault("Source");
+                var fieldRef = (source as QblRef)?["Field"];
                 if (fieldRef is null)
                 {
-                    issues.Add(Warning("QBL_UNSUPPORTED_GAUGE_COUNT", $"Gauge '{report.Name}' counts records; PowerBase's gauge measures a field (sum, average, max or min), so it was not created.", reportRef));
-                    return false;
+                    if (!string.Equals(source?.ToString(), "CountOfRecords", StringComparison.Ordinal))
+                    {
+                        issues.Add(Warning("QBL_UNSUPPORTED_GAUGE_SOURCE", $"Gauge '{report.Name}' measures something other than a field or the record count; it was not created.", reportRef));
+                        return false;
+                    }
+                    // Quickbase's "Count of records" gauge: the needle is the number of records the report's filter matches.
+                    chart.GaugeFunction = "Count";
                 }
-                if (!fieldNameByRef.TryGetValue(fieldRef, out var gaugeField))
+                else
                 {
-                    issues.Add(Warning("QBL_REPORT_FIELD_UNAVAILABLE", $"Gauge '{report.Name}' measures field '{InferFieldName(fieldRef, null)}', which could not be found during import. Please verify that field still exists in the source data; this gauge was skipped.", reportRef));
-                    return false;
+                    if (!fieldNameByRef.TryGetValue(fieldRef, out var gaugeField))
+                    {
+                        issues.Add(Warning("QBL_REPORT_FIELD_UNAVAILABLE", $"Gauge '{report.Name}' measures field '{InferFieldName(fieldRef, null)}', which could not be found during import. Please verify that field still exists in the source data; this gauge was skipped.", reportRef));
+                        return false;
+                    }
+                    chart.GaugeFieldName = gaugeField;
+                    chart.GaugeFunction = data?.GetValueOrDefault("SummarizeBy")?.ToString() switch { "Average" => "Avg", "Maximum" => "Max", "Minimum" => "Min", _ => "Sum" };
                 }
-                chart.GaugeFieldName = gaugeField;
-                chart.GaugeFunction = data?.GetValueOrDefault("SummarizeBy")?.ToString() switch { "Average" => "Avg", "Maximum" => "Max", "Minimum" => "Min", _ => "Sum" };
                 var limits = Prop(node, "GaugeLimits");
                 if (decimal.TryParse(limits?.GetValueOrDefault("Goal")?.ToString(), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var gaugeGoal) && gaugeGoal > 0)
                     chart.GoalValue = gaugeGoal;
+                if (decimal.TryParse(limits?.GetValueOrDefault("StartAt")?.ToString(), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var startAt) && startAt != 0)
+                    chart.GaugeStartAt = startAt;
+                // Colour bands: Quickbase's thresholds are % of the dial, the same as PowerBase's; the High band has no threshold.
+                var colors = Prop(node, "Colors");
+                IReadOnlyDictionary<string, object?>? Band(string name) => AsMap(colors?.GetValueOrDefault(name));
+                static decimal? Percent(object? v) =>
+                    decimal.TryParse(v?.ToString(), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var p) ? Math.Clamp(p, 0, 100) : null;
+                static string? HexColor(object? v) =>
+                    v?.ToString() is { } c && System.Text.RegularExpressions.Regex.IsMatch(c, "^#[0-9a-fA-F]{6}$") ? c.ToLowerInvariant() : null;
+                chart.GaugeLowMaxPercent = Percent(Band("Low")?.GetValueOrDefault("Threshold"));
+                chart.GaugeMediumMaxPercent = Percent(Band("Medium")?.GetValueOrDefault("Threshold"));
+                if (chart.GaugeLowMaxPercent is { } lowPct && chart.GaugeMediumMaxPercent is { } medPct && medPct < lowPct)
+                    chart.GaugeMediumMaxPercent = lowPct;
+                chart.GaugeLowColor = HexColor(Band("Low")?.GetValueOrDefault("Color"));
+                chart.GaugeMediumColor = HexColor(Band("Medium")?.GetValueOrDefault("Color"));
+                chart.GaugeHighColor = HexColor(Band("High")?.GetValueOrDefault("Color"));
                 break;
             }
         }
@@ -2849,7 +3081,7 @@ public static class QblToPblConverter
         if (reportFormulas.Count >= ReportFormulaFields.MaxFormulas)
         {
             issues.Add(Warning(code,
-                $"Report '{reportName}' already has {ReportFormulaFields.MaxFormulas} report formulas (PowerBase's maximum per report); '{formula.Value.Name}' was left out of the {usage}. Add the calculation as a formula field on the table to use it.",
+                $"Report '{reportName}' already has {ReportFormulaFields.MaxFormulas} report formulas (Dynaly's maximum per report); '{formula.Value.Name}' was left out of the {usage}. Add the calculation as a formula field on the table to use it.",
                 reportRef));
             return null;
         }
@@ -2987,7 +3219,7 @@ public static class QblToPblConverter
                 };
                 if (mapped is null)
                 {
-                    issues.Add(Warning("QBL_CONNECTED_FILTER_OPERATOR", $"Connected table '{table.Name}': filter operator '{op}' has no PowerBase equivalent; that condition was not carried.", table.LogicalRef));
+                    issues.Add(Warning("QBL_CONNECTED_FILTER_OPERATOR", $"Connected table '{table.Name}': filter operator '{op}' has no Dynaly equivalent; that condition was not carried.", table.LogicalRef));
                     continue;
                 }
                 connected.FilterConditions.Add(new PblConnectedFilter
@@ -3269,7 +3501,7 @@ public static class QblToPblConverter
 
         if (section.Blocks.Count > 5)
         {
-            issues.Add(Warning("QBL_TOO_MANY_FORM_BLOCKS", $"Form section '{section.Name}' has {section.Blocks.Count} columns; PowerBase supports at most 5 — extra columns skipped.", sectionRef));
+            issues.Add(Warning("QBL_TOO_MANY_FORM_BLOCKS", $"Form section '{section.Name}' has {section.Blocks.Count} columns; Dynaly supports at most 5 — extra columns skipped.", sectionRef));
             section.Blocks = section.Blocks.Take(5).ToList();
         }
 
@@ -3460,7 +3692,9 @@ public static class QblToPblConverter
                     ShowOnEdit = reportShowOnEdit,
                     ShowOnView = reportShowOnView,
                     ShowToolbar = !elementNode.PropertyBool("HideToolbar"),
-                    AllowCreateRecords = elementNode.PropertyBool("AllowCreateRecords", true),
+                    // Quickbase's add button lives in the toolbar: a hidden toolbar shows none, whatever AllowCreateRecords says.
+                    // PowerBase shows its "New record" button on its own, so it is on only when Quickbase would show it.
+                    AllowCreateRecords = !elementNode.PropertyBool("HideToolbar") && elementNode.PropertyBool("AllowCreateRecords", true),
                     OpenInSubForm = elementNode.PropertyBool("ShouldOpenInEmbedded", true),
                     GroupRef = groupRef,
                 });
@@ -3565,7 +3799,7 @@ public static class QblToPblConverter
         var runTrigger = MapRunTrigger(ResolveScalar(ruleNode, "RunOn"));
         if (runTrigger is null)
         {
-            issues.Add(Warning("QBL_UNSUPPORTED_FORM_RULE_TRIGGER", $"Form rule '{name}' uses a RunOn value with no PowerBase equivalent; skipped.", ruleRef));
+            issues.Add(Warning("QBL_UNSUPPORTED_FORM_RULE_TRIGGER", $"Form rule '{name}' uses a RunOn value with no Dynaly equivalent; skipped.", ruleRef));
             return null;
         }
 
@@ -3597,7 +3831,7 @@ public static class QblToPblConverter
         }
         else
         {
-            issues.Add(Warning("QBL_UNSUPPORTED_FORM_RULE_CONDITION_STRUCTURE", $"Form rule '{name}' has a condition structure with no PowerBase equivalent; skipped.", ruleRef));
+            issues.Add(Warning("QBL_UNSUPPORTED_FORM_RULE_CONDITION_STRUCTURE", $"Form rule '{name}' has a condition structure with no Dynaly equivalent; skipped.", ruleRef));
             return null;
         }
 
@@ -3655,7 +3889,7 @@ public static class QblToPblConverter
             }
             else if (rule.Conditions.Count == 0)
             {
-                issues.Add(Warning("QBL_FORM_RULE_NO_SUPPORTED_CONDITIONS", $"Form rule '{name}' has no conditions PowerBase can represent; skipped.", ruleRef));
+                issues.Add(Warning("QBL_FORM_RULE_NO_SUPPORTED_CONDITIONS", $"Form rule '{name}' has no conditions Dynaly can represent; skipped.", ruleRef));
                 return null;
             }
         }
@@ -3668,7 +3902,7 @@ public static class QblToPblConverter
             var expression = BuildRuleExpression(tree, fieldNameByRef, roleNameByRef, fieldTypeByName, out var problem);
             if (expression is null)
             {
-                issues.Add(Warning("QBL_UNSUPPORTED_FORM_RULE_CONDITION_STRUCTURE", $"Form rule '{name}' has a condition structure with no PowerBase equivalent ({problem}); skipped.", ruleRef));
+                issues.Add(Warning("QBL_UNSUPPORTED_FORM_RULE_CONDITION_STRUCTURE", $"Form rule '{name}' has a condition structure with no Dynaly equivalent ({problem}); skipped.", ruleRef));
                 return null;
             }
 
@@ -3710,7 +3944,7 @@ public static class QblToPblConverter
 
         if (rule.Actions.Count == 0)
         {
-            issues.Add(Warning("QBL_FORM_RULE_NO_SUPPORTED_ACTIONS", $"Form rule '{name}' has no actions PowerBase can represent; skipped.", ruleRef));
+            issues.Add(Warning("QBL_FORM_RULE_NO_SUPPORTED_ACTIONS", $"Form rule '{name}' has no actions Dynaly can represent; skipped.", ruleRef));
             return null;
         }
 
@@ -4179,7 +4413,7 @@ public static class QblToPblConverter
 
         if (!IsType(conditionNode, FIELD_CONDITION) && !IsType(conditionNode, DAYS_AGO_CONDITION) && !IsType(conditionNode, RELATIVE_CONDITION) && !IsType(conditionNode, RANGE_CONDITION))
         {
-            issues.Add(Warning("QBL_UNSUPPORTED_FORM_RULE_CONDITION", $"Form rule '{ruleName}' uses condition type '{conditionNode.Type}', which has no PowerBase equivalent.", ruleRef));
+            issues.Add(Warning("QBL_UNSUPPORTED_FORM_RULE_CONDITION", $"Form rule '{ruleName}' uses condition type '{conditionNode.Type}', which has no Dynaly equivalent.", ruleRef));
             return null;
         }
 
@@ -4271,7 +4505,7 @@ public static class QblToPblConverter
 
         if (op is null)
         {
-            issues.Add(Warning("QBL_UNSUPPORTED_FORM_RULE_OPERATOR", $"Form rule '{ruleName}' uses comparison '{qblComparison}', which has no PowerBase equivalent.", ruleRef));
+            issues.Add(Warning("QBL_UNSUPPORTED_FORM_RULE_OPERATOR", $"Form rule '{ruleName}' uses comparison '{qblComparison}', which has no Dynaly equivalent.", ruleRef));
             return null;
         }
 
@@ -4436,7 +4670,7 @@ public static class QblToPblConverter
         var actionType = MapActionType(actionNode.Type);
         if (actionType is null)
         {
-            issues.Add(Warning("QBL_UNSUPPORTED_FORM_RULE_ACTION", $"Form rule '{ruleName}' uses action type '{actionNode.Type}', which has no PowerBase equivalent.", ruleRef));
+            issues.Add(Warning("QBL_UNSUPPORTED_FORM_RULE_ACTION", $"Form rule '{ruleName}' uses action type '{actionNode.Type}', which has no Dynaly equivalent.", ruleRef));
             return null;
         }
 
@@ -4554,7 +4788,7 @@ public static class QblToPblConverter
         }
         else
         {
-            issues.Add(Warning("QBL_FORM_RULE_ACTION_TARGET_UNAVAILABLE", $"Form rule '{ruleName}' action target scope has no PowerBase equivalent; skipped.", ruleRef));
+            issues.Add(Warning("QBL_FORM_RULE_ACTION_TARGET_UNAVAILABLE", $"Form rule '{ruleName}' action target scope has no Dynaly equivalent; skipped.", ruleRef));
             return null;
         }
 
@@ -4571,7 +4805,7 @@ public static class QblToPblConverter
                 formulaValue = CurrentValueFormula(targetValueType);
             if (formulaValue is null)
             {
-                issues.Add(Warning("QBL_FORM_RULE_ACTION_VALUE_UNSUPPORTED", $"Form rule '{ruleName}' action sets a value PowerBase can't represent ({string.Join(", ", valueMap.Keys)} for a {targetValueType ?? "non-field"} target); skipped.", ruleRef));
+                issues.Add(Warning("QBL_FORM_RULE_ACTION_VALUE_UNSUPPORTED", $"Form rule '{ruleName}' action sets a value Dynaly can't represent ({string.Join(", ", valueMap.Keys)} for a {targetValueType ?? "non-field"} target); skipped.", ruleRef));
                 return null;
             }
         }
