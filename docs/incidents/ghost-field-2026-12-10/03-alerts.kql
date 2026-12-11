@@ -1,0 +1,27 @@
+// [PROPOSAL, NOT CREATED] Handover 0.4 / Appendix B5-B6, App Insights C-powerbase-insights (KQL mode).
+// Creating these alert rules is an Azure change: only with the owner's OK.
+
+// B5 alert 1: ghost-field symptom. Fire when Count > 5 in 5 min.
+exceptions
+| where timestamp > ago(5m) and outerMessage has "Invalid column name 'f_"
+| summarize Count = count(), First = min(timestamp), Last = max(timestamp)
+
+// B5b once Phase 3 ships the read no longer fails; it logs this line instead. Fire on Count > 0.
+traces
+| where timestamp > ago(15m) and message has "Ghost field"
+| summarize Count = count(), Last = max(timestamp)
+
+// B6 alert 2: failed or slow structure-changing requests. Uses url, not name: request names carry the
+// route template, which may not contain "/fields" literally. Check one real row before saving.
+requests
+| where timestamp > ago(10m)
+| where name startswith "POST" or name startswith "PUT"
+| where url has "/fields" or url has "/relationships" or url has "/tables"
+| where toint(resultCode) >= 500 or duration > 20000
+| project timestamp, name, url, resultCode, duration, operation_Id
+
+// B7 after Phase 1: every DDL that waited or gave up (log lines written by the DDL runner).
+traces
+| where timestamp > ago(1h) and message startswith "DDL "
+| where message has "gave up" or message has "trying again" or message has "failed"
+| project timestamp, severityLevel, message, operation_Id

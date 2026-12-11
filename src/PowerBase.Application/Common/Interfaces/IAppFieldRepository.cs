@@ -58,6 +58,9 @@ public interface IAppFieldRepository
     Task<bool> LabelExistsInTableAsync(long tableId, string label, long? excludeFieldId = null, CancellationToken ct = default);
     Task<AppField?> GetByPublicIdAsync(Guid publicId, CancellationToken ct = default);
     Task<(long Id, Guid PublicId)> CreateAsync(AppField field, CancellationToken ct = default);
+    /// <summary>The insert inside a transaction the caller owns (the atomic field create of <see cref="ISchemaEngineService.CreateFieldWithColumnAsync"/>).
+    /// The cached field lists are dropped as for a write in a transaction.</summary>
+    Task<(long Id, Guid PublicId)> CreateAsync(AppField field, IDbTransaction transaction, CancellationToken ct = default);
     Task UpdatePhysicalColumnNameAsync(long id, string physicalColumnName, CancellationToken ct = default);
     /// <summary>Lightweight settings-only update (used when wiring relationship metadata after field creation).</summary>
     Task UpdateSettingsAsync(long id, string? settings, CancellationToken ct = default);
@@ -87,6 +90,8 @@ public interface IAppFieldRepository
     Task RevertToNumberFieldAsync(long fieldId, CancellationToken ct = default);
 
     Task<int> GetNextFidAsync(long tableId, CancellationToken ct = default);
+    /// <summary>The next Fid read inside the caller's transaction, which holds the table's DDL lock, so two creates on one table cannot get the same number.</summary>
+    Task<int> GetNextFidAsync(long tableId, IDbTransaction transaction, CancellationToken ct = default);
     Task<AppField?> GetByFidInTableAsync(long tableId, int fid, CancellationToken ct = default);
     /// <summary>Updates a field's editable properties. Name is intentionally not a parameter — it is
     /// generated once at creation and immutable thereafter (stable third-party API identifier).</summary>

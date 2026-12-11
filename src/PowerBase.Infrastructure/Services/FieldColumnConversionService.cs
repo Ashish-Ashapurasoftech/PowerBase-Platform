@@ -1,6 +1,10 @@
 using System.Data.Common;
 using Dapper;
 using Microsoft.Data.SqlClient;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Options;
+using PowerBase.Application.Common.Configurations;
 using PowerBase.Application.Common.Interfaces;
 using PowerBase.Application.Compute;
 using PowerBase.Application.Fields.TypeConversion;
@@ -37,11 +41,18 @@ public sealed class FieldColumnConversionService : IFieldColumnConversionService
     private readonly IEncryptionService _encryptionService;
     private readonly IComputeOutbox? _computeOutbox;
     private readonly IMaterializedFieldState? _materialized;
+    private readonly DdlRunner _runner;
 
     public FieldColumnConversionService(
         ITenantConnectionFactory connectionFactory, IQueryContext queryContext, IMetadataCache metadataCache, IEncryptionService encryptionService,
-        IComputeOutbox? computeOutbox = null, IMaterializedFieldState? materialized = null)
+        IComputeOutbox? computeOutbox = null, IMaterializedFieldState? materialized = null,
+        IOptions<SchemaDdlOptions>? ddlOptions = null, ILogger<FieldColumnConversionService>? logger = null)
     {
+        // Change Type rewrites a column inside one transaction (sp_rename / ADD / DROP + the data): it runs under the same DDL runner as
+        // the schema engine, so it waits only a short time for the table (a waiting ALTER freezes every reader queued behind it), is tried
+        // again inside the budget, and is taken one at a time with the schema engine's and the compute worker's changes to the table.
+        _runner = new DdlRunner(connectionFactory, ddlOptions?.Value ?? new SchemaDdlOptions(),
+            (ILogger?)logger ?? NullLogger.Instance);
         _computeOutbox = computeOutbox;
         _materialized = materialized;
         _connectionFactory = connectionFactory;
@@ -78,10 +89,15 @@ public sealed class FieldColumnConversionService : IFieldColumnConversionService
         return new ColumnConversionPreview(total, nonEmpty, lost, samples);
     }
 
-    public async Task<ColumnConversionResult> ConvertAsync(
-        AppTable table, AppField field, FieldTypeMetadata metadata, Func<object?, ConvertedValue> convert, CancellationToken ct = default)
+    public Task<ColumnConversionResult> ConvertAsync(
+        AppTable table, AppField field, FieldTypeMetadata metadata, Func<object?, ConvertedValue> convert, CancellationToken ct = default) =>
+        _runner.RunDdlAsync(table.Id, "ChangeType.Convert", field.Fid, () => ConvertCoreAsync(table, field, metadata, convert, ct), ct, rewritesData: true);
+
+    private async Task<ColumnConversionResult> ConvertCoreAsync(
+        AppTable table, AppField field, FieldTypeMetadata metadata, Func<object?, ConvertedValue> convert, CancellationToken ct)
     {
-        await using var connection = await OpenAsync(ct);
+        await using var lease = await _runner.OpenDdlConnectionAsync(table.Id, ct);
+        var connection = lease.Connection;
         await EnsureColumnExistsAsync(connection, table, field, ct);
 
         // Whether values are stored encrypted depends on the type (an encrypted app encrypts text-like types only), so the old
@@ -141,21 +157,27 @@ public sealed class FieldColumnConversionService : IFieldColumnConversionService
             await tx.CommitAsync(ct);
             return new ColumnConversionResult(scanned, kept, lost, dropped);
         }
-        catch (SqlException ex)
+        // A lock wait, timeout or deadlock goes up to the DDL runner (the transaction is rolled back when it is disposed) to be tried again.
+        catch (SqlException ex) when (!DdlRetry.IsRetryable(ex.Number))
         {
             await tx.RollbackAsync(ct);
             throw ConversionFailed(physicalTable, column, ex);
         }
     }
 
-    public async Task<ColumnConversionResult> CreateFromValuesAsync(
-        AppTable table, AppField field, FieldTypeMetadata metadata, IReadOnlyDictionary<long, object?> valuesByRowId, CancellationToken ct = default)
+    public Task<ColumnConversionResult> CreateFromValuesAsync(
+        AppTable table, AppField field, FieldTypeMetadata metadata, IReadOnlyDictionary<long, object?> valuesByRowId, CancellationToken ct = default) =>
+        _runner.RunDdlAsync(table.Id, "ChangeType.CreateFromValues", field.Fid, () => CreateFromValuesCoreAsync(table, field, metadata, valuesByRowId, ct), ct, rewritesData: true);
+
+    private async Task<ColumnConversionResult> CreateFromValuesCoreAsync(
+        AppTable table, AppField field, FieldTypeMetadata metadata, IReadOnlyDictionary<long, object?> valuesByRowId, CancellationToken ct)
     {
-        await using var connection = await OpenAsync(ct);
+        await using var lease = await _runner.OpenDdlConnectionAsync(table.Id, ct);
+        var connection = lease.Connection;
         var physicalTable = PhysicalNaming.FullTableName(table.Id);
         var column = PhysicalNaming.GetPhysicalColumnName(field);
-        if (await ColumnExistsAsync(connection, null, physicalTable, column, ct))
-            throw new InvalidOperationException($"{physicalTable}.{column} already exists; a formula field should have no column.");
+        // A formula has no column of its own; one that is there was left behind by a relationship change that could not drop it (see
+        // DropLeftoverColumnAsync). It is dropped inside the conversion's transaction instead of refusing the change for good.
 
         // A formula has no stored values; what decides encryption is the NEW type (an encrypted app encrypts text-like types only).
         if (await EncryptionForAsync(connection, table, field, metadata.TargetTypeCode ?? field.TypeCode, ct) is { } encryption)
@@ -166,13 +188,15 @@ public sealed class FieldColumnConversionService : IFieldColumnConversionService
         await using var tx = await connection.BeginTransactionAsync(ct);
         try
         {
+            await DropLeftoverColumnAsync(connection, tx, physicalTable, field, ct);
             await ExecAsync(connection, tx, $"ALTER TABLE {physicalTable} ADD {column} {sqlDataType} NULL;", ct);
             foreach (var chunk in valuesByRowId.Where(p => p.Value is not null).Chunk(BatchSize))
                 await WriteBatchAsync(connection, tx, updateSql, chunk, ct);
             await UpdateMetadataAsync(connection, tx, field, metadata, ct);
             await tx.CommitAsync(ct);
         }
-        catch (SqlException ex)
+        // A lock wait, timeout or deadlock goes up to the DDL runner (the transaction is rolled back when it is disposed) to be tried again.
+        catch (SqlException ex) when (!DdlRetry.IsRetryable(ex.Number))
         {
             await tx.RollbackAsync(ct);
             throw ConversionFailed(physicalTable, column, ex);
@@ -182,9 +206,13 @@ public sealed class FieldColumnConversionService : IFieldColumnConversionService
         return new ColumnConversionResult(valuesByRowId.Count, kept, 0, []);
     }
 
-    public async Task<ColumnConversionResult> DropAsync(AppTable table, AppField field, FieldTypeMetadata metadata, CancellationToken ct = default)
+    public Task<ColumnConversionResult> DropAsync(AppTable table, AppField field, FieldTypeMetadata metadata, CancellationToken ct = default) =>
+        _runner.RunDdlAsync(table.Id, "ChangeType.Drop", field.Fid, () => DropCoreAsync(table, field, metadata, ct), ct, rewritesData: true);
+
+    private async Task<ColumnConversionResult> DropCoreAsync(AppTable table, AppField field, FieldTypeMetadata metadata, CancellationToken ct)
     {
-        await using var connection = await OpenAsync(ct);
+        await using var lease = await _runner.OpenDdlConnectionAsync(table.Id, ct);
+        var connection = lease.Connection;
         var physicalTable = PhysicalNaming.FullTableName(table.Id);
         var column = PhysicalNaming.GetPhysicalColumnName(field);
 
@@ -200,7 +228,8 @@ public sealed class FieldColumnConversionService : IFieldColumnConversionService
             await tx.CommitAsync(ct);
             return new ColumnConversionResult(0, 0, 0, dropped);
         }
-        catch (SqlException ex)
+        // A lock wait, timeout or deadlock goes up to the DDL runner (the transaction is rolled back when it is disposed) to be tried again.
+        catch (SqlException ex) when (!DdlRetry.IsRetryable(ex.Number))
         {
             await tx.RollbackAsync(ct);
             throw ConversionFailed(physicalTable, column, ex);
@@ -358,6 +387,7 @@ public sealed class FieldColumnConversionService : IFieldColumnConversionService
         await using var tx = await connection.BeginTransactionAsync(ct);
         try
         {
+            await DropLeftoverColumnAsync(connection, tx, physicalTable, field, ct);
             await ExecAsync(connection, tx, $"ALTER TABLE {physicalTable} ADD {column} VARCHAR(MAX) NULL;", ct);
             var kept = 0;
             foreach (var chunk in valuesByRowId.Where(p => p.Value is not null).Chunk(BatchSize))
@@ -377,7 +407,8 @@ public sealed class FieldColumnConversionService : IFieldColumnConversionService
             await tx.CommitAsync(ct);
             return new ColumnConversionResult(valuesByRowId.Count, kept, 0, []);
         }
-        catch (SqlException ex)
+        // A lock wait, timeout or deadlock goes up to the DDL runner (the transaction is rolled back when it is disposed) to be tried again.
+        catch (SqlException ex) when (!DdlRetry.IsRetryable(ex.Number))
         {
             await tx.RollbackAsync(ct);
             throw ConversionFailed(physicalTable, column, ex);
@@ -428,11 +459,24 @@ public sealed class FieldColumnConversionService : IFieldColumnConversionService
             await tx.CommitAsync(ct);
             return new ColumnConversionResult(scanned, kept, lost, dropped);
         }
-        catch (SqlException ex)
+        // A lock wait, timeout or deadlock goes up to the DDL runner (the transaction is rolled back when it is disposed) to be tried again.
+        catch (SqlException ex) when (!DdlRetry.IsRetryable(ex.Number))
         {
             await tx.RollbackAsync(ct);
             throw ConversionFailed(physicalTable, column, ex);
         }
+    }
+
+    /// <summary>A Formula / Lookup / Summary never reads an f_ column, so a column found for one is a leftover (a Formula → Reference that
+    /// failed, or a relationship delete that put the Formula back but could not drop the column). Its values are worthless: it is
+    /// dropped, with its indexes, before the field's real column is added. Inside the caller's transaction, so it comes back on a rollback.</summary>
+    private static async Task DropLeftoverColumnAsync(DbConnection connection, DbTransaction tx, string physicalTable, AppField field, CancellationToken ct)
+    {
+        var column = PhysicalNaming.GetPhysicalColumnName(field);
+        if (!await ColumnExistsAsync(connection, tx, physicalTable, column, ct)) return;
+        Console.WriteLine($"[FieldColumnConversion] {physicalTable}.{column} was left behind by an earlier change to a calculated field; dropping it first.");
+        await DropIndexesOnColumnAsync(connection, tx, physicalTable, field, ct);
+        await ExecAsync(connection, tx, $"ALTER TABLE {physicalTable} DROP COLUMN {column};", ct);
     }
 
     private static async Task<bool> ColumnExistsAsync(DbConnection connection, DbTransaction? tx, string physicalTable, string column, CancellationToken ct) =>

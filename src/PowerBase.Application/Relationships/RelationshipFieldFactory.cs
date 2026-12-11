@@ -2,6 +2,7 @@ using System.Text.Json;
 using PowerBase.Application.Common.Interfaces;
 using PowerBase.Application.FieldReferences;
 using PowerBase.Application.Fields;
+using PowerBase.Application.Fields.Common;
 using PowerBase.Domain.Constants;
 using PowerBase.Domain.Entities;
 using PowerBase.Domain.Exceptions;
@@ -99,17 +100,9 @@ public sealed class RelationshipFieldFactory
             IsHidden = hidden,
         };
 
-        var (id, publicId) = await _fieldRepo.CreateAsync(field, ct);
-        field.Id = id;
-        field.PublicId = publicId;
-
-        if (!PhysicalNaming.IsComputedTypeCode(field.TypeCode))
-        {
-            var col = PhysicalNaming.ColumnName(fid);
-            await _fieldRepo.UpdatePhysicalColumnNameAsync(id, col, ct);
-            field.PhysicalColumnName = col;
-            await _schemaEngine.AddColumnAsync(table, field, ct);
-        }
+        // Row and column as one unit, so a failed relationship step leaves no field without a column.
+        await PhysicalColumnProvisioner.CreateFieldAsync(_schemaEngine, _fieldRepo, table, field, keepFid: explicitFid is not null, ct);
+        var publicId = field.PublicId;
 
         // A Lookup/Summary/Report Link points at fields of other tables — index what it reads.
         await _refIndexer.ReindexFieldAsync(publicId, ct);

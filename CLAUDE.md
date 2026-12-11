@@ -381,6 +381,9 @@ Rules:
 - Always create the standard filtered index after `CREATE TABLE`
 - Never string-concatenate user input — `AppTableId` and `AppFieldId` are integers you control
 - Columns always created as `NULL` regardless of `IsRequired` — requiredness is enforced in the validator, not the DB column
+- A new stored field is created with `ISchemaEngineService.CreateFieldWithColumnAsync` (through `PhysicalColumnProvisioner.CreateFieldAsync`): the `meta.AppField` row and its column commit together or not at all. Never insert the row and call `AddColumnAsync` as two separate steps outside an import — that is how the UAT "ghost field" of 10 Dec 2026 happened (a field row with no column breaks every read of the table).
+- Every DDL method goes through the DDL runner in `SchemaEngineService` (table lock `pb_ddl_t_{id}`, short `LOCK_TIMEOUT`, retries inside the `SchemaEngine:Ddl` budget, log line per attempt). A new DDL method must use `RunDdlAsync` + `OpenDdlConnectionAsync`, never a bare connection.
+- `DdlLocationTests` fails when `ALTER/CREATE/DROP TABLE` appears in a file other than the allowed ones. Do not add files to its list; move the DDL into `SchemaEngineService` instead.
 
 ---
 

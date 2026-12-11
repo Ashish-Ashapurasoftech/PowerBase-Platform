@@ -1,6 +1,7 @@
 using PowerBase.Application.Common.Interfaces;
 using PowerBase.Application.FieldReferences;
 using PowerBase.Application.Fields.Commands.CreateField;
+using PowerBase.Application.Fields.Common;
 using PowerBase.Application.Fields.Settings;
 using PowerBase.Application.Fields.Commands;
 using PowerBase.Application.Formulas;
@@ -214,9 +215,11 @@ public class BulkCreateFieldsCommandHandler
                 IsAutoFill = FieldAutoFillCapability.IsOnByDefault(fieldType.Code),
             };
 
-            var (id, publicId) = await _fieldRepo.CreateAsync(field, ct);
-            field.Id = id;
-            field.PublicId = publicId;
+            // Row and column as one unit per field (the fields of the batch created before it stay), before the picker slots so a
+            // field that failed is never named in them.
+            await PhysicalColumnProvisioner.CreateFieldAsync(_schemaEngine, _fieldRepo, table, field, keepFid: item.Fid is not null, ct);
+            var (id, publicId) = (field.Id, field.PublicId);
+            var physicalColumn = PhysicalNaming.IsComputedTypeCode(field.TypeCode) ? string.Empty : field.PhysicalColumnName!;
 
             var nextPickerSlots = RecordPickerAutoAdvancer.NextSlots(table, fieldsSoFar, field.Id);
             if (nextPickerSlots is not null)
@@ -228,16 +231,6 @@ public class BulkCreateFieldsCommandHandler
                 table.DefaultRecordPickerField3Id = f3;
             }
             fieldsSoFar.Add(field);
-
-            // Physical column for non-computed types
-            var physicalColumn = string.Empty;
-            if (!PhysicalNaming.IsComputedTypeCode(field.TypeCode))
-            {
-                physicalColumn = PhysicalNaming.ColumnName(field.Fid!.Value);
-                await _fieldRepo.UpdatePhysicalColumnNameAsync(id, physicalColumn, ct);
-                field.PhysicalColumnName = physicalColumn;
-                await _schemaEngine.AddColumnAsync(table, field, ct);
-            }
 
             // Auto-append to forms where AutoAddNewFields = true
             foreach (var form in formsForTable.Where(f => f.AutoAddNewFields && !f.IsQuickPeekForm))
